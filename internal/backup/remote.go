@@ -135,7 +135,7 @@ func (r *Remote) Run(ctx context.Context, archive *Archive) (Report, error) {
 	} else {
 		rep.Key, rep.Bytes = key, len(raw)
 	}
-	deleted, err := r.prune(ctx)
+	deleted, err := r.prune(ctx, rep.Key)
 	rep.Deleted = deleted
 	if err != nil {
 		errs = append(errs, err)
@@ -162,7 +162,11 @@ func (r *Remote) Run(ctx context.Context, archive *Archive) (Report, error) {
 // prune deletes this router's copies past the limit, oldest first.
 // Another router's copies under the same prefix are none of its
 // business, and neither is anything that is not shaped like a backup.
-func (r *Remote) prune(ctx context.Context) (int, error) {
+//
+// The copy this run uploaded is one of those kept wherever its name
+// sorts: after the clock steps back it reads as older than the one
+// before it, and going by the names alone would delete it.
+func (r *Remote) prune(ctx context.Context, uploaded string) (int, error) {
 	if r.Keep <= 0 {
 		return 0, nil
 	}
@@ -170,17 +174,26 @@ func (r *Remote) prune(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	var mine []Copy
+	keep := r.Keep
+	listed := false
+	var older []Copy
 	for _, c := range copies {
-		if c.Hostname == r.Hostname {
-			mine = append(mine, c)
+		switch {
+		case c.Hostname != r.Hostname:
+		case c.Key == uploaded:
+			listed = true
+		default:
+			older = append(older, c)
 		}
 	}
-	if len(mine) <= r.Keep {
+	if listed {
+		keep--
+	}
+	if len(older) <= keep {
 		return 0, nil
 	}
 	deleted := 0
-	for _, c := range mine[r.Keep:] {
+	for _, c := range older[keep:] {
 		if err := r.S3.Delete(ctx, c.Key); err != nil {
 			return deleted, err
 		}

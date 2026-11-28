@@ -118,6 +118,32 @@ func TestPruneKeepsTheNewestOfThisRouterOnly(t *testing.T) {
 	}
 }
 
+// After the clock steps back, the copy just taken is named earlier than
+// the one before it. It is still the one to keep: going by the names
+// would delete the copy of the router as it is and keep an old one.
+func TestPruneKeepsTheCopyItJustUploaded(t *testing.T) {
+	for _, keep := range []int{1, 2} {
+		b, r := remote(t, keep, 0)
+		var ahead []string
+		for _, minutes := range []int{5, 10, 15} {
+			when := taken.Add(time.Duration(minutes) * time.Minute)
+			key := "ostiole/router-" + when.Format(backup.Stamp) + ".json.age"
+			b.Store(key, []byte("taken while the clock was fast"), when)
+			ahead = append(ahead, key)
+		}
+
+		rep, err := r.Run(t.Context(), archive(t, taken))
+		if err != nil {
+			t.Fatalf("keep %d: Run: %v", keep, err)
+		}
+		// The new copy, and the newest of the others up to the limit.
+		want := append([]string{rep.Key}, ahead[len(ahead)-(keep-1):]...)
+		if got := b.Keys(); strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("keep %d: the bucket holds\n%v\nwant\n%v", keep, got, want)
+		}
+	}
+}
+
 func TestRetentionWritesOstiolesRuleOnceAndKeepsForeignOnes(t *testing.T) {
 	b, r := remote(t, 0, 30)
 	const foreign = `<ID>someone-elses</ID><Filter><Prefix>logs/</Prefix></Filter>` +
