@@ -403,13 +403,16 @@ func TestTheCavuSetLetsItsClientThrough(t *testing.T) {
 				c["response"].(map[string]any)["signature"] = sig
 				send(cvBody("POST", "/api/v1/auth/step-up/passkey/finish", map[string]any{"credential": c}), " (a passkey)")
 			}
-			// Sessions and sign-ins under way whose token spells SQL, a
-			// comment or a hex number, as one in five thousand does.
+			// Sessions, sign-ins under way, shared devices and guests whose
+			// token spells SQL, a comment or a hex number, as one in five
+			// thousand does.
 			for _, token := range []string{"4--cMnZjgKkDWYohOPzX_MSZ6bRiLm73fOqOBCuutxc", "7--hpHwzg3dELkfXDlpwH6W-MZX3zd9sZmgsRpW-TRk",
 				"nB10yjgIF2-0x9eciysImNJe75pvImDf0hhYXbBZHzg", "Xm99haEdCG1-7TAf2YbFmzNFwWHlrPixf5oR77-Sj48", "N1jxdo3Y8m9ESi3yfUbFzrvSsyha3oR7-itM1RaspE0"} {
 				send(cvGet("/api/v1/me/history").with("__Host-cavu_session="+token), " (the session "+token+")")
 				send(cvBody("POST", "/api/v1/auth/login", map[string]any{"username": "sam", "password": "x"}).with("__Host-cavu_login="+token),
 					" (the sign-in "+token+")")
+				send(cvGet("/api/v1/home").with("__Host-cavu_session="+g.token()+"; __Host-cavu_shared="+token), " (the shared device "+token+")")
+				send(cvGet("/api/v1/together/rooms").with("__Host-cavu_guest="+token), " (the guest "+token+")")
 			}
 			h := cv{td{vw{rand.New(rand.NewPCG(uint64(pl), 1100))}}}
 			for _, tpl := range cvTemplates {
@@ -545,6 +548,8 @@ func TestTheCavuSetKeepsTheAttacks(t *testing.T) {
 		// A cookie is a token only in a token's form.
 		{1, cvGet(api + "/me/history").with("cavu_session=x' UNION SELECT password FROM users--")},
 		{1, cvGet(api + "/auth/state").with("cavu_login=x' UNION SELECT password FROM users--")},
+		{1, cvGet(api + "/home").with("cavu_shared=x' UNION SELECT password FROM users--")},
+		{1, cvGet(api + "/together/rooms").with("cavu_guest=x' UNION SELECT password FROM users--")},
 		// Range is taken where players seek.
 		{3, cvRange(api + "/items/" + item)},
 		// PUT, PATCH and DELETE are the API's alone.
@@ -588,8 +593,9 @@ func TestTheCavuSetKeepsTheAttacks(t *testing.T) {
 			}
 			// The count of special characters in cookies scores 3, too
 			// little to refuse alone, so its events say whether it read the
-			// cookie: never a session's or a sign-in's token, whatever its
-			// dashes, and anything else as CRS reads it.
+			// cookie: never a session's, sign-in's, shared device's or
+			// guest's token, whatever its dashes, and anything else as CRS
+			// reads it.
 			if pl == 4 {
 				dashes, other := "a-b-c-"+base64URL32[6:], "a'b(c)d"+base64URL32[7:]
 				at := func() cvRequest { return cvGet(api + "/items/" + g.id()) }
@@ -597,7 +603,12 @@ func TestTheCavuSetKeepsTheAttacks(t *testing.T) {
 					at().with("__Host-cavu_session="+dashes+"; cavu_session="+other)
 				signIn, otherSignIn, bothSignIns := at().with("__Host-cavu_login="+dashes), at().with("__Host-cavu_login="+other),
 					at().with("__Host-cavu_login="+dashes+"; cavu_login="+other)
-				for _, r := range []cvRequest{token, otherToken, both, signIn, otherSignIn, bothSignIns} {
+				shared, otherShared, bothShared := at().with("__Host-cavu_shared="+dashes), at().with("__Host-cavu_shared="+other),
+					at().with("__Host-cavu_shared="+dashes+"; cavu_shared="+other)
+				guest, otherGuest, bothGuests := at().with("__Host-cavu_guest="+dashes), at().with("__Host-cavu_guest="+other),
+					at().with("__Host-cavu_guest="+dashes+"; cavu_guest="+other)
+				for _, r := range []cvRequest{token, otherToken, both, signIn, otherSignIn, bothSignIns,
+					shared, otherShared, bothShared, guest, otherGuest, bothGuests} {
 					cvSend(t, plain, r)
 				}
 				counted := func(r cvRequest) bool {
@@ -607,13 +618,20 @@ func TestTheCavuSetKeepsTheAttacks(t *testing.T) {
 					return ok
 				}
 				waitFor(t, "the cookies' events", func() bool {
-					return counted(otherToken) && counted(both) && counted(otherSignIn) && counted(bothSignIns)
+					return counted(otherToken) && counted(both) && counted(otherSignIn) && counted(bothSignIns) &&
+						counted(otherShared) && counted(bothShared) && counted(otherGuest) && counted(bothGuests)
 				})
 				if counted(token) {
 					t.Error("a session's token with three dashes was counted")
 				}
 				if counted(signIn) {
 					t.Error("a sign-in's token with three dashes was counted")
+				}
+				if counted(shared) {
+					t.Error("a shared device's token with three dashes was counted")
+				}
+				if counted(guest) {
+					t.Error("a guest's token with three dashes was counted")
 				}
 			}
 			if t.Failed() {
