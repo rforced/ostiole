@@ -11,7 +11,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"ostiole/internal/auth"
@@ -152,7 +154,7 @@ func TestStatusesRecordSuccessAndFailure(t *testing.T) {
 		Kind: model.CronBackup, Description: "Nightly backup",
 	})
 
-	if err := r.RunNow(context.Background(), "nightly"); err == nil {
+	if err := r.RunNow(context.Background(), "nightly", nil); err == nil {
 		t.Fatal("a failing cron reported success")
 	}
 	st := statusOf(r, "nightly")
@@ -171,7 +173,7 @@ func TestStatusesRecordSuccessAndFailure(t *testing.T) {
 	if st.Description != "Nightly backup" || st.Origin != OriginUser {
 		t.Errorf("status = %+v", st)
 	}
-	if err := r.RunNow(context.Background(), "nope"); err == nil {
+	if err := r.RunNow(context.Background(), "nope", nil); err == nil {
 		t.Error("running an unknown cron reported success")
 	}
 }
@@ -399,21 +401,320 @@ func TestWakeCronSendsToTheDevice(t *testing.T) {
 }
 
 // panicExec panics the way a library reading a malformed answer might.
-type panicExec struct{}
+type panicExec struct{ calls atomic.Int32 }
 
-func (panicExec) Run(context.Context, model.Cron) (string, error) { panic("unexpected end of answer") }
+func (p *panicExec) Run(context.Context, model.Cron) (string, error) {
+	p.calls.Add(1)
+	panic("unexpected end of answer")
+}
 
-// A cron that panics fails like any other, and is not left marked as
-// running, which would skip every scheduled run after it.
+// A cron that panics fails like any other, and is not left holding its
+// turn, which would skip every scheduled run after it.
 func TestAPanickingCronFailsThatRun(t *testing.T) {
 	t.Parallel()
 	cfg := config(model.Cron{ID: "nightly", Enabled: true, Schedule: "0 3 * * *", Kind: model.CronBackup})
-	r := NewRunner(func() *model.Config { return cfg }, panicExec{}, slog.New(slog.DiscardHandler), "")
-	if err := r.RunNow(context.Background(), "nightly"); err == nil || !strings.Contains(err.Error(), "panicked") {
+	ex := &panicExec{}
+	r := NewRunner(func() *model.Config { return cfg }, ex, slog.New(slog.DiscardHandler), "")
+	if err := r.RunNow(context.Background(), "nightly", nil); err == nil || !strings.Contains(err.Error(), "panicked") {
 		t.Fatalf("RunNow = %v", err)
 	}
 	if st := statusOf(r, "nightly"); st.Running || !strings.Contains(st.LastError, "unexpected end of answer") {
 		t.Errorf("status = %+v", st)
+	}
+	// Both ways in, by hand and on the schedule, still start it.
+	for i, night := range []string{"2026-09-16 03:00", "2026-09-17 03:00"} {
+		r.Tick(context.Background(), at(t, night))
+		waitFor(t, func() bool { return ex.calls.Load() == int32(i+2) && !statusOf(r, "nightly").Running })
+	}
+}
+
+// gate is an executor that holds each run until it is let go, and notes
+// what it ran and how many ran at once.
+type gate struct {
+	mu          sync.Mutex
+	ran         []model.Cron
+	going, most int
+	started     chan string
+	release     chan struct{}
+}
+
+func newGate() *gate {
+	return &gate{started: make(chan string, 8), release: make(chan struct{})}
+}
+
+func (g *gate) Run(_ context.Context, c model.Cron) (string, error) {
+	g.mu.Lock()
+	g.ran = append(g.ran, c)
+	g.going++
+	g.most = max(g.most, g.going)
+	g.mu.Unlock()
+	g.started <- c.ID
+	<-g.release
+	g.mu.Lock()
+	g.going--
+	g.mu.Unlock()
+	return "", nil
+}
+
+func (g *gate) runs() ([]model.Cron, int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.ran), g.most
+}
+
+func await[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
+}
+
+// A run asked for while another of the same cron goes waits for it, and
+// then runs the cron as it stands. Deleted meanwhile, made another kind,
+// or edited into one whoever asked may not run, it does not run.
+func TestARunAskedForBehindAnotherRunsTheCronAsItStands(t *testing.T) {
+	t.Parallel()
+	const forbidden = "/usr/local/bin/forbidden"
+	job := func() *model.Config {
+		return config(model.Cron{ID: "job", Enabled: true, Schedule: "0 3 * * *", Kind: model.CronCommand, Command: "/usr/local/bin/one"})
+	}
+	for name, tc := range map[string]struct {
+		change func(*model.Config)
+		// command is what the second run runs; empty is that it does not.
+		command string
+	}{
+		"left as it was": {func(*model.Config) {}, "/usr/local/bin/one"},
+		"edited":         {func(c *model.Config) { c.Crons[0].Command = "/usr/local/bin/two" }, "/usr/local/bin/two"},
+		"deleted":        {func(c *model.Config) { c.Crons = nil }, ""},
+		"another kind under its id": {func(c *model.Config) {
+			c.Crons[0] = model.Cron{ID: "job", Enabled: true, Schedule: "0 3 * * *", Kind: model.CronRefreshAliases}
+		}, ""},
+		"edited into one whoever asked may not run": {func(c *model.Config) { c.Crons[0].Command = forbidden }, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var cfg atomic.Pointer[model.Config]
+			cfg.Store(job())
+			g := newGate()
+			t.Cleanup(func() { close(g.release) })
+			r := NewRunner(cfg.Load, g, slog.New(slog.DiscardHandler), "")
+			queued := make(chan struct{}, 2)
+			r.waiting = func(string) { queued <- struct{}{} }
+
+			first := make(chan error, 1)
+			go func() { first <- r.RunNow(context.Background(), "job", nil) }()
+			await(t, queued, "the first run to queue")
+			await(t, g.started, "the first run to start")
+			second := make(chan error, 1)
+			may := func(c model.Cron) error {
+				if c.Command == forbidden {
+					return errors.New("not yours to run")
+				}
+				return nil
+			}
+			go func() { second <- r.RunNow(context.Background(), "job", may) }()
+			await(t, queued, "the second run to queue")
+
+			next := job()
+			tc.change(next)
+			cfg.Store(next)
+			g.release <- struct{}{}
+			if err := await(t, first, "the first run to finish"); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			select {
+			case <-g.started:
+				g.release <- struct{}{}
+				err = await(t, second, "the second run to finish")
+			case err = <-second:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for the second run")
+			}
+			ran, most := g.runs()
+			if most != 1 {
+				t.Errorf("%d runs of one cron went at once", most)
+			}
+			if tc.command == "" {
+				if !errors.Is(err, ErrNotStarted) || len(ran) != 1 {
+					t.Errorf("second run = %v after %d runs, want it not started", err, len(ran))
+				}
+				r.mu.Lock()
+				res := *r.results["job"]
+				r.mu.Unlock()
+				if res.running || res.lastErr != "" {
+					t.Errorf("result = %+v, want the first run's clean result left alone", res)
+				}
+				return
+			}
+			if err != nil || len(ran) != 2 || ran[1].Command != tc.command {
+				t.Errorf("second run = %v, ran %+v, want %s run", err, ran, tc.command)
+			}
+		})
+	}
+}
+
+// A run waiting for its turn when the daemon stops is not started on
+// the way out, whether or not the run before it finishes in time.
+func TestARunWaitingWhenTheDaemonStopsIsNotStarted(t *testing.T) {
+	t.Parallel()
+	cfg := config(model.Cron{ID: "job", Enabled: true, Schedule: "0 3 * * *", Kind: model.CronRefreshAliases})
+	g := newGate()
+	t.Cleanup(func() { close(g.release) })
+	r := NewRunner(func() *model.Config { return cfg }, g, slog.New(slog.DiscardHandler), "")
+	queued := make(chan struct{}, 2)
+	r.waiting = func(string) { queued <- struct{}{} }
+
+	first := make(chan error, 1)
+	go func() { first <- r.RunNow(context.Background(), "job", nil) }()
+	await(t, queued, "the first run to queue")
+	await(t, g.started, "the first run to start")
+	second := make(chan error, 1)
+	go func() { second <- r.RunNow(context.Background(), "job", nil) }()
+	await(t, queued, "the second run to queue")
+
+	ctx, stop := context.WithCancel(context.Background())
+	stop()
+	r.Run(ctx)
+	select {
+	case err := <-second:
+		if !errors.Is(err, ErrNotStarted) {
+			t.Errorf("the waiting run ended with %v, want it not started", err)
+		}
+	case <-g.started:
+		t.Fatal("the second run started while the first was still going")
+	case <-time.After(2 * time.Second):
+		t.Fatal("the waiting run is still waiting after the daemon stopped")
+	}
+	g.release <- struct{}{}
+	if err := await(t, first, "the first run to finish"); err != nil {
+		t.Fatal(err)
+	}
+	if st := statusOf(r, "job"); st.Running || st.LastError != "" {
+		t.Errorf("status = %+v, want the first run's clean result left alone", st)
+	}
+	if ran, _ := g.runs(); len(ran) != 1 {
+		t.Errorf("ran %d times, want only the run that was going", len(ran))
+	}
+}
+
+// Even with the cron's turn free, a request that already ended or arrived
+// after the daemon stopped never starts the cron.
+func TestRunNowRefusesToStartWhenAlreadyCancelledOrStopped(t *testing.T) {
+	t.Parallel()
+	cfg := config(model.Cron{ID: "job", Enabled: true, Schedule: "0 3 * * *", Kind: model.CronRefreshAliases})
+
+	t.Run("already cancelled", func(t *testing.T) {
+		t.Parallel()
+		ex := &fakeExec{}
+		r := NewRunner(func() *model.Config { return cfg }, ex, slog.New(slog.DiscardHandler), "")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		// Repeated so a select that races turn against ctx.Done cannot hide
+		// a missing post-acquire check.
+		for range 32 {
+			err := r.RunNow(ctx, "job", nil)
+			if !errors.Is(err, ErrNotStarted) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("RunNow = %v, want ErrNotStarted wrapping context.Canceled", err)
+			}
+		}
+		if got := ex.calls(); len(got) != 0 {
+			t.Errorf("ran %v with an already cancelled context", got)
+		}
+		if st := statusOf(r, "job"); st.LastRun != nil {
+			t.Errorf("status = %+v, want nothing recorded", st)
+		}
+	})
+
+	t.Run("daemon already stopped", func(t *testing.T) {
+		t.Parallel()
+		ex := &fakeExec{}
+		r := NewRunner(func() *model.Config { return cfg }, ex, slog.New(slog.DiscardHandler), "")
+		stopCtx, stop := context.WithCancel(context.Background())
+		stop()
+		r.Run(stopCtx)
+		for range 32 {
+			err := r.RunNow(context.Background(), "job", nil)
+			if !errors.Is(err, ErrNotStarted) {
+				t.Fatalf("RunNow = %v, want ErrNotStarted", err)
+			}
+		}
+		if got := ex.calls(); len(got) != 0 {
+			t.Errorf("ran %v after the daemon stopped", got)
+		}
+		if st := statusOf(r, "job"); st.LastRun != nil {
+			t.Errorf("status = %+v, want nothing recorded", st)
+		}
+	})
+}
+
+// A scheduled tick skips a cron that somebody already started by hand.
+func TestAScheduledTickSkipsWhileARunByHandIsGoing(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		cfg := config(model.Cron{ID: "job", Enabled: true, Schedule: "* * * * *", Kind: model.CronRefreshAliases})
+		g := newGate()
+		defer close(g.release)
+		r := NewRunner(func() *model.Config { return cfg }, g, slog.New(slog.DiscardHandler), "")
+
+		done := make(chan error, 1)
+		go func() { done <- r.RunNow(context.Background(), "job", nil) }()
+		<-g.started
+
+		r.Tick(context.Background(), at(t, "2026-09-16 01:30"))
+		synctest.Wait()
+		select {
+		case <-g.started:
+			t.Fatal("a scheduled tick started a cron while a run by hand was still going")
+		default:
+		}
+		g.release <- struct{}{}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if ran, most := g.runs(); len(ran) != 1 || most != 1 {
+			t.Errorf("ran %d times (most %d at once), want only the run by hand", len(ran), most)
+		}
+	})
+}
+
+// A schedule that cannot be read is reported on the next tick, but not
+// over a run somebody started by hand: that one is still going. Reporting
+// it leaves the cron free to run by hand.
+func TestABadScheduleLeavesARunInProgressAlone(t *testing.T) {
+	t.Parallel()
+	cfg := config(model.Cron{ID: "job", Enabled: true, Schedule: "99 99 99 99 99", Kind: model.CronRefreshAliases})
+	g := newGate()
+	t.Cleanup(func() { close(g.release) })
+	r := NewRunner(func() *model.Config { return cfg }, g, slog.New(slog.DiscardHandler), "")
+
+	done := make(chan error, 1)
+	go func() { done <- r.RunNow(context.Background(), "job", nil) }()
+	await(t, g.started, "the run by hand to start")
+	r.Tick(context.Background(), at(t, "2026-09-16 01:30"))
+	if st := statusOf(r, "job"); !st.Running || st.LastError != "" {
+		t.Errorf("status = %+v, want the run by hand still shown as going", st)
+	}
+	g.release <- struct{}{}
+	if err := await(t, done, "the run by hand to finish"); err != nil {
+		t.Fatal(err)
+	}
+	r.Tick(context.Background(), at(t, "2026-09-16 01:31"))
+	if st := statusOf(r, "job"); !strings.Contains(st.LastError, "schedule") {
+		t.Errorf("status = %+v, want the schedule reported once nothing runs", st)
+	}
+
+	go func() { done <- r.RunNow(context.Background(), "job", nil) }()
+	await(t, g.started, "a run by hand after the schedule was reported")
+	g.release <- struct{}{}
+	if err := await(t, done, "that run to finish"); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -535,7 +836,7 @@ func TestRunNowFindsTheUpdateCrons(t *testing.T) {
 	} {
 		ex := &fakeExec{}
 		r := runner(t, ex)
-		if err := r.RunNow(t.Context(), id); err != nil {
+		if err := r.RunNow(t.Context(), id, nil); err != nil {
 			t.Fatal(err)
 		}
 		if got := ex.calls(); len(got) != 1 || got[0] != id {

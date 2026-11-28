@@ -98,6 +98,23 @@ func TestNoteIsWrittenOnTheTickRatherThanEveryNote(t *testing.T) {
 	}
 }
 
+// Noted work that has not reached a tick yet is written when the daemon
+// stops, or the restart would forget it.
+func TestNotedWorkIsWrittenWhenTheDaemonStops(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	r := NewRunner(func() *model.Config { return config() }, &fakeExec{}, slog.New(slog.DiscardHandler), dir)
+	r.Note("system:gateways")
+
+	ctx, stop := context.WithCancel(context.Background())
+	stop()
+	r.Run(ctx)
+	second := NewRunner(func() *model.Config { return config() }, &fakeExec{}, slog.New(slog.DiscardHandler), dir)
+	if statusOf(second, "system:gateways").LastRun == nil {
+		t.Error("the noted work was forgotten at the stop")
+	}
+}
+
 // A second flush with nothing new does not rewrite the file.
 func TestFlushOnlyWritesWhenSomethingHappened(t *testing.T) {
 	t.Parallel()
@@ -136,7 +153,7 @@ func TestDeletedCronsAreDroppedFromTheFile(t *testing.T) {
 	// deletion below cannot land while a background run is still reading the
 	// configuration, and no late save can put the cron back in the file.
 	r := NewRunner(source, ex, slog.New(slog.DiscardHandler), dir)
-	if err := r.RunNow(context.Background(), "nightly"); err != nil {
+	if err := r.RunNow(context.Background(), "nightly", nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(ex.calls()) != 1 {

@@ -98,7 +98,23 @@ type Runner struct {
 	dirty bool
 	// saveMu orders the writes to disk; see save.
 	saveMu sync.Mutex
+	// turns holds a slot for each cron. A run keeps its cron's slot until
+	// its result is recorded, so two runs of one cron never overlap and
+	// the result on the page is the last run's.
+	turns map[string]chan struct{}
+	// stopped closes when Run returns, so a run asked for while another
+	// was going is not started on the way out.
+	stopped  chan struct{}
+	stopOnce sync.Once
+	// waiting, when set, is told of a run about to wait for its cron's
+	// turn. Tests use it to act while a run waits.
+	waiting func(id string)
 }
+
+// ErrNotStarted says a run that was asked for never started: whoever
+// asked left, the daemon is stopping, or the cron changed while the run
+// waited for the one before it. Nothing ran and nothing was recorded.
+var ErrNotStarted = errors.New("the cron job was not started")
 
 type result struct {
 	lastRun  time.Time
@@ -130,6 +146,7 @@ func NewRunner(source func() *model.Config, exec Executor, log *slog.Logger, dir
 		Log:     log,
 		Dir:     dir,
 		results: map[string]*result{},
+		stopped: make(chan struct{}),
 		System: []SystemCron{
 			{
 				ID: "system:gateways",
@@ -172,20 +189,31 @@ func describeGateways(cfg *model.Config) string {
 // each minute, because a cron that fires at 04:00:59 is a cron that
 // sometimes fires twice and sometimes not at all.
 func (r *Runner) Run(ctx context.Context) {
-	for {
-		now := time.Now()
-		next := now.Truncate(time.Minute).Add(time.Minute)
-		select {
-		case <-ctx.Done():
-			r.flush()
-			return
-		case <-time.After(time.Until(next)):
-		}
+	for nextMinute(ctx) {
 		r.Tick(ctx, time.Now())
 		// The work that only notes itself is written out here rather than
 		// on every note, because the gateway probe notes itself every five
 		// seconds and the disk should not hear about all of them.
 		r.flush()
+	}
+	// Not deferred: a panic in Tick ends this call and panics.Loop starts
+	// another, and the runner must not count as stopped in between.
+	r.stop()
+	r.flush()
+}
+
+func nextMinute(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	now := time.Now()
+	t := time.NewTimer(now.Truncate(time.Minute).Add(time.Minute).Sub(now))
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return ctx.Err() == nil
 	}
 }
 
@@ -220,7 +248,7 @@ func (r *Runner) Tick(ctx context.Context, now time.Time) {
 		}
 		s, err := Parse(c.Schedule)
 		if err != nil {
-			r.record(c.ID, now, 0, "", fmt.Errorf("schedule: %w", err))
+			r.badSchedule(c.ID, now, err)
 			continue
 		}
 		if !s.Matches(now) {
@@ -230,37 +258,110 @@ func (r *Runner) Tick(ctx context.Context, now time.Time) {
 	}
 }
 
+// badSchedule notes a schedule that cannot be read, only while nothing
+// runs, or it would overwrite the state of a run somebody started by hand.
+func (r *Runner) badSchedule(id string, now time.Time, err error) {
+	turn := r.turn(id)
+	select {
+	case turn <- struct{}{}:
+		defer func() { <-turn }()
+		r.record(id, now, 0, "", fmt.Errorf("schedule: %w", err))
+	default:
+	}
+}
+
 // RunNow runs one cron immediately, which is the "run it now" button.
-func (r *Runner) RunNow(ctx context.Context, id string) error {
+// may, when set, says whether whoever asked may run the cron as it stands
+// once its turn comes.
+func (r *Runner) RunNow(ctx context.Context, id string, may func(model.Cron) error) error {
 	cfg := r.config()
 	if cfg == nil {
 		return errors.New("nothing is configured yet")
 	}
-	c, ok := cfg.Cron(id)
+	asked, ok := cfg.Cron(id)
 	if !ok {
 		return fmt.Errorf("no cron called %q", id)
 	}
+	askedKind := asked.Kind
+	// It waits for a run already going.
+	turn := r.turn(id)
+	if r.waiting != nil {
+		r.waiting(id)
+	}
+	select {
+	case turn <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", ErrNotStarted, ctx.Err())
+	case <-r.stopped:
+		return fmt.Errorf("%w: the daemon is stopping", ErrNotStarted)
+	}
+	defer func() { <-turn }()
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", ErrNotStarted, ctx.Err())
+	case <-r.stopped:
+		return fmt.Errorf("%w: the daemon is stopping", ErrNotStarted)
+	default:
+	}
+	// What runs is the cron as it stands now, if it is still the kind of
+	// job that was asked for.
+	var c *model.Cron
+	if now := r.config(); now != nil {
+		c, ok = now.Cron(id)
+	}
+	if c == nil || !ok || c.Kind != askedKind {
+		return fmt.Errorf("%w: %s changed while it waited for the run before it", ErrNotStarted, id)
+	}
+	if may != nil {
+		if err := may(*c); err != nil {
+			return fmt.Errorf("%w: %w", ErrNotStarted, err)
+		}
+	}
 	return r.run(ctx, *c)
+}
+
+func (r *Runner) stop() {
+	r.stopOnce.Do(func() {
+		if r.stopped != nil {
+			close(r.stopped)
+		}
+	})
+}
+
+func (r *Runner) turn(id string) chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.turns == nil {
+		r.turns = map[string]chan struct{}{}
+	}
+	turn, ok := r.turns[id]
+	if !ok {
+		turn = make(chan struct{}, 1)
+		r.turns[id] = turn
+	}
+	return turn
 }
 
 // start runs a cron in the background, skipping it if the previous run is
 // still going: a backup that takes longer than its period should not pile
 // up on itself.
 func (r *Runner) start(ctx context.Context, c model.Cron) {
-	r.mu.Lock()
-	if res := r.results[c.ID]; res != nil && res.running {
-		r.mu.Unlock()
+	turn := r.turn(c.ID)
+	select {
+	case turn <- struct{}{}:
+	default:
 		r.Log.Warn("skipping a scheduled cron job because the last run has not finished", "cron", c.ID)
 		return
 	}
-	r.mu.Unlock()
 	go func() {
+		defer func() { <-turn }()
 		if err := r.run(context.WithoutCancel(ctx), c); err != nil {
 			r.Log.Warn("a scheduled cron job failed", "cron", c.ID, "err", err)
 		}
 	}()
 }
 
+// run does the work and records it. The caller holds the cron's turn.
 func (r *Runner) run(ctx context.Context, c model.Cron) error {
 	r.mu.Lock()
 	res, ok := r.results[c.ID]

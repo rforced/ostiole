@@ -535,8 +535,10 @@ func TestOverviewWarnsAboutAFailingDrive(t *testing.T) {
 // fakeCrons reports one cron and runs nothing.
 type fakeCrons struct{ statuses []cron.Status }
 
-func (f *fakeCrons) Statuses() []cron.Status                  { return f.statuses }
-func (f *fakeCrons) RunNow(_ context.Context, _ string) error { return nil }
+func (f *fakeCrons) Statuses() []cron.Status { return f.statuses }
+func (f *fakeCrons) RunNow(context.Context, string, func(model.Cron) error) error {
+	return nil
+}
 
 // A copy that is not reaching the bucket is only discovered when it is
 // needed, so it goes on the dashboard the way a failing drive does.

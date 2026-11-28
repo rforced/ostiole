@@ -2,7 +2,10 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +13,9 @@ import (
 
 	"ostiole/internal/audit"
 	"ostiole/internal/auth"
+	"ostiole/internal/cron"
 	"ostiole/internal/engine"
+	"ostiole/internal/model"
 	"ostiole/internal/nft/nfttest"
 	"ostiole/internal/store"
 	"ostiole/internal/sysupdate"
@@ -28,6 +33,12 @@ type recordSite struct {
 
 func recordServer(t *testing.T) *recordSite {
 	t.Helper()
+	return recordServerWith(t, nil)
+}
+
+// recordServerWith is recordServer with its dependencies changed first.
+func recordServerWith(t *testing.T, change func(*Deps)) *recordSite {
+	t.Helper()
 	dir := t.TempDir()
 	eng := engine.New(store.New(dir), &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
 	as, err := auth.NewService(dir)
@@ -42,7 +53,11 @@ func recordServer(t *testing.T) *recordSite {
 		PackageManager: "dnf", StateDir: dir, Run: dnfScript, Root: true, Log: slog.New(slog.DiscardHandler),
 	})
 	s := &recordSite{log: audit.Open(dir), dir: dir}
-	s.h = Handler(Deps{Engine: eng, Auth: as, Tokens: tokens, Packages: packages, Audit: s.log})
+	deps := Deps{Engine: eng, Auth: as, Tokens: tokens, Packages: packages, Audit: s.log}
+	if change != nil {
+		change(&deps)
+	}
+	s.h = Handler(deps)
 	rec := s.do(t, http.MethodPost, "/api/v1/setup", credentials{Username: "alice", Password: testPassword}, "192.0.2.1", nil)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("setup: %d %s", rec.Code, rec.Body)
@@ -284,5 +299,44 @@ func TestRecordBackupAndReboot(t *testing.T) {
 	}
 	if e := s.last(t, audit.Reboot); e.By.Name != "alice" || e.By.Address != "192.0.2.1" {
 		t.Errorf("reboot by %+v", e.By)
+	}
+}
+
+// runOutcome is a cron runner whose runs end one way.
+type runOutcome struct{ err error }
+
+func (runOutcome) Statuses() []cron.Status { return []cron.Status{} }
+func (o runOutcome) RunNow(context.Context, string, func(model.Cron) error) error {
+	return o.err
+}
+
+// The log says a cron was run when it ran, failed or not, and says
+// nothing of a run that never started.
+func TestOnlyARunThatStartedIsRecorded(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		err      error
+		recorded int
+	}{
+		"ran":                           {nil, 1},
+		"ran and failed":                {errors.New("the disk is full"), 1},
+		"never started, the asker left": {fmt.Errorf("%w: %w", cron.ErrNotStarted, context.Canceled), 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := recordServerWith(t, func(d *Deps) { d.Crons = runOutcome{tc.err} })
+			cfg := starter()
+			cfg.Crons = []model.Cron{{ID: "nightly", Enabled: true, Schedule: "0 3 * * *", Kind: model.CronRefreshAliases}}
+			if _, err := store.New(s.dir).Save(cfg, "", store.Author{}); err != nil {
+				t.Fatal(err)
+			}
+			rec := s.do(t, http.MethodPost, "/api/v1/crons/nightly/run", nil, "192.0.2.1", recordCookie(s.alice))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("run: %d %s", rec.Code, rec.Body)
+			}
+			if got := recordCount(s.events(t), audit.CronRun); got != tc.recorded {
+				t.Errorf("%d runs recorded, want %d", got, tc.recorded)
+			}
+		})
 	}
 }

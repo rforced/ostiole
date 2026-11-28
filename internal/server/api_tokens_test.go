@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"ostiole/internal/auth"
+	"ostiole/internal/cron"
 	"ostiole/internal/diag"
 	"ostiole/internal/engine"
 	"ostiole/internal/model"
@@ -308,6 +310,51 @@ func TestOperatorCannotTakeWhatIsTheAdministrators(t *testing.T) {
 		t.Errorf("operator ran the command cron: %d %s", resp.StatusCode, raw)
 	}
 	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/crons/hook/run", nil); resp.StatusCode != http.StatusOK {
+		t.Errorf("admin run: %d %s", resp.StatusCode, raw)
+	}
+}
+
+// becameACommand is a runner under which the cron has been made a command
+// by the time its turn comes.
+type becameACommand struct{}
+
+func (becameACommand) Statuses() []cron.Status { return []cron.Status{} }
+func (becameACommand) RunNow(_ context.Context, id string, may func(model.Cron) error) error {
+	if may == nil {
+		return nil
+	}
+	if err := may(model.Cron{ID: id, Kind: model.CronCommand, Command: "/usr/local/bin/hook"}); err != nil {
+		return fmt.Errorf("%w: %w", cron.ErrNotStarted, err)
+	}
+	return nil
+}
+
+// Who may run a cron is checked again on the cron that starts, so one an
+// administrator made a command after the operator's request was let in
+// does not run for the operator.
+func TestAnOperatorsRunIsCheckedOnTheCronThatStarts(t *testing.T) {
+	t.Parallel()
+	tokens, err := auth.NewTokens(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, operator, err := tokens.Create("automation", auth.RoleOperator, 0, "admin", "", auth.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newTestServerWith(t, func(d *Deps) { d.Tokens = tokens; d.Crons = becameACommand{} })
+	cfg := starter()
+	cfg.Crons = []model.Cron{{ID: "nightly", Enabled: true, Schedule: "0 3 * * *", Kind: model.CronRefreshAliases}}
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/apply", applyRequest{BaseRevision: revision(t, srv), Config: (*draftConfig)(cfg)}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin apply: %d %s", resp.StatusCode, raw)
+	}
+
+	resp, raw := sendAs(t, srv, "/api/v1/crons/nightly/run", operator, nil)
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(raw), "only an administrator") {
+		t.Errorf("operator's run of what became a command: %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = do(t, srv, http.MethodPost, "/api/v1/crons/nightly/run", nil)
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(raw), "error") {
 		t.Errorf("admin run: %d %s", resp.StatusCode, raw)
 	}
 }

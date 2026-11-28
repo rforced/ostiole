@@ -15,7 +15,7 @@ import (
 // CronRunner reports and runs the scheduled work.
 type CronRunner interface {
 	Statuses() []cron.Status
-	RunNow(ctx context.Context, id string) error
+	RunNow(ctx context.Context, id string, may func(model.Cron) error) error
 }
 
 func (a *api) registerCrons(mux *router) {
@@ -48,7 +48,15 @@ func (a *api) runCron(w http.ResponseWriter, r *http.Request) error {
 	if err := a.mayRun(r, id); err != nil {
 		return err
 	}
-	err := a.crons.RunNow(r.Context(), id)
+	// Checked again on the cron that starts, which may have changed since.
+	err := a.crons.RunNow(r.Context(), id, func(c model.Cron) error { return a.mayRunCron(r, c) })
+	if errors.Is(err, errForbidden) {
+		return err
+	}
+	if errors.Is(err, cron.ErrNotStarted) {
+		writeJSON(w, http.StatusOK, cronRunReply{ID: id, Error: err.Error()})
+		return nil
+	}
 	// A job that ran and failed was run all the same.
 	if cfg := a.engine.Effective(); cfg != nil {
 		if _, ok := cfg.Cron(id); ok {
@@ -73,11 +81,18 @@ func (a *api) mayRun(r *http.Request, id string) error {
 		return nil
 	}
 	c, ok := cfg.Cron(id)
-	if !ok || (c.Kind != model.CronCommand && c.Kind != model.CronSystemUpdate && c.Kind != model.CronOstioleUpdate) {
+	if !ok {
+		return nil
+	}
+	return a.mayRunCron(r, *c)
+}
+
+func (a *api) mayRunCron(r *http.Request, c model.Cron) error {
+	if c.Kind != model.CronCommand && c.Kind != model.CronSystemUpdate && c.Kind != model.CronOstioleUpdate {
 		return nil
 	}
 	if p, ok := a.authenticate(r); ok && p.Role.Allows(auth.RoleAdmin) {
 		return nil
 	}
-	return fmt.Errorf("%w: only an administrator can run %s now", errForbidden, id)
+	return fmt.Errorf("%w: only an administrator can run %s now", errForbidden, c.ID)
 }
