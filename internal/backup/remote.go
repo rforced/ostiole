@@ -367,6 +367,13 @@ func (r *Remote) DeleteAll(ctx context.Context, keys []string) (Removed, error) 
 	return r.remove(ctx, r.Prefix, named, true)
 }
 
+// Check refuses the keys a delete would refuse, before anything is sent
+// or changed.
+func (r *Remote) Check(keys []string) error {
+	_, err := r.named(keys)
+	return err
+}
+
 // named checks every key before anything is sent. One that is not a
 // backup under the prefix refuses the lot.
 func (r *Remote) named(keys []string) (map[string]bool, error) {
@@ -499,13 +506,12 @@ func (r *Remote) copyOf(key string) (Copy, bool) {
 }
 
 // Upload is what the cron calls: build the bucket, run, report.
-func Upload(ctx context.Context, r model.RemoteBackup, hostname string, archive *Archive) (string, error) {
+func Upload(ctx context.Context, r model.RemoteBackup, hostname string, archive *Archive) (Report, error) {
 	remote, err := NewRemote(r, hostname)
 	if err != nil {
-		return "", err
+		return Report{}, err
 	}
-	report, err := remote.Run(ctx, archive)
-	return report.String(), err
+	return remote.Run(ctx, archive)
 }
 
 func plural(n int, one, many string) string {

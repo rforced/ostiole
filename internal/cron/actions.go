@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -50,7 +53,13 @@ type Actions struct {
 	SelfCheck func(ctx context.Context, channel string) (string, error)
 	// Remote copies an archive to the bucket the configuration names;
 	// nil says this router cannot.
-	Remote func(ctx context.Context, r model.RemoteBackup, hostname string, archive *backup.Archive) (string, error)
+	Remote func(ctx context.Context, r model.RemoteBackup, hostname string, archive *backup.Archive) (backup.Report, error)
+	// State remembers the last copy that reached the bucket, so a
+	// scheduled run with nothing new to copy sends nothing; nil uploads
+	// on every run.
+	State backup.State
+	// Now is the clock; nil is time.Now.
+	Now func() time.Time
 	// Certificates renews what is due and issues what is missing.
 	Certificates func(ctx context.Context) (string, error)
 	// Wake sends the magic packet for a machine onto one interface.
@@ -61,6 +70,14 @@ type Actions struct {
 	BackupDir string
 	// Exec runs a command; swapped for a fake in tests.
 	Exec func(ctx context.Context, name string, args ...string) ([]byte, error)
+
+	// copying orders the runs that copy to the bucket. The runner already
+	// takes one cron's runs in turn; this covers a second cron of the kind
+	// written out by hand, which shares the record and the bucket.
+	copying sync.Mutex
+	// unforgotten says the record could not be removed before a run, so
+	// it is not rested on until a run has written a new one.
+	unforgotten bool
 }
 
 var _ Executor = (*Actions)(nil)
@@ -95,7 +112,7 @@ func (a *Actions) Run(ctx context.Context, c model.Cron) (string, error) {
 	case model.CronOstioleUpdateCheck:
 		return a.selfCheck(ctx)
 	case model.CronRemoteBackup:
-		return a.remoteBackup(ctx)
+		return a.remoteBackup(ctx, c)
 	case model.CronCertificates:
 		if a.Certificates == nil {
 			return "", errors.New("nothing on this router issues certificates")
@@ -158,10 +175,24 @@ func (a *Actions) selfUpdate(ctx context.Context) (string, error) {
 // tens of kilobytes; five minutes covers a slow line and a retry.
 const RemoteBackupTimeout = 5 * time.Minute
 
+// refreshMargin is how far ahead of the bucket's expiry the run after the
+// next has to fall for the newest copy to be left alone.
+const refreshMargin = time.Hour
+
 // remoteBackup copies the configuration to the bucket. The accounts go
 // with it, because a disaster-recovery copy nobody can sign into is half
 // a backup, and it is always encrypted.
-func (a *Actions) remoteBackup(ctx context.Context) (string, error) {
+//
+// A scheduled run sends nothing while the bucket already holds a copy of
+// what the router runs. Any other run was asked for and always uploads.
+func (a *Actions) remoteBackup(ctx context.Context, c model.Cron) (string, error) {
+	a.copying.Lock()
+	defer a.copying.Unlock()
+	// Whoever asked may have left while this waited behind another cron's
+	// copy. Nothing is touched for them, the record least of all.
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if a.Config == nil {
 		return "", errors.New("no configuration to back up")
 	}
@@ -176,21 +207,87 @@ func (a *Actions) remoteBackup(ctx context.Context) (string, error) {
 	if a.Remote == nil {
 		return "", errors.New("this router cannot reach a bucket from here")
 	}
-	opts := backup.Options{
+	var users []auth.User
+	if a.Users != nil {
+		users = a.Users()
+	}
+	sum := ""
+	if a.State != nil {
+		var err error
+		if sum, err = backup.Fingerprint(cfg, users); err != nil {
+			return "", err
+		}
+		last, ok := backup.ReadLast(a.State)
+		if ok && !a.unforgotten && bySchedule(ctx) && last.Sum == sum && !a.expiring(cfg, c, last) {
+			return fmt.Sprintf("nothing changed since %s; nothing uploaded", path.Base(last.Key)), nil
+		}
+		// Forgotten before anything is sent, so only a run that succeeds
+		// leaves a record and a failed one is run again in full.
+		if err := backup.ClearLast(a.State); err != nil {
+			a.unforgotten = true
+			slog.Warn("could not forget the last remote backup; every run uploads until one is recorded", "err", err)
+		}
+	}
+	archive, err := backup.Create(cfg, backup.Options{
 		Ostiole:    a.Version,
 		Note:       "scheduled backup " + model.CronIDRemoteBackup,
 		Passphrase: r.Passphrase,
-	}
-	if a.Users != nil {
-		opts.Users = a.Users()
-	}
-	archive, err := backup.Create(cfg, opts)
+		Users:      users,
+		Now:        a.Now,
+	})
 	if err != nil {
 		return "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, RemoteBackupTimeout)
 	defer cancel()
-	return a.Remote(ctx, r, cfg.System.Hostname, archive)
+	report, err := a.Remote(ctx, r, cfg.System.Hostname, archive)
+	if err == nil && report.Key != "" && a.State != nil {
+		last := backup.Last{Sum: sum, Key: report.Key, At: archive.CreatedAt}
+		if err := last.Write(a.State); err != nil {
+			slog.Warn("could not record the remote backup; the next run uploads again", "err", err)
+		} else {
+			a.unforgotten = false
+		}
+	}
+	return report.String(), err
+}
+
+// expiring says the bucket would expire the newest copy before the run
+// after the next could replace it. Refreshing one run early leaves a
+// refresh that fails or never runs a second try before the bucket is
+// left without a copy.
+func (a *Actions) expiring(cfg *model.Config, c model.Cron, last backup.Last) bool {
+	days := cfg.Backup.Remote.Days
+	if days <= 0 {
+		return false
+	}
+	s, err := Parse(c.Schedule)
+	if err != nil {
+		return true
+	}
+	now := a.now()
+	// Taken by a clock that has since stepped back. The bucket counts
+	// from its own, so when it expires the copy cannot be told from here.
+	if last.At.After(now) {
+		return true
+	}
+	next, ok := s.Next(zoned(cfg, now))
+	if !ok {
+		return true
+	}
+	after, ok := s.Next(next)
+	if !ok {
+		return true
+	}
+	expires := last.At.Add(time.Duration(days) * 24 * time.Hour)
+	return !after.Add(refreshMargin).Before(expires)
+}
+
+func (a *Actions) now() time.Time {
+	if a.Now != nil {
+		return a.Now()
+	}
+	return time.Now()
 }
 
 // wake sends the magic packet for the device a wake cron names, read from
@@ -246,6 +343,7 @@ func (a *Actions) backup(c model.Cron) (string, error) {
 		Ostiole:    a.Version,
 		Note:       "scheduled backup " + c.ID,
 		Passphrase: c.Passphrase,
+		Now:        a.Now,
 	}
 	if c.WithUsers && a.Users != nil {
 		opts.Users = a.Users()

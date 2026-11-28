@@ -1,0 +1,1025 @@
+package cron
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"ostiole/internal/auth"
+	"ostiole/internal/backup"
+	"ostiole/internal/model"
+	"ostiole/internal/s3/s3test"
+	"ostiole/internal/store"
+)
+
+// One test here encrypts a copy for a bucket; age's own work factor would
+// cost it seconds under the race detector.
+func TestMain(m *testing.M) {
+	backup.WorkFactor = 10
+	os.Exit(m.Run())
+}
+
+// memory is a record kept nowhere. The tests that wait on a background
+// run use it, so a slow disk cannot make them late.
+type memory struct {
+	mu    sync.Mutex
+	files map[string][]byte
+}
+
+func (m *memory) ReadState(name string) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	raw, ok := m.files[name]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return raw, nil
+}
+
+func (m *memory) WriteState(name string, data []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.files == nil {
+		m.files = map[string][]byte{}
+	}
+	m.files[name] = data
+	return nil
+}
+
+func (m *memory) RemoveState(name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.files, name)
+	return nil
+}
+
+// copier is a router that copies its configuration to a bucket: the
+// remote backup on, a record of the last upload, a clock, and a bucket
+// that only notes what reaches it.
+type copier struct {
+	cfg     *model.Config
+	users   []auth.User
+	actions *Actions
+
+	mu  sync.Mutex
+	now time.Time
+	// tries counts the runs that reached the bucket, refused ones too.
+	tries int
+	// sending is how many are at the bucket now, and most the most that
+	// ever were at once.
+	sending, most int
+	keys          []string
+	// sent is the last archive that went up.
+	sent *backup.Archive
+	// recorded says, for each try, whether the router still had a record
+	// of an earlier copy while it was sending.
+	recorded []bool
+	// refuse fails the upload itself; after fails the run once the copy
+	// is in the bucket, as a refused prune does.
+	refuse, after error
+	// crash makes the upload panic, as a reply the client cannot read does.
+	crash bool
+	// hold, when set, keeps an upload from finishing until it is closed.
+	hold chan struct{}
+}
+
+func newCopier(t *testing.T) *copier {
+	t.Helper()
+	c := &copier{
+		cfg:   config(),
+		users: []auth.User{{Username: "admin", Hash: "x"}},
+		now:   at(t, "2026-09-16 03:00"),
+	}
+	c.cfg.Backup.Remote = model.RemoteBackup{
+		Enabled: true, Endpoint: "https://s3.example.com", Bucket: "router-backups",
+		KeyID: "k", Secret: "s", Passphrase: "correct horse",
+	}
+	c.actions = &Actions{
+		Config:  func() *model.Config { return c.cfg },
+		Users:   func() []auth.User { return c.users },
+		Version: "1.0.0",
+		State:   store.New(t.TempDir()),
+		Now:     c.clock,
+		Remote:  c.upload,
+	}
+	return c
+}
+
+func (c *copier) clock() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *copier) set(now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = now
+}
+
+// nextNight moves the clock on a day.
+func (c *copier) nextNight() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.AddDate(0, 0, 1)
+}
+
+func (c *copier) upload(_ context.Context, r model.RemoteBackup, _ string, a *backup.Archive) (backup.Report, error) {
+	held := false
+	if c.actions.State != nil {
+		_, held = backup.ReadLast(c.actions.State)
+	}
+	c.mu.Lock()
+	c.tries++
+	c.sending++
+	c.most = max(c.most, c.sending)
+	c.recorded = append(c.recorded, held)
+	hold, crash, refuse := c.hold, c.crash, c.refuse
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.sending--
+		c.mu.Unlock()
+	}()
+	if hold != nil {
+		<-hold
+	}
+	if crash {
+		panic("the bucket answered with something the client cannot read")
+	}
+	if refuse != nil {
+		return backup.Report{}, refuse
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := r.PrefixOr() + a.Filename()
+	c.keys = append(c.keys, key)
+	c.sent = a
+	return backup.Report{Key: key, Bytes: 1}, c.after
+}
+
+func (c *copier) uploads() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.keys...)
+}
+
+func (c *copier) attempts() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.tries
+}
+
+func (c *copier) mostAtOnce() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.most
+}
+
+func (c *copier) fail(refuse error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.refuse = refuse
+}
+
+func (c *copier) cron(t *testing.T) model.Cron {
+	t.Helper()
+	cron, ok := c.cfg.Cron(model.CronIDRemoteBackup)
+	if !ok {
+		t.Fatal("the remote backup has no cron")
+	}
+	return *cron
+}
+
+// scheduled is one run as the runner's tick makes it.
+func (c *copier) scheduled(t *testing.T) (string, error) {
+	t.Helper()
+	return c.actions.Run(onSchedule(t.Context()), c.cron(t))
+}
+
+// asked is one run as anything but the schedule makes it.
+func (c *copier) asked(t *testing.T) (string, error) {
+	t.Helper()
+	return c.actions.Run(t.Context(), c.cron(t))
+}
+
+// resting says which copy the router believes the bucket holds.
+func (c *copier) resting() string {
+	last, _ := backup.ReadLast(c.actions.State)
+	return last.Key
+}
+
+// The bucket already holds what the router runs, so the nights after an
+// upload have nothing to send, and the page is told which copy that is.
+func TestRemoteBackupSendsNothingWhileNothingChanged(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	first := c.uploads()
+	if len(first) != 1 {
+		t.Fatalf("the first run uploaded %v, want one copy", first)
+	}
+	for night := 1; night <= 3; night++ {
+		c.nextNight()
+		out, err := c.scheduled(t)
+		if err != nil {
+			t.Fatalf("night %d: %v", night, err)
+		}
+		if got := c.attempts(); got != 1 {
+			t.Fatalf("night %d reached the bucket: %d runs did in all", night, got)
+		}
+		if !strings.Contains(out, path.Base(first[0])) {
+			t.Errorf("night %d reported %q, which does not name the copy %s", night, out, first[0])
+		}
+	}
+}
+
+// The same runs against a bucket that sees every request: a night with
+// nothing to copy sends none, and the copy the router rests on is the one
+// the bucket holds.
+func TestAQuietNightSendsTheBucketNothing(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	c.cfg.Backup.Remote.Keep = 1
+	bucket := s3test.New(t, "k", "s")
+	c.actions.Remote = func(ctx context.Context, r model.RemoteBackup, hostname string, a *backup.Archive) (backup.Report, error) {
+		remote := &backup.Remote{
+			S3: bucket.Client(), Prefix: r.PrefixOr(), Hostname: backup.SafeHostname(hostname),
+			Keep: r.Keep, Days: r.Days, Log: slog.New(slog.DiscardHandler),
+		}
+		return remote.Run(ctx, a)
+	}
+
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	held := bucket.Keys()
+	if len(held) != 1 || c.resting() != held[0] {
+		t.Fatalf("the bucket holds %v and the router rests on %q", held, c.resting())
+	}
+	requests := len(bucket.Seen())
+
+	c.nextNight()
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(bucket.Seen()); got != requests {
+		t.Errorf("a night with nothing to copy sent %d requests", got-requests)
+	}
+
+	c.nextNight()
+	c.cfg.System.Hostname = "edge"
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(bucket.Seen()); got == requests {
+		t.Fatal("a changed router sent the bucket nothing")
+	}
+	if !strings.Contains(c.resting(), "edge-") {
+		t.Errorf("the router rests on %q, want the copy taken after the change", c.resting())
+	}
+	if _, ok := bucket.Object(c.resting()); !ok {
+		t.Errorf("the router rests on %q, which the bucket does not hold: %v", c.resting(), bucket.Keys())
+	}
+}
+
+func TestRemoteBackupUploadsAfterAChange(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(c *copier){
+		"a setting":            func(c *copier) { c.cfg.System.Hostname = "edge" },
+		"the bucket's own":     func(c *copier) { c.cfg.Backup.Remote.Keep = 5 },
+		"a new password":       func(c *copier) { c.users[0].Hash = "y" },
+		"a role":               func(c *copier) { c.users[0].Role = auth.RoleViewer },
+		"another account":      func(c *copier) { c.users = append(c.users, auth.User{Username: "ops", Hash: "z"}) },
+		"an authenticator app": func(c *copier) { c.users[0].TOTP = &auth.TOTP{Secret: "JBSWY3DPEHPK3PXP"} },
+		"a passkey": func(c *copier) {
+			c.users[0].Passkeys = []auth.Passkey{{ID: "cred", PublicKey: "key", RPID: "gateway.example.com"}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := newCopier(t)
+			if _, err := c.scheduled(t); err != nil {
+				t.Fatal(err)
+			}
+			c.nextNight()
+			change(c)
+			if _, err := c.scheduled(t); err != nil {
+				t.Fatal(err)
+			}
+			if got := c.uploads(); len(got) != 2 {
+				t.Fatalf("uploaded %v, want a second copy after the change", got)
+			}
+			// And that copy is now the one the nights after it rest on.
+			c.nextNight()
+			if _, err := c.scheduled(t); err != nil {
+				t.Fatal(err)
+			}
+			if got := c.uploads(); len(got) != 2 {
+				t.Errorf("uploaded %v, want nothing more once the change was copied", got)
+			}
+		})
+	}
+}
+
+// What moves without anybody changing the router is no reason for a copy:
+// signing in moves a passkey's counter and an authenticator's last step,
+// and an update moves the version a copy is stamped with.
+func TestWhatMovesByItselfIsNotAChangeToCopy(t *testing.T) {
+	t.Parallel()
+	mfa := func(c *copier) {
+		c.users[0].TOTP = &auth.TOTP{Secret: "JBSWY3DPEHPK3PXP", LastStep: 58_000_000}
+		c.users[0].Passkeys = []auth.Passkey{{ID: "cred", PublicKey: "key", RPID: "gateway.example.com", SignCount: 4}}
+	}
+	for name, move := range map[string]func(c *copier){
+		"a sign-in": func(c *copier) {
+			c.users[0].TOTP.LastStep++
+			c.users[0].Passkeys[0].SignCount++
+			c.users[0].Passkeys[0].LastUsed = c.clock()
+		},
+		"a new Ostiole": func(c *copier) { c.actions.Version = "1.0.1" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := newCopier(t)
+			mfa(c)
+			if _, err := c.scheduled(t); err != nil {
+				t.Fatal(err)
+			}
+			c.nextNight()
+			move(c)
+			if _, err := c.scheduled(t); err != nil {
+				t.Fatal(err)
+			}
+			if got := c.attempts(); got != 1 {
+				t.Errorf("%d runs reached the bucket, want the second to find nothing to copy", got)
+			}
+		})
+	}
+}
+
+// Looking past a sign-in is for telling whether to copy. The copy itself
+// carries the accounts as they stand, counters included.
+func TestTheCopyCarriesTheAccountsWhole(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	used := at(t, "2026-09-15 21:00")
+	c.users[0].TOTP = &auth.TOTP{Secret: "JBSWY3DPEHPK3PXP", LastStep: 58_000_000}
+	c.users[0].Passkeys = []auth.Passkey{{ID: "cred", PublicKey: "key", SignCount: 4, LastUsed: used}}
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	if c.sent == nil || len(c.sent.Users) != 1 {
+		t.Fatalf("the copy carries %+v, want the one account", c.sent)
+	}
+	got := c.sent.Users[0]
+	if got.TOTP == nil || got.TOTP.LastStep != 58_000_000 {
+		t.Errorf("the copy's authenticator is %+v, want its last step kept", got.TOTP)
+	}
+	if len(got.Passkeys) != 1 || got.Passkeys[0].SignCount != 4 || !got.Passkeys[0].LastUsed.Equal(used) {
+		t.Errorf("the copy's passkeys are %+v, want the counter and the last use kept", got.Passkeys)
+	}
+}
+
+// A run that did not finish leaves nothing to rest on. The next one runs
+// in full even when the router is back to what an older copy holds, so a
+// quiet night never hides the failure.
+func TestAFailedRemoteBackupIsRunAgain(t *testing.T) {
+	t.Parallel()
+	t.Run("the upload was refused", func(t *testing.T) {
+		t.Parallel()
+		c := newCopier(t)
+		if _, err := c.scheduled(t); err != nil {
+			t.Fatal(err)
+		}
+		c.nextNight()
+		c.cfg.System.Hostname = "edge"
+		c.refuse = errors.New("the key may not write to the bucket")
+		if _, err := c.scheduled(t); err == nil {
+			t.Fatal("a refused upload reported success")
+		}
+		c.nextNight()
+		c.cfg.System.Hostname = "gateway"
+		c.refuse = nil
+		if _, err := c.scheduled(t); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.uploads(); len(got) != 2 {
+			t.Errorf("uploaded %v, want the run after a failure to upload", got)
+		}
+	})
+	t.Run("the copy went up and the prune was refused", func(t *testing.T) {
+		t.Parallel()
+		c := newCopier(t)
+		c.after = errors.New("the key may not list the bucket")
+		if _, err := c.scheduled(t); err == nil {
+			t.Fatal("a refused prune reported success")
+		}
+		c.nextNight()
+		c.after = nil
+		if _, err := c.scheduled(t); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.uploads(); len(got) != 2 {
+			t.Errorf("uploaded %v, want the whole run again after half of one", got)
+		}
+	})
+	t.Run("a copy somebody asked for was refused", func(t *testing.T) {
+		t.Parallel()
+		c := newCopier(t)
+		if _, err := c.scheduled(t); err != nil {
+			t.Fatal(err)
+		}
+		c.refuse = errors.New("the key was revoked")
+		if _, err := c.asked(t); err == nil {
+			t.Fatal("a refused upload reported success")
+		}
+		c.nextNight()
+		if _, err := c.scheduled(t); err == nil {
+			t.Error("the night after a refused copy found nothing to do, and so reported no failure")
+		}
+		if got := c.attempts(); got != 3 {
+			t.Errorf("%d runs reached the bucket, want all three", got)
+		}
+	})
+	// The record goes before anything is sent, not once the failure is
+	// known: a run that never returns leaves nothing behind either.
+	t.Run("the record is gone while the copy is sent", func(t *testing.T) {
+		t.Parallel()
+		c := newCopier(t)
+		if _, err := c.scheduled(t); err != nil {
+			t.Fatal(err)
+		}
+		c.nextNight()
+		c.cfg.System.Hostname = "edge"
+		if _, err := c.scheduled(t); err != nil {
+			t.Fatal(err)
+		}
+		if len(c.recorded) != 2 || c.recorded[1] {
+			t.Errorf("while sending, the router held a record: %v, want none on the second run", c.recorded)
+		}
+	})
+}
+
+// The same through the runner, which is what the dashboard's warning
+// reads: it stays for as long as the copies keep failing, and a client
+// that panics on a reply counts as a failure like any other.
+func TestTheRunnerKeepsReportingACopyThatKeepsFailing(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	c.actions.State = &memory{}
+	r := NewRunner(c.actions.Config, c.actions, slog.New(slog.DiscardHandler), "")
+	id := model.CronIDRemoteBackup
+	tick := func(when string) Status {
+		t.Helper()
+		before := statusOf(r, id).LastRun
+		c.set(at(t, when))
+		r.Tick(context.Background(), at(t, when))
+		waitFor(t, func() bool {
+			st := statusOf(r, id)
+			return st.LastRun != nil && (before == nil || st.LastRun.After(*before)) && !st.Running
+		})
+		return statusOf(r, id)
+	}
+
+	if st := tick("2026-09-16 03:00"); st.LastError != "" {
+		t.Fatalf("the first copy failed: %s", st.LastError)
+	}
+
+	c.mu.Lock()
+	c.crash = true
+	c.mu.Unlock()
+	c.set(at(t, "2026-09-16 09:00"))
+	if err := r.RunNow(context.Background(), id, nil); err == nil {
+		t.Fatal("a copy that panicked reported success")
+	}
+	if c.resting() != "" {
+		t.Errorf("after a copy that panicked the router still rests on %q", c.resting())
+	}
+
+	c.mu.Lock()
+	c.crash, c.refuse = false, errors.New("the key was revoked")
+	c.mu.Unlock()
+	for _, night := range []string{"2026-09-17 03:00", "2026-09-18 03:00"} {
+		if st := tick(night); st.LastError == "" {
+			t.Errorf("%s: the copy still fails and the runner reports %q", night, st.LastOutput)
+		}
+	}
+	if got := c.attempts(); got != 4 {
+		t.Errorf("%d runs reached the bucket, want every one of the four", got)
+	}
+}
+
+// "Back up now" and "Run it now" are somebody asking for a copy, so they
+// get one whatever the bucket holds. The schedule's own run then rests on
+// that copy.
+func TestBackUpNowAlwaysUploads(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	c.actions.State = &memory{}
+	r := NewRunner(c.actions.Config, c.actions, slog.New(slog.DiscardHandler), "")
+	id := model.CronIDRemoteBackup
+	finished := func(after time.Time) func() bool {
+		return func() bool {
+			st := statusOf(r, id)
+			return st.LastRun != nil && st.LastRun.After(after) && !st.Running
+		}
+	}
+
+	r.Tick(context.Background(), c.clock())
+	waitFor(t, finished(time.Time{}))
+	if got := c.uploads(); len(got) != 1 {
+		t.Fatalf("the scheduled run uploaded %v, want one copy", got)
+	}
+
+	// Later that morning, so the two copies do not share a name.
+	c.set(at(t, "2026-09-16 09:00"))
+	if err := r.RunNow(context.Background(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := c.uploads()
+	if len(got) != 2 {
+		t.Fatalf("uploaded %v, want a second copy when one was asked for", got)
+	}
+	if c.resting() != got[1] {
+		t.Errorf("the router rests on %q, want the copy that was asked for, %q", c.resting(), got[1])
+	}
+
+	last := *statusOf(r, id).LastRun
+	c.set(at(t, "2026-09-17 03:00"))
+	r.Tick(context.Background(), at(t, "2026-09-17 03:00"))
+	waitFor(t, finished(last))
+	if n := c.attempts(); n != 2 {
+		t.Errorf("%d runs reached the bucket, want the next scheduled run to send nothing", n)
+	}
+	st := statusOf(r, id)
+	if st.LastError != "" {
+		t.Errorf("a run with nothing to send reported %q", st.LastError)
+	}
+	if !strings.Contains(st.LastOutput, path.Base(got[1])) {
+		t.Errorf("the run reported %q, which does not name the copy it rests on, %s", st.LastOutput, got[1])
+	}
+}
+
+// Only the schedule's own run may find nothing to do. A run started any
+// other way was asked for, whoever started it, and uploads.
+func TestARunTheScheduleDidNotStartUploads(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	c.set(at(t, "2026-09-16 09:00"))
+	if _, err := c.asked(t); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.uploads(); len(got) != 2 {
+		t.Errorf("uploaded %v, want a copy for the run that was asked for", got)
+	}
+}
+
+// A copy asked for while the schedule's run is still going waits for it.
+// Side by side, each would prune and record without knowing of the other,
+// and the router could end up resting on a copy the other one deleted.
+func TestCopiesToTheBucketGoOneAtATime(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	c.actions.State = &memory{}
+	c.hold = make(chan struct{})
+
+	var wg sync.WaitGroup
+	run := func(ctx context.Context) {
+		defer wg.Done()
+		if _, err := c.actions.Run(ctx, c.cron(t)); err != nil {
+			t.Error(err)
+		}
+	}
+	wg.Add(1)
+	go run(onSchedule(context.Background()))
+	waitFor(t, func() bool { return c.attempts() == 1 })
+
+	c.set(at(t, "2026-09-16 03:01"))
+	wg.Add(1)
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		run(context.Background())
+	}()
+	<-started
+	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
+		if c.attempts() != 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := c.attempts(); got != 1 {
+		t.Errorf("%d copies were being sent at once", got)
+	}
+
+	close(c.hold)
+	both := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(both)
+	}()
+	await(t, both, "both copies")
+	got := c.uploads()
+	if len(got) != 2 {
+		t.Fatalf("uploaded %v, want both copies in the end", got)
+	}
+	if n := c.mostAtOnce(); n != 1 {
+		t.Errorf("%d copies were at the bucket at once", n)
+	}
+	if c.resting() != got[1] {
+		t.Errorf("the router rests on %q, want the copy sent last, %q", c.resting(), got[1])
+	}
+}
+
+// Whoever asked for a copy may leave while it waits behind another cron's.
+// It is then not taken at all: the record the other run left stays, and
+// nothing is sent on a connection nobody is waiting on.
+func TestACopyNobodyWaitsForIsNotTaken(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	c.actions.State = &memory{}
+	c.hold = make(chan struct{})
+
+	first := make(chan error, 1)
+	go func() {
+		_, err := c.actions.Run(onSchedule(context.Background()), c.cron(t))
+		first <- err
+	}()
+	waitFor(t, func() bool { return c.attempts() == 1 })
+
+	ctx, leave := context.WithCancel(context.Background())
+	second := make(chan error, 1)
+	go func() {
+		_, err := c.actions.Run(ctx, c.cron(t))
+		second <- err
+	}()
+	leave()
+	close(c.hold)
+	if err := await(t, first, "the run somebody waited for"); err != nil {
+		t.Fatal(err)
+	}
+	if err := await(t, second, "the run nobody waited for"); !errors.Is(err, context.Canceled) {
+		t.Errorf("the copy nobody waited for ended with %v, want it given up", err)
+	}
+	if got := c.attempts(); got != 1 {
+		t.Errorf("%d runs reached the bucket, want only the one somebody waited for", got)
+	}
+	if got := c.uploads(); len(got) != 1 || c.resting() != got[0] {
+		t.Errorf("uploaded %v and the router rests on %q, want the first run's copy and its record", got, c.resting())
+	}
+}
+
+// The same through the runner, where "Back up now" meets the schedule's
+// own run of the same cron. It waits its turn before anything is noted
+// for it, so leaving early records no failure and wipes no record.
+func TestBackUpNowAbandonedBehindTheScheduledRunLeavesNoTrace(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	c.actions.State = &memory{}
+	c.hold = make(chan struct{})
+	r := NewRunner(c.actions.Config, c.actions, slog.New(slog.DiscardHandler), "")
+	id := model.CronIDRemoteBackup
+
+	r.Tick(context.Background(), c.clock())
+	waitFor(t, func() bool { return c.attempts() == 1 })
+
+	ctx, leave := context.WithCancel(context.Background())
+	asked := make(chan error, 1)
+	go func() { asked <- r.RunNow(ctx, id, nil) }()
+	leave()
+	select {
+	case err := <-asked:
+		if !errors.Is(err, ErrNotStarted) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("the abandoned copy ended with %v, want it given up", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the abandoned copy is still waiting behind the scheduled run")
+	}
+
+	close(c.hold)
+	waitFor(t, func() bool {
+		st := statusOf(r, id)
+		return st.LastRun != nil && !st.Running
+	})
+	if st := statusOf(r, id); st.LastError != "" {
+		t.Errorf("the runner reports %q for a copy that went up", st.LastError)
+	}
+	if got := c.uploads(); c.attempts() != 1 || len(got) != 1 || c.resting() != got[0] {
+		t.Errorf("%d runs reached the bucket, %v went up and the router rests on %q", c.attempts(), got, c.resting())
+	}
+}
+
+// A copy asked for behind the scheduled run goes after it, and what the
+// page then shows is that later run: marked as going while it goes, and
+// its failure not overwritten by the earlier success.
+func TestBackUpNowBehindTheScheduledRunIsWhatThePageShowsLast(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	c.actions.State = &memory{}
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	c.hold = hold
+	r := NewRunner(c.actions.Config, c.actions, slog.New(slog.DiscardHandler), "")
+	queued := make(chan struct{}, 1)
+	r.waiting = func(string) { queued <- struct{}{} }
+	id := model.CronIDRemoteBackup
+
+	r.Tick(context.Background(), c.clock())
+	waitFor(t, func() bool { return c.attempts() == 1 })
+
+	// The scheduled copy is already on its way; the next one is refused.
+	c.fail(errors.New("the key was revoked"))
+	asked := make(chan error, 1)
+	go func() { asked <- r.RunNow(context.Background(), id, nil) }()
+	select {
+	case <-queued:
+	case err := <-asked:
+		t.Fatalf("the second copy ended before waiting: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the second copy to queue")
+	}
+	hold <- struct{}{}
+	waitFor(t, func() bool { return c.attempts() == 2 })
+	if st := statusOf(r, id); !st.Running || st.LastError != "" {
+		t.Errorf("status = %+v, want the second copy marked as going and the first one's success last", st)
+	}
+	hold <- struct{}{}
+	if err := await(t, asked, "the refused copy to finish"); err == nil {
+		t.Fatal("a refused copy reported success")
+	}
+
+	st := statusOf(r, id)
+	if st.Running || !strings.Contains(st.LastError, "revoked") {
+		t.Errorf("status = %+v, want the refused copy as the last run", st)
+	}
+	if n := c.mostAtOnce(); n != 1 {
+		t.Errorf("%d copies were at the bucket at once", n)
+	}
+	if c.attempts() != 2 || c.resting() != "" {
+		t.Errorf("%d runs reached the bucket and the router rests on %q, want two and no record", c.attempts(), c.resting())
+	}
+}
+
+// With days set the bucket expires a copy on its own, changed or not. A
+// run uploads again once the run after the next would not come at least
+// an hour before that, so the bucket is not left without one even when a
+// refresh fails.
+func TestRemoteBackupReplacesACopyBeforeTheBucketExpiresIt(t *testing.T) {
+	t.Parallel()
+	const nightly = "0 3 * * *"
+	// The copies below are taken on a Wednesday.
+	weekly := fmt.Sprintf("0 3 * * %d", int(time.Wednesday))
+	for _, tc := range []struct {
+		name     string
+		schedule string
+		zone     string
+		days     int
+		// taken is when the copy went up and run when the schedule comes
+		// round again, both by the router's clock in UTC.
+		taken, run string
+		uploads    bool
+	}{
+		{"nightly, three nights before a week is up", nightly, "", 7, "2026-09-16 03:00", "2026-09-20 03:00", false},
+		{"nightly, two nights before a week is up", nightly, "", 7, "2026-09-16 03:00", "2026-09-21 03:00", true},
+		{"nightly, the last night before a week is up", nightly, "", 7, "2026-09-16 03:00", "2026-09-22 03:00", true},
+		{"nightly, a copy the bucket keeps one day", nightly, "", 1, "2026-09-16 03:00", "2026-09-17 03:00", true},
+		{"weekly, the copy outlives the run after next", weekly, "", 30, "2026-09-16 03:00", "2026-09-30 03:00", false},
+		{"weekly, the copy would be gone by the run after next", weekly, "", 30, "2026-09-16 03:00", "2026-10-07 03:00", true},
+		{"weekly, the last run before the copy is gone", weekly, "", 30, "2026-09-16 03:00", "2026-10-14 03:00", true},
+		{"a missed run finds the copy already expired", nightly, "", 7, "2026-09-16 03:00", "2026-09-25 03:00", true},
+		{"no days, a year on", nightly, "", 0, "2026-09-16 03:00", "2027-09-16 03:00", false},
+		// A copy asked for at half past three expires half an hour after
+		// the run a week on, which is too close to leave to that run.
+		{"the run after next would come half an hour before the expiry", nightly, "", 7, "2026-09-16 03:30", "2026-09-21 03:00", true},
+		// One asked for at half past four expires an hour and a half
+		// after that run, which is time enough.
+		{"the run after next would come an hour and a half before the expiry", nightly, "", 7, "2026-09-16 04:30", "2026-09-21 03:00", false},
+		// New York's clocks go back on 1 November, so the run after the
+		// next, from 30 October, is 49 hours on and falls behind the expiry.
+		{"the clocks go back before the run after next", nightly, "America/New_York", 7, "2026-10-25 08:30", "2026-10-30 07:00", true},
+		// Three in the morning in Brisbane is 17:00 UTC the day before.
+		// Read in UTC, the runs would seem to fall fourteen hours sooner.
+		{"the schedule is read in the router's zone", nightly, "Australia/Brisbane", 7, "2026-09-15 17:00", "2026-09-20 17:00", true},
+		// The clock was a month fast when the copy went up and has been
+		// set right since. The bucket counted from its own clock.
+		{"a copy dated after now", nightly, "", 7, "2026-10-16 03:00", "2026-09-17 03:00", true},
+		{"a copy dated after now, with no days", nightly, "", 0, "2026-10-16 03:00", "2026-09-17 03:00", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := newCopier(t)
+			c.cfg.Backup.Remote.Schedule = tc.schedule
+			c.cfg.Backup.Remote.Days = tc.days
+			c.cfg.System.Timezone = tc.zone
+			c.set(at(t, tc.taken))
+			if _, err := c.asked(t); err != nil {
+				t.Fatal(err)
+			}
+			c.set(at(t, tc.run))
+			if _, err := c.scheduled(t); err != nil {
+				t.Fatal(err)
+			}
+			want := 1
+			if tc.uploads {
+				want = 2
+			}
+			if got := c.uploads(); len(got) != want {
+				t.Errorf("uploaded %v, want %d in all", got, want)
+			}
+		})
+	}
+}
+
+// A weekly copy the bucket keeps 30 days is refreshed two runs before it
+// expires, so the refresh that fails on 7 October is tried again on the
+// 14th, before the copy of 16 September is gone on the 16th.
+func TestARefreshThatFailsIsTriedAgainBeforeTheCopyExpires(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	c.cfg.Backup.Remote.Schedule = fmt.Sprintf("0 3 * * %d", int(time.Wednesday))
+	c.cfg.Backup.Remote.Days = 30
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	for _, night := range []string{"2026-09-23 03:00", "2026-09-30 03:00"} {
+		c.set(at(t, night))
+		if _, err := c.scheduled(t); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := c.attempts(); n != 1 {
+		t.Fatalf("%d runs reached the bucket, want the copy left alone while it outlives the run after next", n)
+	}
+	c.set(at(t, "2026-10-07 03:00"))
+	c.fail(errors.New("the bucket did not answer"))
+	if _, err := c.scheduled(t); err == nil {
+		t.Fatal("the refresh on 7 October was not tried")
+	}
+	c.fail(nil)
+	c.set(at(t, "2026-10-14 03:00"))
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.uploads(); len(got) != 2 {
+		t.Errorf("uploaded %v, want the refresh tried again on 14 October", got)
+	}
+}
+
+// Without anywhere to remember the last upload there is nothing to rest
+// on, and every run uploads.
+func TestRemoteBackupWithNoRecordUploadsEveryRun(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	c.actions.State = nil
+	for range 2 {
+		if _, err := c.scheduled(t); err != nil {
+			t.Fatal(err)
+		}
+		c.nextNight()
+	}
+	if got := c.uploads(); len(got) != 2 {
+		t.Errorf("uploaded %v, want one copy a run", got)
+	}
+}
+
+// unwritable is a record that can be read and never changed, as on a
+// disk that has gone read-only.
+type unwritable struct{ memory }
+
+func (*unwritable) WriteState(string, []byte) error { return errors.New("read-only file system") }
+func (*unwritable) RemoveState(string) error        { return errors.New("read-only file system") }
+
+// sticky is a record that refuses to be removed a number of times, as a
+// disk does while it is failing and not after.
+type sticky struct {
+	memory
+	refusals int
+}
+
+func (s *sticky) RemoveState(name string) error {
+	s.mu.Lock()
+	refuse := s.refusals > 0
+	if refuse {
+		s.refusals--
+	}
+	s.mu.Unlock()
+	if refuse {
+		return errors.New("input/output error")
+	}
+	return s.memory.RemoveState(name)
+}
+
+// Once a run has written a new record, that one is rested on like any
+// other: one bad night does not mean an upload every night after it.
+func TestARecordWrittenAfterOneThatStuckIsRestedOn(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	c.actions.State = &sticky{}
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	c.actions.State.(*sticky).refusals = 1
+	c.nextNight()
+	c.cfg.System.Hostname = "edge"
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	c.nextNight()
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.attempts(); got != 2 {
+		t.Errorf("%d runs reached the bucket, want the night after the new record to send nothing", got)
+	}
+}
+
+// A copy dated after now is replaced, and the replacement is dated by
+// the clock as it now stands, so the nights after it rest on it.
+func TestACopyDatedAfterNowIsReplacedOnce(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	c.cfg.Backup.Remote.Days = 30
+	c.set(at(t, "2026-10-16 03:00"))
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	c.set(at(t, "2026-09-17 03:00"))
+	for range 3 {
+		if _, err := c.scheduled(t); err != nil {
+			t.Fatal(err)
+		}
+		c.nextNight()
+	}
+	if got := c.attempts(); got != 2 {
+		t.Errorf("%d runs reached the bucket, want the first copy and one replacement", got)
+	}
+}
+
+// A run that could neither drop the old record nor write its own leaves
+// the old one on disk, naming a copy the prune may since have deleted.
+// It is not rested on, however well the upload went.
+func TestAnOldRecordARunCouldNotReplaceIsNotRestedOn(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := c.actions.State.ReadState(backup.LastFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stuck := &unwritable{}
+	stuck.files = map[string][]byte{backup.LastFile: raw}
+	c.actions.State = stuck
+
+	c.set(at(t, "2026-09-16 09:00"))
+	if _, err := c.asked(t); err != nil {
+		t.Fatal(err)
+	}
+	c.nextNight()
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.attempts(); got != 3 {
+		t.Errorf("%d runs reached the bucket, want the night after to upload rather than rest on the old record", got)
+	}
+}
+
+// A record that cannot be removed cannot be rested on either: it would
+// still be there after a run that failed.
+func TestARecordThatCannotBeRemovedIsNotRestedOn(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := c.actions.State.ReadState(backup.LastFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stuck := &unwritable{}
+	stuck.files = map[string][]byte{backup.LastFile: raw}
+	c.actions.State = stuck
+
+	c.refuse = errors.New("the key was revoked")
+	if _, err := c.asked(t); err == nil {
+		t.Fatal("a refused upload reported success")
+	}
+	c.nextNight()
+	if _, err := c.scheduled(t); err == nil {
+		t.Error("the night after a refused copy rested on a record it could not remove")
+	}
+}

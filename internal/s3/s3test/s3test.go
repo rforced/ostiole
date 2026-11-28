@@ -271,6 +271,14 @@ func (b *Bucket) FailOnce(op string, status int, code string) {
 	b.fail[op] = append(b.fail[op], Failure{Status: status, Code: code})
 }
 
+// PassOnce lets the next call of one operation through, ahead of a
+// failure queued after it, so a run can be refused part of the way in.
+func (b *Bucket) PassOnce(op string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.fail[op] = append(b.fail[op], Failure{})
+}
+
 // SetSkew makes every request fail the way a wrong clock does.
 func (b *Bucket) SetSkew(on bool) {
 	b.mu.Lock()
@@ -601,6 +609,9 @@ func (b *Bucket) refuse(w http.ResponseWriter, op string) bool {
 	f := queued[0]
 	b.fail[op] = queued[1:]
 	b.mu.Unlock()
+	if f.Status == 0 {
+		return false
+	}
 	b.fail4xx(w, f.Status, f.Code, "The bucket was told to refuse this.")
 	return true
 }

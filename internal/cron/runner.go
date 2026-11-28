@@ -342,6 +342,19 @@ func (r *Runner) turn(id string) chan struct{} {
 	return turn
 }
 
+type scheduledKey struct{}
+
+// onSchedule marks a run the schedule started. Nobody asked for it, so it
+// may find it has nothing to do; a run without the mark was asked for.
+func onSchedule(ctx context.Context) context.Context {
+	return context.WithValue(ctx, scheduledKey{}, true)
+}
+
+func bySchedule(ctx context.Context) bool {
+	on, _ := ctx.Value(scheduledKey{}).(bool)
+	return on
+}
+
 // start runs a cron in the background, skipping it if the previous run is
 // still going: a backup that takes longer than its period should not pile
 // up on itself.
@@ -355,7 +368,7 @@ func (r *Runner) start(ctx context.Context, c model.Cron) {
 	}
 	go func() {
 		defer func() { <-turn }()
-		if err := r.run(context.WithoutCancel(ctx), c); err != nil {
+		if err := r.run(onSchedule(context.WithoutCancel(ctx)), c); err != nil {
 			r.Log.Warn("a scheduled cron job failed", "cron", c.ID, "err", err)
 		}
 	}()

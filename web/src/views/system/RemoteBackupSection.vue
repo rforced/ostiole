@@ -278,7 +278,11 @@ async function loadIntoDraft() {
             </FormField>
 
             <div class="form-row max-w-2xl">
-              <FormField id="rb-preset" label="Take a copy">
+              <FormField
+                id="rb-preset"
+                label="Take a copy"
+                hint="A scheduled run uploads after a change, or when the newest copy is about to expire."
+              >
                 <select
                   id="rb-preset"
                   class="input w-48 max-sm:w-full"
@@ -319,7 +323,7 @@ async function loadIntoDraft() {
               <FormField
                 id="rb-days"
                 label="Days"
-                hint="0 writes no rule. Written to the bucket on each run."
+                hint="0 writes no rule. Written to the bucket when a copy is uploaded."
               >
                 <input
                   id="rb-days"
@@ -379,7 +383,7 @@ async function loadIntoDraft() {
 
       <div class="card-strip space-y-3">
         <dl class="kv">
-          <dt>Last upload</dt>
+          <dt>Last run</dt>
           <dd>{{ formatWhen(status?.lastRun, 'never') }}</dd>
           <dt>Result</dt>
           <dd v-if="status?.lastError" class="text-bad">{{ status.lastError }}</dd>

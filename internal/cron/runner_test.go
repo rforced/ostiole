@@ -940,9 +940,9 @@ func TestRemoteBackupCronHandsOverAnEncryptedArchive(t *testing.T) {
 		Config:  func() *model.Config { return cfg },
 		Users:   func() []auth.User { return []auth.User{{Username: "admin", Hash: "x"}} },
 		Version: "test",
-		Remote: func(_ context.Context, r model.RemoteBackup, hostname string, a *backup.Archive) (string, error) {
+		Remote: func(_ context.Context, r model.RemoteBackup, hostname string, a *backup.Archive) (backup.Report, error) {
 			gotSettings, gotHostname, gotArchive = r, hostname, a
-			return "uploaded ostiole/gateway-20260920-030000.json.age (21 KB)", nil
+			return backup.Report{Key: "ostiole/gateway-20260920-030000.json.age", Bytes: 21 << 10}, nil
 		},
 	}
 	out, err := actions.Run(t.Context(), model.Cron{ID: model.CronIDRemoteBackup, Kind: model.CronRemoteBackup})

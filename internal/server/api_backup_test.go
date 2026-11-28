@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -129,7 +131,13 @@ func TestRestoreNeedsThePassphrase(t *testing.T) {
 // configuration can only name an https service, and this one is not.
 func remoteServer(t *testing.T) (*httptest.Server, *s3test.Bucket, *auth.Service) {
 	t.Helper()
-	dir := t.TempDir()
+	return remoteServerIn(t, t.TempDir())
+}
+
+// remoteServerIn is remoteServer in a directory the test can read, which
+// is where the router remembers its last upload.
+func remoteServerIn(t *testing.T, dir string) (*httptest.Server, *s3test.Bucket, *auth.Service) {
+	t.Helper()
 	eng := engine.New(store.New(dir), &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
 	as, err := auth.NewService(dir)
 	if err != nil {
@@ -392,6 +400,156 @@ func TestAnAdminEmptiesTheFolder(t *testing.T) {
 	if held := bucket.Held(); len(held) != 0 {
 		t.Errorf("the folder still holds %v", held)
 	}
+}
+
+// A scheduled run sends nothing while the bucket holds a copy of what the
+// router runs. Deleting that copy from the page has to end that, or the
+// router would go on resting on a copy that is gone.
+func TestDeletingTheCopyTheRouterRestsOnMakesTheNextRunUpload(t *testing.T) {
+	t.Parallel()
+	// resting is a router whose last upload was the newest copy in the
+	// bucket; it returns that copy's key and the older one's.
+	resting := func(t *testing.T) (srv *httptest.Server, bucket *s3test.Bucket, st *store.Store, newest, older string) {
+		t.Helper()
+		dir := t.TempDir()
+		srv, bucket, _ = remoteServerIn(t, dir)
+		keys := listedKeys(t, srv)
+		if len(keys) != 2 {
+			t.Fatalf("the bucket lists %v, want two copies", keys)
+		}
+		st = store.New(dir)
+		last := backup.Last{Sum: "abc123", Key: keys[0], At: time.Date(2026, 9, 20, 3, 0, 0, 0, time.UTC)}
+		if err := last.Write(st); err != nil {
+			t.Fatal(err)
+		}
+		return srv, bucket, st, keys[0], keys[1]
+	}
+	remove := func(t *testing.T, srv *httptest.Server, key string) int {
+		t.Helper()
+		resp, _ := do(t, srv, http.MethodPost, "/api/v1/config/backup/remote/delete", map[string]any{"key": key})
+		return resp.StatusCode
+	}
+
+	t.Run("another copy", func(t *testing.T) {
+		t.Parallel()
+		srv, _, st, newest, older := resting(t)
+		if code := remove(t, srv, older); code != http.StatusOK {
+			t.Fatalf("delete = %d", code)
+		}
+		if got, ok := backup.ReadLast(st); !ok || got.Key != newest {
+			t.Errorf("the router rests on %+v, %v after an older copy went, want %s still", got, ok, newest)
+		}
+	})
+	t.Run("that copy", func(t *testing.T) {
+		t.Parallel()
+		srv, _, st, newest, _ := resting(t)
+		if code := remove(t, srv, newest); code != http.StatusOK {
+			t.Fatalf("delete = %d", code)
+		}
+		if got, ok := backup.ReadLast(st); ok {
+			t.Errorf("the router still rests on %+v, which was deleted", got)
+		}
+	})
+	t.Run("every copy", func(t *testing.T) {
+		t.Parallel()
+		srv, _, st, newest, older := resting(t)
+		resp, raw := do(t, srv, http.MethodPost, "/api/v1/config/backup/remote/delete-all",
+			map[string]any{"keys": []string{newest, older}})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("delete all: %d %s", resp.StatusCode, raw)
+		}
+		if got, ok := backup.ReadLast(st); ok {
+			t.Errorf("the router still rests on %+v after the folder was emptied", got)
+		}
+	})
+	// The copy expired, or was deleted at the bucket, after the page
+	// listed it. The delete finds nothing and says so; the router has
+	// learnt the copy is gone all the same.
+	t.Run("that copy, gone before the delete", func(t *testing.T) {
+		t.Parallel()
+		srv, _, st, _, _ := resting(t)
+		gone := model.DefaultBackupPrefix + "fw-20260921-030000.json.age"
+		last := backup.Last{Sum: "abc123", Key: gone, At: time.Date(2026, 9, 21, 3, 0, 0, 0, time.UTC)}
+		if err := last.Write(st); err != nil {
+			t.Fatal(err)
+		}
+		if code := remove(t, srv, gone); code != http.StatusOK {
+			t.Fatalf("delete = %d", code)
+		}
+		if got, ok := backup.ReadLast(st); ok {
+			t.Errorf("the router still rests on %+v, which the bucket does not hold", got)
+		}
+	})
+	// Refused part of the way in, a delete has still taken versions that
+	// cannot be put back, so the copy is no longer one to rest on.
+	t.Run("that copy, with the delete cut short", func(t *testing.T) {
+		t.Parallel()
+		srv, bucket, st, newest, _ := resting(t)
+		bucket.SetVersioned(true)
+		bucket.Store(newest, []byte("taken again"), time.Date(2026, 9, 20, 3, 0, 1, 0, time.UTC))
+		bucket.PassOnce(s3.OpDeleteVersion)
+		bucket.FailOnce(s3.OpDeleteVersion, http.StatusForbidden, "AccessDenied")
+		if code := remove(t, srv, newest); code == http.StatusOK {
+			t.Fatal("a delete cut short reported success")
+		}
+		if left := bucket.Versions(newest); len(left) != 1 {
+			t.Fatalf("the bucket holds %d versions of the copy, want the delete cut short after one", len(left))
+		}
+		if got, ok := backup.ReadLast(st); ok {
+			t.Errorf("the router still rests on %+v after a delete took part of it", got)
+		}
+	})
+	// The record goes before the copy does. Where it cannot be dropped,
+	// or cannot be read to tell whether it names the copy, the copy stays:
+	// deleted, the router would rest on it for good.
+	t.Run("a record that cannot be dropped", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		srv, bucket, _ := remoteServerIn(t, dir)
+		keys := listedKeys(t, srv)
+		// A directory with something in it is neither read nor removed,
+		// whoever asks.
+		stuck := filepath.Join(dir, backup.LastFile)
+		if err := os.MkdirAll(filepath.Join(stuck, "held"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for path, body := range map[string]any{
+			"/api/v1/config/backup/remote/delete":     map[string]any{"key": keys[0]},
+			"/api/v1/config/backup/remote/delete-all": map[string]any{"keys": keys},
+		} {
+			if resp, _ := do(t, srv, http.MethodPost, path, body); resp.StatusCode == http.StatusOK {
+				t.Errorf("%s went ahead with the record still in place", path)
+			}
+		}
+		if got := bucket.Keys(); len(got) != len(keys) {
+			t.Errorf("the bucket holds %v, want every copy kept", got)
+		}
+	})
+	// A request refused before anything is sent changes nothing, the
+	// record included.
+	t.Run("a request refused before anything is sent", func(t *testing.T) {
+		t.Parallel()
+		srv, bucket, st, newest, _ := resting(t)
+		for _, req := range []struct {
+			path string
+			body any
+		}{
+			{"/api/v1/config/backup/remote/delete", map[string]any{}},
+			{"/api/v1/config/backup/remote/delete", map[string]any{"key": ""}},
+			{"/api/v1/config/backup/remote/delete-all", map[string]any{"keys": []string{}}},
+			{"/api/v1/config/backup/remote/delete-all", map[string]any{"keys": []string{newest, model.DefaultBackupPrefix + "notes.txt"}}},
+		} {
+			if resp, raw := do(t, srv, http.MethodPost, req.path, req.body); resp.StatusCode != http.StatusBadRequest {
+				t.Errorf("%s %v = %d %s, want it refused", req.path, req.body, resp.StatusCode, raw)
+			}
+			if got, ok := backup.ReadLast(st); !ok || got.Key != newest {
+				t.Fatalf("after %s %v the router rests on %+v, %v, want %s still", req.path, req.body, got, ok, newest)
+			}
+		}
+		if got := bucket.Keys(); len(got) != 2 {
+			t.Errorf("the bucket holds %v, want both copies", got)
+		}
+	})
 }
 
 // Nothing a browser sends reaches the bucket unless it is a copy under

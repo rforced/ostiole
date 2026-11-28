@@ -254,7 +254,7 @@ func (a *api) deleteRemote(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(r, &req); err != nil {
 		return err
 	}
-	return a.removeRemote(w, r, audit.RemoteDelete, req.Key, func(remote *backup.Remote) (backup.Removed, error) {
+	return a.removeRemote(w, r, audit.RemoteDelete, req.Key, []string{req.Key}, func(remote *backup.Remote) (backup.Removed, error) {
 		return remote.Delete(r.Context(), req.Key)
 	})
 }
@@ -264,21 +264,41 @@ func (a *api) deleteAllRemote(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(r, &req); err != nil {
 		return err
 	}
-	return a.removeRemote(w, r, audit.RemoteDeleteAll, "", func(remote *backup.Remote) (backup.Removed, error) {
+	return a.removeRemote(w, r, audit.RemoteDeleteAll, "", req.Keys, func(remote *backup.Remote) (backup.Removed, error) {
 		return remote.DeleteAll(r.Context(), req.Keys)
 	})
+}
+
+// forgetCopy drops the record of the last upload when the copy it names
+// is about to be deleted, so the next scheduled run uploads rather than
+// trusting a copy that is gone. Delete all always drops it.
+func (a *api) forgetCopy(key string, all bool) error {
+	state := a.engine.Store()
+	if !all && !backup.Names(state, key) {
+		return nil
+	}
+	return backup.ClearLast(state)
 }
 
 // removeRemote runs a delete against the bucket the saved configuration
 // names and says what went. Whatever went is logged, a delete cut short
 // by a refusal included: it cannot be undone.
-func (a *api) removeRemote(w http.ResponseWriter, r *http.Request, action, target string, del func(*backup.Remote) (backup.Removed, error)) error {
+func (a *api) removeRemote(w http.ResponseWriter, r *http.Request, action, target string, keys []string, del func(*backup.Remote) (backup.Removed, error)) error {
 	remote, _, err := a.remoteBucket()
 	if err != nil {
 		return err
 	}
 	if remote == nil {
 		return &badRequest{errors.New("remote backup is off")}
+	}
+	// The record goes first, and the delete waits on it: a copy deleted
+	// while the router still rested on it would never be replaced. A
+	// delete that then fails costs one upload nobody needed.
+	if err := remote.Check(keys); err != nil {
+		return &badRequest{err}
+	}
+	if err := a.forgetCopy(target, action == audit.RemoteDeleteAll); err != nil {
+		return fmt.Errorf("nothing was deleted, because the router could not drop its record of the last copy: %w", err)
 	}
 	removed, err := del(remote)
 	if removed.Versions > 0 {
