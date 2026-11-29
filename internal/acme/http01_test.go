@@ -2,8 +2,10 @@ package acme
 
 import (
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -11,14 +13,7 @@ import (
 func TestHTTP01AnswersOnlyWhatWasPresented(t *testing.T) {
 	t.Parallel()
 	// Port 0 so the test does not need root and does not collide.
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
+	addr := freeAddr(t)
 
 	h := &HTTP01{Addr: func() string { return addr }}
 	if err := h.Present("router.example.test", "tok", "tok.key"); err != nil {
@@ -103,18 +98,26 @@ func TestHTTP01ReadsTheAddressAtEveryBind(t *testing.T) {
 	}
 }
 
-// freeAddr is a loopback address nothing is listening on.
+// freeAddr is a loopback address nothing is listening on. A port from :0
+// is in the range Linux hands out from 32768 up, so a connection or
+// another test's server can take it before the test binds it. This one
+// is below that, and below the 20000 to 31999 of the proxy sidecar tests'
+// freePort, which run beside these.
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for range 100 {
+		l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(10000+rand.IntN(10000))))
+		if err != nil {
+			continue
+		}
+		addr := l.Addr().String()
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return addr
 	}
-	addr := l.Addr().String()
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return addr
+	t.Fatal("no free port below the ephemeral range")
+	return ""
 }
 
 func TestHTTP01ReportsABindFailure(t *testing.T) {
@@ -140,14 +143,7 @@ func TestHTTP01ReportsABindFailure(t *testing.T) {
 // down so a third order can bind afresh.
 func TestHTTP01ServesTwoChallengesOnOneListener(t *testing.T) {
 	t.Parallel()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
+	addr := freeAddr(t)
 	h := &HTTP01{Addr: func() string { return addr }}
 	client := &http.Client{Timeout: 5 * time.Second}
 	status := func(token string) int {
