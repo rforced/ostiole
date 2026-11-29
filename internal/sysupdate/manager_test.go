@@ -1,10 +1,12 @@
 package sysupdate
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -215,6 +217,17 @@ func TestTheRebootIsAskedAboutAgainAtStart(t *testing.T) {
 	if !m.Status().RebootRequired {
 		t.Fatal("the check found no reboot wanted")
 	}
+	// Until the re-check at start answers, the record may be from before
+	// the reboot it asked for, so it is not shown.
+	gate := gatedRunner{Runner: run, release: make(chan struct{})}
+	waiting := New(Options{PackageManager: "dnf", StateDir: dir, Run: gate, Root: true, Log: discard()})
+	waiting.RecheckReboot(t.Context())
+	if st := waiting.Status(); st.RebootRequired || st.RebootReason != "" {
+		t.Errorf("the record before the re-check was shown: %v %q", st.RebootRequired, st.RebootReason)
+	}
+	close(gate.release)
+	waitUntil(t, func() bool { return waiting.Status().RebootRequired })
+
 	// The router rebooted, and the daemon starts again.
 	run.say("dnf --setopt=*.countme=0 --disablerepo=* needs-restarting -r", "No core libraries or services have been updated since boot-up.\nReboot should not be necessary.")
 	run.mu.Lock()
@@ -222,10 +235,23 @@ func TestTheRebootIsAskedAboutAgainAtStart(t *testing.T) {
 	run.mu.Unlock()
 	started := New(Options{PackageManager: "dnf", StateDir: dir, Run: run, Root: true, Log: discard()})
 	started.RecheckReboot(t.Context())
-	waitUntil(t, func() bool { return !started.Status().RebootRequired })
-	if st := NewState(dir).Snapshot(); st.RebootRequired || st.RebootReason != "" {
-		t.Errorf("state on disk still wants a reboot: %v %q", st.RebootRequired, st.RebootReason)
+	waitUntil(t, func() bool { return !NewState(dir).Snapshot().RebootRequired })
+	if st := started.Status(); st.RebootRequired || st.RebootReason != "" {
+		t.Errorf("still wants a reboot: %v %q", st.RebootRequired, st.RebootReason)
 	}
+}
+
+// gatedRunner holds needs-restarting back until release is closed.
+type gatedRunner struct {
+	Runner
+	release chan struct{}
+}
+
+func (g gatedRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if slices.Contains(args, "needs-restarting") {
+		<-g.release
+	}
+	return g.Runner.Run(ctx, name, args...)
 }
 
 func TestDistroName(t *testing.T) {

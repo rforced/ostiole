@@ -73,6 +73,8 @@ type Manager struct {
 
 	mu      sync.Mutex
 	running bool
+	// rechecking is the reboot re-check at start under way.
+	rechecking bool
 }
 
 // Options tune New.
@@ -161,7 +163,12 @@ func (m *Manager) Status() Status {
 	}
 	m.mu.Lock()
 	st.Running = m.running
+	rechecking := m.rechecking
 	m.mu.Unlock()
+	// The answer on record may be from before the reboot it asked for.
+	if rechecking {
+		st.RebootRequired, st.RebootReason = false, ""
+	}
 	return st
 }
 
@@ -409,6 +416,7 @@ func (m *Manager) RecheckReboot(ctx context.Context) {
 	}
 	m.mu.Lock()
 	running := m.running
+	m.rechecking = !running
 	m.mu.Unlock()
 	if running {
 		// The re-check after the update answers it.
@@ -416,6 +424,11 @@ func (m *Manager) RecheckReboot(ctx context.Context) {
 	}
 	go func() {
 		defer panics.Recover(m.Log, "system update")
+		defer func() {
+			m.mu.Lock()
+			m.rechecking = false
+			m.mu.Unlock()
+		}()
 		ctx, cancel := context.WithTimeout(ctx, CheckTimeout)
 		defer cancel()
 		need, why := m.Driver.RebootRequired(ctx, m.Run)
