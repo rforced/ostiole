@@ -14,5 +14,5 @@ export const SCHEDULE_PRESETS: { value: string; label: string }[] = [
 ]
 
 /** The preset matching an expression, or "" when it is written by hand. */
-export const presetFor = (schedule: string) =>
-  SCHEDULE_PRESETS.some((p) => p.value === schedule) ? schedule : ''
+export const presetFor = (schedule: string, presets = SCHEDULE_PRESETS) =>
+  presets.some((p) => p.value === schedule) ? schedule : ''

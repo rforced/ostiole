@@ -21,6 +21,13 @@ import RestorePreview from '@/views/system/RestorePreview.vue'
 /** The derived cron that takes the copy; matches model.CronIDRemoteBackup. */
 const CRON_ID = 'system:remote-backup'
 const DEFAULT_SCHEDULE = '0 3 * * *'
+/**
+ * Checked every minute. The run decides whether anything goes up: after a
+ * change to the configuration or the accounts, or before the newest copy
+ * expires.
+ */
+const ON_CHANGE = '* * * * *'
+const PRESETS = [{ value: ON_CHANGE, label: 'When the configuration changes' }, ...SCHEDULE_PRESETS]
 
 const auth = useAuthStore()
 const config = useConfigStore()
@@ -279,14 +286,14 @@ async function loadIntoDraft() {
               <select
                 id="rb-preset"
                 class="input w-70 max-sm:w-full"
-                :value="presetFor(schedule)"
+                :value="presetFor(schedule, PRESETS)"
                 @change="
                   ($event.target as HTMLSelectElement).value &&
                   set({ schedule: ($event.target as HTMLSelectElement).value })
                 "
               >
                 <option value="">Something else</option>
-                <option v-for="p in SCHEDULE_PRESETS" :key="p.value" :value="p.value">
+                <option v-for="p in PRESETS" :key="p.value" :value="p.value">
                   {{ p.label }}
                 </option>
               </select>
@@ -322,7 +329,8 @@ async function loadIntoDraft() {
             </FormField>
           </fieldset>
           <p class="max-w-3xl text-ink-muted">
-            A scheduled run uploads only after a change, or before the newest copy expires.
+            <template v-if="schedule === ON_CHANGE">Checked every minute. </template>A scheduled run
+            uploads only after a change, or before the newest copy expires.
           </p>
 
           <p class="max-w-3xl text-ink-muted">

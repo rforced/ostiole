@@ -428,8 +428,9 @@ func (r *Runner) record(id string, started time.Time, took time.Duration, output
 		res.lastErr = err.Error()
 	}
 	r.mu.Unlock()
-	// A scheduled run happens daily at most, and is the whole reason this
-	// is kept, so it goes to disk now rather than waiting for a tick.
+	// The result is the whole reason this is kept, so it goes to disk now
+	// rather than waiting for a tick. A cron that checks every minute
+	// writes about as often as the gateway notes already do.
 	r.save()
 }
 

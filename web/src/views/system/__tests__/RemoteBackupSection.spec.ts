@@ -132,6 +132,19 @@ describe('RemoteBackupSection', () => {
     expect(must(must(draftOf(store).backup).remote).keep).toBe(3)
   })
 
+  // Checked every minute, and a scheduled run uploads only after a change.
+  it('offers a copy of each change', async () => {
+    const { wrapper, store } = await open()
+    const preset = wrapper.get<HTMLSelectElement>('#rb-preset')
+    expect(preset.text()).toContain('When the configuration changes')
+    expect(wrapper.text()).not.toContain('Checked every minute.')
+    await preset.setValue('* * * * *')
+    expect(must(must(draftOf(store).backup).remote).schedule).toBe('* * * * *')
+    expect(wrapper.get<HTMLInputElement>('#rb-schedule').element.value).toBe('* * * * *')
+    expect(preset.element.value).toBe('* * * * *')
+    expect(wrapper.text()).toContain('Checked every minute.')
+  })
+
   it('lists the copies newest first with their sizes', async () => {
     const { wrapper } = await open()
     const rows = wrapper.findAll('tbody tr')
