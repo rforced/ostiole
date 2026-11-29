@@ -775,6 +775,8 @@ func TestProxyUnitContent(t *testing.T) {
 		// Nothing of the LAN's, its leases and names, nor any other
 		// process's command line.
 		"StateDirectoryMode=0700",
+		// Caddy warns that $HOME is empty unless all three are set.
+		"Environment=XDG_DATA_HOME=/var/lib/ostiole-proxy XDG_CONFIG_HOME=/var/lib/ostiole-proxy XDG_CACHE_HOME=/var/lib/ostiole-proxy\n",
 		"ProtectProc=invisible",
 		"InaccessiblePaths=-/etc/dnsmasq.d -/var/lib/dnsmasq -/etc/systemd/network ",
 		// A flood of requests must not have journald drop WAF events.

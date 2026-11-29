@@ -683,7 +683,7 @@ Wants=ostiole-firewall.service
 Type=notify
 User=%[3]s
 Group=%[3]s
-Environment=XDG_DATA_HOME=%[4]s XDG_CONFIG_HOME=%[4]s
+Environment=XDG_DATA_HOME=%[4]s XDG_CONFIG_HOME=%[4]s XDG_CACHE_HOME=%[4]s
 ExecStartPre=%[1]s validate --config %[2]s/caddy.json
 ExecStart=%[1]s run --config %[2]s/caddy.json
 ExecReload=%[1]s reload --config %[2]s/caddy.json --address unix/%[5]s --force
