@@ -25,8 +25,9 @@ import (
 )
 
 // newFeedServer is newTestServer with an alias refresher running, as the
-// daemon has one, and a signal for each pass it makes.
-func newFeedServer(t *testing.T) (*httptest.Server, <-chan struct{}) {
+// daemon has one. Each pass sends the configuration it read, so a test can
+// tell the pass it asked for from one already under way.
+func newFeedServer(t *testing.T) (*httptest.Server, <-chan *model.Config) {
 	t.Helper()
 	dir := t.TempDir()
 	eng := engine.New(store.New(dir), &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
@@ -34,16 +35,21 @@ func newFeedServer(t *testing.T) (*httptest.Server, <-chan struct{}) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	passes := make(chan struct{}, 8)
+	passes := make(chan *model.Config, 8)
+	var read atomic.Pointer[model.Config]
 	refresher := &feeds.Refresher{
-		Cache:    feeds.NewCache(filepath.Join(dir, "feeds")),
-		Fetcher:  &feeds.Fetcher{Getter: fetch.Inside(), Timeout: feeds.DefaultTimeout},
-		Source:   eng.Effective,
+		Cache:   feeds.NewCache(filepath.Join(dir, "feeds")),
+		Fetcher: &feeds.Fetcher{Getter: fetch.Inside(), Timeout: feeds.DefaultTimeout},
+		Source: func() *model.Config {
+			cfg := eng.Effective()
+			read.Store(cfg)
+			return cfg
+		},
 		Log:      slog.New(slog.DiscardHandler),
 		Interval: time.Hour,
 		OnTick: func() {
 			select {
-			case passes <- struct{}{}:
+			case passes <- read.Load():
 			default:
 			}
 		},
@@ -61,6 +67,25 @@ func newFeedServer(t *testing.T) (*httptest.Server, <-chan struct{}) {
 		t.Fatalf("setup: %d %s", resp.StatusCode, raw)
 	}
 	return srv, passes
+}
+
+// awaitPass waits for a pass over a configuration that names alias, or
+// with absent, one that does not. Passes over an older configuration are
+// skipped. The deadline is long because the box running the tests is
+// often busy with other work.
+func awaitPass(t *testing.T, passes <-chan *model.Config, alias string, absent bool) {
+	t.Helper()
+	deadline := time.After(30 * time.Second)
+	for {
+		select {
+		case cfg := <-passes:
+			if cfg != nil && slices.ContainsFunc(cfg.Aliases, func(a model.Alias) bool { return a.Name == alias }) != absent {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("no pass over a configuration with alias %q (absent %v)", alias, absent)
+		}
+	}
 }
 
 // listServer stands in for a publisher: a JSON document with two regions,
@@ -202,26 +227,18 @@ func TestApplyAndRevertWakeTheRefresher(t *testing.T) {
 	t.Parallel()
 	lists, hits := listServer(t)
 	srv, passes := newFeedServer(t)
-	wait := func(what string) {
-		t.Helper()
-		select {
-		case <-passes:
-		case <-time.After(5 * time.Second):
-			t.Fatalf("no pass after %s", what)
-		}
-	}
 
 	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/apply", applyRequest{BaseRevision: revision(t, srv), Config: (*draftConfig)(starter())}); resp.StatusCode != http.StatusOK {
 		t.Fatalf("apply: %d %s", resp.StatusCode, raw)
 	}
-	wait("the first apply")
+	awaitPass(t, passes, "cloud", true)
 
 	cfg := starter()
 	cfg.Aliases = []model.Alias{{Name: "cloud", Type: model.AliasHosts, Entries: []string{lists.URL + "/ranges.json"}}}
 	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/apply", applyRequest{BaseRevision: revision(t, srv), Config: (*draftConfig)(cfg), ConfirmTimeoutSeconds: 60}); resp.StatusCode != http.StatusOK {
 		t.Fatalf("apply with the alias: %d %s", resp.StatusCode, raw)
 	}
-	wait("the alias was added")
+	awaitPass(t, passes, "cloud", false)
 	if hits.Load() != 1 {
 		t.Fatalf("the list was fetched %d times, want once", hits.Load())
 	}
@@ -234,7 +251,7 @@ func TestApplyAndRevertWakeTheRefresher(t *testing.T) {
 	if resp, _ := do(t, srv, http.MethodPost, "/api/v1/apply/revert", nil); resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("revert: %d", resp.StatusCode)
 	}
-	wait("the revert")
+	awaitPass(t, passes, "cloud", true)
 }
 
 // What an alias fetched can be read a page at a time, and searched for an
@@ -248,11 +265,7 @@ func TestAFetchedAliasCanBeRead(t *testing.T) {
 	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/apply", applyRequest{BaseRevision: revision(t, srv), Config: (*draftConfig)(cfg)}); resp.StatusCode != http.StatusOK {
 		t.Fatalf("apply: %d %s", resp.StatusCode, raw)
 	}
-	select {
-	case <-passes:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the alias was never fetched")
-	}
+	awaitPass(t, passes, "drop", false)
 	read := func(query string) feeds.Page {
 		t.Helper()
 		resp, raw := do(t, srv, http.MethodGet, "/api/v1/aliases/drop/entries"+query, nil)
