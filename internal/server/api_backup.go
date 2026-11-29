@@ -8,9 +8,11 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"ostiole/internal/audit"
 	"ostiole/internal/backup"
+	"ostiole/internal/cron"
 	"ostiole/internal/diff"
 	"ostiole/internal/model"
 	"ostiole/internal/version"
@@ -381,4 +383,53 @@ func (a *api) configSide(r *http.Request, ref string, inline *model.Config) (*mo
 		return nil, err
 	}
 	return a.visible(r, cfg), nil
+}
+
+// remoteExpiryWarning says when the bucket can expire the newest copy
+// before the next scheduled run replaces it. The answer is kept for the
+// day, since reading a year of the schedule takes tens of milliseconds and
+// the dashboard asks often.
+func (a *api) remoteExpiryWarning(cfg *model.Config) (Warning, bool) {
+	if cfg == nil || !cfg.Backup.Remote.Enabled || cfg.Backup.Remote.Days <= 0 {
+		return Warning{}, false
+	}
+	r := cfg.Backup.Remote
+	now := time.Now().In(cfg.System.Location())
+	key := fmt.Sprintf("%s|%d|%s|%s", r.ScheduleOr(), r.Days, cfg.System.Timezone, now.Format(time.DateOnly))
+	a.expiry.mu.Lock()
+	if a.expiry.key != key {
+		a.expiry.wait, a.expiry.need, a.expiry.short = cron.ExpiresBetweenRuns(cfg, now)
+		a.expiry.key = key
+	}
+	wait, need, short := a.expiry.wait, a.expiry.need, a.expiry.short
+	a.expiry.mu.Unlock()
+	if !short {
+		return Warning{}, false
+	}
+	return Warning{
+		Kind: "remote-backup-expiry", Level: "warn",
+		Title: "Remote backup copies can expire between runs",
+		Detail: fmt.Sprintf("Copies expire after %s and the schedule can go %s between runs, so the bucket can be left without one. "+
+			"Raise Days to %d or more, or run it more often. Details under System › Configuration › Remote backup.",
+			amount(r.Days, "day"), waitWords(wait), need),
+	}, true
+}
+
+// waitWords says a wait in whole days and hours.
+func waitWords(d time.Duration) string {
+	days, hours := int(d/(24*time.Hour)), int(d%(24*time.Hour)/time.Hour)
+	switch {
+	case days == 0:
+		return amount(hours, "hour")
+	case hours == 0:
+		return amount(days, "day")
+	}
+	return amount(days, "day") + " and " + amount(hours, "hour")
+}
+
+func amount(n int, one string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %ss", n, one)
 }

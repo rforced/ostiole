@@ -83,6 +83,7 @@ const KINDS = [
       { value: 'challenges-limited', label: 'Certificate checks may not reach the proxy' },
       { value: 'logs', label: 'The logs could take more than half the memory' },
       { value: 'remote-backup-failed', label: 'A remote backup fails' },
+      { value: 'remote-backup-expiry', label: 'Remote backup copies can expire between runs' },
       { value: 'kernel-unsupported', label: 'The kernel is too old' },
       { value: 'kernel-settings', label: 'Kernel settings cannot be written' },
       { value: 'update-available', label: 'A new Ostiole release' },

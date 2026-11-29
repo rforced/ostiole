@@ -878,6 +878,42 @@ func TestARefreshThatFailsIsTriedAgainBeforeTheCopyExpires(t *testing.T) {
 	}
 }
 
+// The dashboard warns when the bucket can expire a copy before, or within
+// the hour after, the next run replaces it, and says how many days would do.
+func TestCopiesThatCanExpireBetweenRunsAreTold(t *testing.T) {
+	t.Parallel()
+	weekly := fmt.Sprintf("0 3 * * %d", int(time.Wednesday))
+	for _, tc := range []struct {
+		name, schedule, zone string
+		days, need           int
+		enabled, short       bool
+	}{
+		{"weekly, a week", weekly, "", 7, 8, true, true},
+		{"weekly, eight days", weekly, "", 8, 8, true, false},
+		// Six days and 23 hours from the 04:00 run to the next 03:00 one: the
+		// copy would go an hour after it is replaced, which is too close.
+		{"weekly, replaced an hour before it goes", "0 3,4 * * 3", "", 7, 8, true, true},
+		{"nightly, a day", "0 3 * * *", "", 1, 2, true, true},
+		{"nightly, two days", "0 3 * * *", "", 2, 2, true, false},
+		{"nightly where the clocks go back, two days", "0 3 * * *", "America/New_York", 2, 2, true, false},
+		{"monthly, 31 days", "0 3 1 * *", "", 31, 32, true, true},
+		{"monthly, 32 days", "0 3 1 * *", "", 32, 32, true, false},
+		{"no rule", weekly, "", 0, 0, true, false},
+		{"off", weekly, "", 7, 0, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := config()
+			cfg.System.Timezone = tc.zone
+			cfg.Backup.Remote = model.RemoteBackup{Enabled: tc.enabled, Schedule: tc.schedule, Days: tc.days}
+			_, need, short := ExpiresBetweenRuns(cfg, at(t, "2026-11-28 12:00"))
+			if short != tc.short || need != tc.need {
+				t.Errorf("short = %v, need = %d, want %v and %d", short, need, tc.short, tc.need)
+			}
+		})
+	}
+}
+
 // Without anywhere to remember the last upload there is nothing to rest
 // on, and every run uploads.
 func TestRemoteBackupWithNoRecordUploadsEveryRun(t *testing.T) {

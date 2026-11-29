@@ -1170,3 +1170,31 @@ func TestWarnsWhenKernelSettingsCouldNotBeWritten(t *testing.T) {
 		t.Errorf("warned with nothing refused: %+v", w)
 	}
 }
+
+// Copies the bucket expires before the next run can replace them leave it
+// without one, so the dashboard says so and names the days that would do.
+// The answer is kept for the day, but a change to the settings is read
+// at once.
+func TestWarnsWhenRemoteCopiesCanExpireBetweenRuns(t *testing.T) {
+	t.Parallel()
+	cfg := starter()
+	cfg.Backup.Remote = model.RemoteBackup{Enabled: true, Schedule: "0 3 * * 3", Days: 7}
+	a := &api{}
+	find := func() *Warning {
+		ws := a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{})
+		return warning(Overview{Warnings: ws}, "remote-backup-expiry")
+	}
+	w := find()
+	if w == nil || w.Level != "warn" || !strings.Contains(w.Detail, "after 7 days") ||
+		!strings.Contains(w.Detail, "go 7 days between runs") || !strings.Contains(w.Detail, "Raise Days to 8 or more") {
+		t.Fatalf("warning = %+v, want remote-backup-expiry asking for 8 days", w)
+	}
+	cfg.Backup.Remote.Days = 8
+	if w := find(); w != nil {
+		t.Errorf("eight days on a weekly schedule warned: %+v", w)
+	}
+	cfg.Backup.Remote.Schedule = "0 3 1 * *"
+	if w := find(); w == nil || !strings.Contains(w.Detail, "Raise Days to 32 or more") {
+		t.Errorf("monthly with eight days: %+v, want the warning asking for 32", w)
+	}
+}

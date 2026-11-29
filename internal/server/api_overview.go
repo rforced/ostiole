@@ -1016,6 +1016,9 @@ func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status,
 			})
 		}
 	}
+	if w, ok := a.remoteExpiryWarning(cfg); ok {
+		out = append(out, w)
+	}
 	// A certificate that stopped renewing is only noticed when a browser
 	// or a service refuses it, by which time it is too late to be calm
 	// about. One that is simply getting on is not worth a line.

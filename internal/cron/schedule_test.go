@@ -113,3 +113,47 @@ func TestNextGivesUpOnTheImpossible(t *testing.T) {
 		t.Errorf("Next = %s, but the 30th of February does not happen", when)
 	}
 }
+
+// The longest wait counts the hour the clocks go back and the longest
+// month, and a schedule that skips years waits years.
+func TestLongestWaitBetweenRuns(t *testing.T) {
+	t.Parallel()
+	const day = 24 * time.Hour
+	for _, tc := range []struct {
+		schedule, zone string
+		want           time.Duration
+	}{
+		{"0 3 * * *", "UTC", day},
+		{"0 3 * * *", "America/New_York", day + time.Hour},
+		{"0 3,15 * * *", "UTC", 12 * time.Hour},
+		{"0 3 * * 3", "UTC", 7 * day},
+		{"0 3 * * 1-5", "UTC", 3 * day},
+		{"0 3 1 * *", "UTC", 31 * day},
+		// 1 October to 1 November 2026 crosses the night the clocks go back.
+		{"0 3 1 * *", "America/New_York", 31*day + time.Hour},
+		{"0 3 29 2 *", "UTC", 1461 * day},
+	} {
+		t.Run(tc.schedule+" "+tc.zone, func(t *testing.T) {
+			t.Parallel()
+			loc, err := time.LoadLocation(tc.zone)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := Parse(tc.schedule)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, ok := s.LongestWait(time.Date(2026, 9, 16, 12, 0, 0, 0, loc))
+			if !ok || got != tc.want {
+				t.Errorf("longest wait = %v, %v, want %v", got, ok, tc.want)
+			}
+		})
+	}
+	never, err := Parse("0 3 30 2 *")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := never.LongestWait(at(t, "2026-11-28 12:00")); ok {
+		t.Errorf("a schedule that never runs waits %v", got)
+	}
+}

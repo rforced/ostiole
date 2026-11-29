@@ -122,6 +122,15 @@ type api struct {
 		bad  []string
 		none bool
 	}
+	// expiry remembers for the day whether the remote backup's copies can
+	// expire between its runs: reading a year of its schedule is slow.
+	expiry struct {
+		mu    sync.Mutex
+		key   string
+		wait  time.Duration
+		need  int
+		short bool
+	}
 	fwlog *fwlog.Ring
 	// audit keeps who did what; nil keeps nothing.
 	audit *audit.Log

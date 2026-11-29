@@ -201,6 +201,27 @@ func (s Schedule) Next(t time.Time) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// LongestWait is the longest this schedule goes between two runs in the
+// year after t, read in t's location, and false when it never runs again.
+func (s Schedule) LongestWait(t time.Time) (time.Duration, bool) {
+	prev, ok := s.Next(t)
+	if !ok {
+		return 0, false
+	}
+	end := prev.AddDate(1, 0, 0)
+	var longest time.Duration
+	for prev.Before(end) {
+		next, ok := s.Next(prev)
+		if !ok {
+			// No run in the four years Next looks ahead.
+			return max(longest, prev.AddDate(4, 0, 0).Sub(prev)), true
+		}
+		longest = max(longest, next.Sub(prev))
+		prev = next
+	}
+	return longest, true
+}
+
 func (s Schedule) dayMatches(t time.Time) bool {
 	dom := s.dom.has(t.Day())
 	dow := s.dow.has(int(t.Weekday()))

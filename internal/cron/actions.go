@@ -252,6 +252,26 @@ func (a *Actions) remoteBackup(ctx context.Context, c model.Cron) (string, error
 	return report.String(), err
 }
 
+// ExpiresBetweenRuns says whether the bucket can expire the newest remote
+// copy before, or within the hour after, the next scheduled run replaces
+// it. wait is the longest the schedule goes between runs, and need the
+// fewest days that leave the bucket a copy throughout.
+func ExpiresBetweenRuns(cfg *model.Config, now time.Time) (wait time.Duration, need int, short bool) {
+	if cfg == nil || !cfg.Backup.Remote.Enabled || cfg.Backup.Remote.Days <= 0 {
+		return 0, 0, false
+	}
+	s, err := Parse(cfg.Backup.Remote.ScheduleOr())
+	if err != nil {
+		return 0, 0, false
+	}
+	wait, ok := s.LongestWait(zoned(cfg, now))
+	if !ok {
+		return 0, 0, false
+	}
+	need = int((wait+refreshMargin)/(24*time.Hour)) + 1
+	return wait, need, cfg.Backup.Remote.Days < need
+}
+
 // expiring says the bucket would expire the newest copy before the run
 // after the next could replace it. Refreshing one run early leaves a
 // refresh that fails or never runs a second try before the bucket is
