@@ -164,7 +164,7 @@ func (d dnf) RebootRequired(ctx context.Context, run Runner) (bool, string) {
 	out, err := runOK(ctx, run, []int{1}, d.Name(), noCountme, "--disablerepo=*", "needs-restarting", "-r")
 	switch {
 	case strings.Contains(string(out), "Reboot is required"):
-		return true, "dnf needs-restarting says core libraries or services were updated"
+		return true, "core libraries or services were updated since the last boot"
 	case strings.Contains(string(out), "Reboot should not be necessary"):
 		return false, ""
 	}

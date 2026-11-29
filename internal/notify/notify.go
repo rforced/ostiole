@@ -47,7 +47,8 @@ const (
 	// KindUpdate is a release of Ostiole waiting to be installed.
 	KindUpdate = "update-available"
 	// KindOSUpdates is package updates this router will not install on
-	// its own, a failed install, or a reboot it is waiting for.
+	// its own, a failed install, or a reboot it is waiting for. The
+	// reboot is a dashboard warning too.
 	KindOSUpdates = "os-updates"
 	// KindFeed is an address list or blocklist that stopped refreshing.
 	KindFeed = "feed-stale"

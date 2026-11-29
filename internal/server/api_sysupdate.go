@@ -3,9 +3,11 @@ package server
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"ostiole/internal/audit"
 	"ostiole/internal/model"
+	"ostiole/internal/notify"
 	"ostiole/internal/sysupdate"
 )
 
@@ -40,6 +42,29 @@ func (a *api) systemUpdateStatus() sysupdate.Status {
 	st.CheckSchedule = updates.SystemCheckSchedule()
 	st.InstallSchedule = updates.SystemInstallSchedule()
 	return st
+}
+
+// rebootWarning is an update waiting on a reboot to take effect. Its
+// kind and title are those of the notice it replaced, so a router that
+// was already notified is not notified again, and muting os-updates
+// still mutes it. Disabled shows none, as the updates page does.
+func (a *api) rebootWarning(cfg *model.Config) (Warning, bool) {
+	var updates model.Updates
+	if cfg != nil {
+		updates = cfg.Updates
+	}
+	if a.packages == nil || !a.packages.Available() || updates.SystemMode() == model.UpdateDisabled {
+		return Warning{}, false
+	}
+	st := a.packages.Status()
+	if !st.RebootRequired {
+		return Warning{}, false
+	}
+	detail := "Reboot it under System › Updates."
+	if r := st.RebootReason; r != "" {
+		detail = strings.ToUpper(r[:1]) + r[1:] + ". " + detail
+	}
+	return Warning{Kind: notify.KindOSUpdates, Level: "warn", Title: "This router wants a reboot", Detail: detail}, true
 }
 
 func (a *api) systemUpdates(w http.ResponseWriter, _ *http.Request) error {

@@ -195,7 +195,7 @@ func TestPackageNoticesFollowTheMode(t *testing.T) {
 		s.LastError = "dnf upgrade: exit status 1"
 	})
 	_, a := build(Deps{Packages: packages})
-	installs := []string{"This router wants a reboot", "Package updates did not install"}
+	installs := []string{"Package updates did not install"}
 	for mode, want := range map[model.UpdateMode][]string{
 		model.UpdateAll:      installs,
 		model.UpdateSecurity: installs,

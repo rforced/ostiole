@@ -36,9 +36,11 @@ import (
 	"ostiole/internal/network"
 	"ostiole/internal/nft"
 	"ostiole/internal/nft/nfttest"
+	"ostiole/internal/notify"
 	"ostiole/internal/services"
 	"ostiole/internal/smart"
 	"ostiole/internal/store"
+	"ostiole/internal/sysupdate"
 	"ostiole/internal/traffic"
 	"ostiole/internal/update"
 )
@@ -1196,5 +1198,59 @@ func TestWarnsWhenRemoteCopiesCanExpireBetweenRuns(t *testing.T) {
 	cfg.Backup.Remote.Schedule = "0 3 1 * *"
 	if w := find(); w == nil || !strings.Contains(w.Detail, "Raise Days to 32 or more") {
 		t.Errorf("monthly with eight days: %+v, want the warning asking for 32", w)
+	}
+}
+
+// A reboot an update waits on is on the dashboard, as the notice it was
+// before: the same kind and title, so nobody is told twice. Disabled shows
+// it nowhere, since the updates page does not either.
+func TestWarnsWhenTheRouterWantsAReboot(t *testing.T) {
+	t.Parallel()
+	packages := sysupdate.New(sysupdate.Options{
+		PackageManager: "dnf", StateDir: t.TempDir(), Root: true, Direct: true, Log: slog.New(slog.DiscardHandler),
+	})
+	_, a := build(Deps{Packages: packages})
+	cfg := starter()
+	find := func() *Warning {
+		ws := a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{})
+		return warning(Overview{Warnings: ws}, notify.KindOSUpdates)
+	}
+	if w := find(); w != nil {
+		t.Errorf("warned with no reboot waiting: %+v", w)
+	}
+	for reason, want := range map[string]string{
+		"kernel 6.12.1 is installed but 6.12.0 is running":            "Kernel 6.12.1 is installed but 6.12.0 is running.",
+		"core libraries or services were updated since the last boot": "Core libraries or services were updated since the last boot.",
+		"updated and waiting on a reboot: linux-image-6.12, libc6":    "Updated and waiting on a reboot: linux-image-6.12, libc6.",
+		"": "",
+	} {
+		packages.State.Update(func(s *sysupdate.Snapshot) { s.RebootRequired, s.RebootReason = true, reason })
+		w := find()
+		if w == nil || w.Level != "warn" || w.Title != "This router wants a reboot" || w.Key != "" ||
+			w.Detail != strings.TrimPrefix(want+" Reboot it under System › Updates.", " ") {
+			t.Errorf("%q: warning = %+v", reason, w)
+		}
+	}
+
+	// A router told by the notice this replaced hears nothing more: not
+	// again, and not that it ended.
+	tracker := &notify.Tracker{}
+	old := notify.Condition{Kind: notify.KindOSUpdates, Title: "This router wants a reboot", Detail: "kernel 6.12.1 is installed but 6.12.0 is running"}
+	for range 2 {
+		tracker.Observe([]notify.Condition{old}, time.Now())
+	}
+	conds := warningConditions([]Warning{*find()})
+	for range 20 {
+		if ev := tracker.Observe(conds, time.Now()); len(ev) != 0 {
+			t.Fatalf("the notice went out again: %+v", ev)
+		}
+	}
+
+	cfg.Updates.System.Mode = model.UpdateDisabled
+	if w := find(); w != nil {
+		t.Errorf("warned with updates disabled: %+v", w)
+	}
+	if w, ok := (&api{}).rebootWarning(nil); ok {
+		t.Errorf("warned with no package manager: %+v", w)
 	}
 }

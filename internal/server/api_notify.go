@@ -126,16 +126,8 @@ func (a *api) conditions(ctx context.Context, cfg *model.Config) ([]notify.Condi
 		// With no links every interface reads as missing.
 		return nil, false
 	}
-	var out []notify.Condition
 	units := a.readUnits(ctx, cfg)
-	for _, w := range a.warnings(ctx, cfg, st, a.serviceStates(ctx, cfg, units), summarizeLinks(cfg, links), units) {
-		// A notice about notices failing would go the way they fail.
-		if w.Level != "warn" || w.Kind == kindNotifyFailed {
-			continue
-		}
-		// The undo is over by the time it is reported; its end says nothing.
-		out = append(out, notify.Condition{Kind: w.Kind, Key: w.Key, Title: w.Title, Detail: w.Detail, Once: w.Kind == "apply-undone" || w.Key == "logs-skipped"})
-	}
+	out := warningConditions(a.warnings(ctx, cfg, st, a.serviceStates(ctx, cfg, units), summarizeLinks(cfg, links), units))
 	if a.updater != nil {
 		if s := a.updater.Cached(); s.Available && s.Latest != "" {
 			detail := "This router runs " + s.Current + "."
@@ -153,10 +145,24 @@ func (a *api) conditions(ctx context.Context, cfg *model.Config) ([]notify.Condi
 	return out, true
 }
 
+// warningConditions are the dashboard's warnings a notice is sent for.
+func warningConditions(ws []Warning) []notify.Condition {
+	var out []notify.Condition
+	for _, w := range ws {
+		// A notice about notices failing would go the way they fail.
+		if w.Level != "warn" || w.Kind == kindNotifyFailed {
+			continue
+		}
+		// The undo is over by the time it is reported; its end says nothing.
+		out = append(out, notify.Condition{Kind: w.Kind, Key: w.Key, Title: w.Title, Detail: w.Detail, Once: w.Kind == "apply-undone" || w.Key == "logs-skipped"})
+	}
+	return out
+}
+
 // packageConditions are the operating system's: updates waiting that this
-// router will not install on its own, an install that failed, a reboot.
-// Disabled has none, because nothing refreshes what the last check and
-// install found.
+// router will not install on its own, and an install that failed. A
+// reboot is a dashboard warning. Disabled has none, because nothing
+// refreshes what the last check and install found.
 func (a *api) packageConditions(cfg *model.Config) []notify.Condition {
 	mode := cfg.Updates.SystemMode()
 	if a.packages == nil || !a.packages.Available() || mode == model.UpdateDisabled {
@@ -164,9 +170,6 @@ func (a *api) packageConditions(cfg *model.Config) []notify.Condition {
 	}
 	st := a.packages.Status()
 	var out []notify.Condition
-	if st.RebootRequired {
-		out = append(out, notify.Condition{Kind: notify.KindOSUpdates, Title: "This router wants a reboot", Detail: st.RebootReason})
-	}
 	if st.LastError != "" {
 		out = append(out, notify.Condition{Kind: notify.KindOSUpdates, Title: "Package updates did not install", Detail: st.LastError})
 	}

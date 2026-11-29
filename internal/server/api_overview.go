@@ -1111,6 +1111,9 @@ func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status,
 			})
 		}
 	}
+	if w, ok := a.rebootWarning(cfg); ok {
+		out = append(out, w)
+	}
 	// Installing refuses on an old kernel, but a router can be booted onto one
 	// afterwards. Say so and keep filtering: a firewall that stops working
 	// because of its kernel version is worse than an unsupported one.
