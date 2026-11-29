@@ -58,6 +58,9 @@ type Actions struct {
 	// Remote copies an archive to the bucket the configuration names;
 	// nil says this router cannot.
 	Remote func(ctx context.Context, r model.RemoteBackup, hostname string, archive *backup.Archive) (backup.Report, error)
+	// Tidy runs the prune and the rule again for a copy already in the
+	// bucket, whose own run failed after the upload; nil uploads again.
+	Tidy func(ctx context.Context, r model.RemoteBackup, hostname, kept string) (backup.Report, error)
 	// State remembers the last copy that reached the bucket, so a
 	// scheduled run with nothing new to copy sends nothing; nil uploads
 	// on every run.
@@ -195,6 +198,9 @@ const refreshMargin = time.Hour
 // A scheduled run sends nothing while the bucket already holds a copy of
 // what the router runs, and waits a while after a copy that failed. Any
 // other run was asked for and always uploads.
+//
+// The record is cleared before an upload and written once the copy is in
+// the bucket, marked untidy when the prune or the rule failed.
 func (a *Actions) remoteBackup(ctx context.Context, c model.Cron) (string, error) {
 	a.copying.Lock()
 	defer a.copying.Unlock()
@@ -238,11 +244,15 @@ func (a *Actions) remoteBackup(ctx context.Context, c model.Cron) (string, error
 	if err != nil {
 		return "", err
 	}
+	var last backup.Last
+	rests := false
 	if a.State != nil {
-		last, ok := backup.ReadLast(a.State)
-		if ok && !a.unforgotten && bySchedule(ctx) && last.Sum == sum && !a.expiring(cfg, c, last) {
-			return fmt.Sprintf("nothing changed since %s; nothing uploaded", path.Base(last.Key)), nil
-		}
+		var ok bool
+		last, ok = backup.ReadLast(a.State)
+		rests = ok && !a.unforgotten && bySchedule(ctx) && last.Sum == sum && !a.expiring(cfg, c, last)
+	}
+	if rests && !last.Untidy {
+		return fmt.Sprintf("nothing changed since %s; nothing uploaded", path.Base(last.Key)), nil
 	}
 	if bySchedule(ctx) && a.failures > 0 && sum == a.failedSum && a.now().Before(a.retryAt()) {
 		return "", errSkipped
@@ -267,8 +277,34 @@ func (a *Actions) remoteBackup(ctx context.Context, c model.Cron) (string, error
 	}()
 	ctx, cancel := context.WithTimeout(ctx, RemoteBackupTimeout)
 	defer cancel()
+	if rests && a.Tidy != nil {
+		report, err := a.Tidy(ctx, r, cfg.System.Hostname, last.Key)
+		// Gone from the bucket: the record is no use, and the upload
+		// below replaces it.
+		if errors.Is(err, backup.ErrCopyGone) {
+			slog.Info("the newest remote backup is gone from the bucket; uploading another", "key", last.Key)
+		} else {
+			out := "kept " + path.Base(last.Key)
+			if report.Deleted > 0 || report.Rule != "" {
+				out += "; " + report.String()
+			}
+			if err != nil {
+				return out, err
+			}
+			// The page drops the record before it deletes the copy, and
+			// may have done so while this ran. Writing it back would rest
+			// on a copy that is gone.
+			if _, ok := backup.ReadLast(a.State); !ok {
+				done = true
+				return out, nil
+			}
+			last.Untidy = false
+			done = a.record(last)
+			return out, nil
+		}
+	}
 	if a.State != nil {
-		// Forgotten before anything is sent, so only a run that succeeds
+		// Forgotten before anything is sent, so only a copy that went up
 		// leaves a record and a failed one is run again in full.
 		if err := backup.ClearLast(a.State); err != nil {
 			a.unforgotten = true
@@ -286,8 +322,12 @@ func (a *Actions) remoteBackup(ctx context.Context, c model.Cron) (string, error
 		return "", err
 	}
 	report, err := a.Remote(ctx, r, cfg.System.Hostname, archive)
-	if err == nil && report.Key != "" && a.State != nil {
-		done = a.record(backup.Last{Sum: sum, Key: report.Key, At: archive.CreatedAt})
+	// A copy that went up is recorded even when the prune or the rule
+	// after it failed, so the schedule runs only those again rather than
+	// sending one more copy each time.
+	if report.Key != "" && a.State != nil {
+		recorded := a.record(backup.Last{Sum: sum, Key: report.Key, At: archive.CreatedAt, Untidy: err != nil})
+		done = err == nil && recorded
 	} else {
 		done = err == nil
 	}

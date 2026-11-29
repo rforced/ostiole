@@ -88,6 +88,12 @@ type copier struct {
 	crash bool
 	// hold, when set, keeps an upload from finishing until it is closed.
 	hold chan struct{}
+	// tidied lists the copies a prune and rule were run again for; gone
+	// makes the tidy find its copy missing, and meanwhile runs while it
+	// goes, as a delete from the page can.
+	tidied    []string
+	gone      bool
+	meanwhile func()
 	// slow is how long an upload takes on the clock.
 	slow time.Duration
 }
@@ -166,6 +172,21 @@ func (c *copier) upload(_ context.Context, r model.RemoteBackup, _ string, a *ba
 	c.keys = append(c.keys, key)
 	c.sent = a
 	return backup.Report{Key: key, Bytes: 1}, c.after
+}
+
+// tidy runs the prune and the rule again, failing as after says.
+func (c *copier) tidy(_ context.Context, _ model.RemoteBackup, _, kept string) (backup.Report, error) {
+	c.mu.Lock()
+	c.tidied = append(c.tidied, kept)
+	gone, meanwhile, after := c.gone, c.meanwhile, c.after
+	c.mu.Unlock()
+	if meanwhile != nil {
+		meanwhile()
+	}
+	if gone {
+		return backup.Report{}, backup.ErrCopyGone
+	}
+	return backup.Report{Deleted: 1, Rule: "wrote"}, after
 }
 
 func (c *copier) uploads() []string {
@@ -630,6 +651,185 @@ func TestAFailedCopyWaitsBeforeTheScheduleTriesAgain(t *testing.T) {
 	}
 	if !tries(95) {
 		t.Error("after a copy went up, the next failure waited longer than a minute")
+	}
+}
+
+// A copy that went up and whose prune or rule failed is in the bucket, so
+// the schedule runs only those again, on the same wait, rather than sending
+// one more copy each time. The failure stands until they go through.
+func TestACopyThatWentUpIsNotSentAgainForItsPrune(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	c.actions.Tidy = c.tidy
+	c.cfg.Backup.Remote.Schedule = "* * * * *"
+	c.cfg.Backup.Remote.Keep = 3
+	c.after = errors.New("the key may not list the bucket")
+	start := at(t, "2026-09-16 03:00")
+	run := func(m int) (string, error) {
+		t.Helper()
+		c.set(start.Add(time.Duration(m) * time.Minute))
+		return c.scheduled(t)
+	}
+	if _, err := run(0); err == nil {
+		t.Fatal("a refused prune reported success")
+	}
+	if _, err := run(1); err == nil || errors.Is(err, errSkipped) {
+		t.Errorf("the prune tried again at minute 1 = %v, want it refused again", err)
+	}
+	if _, err := run(2); !errors.Is(err, errSkipped) {
+		t.Errorf("minute 2 = %v, want it to wait", err)
+	}
+	c.after = nil
+	out, err := run(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := c.uploads()[0]
+	if want := "kept " + path.Base(key) + "; deleted 1 older copy; wrote the retention rule"; out != want {
+		t.Errorf("output %q, want %q", out, want)
+	}
+	if out, err := run(4); err != nil || !strings.HasPrefix(out, "nothing changed") {
+		t.Errorf("minute 4 = %q, %v, want nothing to do", out, err)
+	}
+	if got := c.uploads(); len(got) != 1 {
+		t.Errorf("uploaded %v, want the one copy", got)
+	}
+	if fmt.Sprint(c.tidied) != fmt.Sprint([]string{key, key}) {
+		t.Errorf("tidied %v, want the copy that went up, twice", c.tidied)
+	}
+	if last, _ := backup.ReadLast(c.actions.State); last.Key != key || last.Untidy {
+		t.Errorf("the record is %+v, want the copy, tidy", last)
+	}
+
+	// Somebody asking still gets a copy of their own.
+	c.after = errors.New("the key may not list the bucket")
+	c.cfg.System.Hostname = "edge"
+	if _, err := run(5); err == nil {
+		t.Fatal("a refused prune reported success")
+	}
+	if _, err := c.asked(t); err == nil {
+		t.Fatal("a refused prune reported success")
+	}
+	if got := c.uploads(); len(got) != 3 {
+		t.Errorf("uploaded %v, want the change and the copy asked for", got)
+	}
+}
+
+// untidy leaves a router whose one copy went up at 03:00 and whose prune
+// failed, on a schedule that checks every minute.
+func untidy(t *testing.T, days int) *copier {
+	t.Helper()
+	c := newCopier(t)
+	c.actions.Tidy = c.tidy
+	c.cfg.Backup.Remote.Schedule = "* * * * *"
+	c.cfg.Backup.Remote.Keep = 3
+	c.cfg.Backup.Remote.Days = days
+	c.after = errors.New("the key may not list the bucket")
+	if _, err := c.scheduled(t); err == nil {
+		t.Fatal("a refused prune reported success")
+	}
+	c.after = nil
+	c.set(at(t, "2026-09-16 03:01"))
+	return c
+}
+
+// A tidy that finds the copy gone, taken by a rule or by hand, uploads one
+// rather than rest on a copy that is not there.
+func TestATidyThatFindsTheCopyGoneUploadsOne(t *testing.T) {
+	t.Parallel()
+	c := untidy(t, 0)
+	c.gone = true
+	out, err := c.scheduled(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.uploads(); len(got) != 2 || !strings.HasPrefix(out, "uploaded ") {
+		t.Errorf("uploaded %v with %q, want a second copy", got, out)
+	}
+	if last, _ := backup.ReadLast(c.actions.State); last.Key != c.uploads()[1] || last.Untidy {
+		t.Errorf("the record is %+v, want the new copy", last)
+	}
+}
+
+// The page drops the record before it deletes the copy. A tidy that ends
+// after that leaves the record dropped, so the next run uploads.
+func TestATidyDoesNotPutBackARecordThePageDropped(t *testing.T) {
+	t.Parallel()
+	c := untidy(t, 0)
+	c.meanwhile = func() {
+		if err := backup.ClearLast(c.actions.State); err != nil {
+			t.Error(err)
+		}
+	}
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.resting(); got != "" {
+		t.Errorf("after the page dropped the record the router rests on %q", got)
+	}
+	c.meanwhile = nil
+	c.set(at(t, "2026-09-16 03:02"))
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.uploads(); len(got) != 2 {
+		t.Errorf("uploaded %v, want the run after the drop to upload", got)
+	}
+}
+
+// An untidy copy about to expire is replaced, not tidied; after a restart
+// the tidy is tried on the first run, since nothing failed in this life.
+func TestAnUntidyCopyIsReplacedBeforeItExpiresAndTidiedAfterARestart(t *testing.T) {
+	t.Parallel()
+	c := untidy(t, 2)
+	c.after = errors.New("the key may not list the bucket")
+	c.set(at(t, "2026-09-17 23:30"))
+	if _, err := c.scheduled(t); err == nil {
+		t.Fatal("a refused prune reported success")
+	}
+	c.set(at(t, "2026-09-18 02:00"))
+	if _, err := c.scheduled(t); err == nil {
+		t.Fatal("a refused prune reported success")
+	}
+	if got := c.uploads(); len(got) != 2 || len(c.tidied) != 1 {
+		t.Errorf("uploaded %v and tidied %v, want a tidy, then the expiring copy replaced", got, c.tidied)
+	}
+
+	c = untidy(t, 0)
+	c.actions = &Actions{
+		Config: c.actions.Config, Users: c.actions.Users, Version: "1.0.0",
+		State: c.actions.State, Now: c.clock, Remote: c.upload, Tidy: c.tidy,
+	}
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.tidied) != 1 || len(c.uploads()) != 1 {
+		t.Errorf("after a restart tidied %v and uploaded %v, want one tidy", c.tidied, c.uploads())
+	}
+}
+
+// A tidy that went through but could not be marked would only be run
+// again, so the schedule waits after it as after a failure.
+func TestATidyThatCannotBeRecordedWaitsLikeAFailure(t *testing.T) {
+	t.Parallel()
+	c := untidy(t, 0)
+	sealed := &sealable{}
+	if raw, err := c.actions.State.ReadState(backup.LastFile); err != nil {
+		t.Fatal(err)
+	} else if err := sealed.memory.WriteState(backup.LastFile, raw); err != nil {
+		t.Fatal(err)
+	}
+	sealed.sealed = true
+	c.actions.State = sealed
+	if _, err := c.scheduled(t); err != nil {
+		t.Fatal(err)
+	}
+	c.set(at(t, "2026-09-16 03:02"))
+	if _, err := c.scheduled(t); !errors.Is(err, errSkipped) {
+		t.Errorf("the minute after a tidy that could not be marked = %v, want it to wait", err)
+	}
+	if len(c.tidied) != 1 {
+		t.Errorf("tidied %v, want once", c.tidied)
 	}
 }
 
@@ -1115,6 +1315,19 @@ func TestRemoteBackupWithNoRecordUploadsEveryRun(t *testing.T) {
 
 // unwritable is a record that can be read and never changed, as on a
 // disk that has gone read-only.
+// sealable takes no new record once sealed.
+type sealable struct {
+	memory
+	sealed bool
+}
+
+func (s *sealable) WriteState(name string, data []byte) error {
+	if s.sealed {
+		return errors.New("no space left on device")
+	}
+	return s.memory.WriteState(name, data)
+}
+
 // full takes no new record, as a disk with no room left.
 type full struct{ memory }
 

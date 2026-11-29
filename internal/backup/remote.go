@@ -31,6 +31,7 @@ var (
 	ErrNotACopy     = errors.New("that is not one of the router's backups")
 	ErrNotEncrypted = errors.New("a copy in a bucket is always encrypted; this one has no passphrase")
 	ErrNoCopies     = errors.New("no copies were named")
+	ErrCopyGone     = errors.New("the copy is no longer in the bucket")
 )
 
 // copyName is the shape Filename writes, read back: the hostname, then
@@ -159,6 +160,35 @@ func (r *Remote) Run(ctx context.Context, archive *Archive) (Report, error) {
 	return rep, errors.Join(errs...)
 }
 
+// Tidy deletes the copies past the limit and writes the retention rule,
+// keeping kept, a copy already in the bucket: the rest of a run whose
+// upload went through and whose prune or rule did not. It answers
+// ErrCopyGone when the listing no longer has kept.
+func (r *Remote) Tidy(ctx context.Context, kept string) (Report, error) {
+	var rep Report
+	var errs []error
+	copies, err := r.List(ctx)
+	switch {
+	case err == nil && !slices.ContainsFunc(copies, func(c Copy) bool { return c.Key == kept }):
+		return rep, ErrCopyGone
+	case err == nil && r.Keep > 0:
+		rep.Deleted, err = r.pruneFrom(ctx, copies, kept)
+		if err != nil {
+			errs = append(errs, err)
+		}
+	case err != nil && r.Keep > 0:
+		errs = append(errs, err)
+	}
+	// A key that may not list cannot tell whether kept is there; without
+	// a limit it never needed to list, so the rule goes ahead.
+	rule, err := r.retention(ctx)
+	rep.Rule = rule
+	if err != nil {
+		errs = append(errs, err)
+	}
+	return rep, errors.Join(errs...)
+}
+
 // prune deletes this router's copies past the limit, oldest first.
 // Another router's copies under the same prefix are none of its
 // business, and neither is anything that is not shaped like a backup.
@@ -174,6 +204,10 @@ func (r *Remote) prune(ctx context.Context, uploaded string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	return r.pruneFrom(ctx, copies, uploaded)
+}
+
+func (r *Remote) pruneFrom(ctx context.Context, copies []Copy, uploaded string) (int, error) {
 	keep := r.Keep
 	listed := false
 	var older []Copy
@@ -512,6 +546,16 @@ func Upload(ctx context.Context, r model.RemoteBackup, hostname string, archive 
 		return Report{}, err
 	}
 	return remote.Run(ctx, archive)
+}
+
+// Tidy prunes the bucket the configuration names and writes its rule,
+// keeping kept.
+func Tidy(ctx context.Context, r model.RemoteBackup, hostname, kept string) (Report, error) {
+	remote, err := NewRemote(r, hostname)
+	if err != nil {
+		return Report{}, err
+	}
+	return remote.Tidy(ctx, kept)
 }
 
 func plural(n int, one, many string) string {

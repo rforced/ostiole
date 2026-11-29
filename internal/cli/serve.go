@@ -280,6 +280,7 @@ at your own.`,
 					return updater.CheckScheduled(ctx, update.Channel(channel))
 				},
 				Remote:       backup.Upload,
+				Tidy:         backup.Tidy,
 				State:        eng.Store(),
 				Certificates: renewer.Pass,
 				Wake:         wol.Send,

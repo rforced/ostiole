@@ -144,6 +144,68 @@ func TestPruneKeepsTheCopyItJustUploaded(t *testing.T) {
 	}
 }
 
+// Tidy is the rest of a run whose upload went through: it prunes around
+// the copy already in the bucket, whatever its name says, and writes the
+// rule, without sending another copy.
+func TestTidyPrunesAroundTheCopyAlreadyUploadedAndWritesTheRule(t *testing.T) {
+	b, r := remote(t, 2, 30)
+	var keys []string
+	for _, minutes := range []int{5, 10, 15} {
+		when := taken.Add(time.Duration(minutes) * time.Minute)
+		key := "ostiole/router-" + when.Format(backup.Stamp) + ".json.age"
+		b.Store(key, []byte("a copy"), when)
+		keys = append(keys, key)
+	}
+	kept := keys[0]
+	rep, err := r.Tidy(t.Context(), kept)
+	if err != nil {
+		t.Fatalf("Tidy: %v", err)
+	}
+	if rep.Key != "" || rep.Deleted != 1 || rep.Rule != "wrote" {
+		t.Errorf("report %+v, want one deleted and the rule written, nothing uploaded", rep)
+	}
+	if want := []string{kept, keys[2]}; strings.Join(b.Keys(), ",") != strings.Join(want, ",") {
+		t.Errorf("the bucket holds %v, want %v", b.Keys(), want)
+	}
+}
+
+// A tidy whose copy is gone says so and touches nothing, so the run can
+// upload one instead of resting on a copy that is not there.
+func TestTidyAnswersThatTheCopyIsGone(t *testing.T) {
+	for _, keep := range []int{0, 2} {
+		b, r := remote(t, keep, 30)
+		for _, minutes := range []int{5, 10, 15} {
+			when := taken.Add(time.Duration(minutes) * time.Minute)
+			b.Store("ostiole/router-"+when.Format(backup.Stamp)+".json.age", []byte("a copy"), when)
+		}
+		_, err := r.Tidy(t.Context(), "ostiole/router-"+taken.Format(backup.Stamp)+".json.age")
+		if !errors.Is(err, backup.ErrCopyGone) {
+			t.Errorf("keep %d: Tidy = %v, want ErrCopyGone", keep, err)
+		}
+		if len(b.Keys()) != 3 || len(b.Rules()) != 0 {
+			t.Errorf("keep %d: the bucket holds %v and rules %q, want it untouched", keep, b.Keys(), b.Rules())
+		}
+	}
+}
+
+// A key that may not list cannot tell whether the copy is there. Without a
+// limit it never needed to list, so the rule still goes; with one, the
+// refused listing is the prune's failure and the rule goes all the same.
+func TestTidyWithoutAListingStillWritesTheRule(t *testing.T) {
+	for _, keep := range []int{0, 2} {
+		b, r := remote(t, keep, 30)
+		b.FailOnce("list", 403, "AccessDenied")
+		b.FailOnce("list", 403, "AccessDenied")
+		rep, err := r.Tidy(t.Context(), "ostiole/router-"+taken.Format(backup.Stamp)+".json.age")
+		if (err != nil) != (keep > 0) || errors.Is(err, backup.ErrCopyGone) {
+			t.Errorf("keep %d: Tidy = %v", keep, err)
+		}
+		if rep.Rule != "wrote" {
+			t.Errorf("keep %d: rule %q, want wrote", keep, rep.Rule)
+		}
+	}
+}
+
 func TestRetentionWritesOstiolesRuleOnceAndKeepsForeignOnes(t *testing.T) {
 	b, r := remote(t, 0, 30)
 	const foreign = `<ID>someone-elses</ID><Filter><Prefix>logs/</Prefix></Filter>` +

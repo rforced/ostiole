@@ -24,13 +24,16 @@ type State interface {
 	RemoveState(name string) error
 }
 
-// Last is the copy a run that fully succeeded left in the bucket.
+// Last is the copy a run left in the bucket.
 type Last struct {
 	// Sum is the Fingerprint of what the copy holds.
 	Sum string `json:"sum"`
 	Key string `json:"key"`
 	// At is when the copy was taken; the bucket's expiry counts from it.
 	At time.Time `json:"at"`
+	// Untidy says the copy went up and the prune or the rule after it
+	// did not, so only those are run again.
+	Untidy bool `json:"untidy,omitempty"`
 }
 
 // ReadLast reads the record. A missing or unreadable one is no record,
