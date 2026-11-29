@@ -22,18 +22,36 @@ const tlsHandshake = 0x16
 // the server closes the connection.
 var errRedirected = errors.New("plain HTTP request redirected to HTTPS")
 
-// serverLog takes net/http's own messages at error level, except the
-// handshake a redirect ends, which is routine.
+// serverLog takes net/http's own messages at error level, except a TLS
+// handshake the client failed: a certificate it refused, a scanner, bytes
+// that are neither TLS nor HTTP. Those go at info, and the handshake a
+// redirect ends, which is routine, at debug.
 type serverLog struct{ *slog.Logger }
 
 func (l serverLog) Write(p []byte) (int, error) {
 	msg := strings.TrimSuffix(string(p), "\n")
 	level := slog.LevelError
-	if strings.HasSuffix(msg, errRedirected.Error()) {
-		level = slog.LevelDebug
+	if strings.HasPrefix(msg, "http: TLS handshake error") && !routerFault(msg) {
+		level = slog.LevelInfo
+		if strings.HasSuffix(msg, errRedirected.Error()) {
+			level = slog.LevelDebug
+		}
 	}
 	l.Log(context.Background(), level, msg)
 	return len(p), nil
+}
+
+// routerFault reports whether a handshake failed over the certificate the
+// router offers: none installed, or one Go cannot use with this client.
+// Nothing else would say so. An alert from the client is its own verdict,
+// whatever certificate it names.
+func routerFault(msg string) bool {
+	if strings.Contains(msg, "remote error: ") {
+		return false
+	}
+	return strings.Contains(msg, "certificate") ||
+		strings.Contains(msg, "internal error") ||
+		strings.Contains(msg, "failed to sign")
 }
 
 // redirectListener goes under the TLS listener and answers a plain HTTP

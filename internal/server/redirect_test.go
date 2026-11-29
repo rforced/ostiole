@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"io"
 	"log"
 	"log/slog"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"ostiole/internal/certs"
 )
 
 // newRedirectServer layers the listeners as Run does: TLS over the
@@ -83,9 +86,9 @@ func TestPlainHTTPRedirectTarget(t *testing.T) {
 	}
 }
 
-// A redirect is routine and logs at debug. A connection that is neither
-// TLS nor HTTP gets no answer and still logs at error.
-func TestRedirectLogsBelowError(t *testing.T) {
+// A redirect is routine and logs at debug. A client that speaks neither
+// TLS nor HTTP failed its own handshake and logs at info.
+func TestFailedHandshakesLogBelowError(t *testing.T) {
 	t.Parallel()
 	var buf bytes.Buffer
 	srv := newRedirectServer(t, slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
@@ -99,7 +102,58 @@ func TestRedirectLogsBelowError(t *testing.T) {
 	// Close waits for both connections, which log before they close.
 	srv.Close()
 	got := buf.String()
-	if !strings.Contains(got, `level=DEBUG msg="http: TLS handshake error`) || strings.Count(got, "level=ERROR") != 1 {
+	if !strings.Contains(got, `level=DEBUG msg="http: TLS handshake error`) || !strings.Contains(got, `level=INFO msg="http: TLS handshake error`) || strings.Contains(got, "level=ERROR") {
+		t.Errorf("log:\n%s", got)
+	}
+}
+
+// A certificate the router cannot serve is its own fault and logs at
+// error, since nothing else would say so; so does anything net/http says
+// outside a handshake. A certificate the client refuses is the client's.
+func TestHandshakeLogLevels(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		msg  string
+		want string
+	}{
+		{"http: TLS handshake error from 192.0.2.10:40000: " + certs.ErrNoCertificate.Error(), "ERROR"},
+		{"http: TLS handshake error from 192.0.2.10:40000: tls: peer doesn't support any of the certificate's signature algorithms", "ERROR"},
+		{"http: TLS handshake error from 192.0.2.10:40000: local error: tls: internal error", "ERROR"},
+		{"http: TLS handshake error from 192.0.2.10:40000: tls: failed to sign handshake: crypto/rsa: verification error", "ERROR"},
+		{"http: Accept error: accept tcp [::]:9443: accept4: too many open files; retrying in 5ms", "ERROR"},
+		{"http: TLS handshake error from 192.0.2.10:40000: remote error: tls: unknown certificate", "INFO"},
+		{"http: TLS handshake error from 192.0.2.10:40000: EOF", "INFO"},
+		{"http: TLS handshake error from 192.0.2.10:40000: tls: client offered only unsupported versions: [301]", "INFO"},
+	} {
+		var buf bytes.Buffer
+		l := log.New(serverLog{slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))}, "", 0)
+		l.Print(tc.msg)
+		if !strings.Contains(buf.String(), "level="+tc.want+" ") {
+			t.Errorf("%q logged as %s, want %s", tc.msg, buf.String(), tc.want)
+		}
+	}
+}
+
+// Through a real handshake, so a change in how Go reports a failed
+// GetCertificate cannot quietly move the router's own fault below error.
+func TestNoCertificateLogsAtError(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	srv := httptest.NewUnstartedServer(Handler(Deps{}))
+	srv.Listener = redirectListener{srv.Listener}
+	srv.Config.ErrorLog = log.New(serverLog{slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))}, "", 0)
+	// httptest installs a certificate of its own, and Go asks
+	// GetCertificate first only when the client names a server.
+	srv.TLS = &tls.Config{GetCertificate: (&certs.Manager{}).GetCertificate}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	conn, err := tls.Dial("tcp", srv.Listener.Addr().String(), &tls.Config{ServerName: "fw.example", InsecureSkipVerify: true})
+	if err == nil {
+		conn.Close()
+		t.Fatal("the handshake succeeded with no certificate installed")
+	}
+	srv.Close()
+	if got := buf.String(); !strings.Contains(got, "level=ERROR") || !strings.Contains(got, certs.ErrNoCertificate.Error()) {
 		t.Errorf("log:\n%s", got)
 	}
 }
