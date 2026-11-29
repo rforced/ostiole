@@ -55,7 +55,7 @@ func (d dnf) checkUpdate(ctx context.Context, run Runner, global, extra []string
 	argv := append([]string{"-q", noCountme}, global...)
 	argv = append(argv, "check-update")
 	argv = append(argv, extra...)
-	out, err := run.Run(ctx, d.Name(), argv...)
+	out, err := runOK(ctx, run, []int{dnfPending}, d.Name(), argv...)
 	switch code := exitCode(err); code {
 	case 0, dnfPending:
 		return parseDNFCheck(out), nil

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -40,10 +41,28 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) ([]byte
 	// got there.
 	key := unwrapped(line)
 	out := []byte(f.out[key])
-	if code := f.code[key]; code != 0 {
+	if code := f.code[key]; code != 0 && !successFor(line, code) {
 		return out, fakeExit(code)
 	}
 	return out, nil
+}
+
+// successFor reports whether a systemd-run line lists code in
+// SuccessExitStatus, which systemd-run then returns as 0.
+func successFor(line string, code int) bool {
+	_, rest, ok := strings.Cut(line, "--property=SuccessExitStatus=")
+	if !ok || !strings.HasPrefix(line, "systemd-run ") {
+		return false
+	}
+	for _, f := range strings.Fields(rest) {
+		if strings.HasPrefix(f, "--") {
+			break
+		}
+		if f == strconv.Itoa(code) {
+			return true
+		}
+	}
+	return false
 }
 
 // unwrapped strips a `systemd-run … -- ` prefix.
@@ -410,10 +429,17 @@ func TestPacmanCheck(t *testing.T) {
 	if line := strings.Join(p.UpgradeArgv(false, []string{"linux*"}, got), " "); line != "pacman -Syu --noconfirm --ignore linux*" {
 		t.Errorf("glob argv = %q", line)
 	}
-	// Nothing waiting exits 2, which is not a failure.
+	// Nothing waiting exits 2, which is not a failure, and not one for
+	// systemd to log either.
 	empty := &fakeRunner{code: map[string]int{"checkupdates": 2}}
 	if _, err := p.Check(t.Context(), empty); err != nil {
 		t.Errorf("an up-to-date router reported an error: %v", err)
+	}
+	if _, err := p.Check(t.Context(), hostRunner{inner: empty, seq: &cmdSeq}); err != nil {
+		t.Errorf("an up-to-date router reported an error on the host: %v", err)
+	}
+	if !empty.ranMatching("--property=SuccessExitStatus=2 ", "-- checkupdates") {
+		t.Errorf("checkupdates' 2 is not a success for systemd:\n%s", empty.transcript())
 	}
 }
 
@@ -426,9 +452,15 @@ func TestPacmanCheckWithoutCheckupdates(t *testing.T) {
 
 	scratch := t.TempDir()
 	p := pacman{}.useScratch(scratch)
-	run := &fakeRunner{}
-	if _, err := p.Check(t.Context(), run); err != nil {
+	run := &fakeRunner{code: map[string]int{}}
+	// -Qu exits 1 when nothing is out of date: an answer, not a failure
+	// for systemd to log.
+	run.code["pacman -Qu --dbpath "+scratch] = 1
+	if _, err := p.Check(t.Context(), hostRunner{inner: run, seq: &cmdSeq}); err != nil {
 		t.Fatal(err)
+	}
+	if !run.ranMatching("--property=SuccessExitStatus=1 ", "-- pacman -Qu") {
+		t.Errorf("-Qu's 1 is not a success for systemd:\n%s", run.transcript())
 	}
 	// The metadata still has to be fetched, or the answer is whatever the
 	// database happened to say last time.

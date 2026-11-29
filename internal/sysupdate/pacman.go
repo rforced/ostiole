@@ -33,7 +33,7 @@ func (p pacman) Check(ctx context.Context, run Runner) (Pending, error) {
 	// checkupdates does exactly this dance and is the tool an Arch user
 	// expects to be used, so use it when it is installed.
 	if _, err := lookPath("checkupdates"); err == nil {
-		out, err := run.Run(ctx, "checkupdates")
+		out, err := runOK(ctx, run, []int{2}, "checkupdates")
 		// It exits 2 when there is nothing waiting.
 		if err != nil && exitCode(err) != 2 {
 			return Pending{}, fmt.Errorf("checkupdates: %w: %s", err, tail(out))
@@ -55,7 +55,7 @@ func (p pacman) Check(ctx context.Context, run Runner) (Pending, error) {
 	if out, err := run.Run(ctx, p.Name(), "-Sy", "--dbpath", dir, "--logfile", os.DevNull); err != nil {
 		return Pending{}, fmt.Errorf("pacman -Sy: %w: %s", err, tail(out))
 	}
-	out, err := run.Run(ctx, p.Name(), "-Qu", "--dbpath", dir)
+	out, err := runOK(ctx, run, []int{1}, p.Name(), "-Qu", "--dbpath", dir)
 	// -Qu exits 1 when nothing is out of date.
 	if err != nil && exitCode(err) != 1 {
 		return Pending{}, fmt.Errorf("pacman -Qu: %w: %s", err, tail(out))

@@ -401,6 +401,11 @@ func TestPackageCommandsLeaveTheSandbox(t *testing.T) {
 			t.Errorf("%q ran inside the sandbox, where /var is read-only:\n%s", want, run.transcript())
 		}
 	}
+	// check-update's 100 is an answer, so systemd must not log the run as
+	// a failed unit.
+	if cmd := "-- dnf -q --setopt=*.countme=0 --refresh check-update"; !run.ranMatching("--property=SuccessExitStatus=100 ", cmd) {
+		t.Errorf("%q ran without SuccessExitStatus=100:\n%s", cmd, run.transcript())
+	}
 	// Neither our own descriptors nor a file the daemon can write will
 	// do, so the output is read back out of the journal — tagged, so it
 	// is the command's output and not systemd's commentary about it.

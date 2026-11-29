@@ -103,6 +103,39 @@ func TestLocateReturnsNothingForAnUnknownCommand(t *testing.T) {
 	}
 }
 
+type argvKeeper struct{ argv [][]string }
+
+func (a *argvKeeper) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	a.argv = append(a.argv, append([]string{name}, args...))
+	return nil, nil
+}
+
+// systemd-run takes the statuses as one property holding a
+// space-separated list, which must reach it as a single argument.
+func TestHostRunnerPassesOKStatusesToSystemd(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		ok   []int
+		want string
+	}{
+		{nil, ""},
+		{[]int{100}, "--property=SuccessExitStatus=100"},
+		{[]int{1, 2}, "--property=SuccessExitStatus=1 2"},
+	} {
+		rec := &argvKeeper{}
+		_, _ = hostRunner{inner: rec, seq: &cmdSeq}.RunOK(context.Background(), tc.ok, "true")
+		got := ""
+		for _, a := range rec.argv[0] {
+			if strings.HasPrefix(a, "--property=SuccessExitStatus") {
+				got = a
+			}
+		}
+		if rec.argv[0][0] != "systemd-run" || got != tc.want {
+			t.Errorf("ok %v: %q in %q, want %q", tc.ok, got, rec.argv[0], tc.want)
+		}
+	}
+}
+
 type argvRecorder struct{ calls []string }
 
 func (a *argvRecorder) Run(_ context.Context, name string, args ...string) ([]byte, error) {

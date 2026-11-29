@@ -64,6 +64,22 @@ type Runner interface {
 	Run(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
+// okRunner is a Runner that can be told which non-zero statuses are a
+// command's ordinary answers ("updates are waiting", "nothing to do"), so
+// systemd does not log each run as a failed unit.
+type okRunner interface {
+	RunOK(ctx context.Context, ok []int, name string, args ...string) ([]byte, error)
+}
+
+// runOK runs a command whose statuses in ok are answers, not failures. A
+// status in ok may come back as 0, so a caller must take both.
+func runOK(ctx context.Context, run Runner, ok []int, name string, args ...string) ([]byte, error) {
+	if r, is := run.(okRunner); is {
+		return r.RunOK(ctx, ok, name, args...)
+	}
+	return run.Run(ctx, name, args...)
+}
+
 // ExecRunner runs real commands, with a predictable locale so the output
 // this package parses is the output it was written against.
 type ExecRunner struct{}
@@ -107,8 +123,8 @@ func commandEnv() []string {
 // So the command keeps the journal it writes to anyway, tagged with a
 // syslog identifier of our own so that reading it back gets the command's
 // output and not systemd's commentary about the unit. `--wait` returns
-// the command's exit status, which is what tells dnf's "100 means updates
-// are waiting" from a real failure.
+// the command's exit status, which is what tells a real failure from an
+// answer such as dnf's "100 means updates are waiting".
 type hostRunner struct {
 	inner Runner
 	// seq keeps unit names apart, because a scheduled check and one
@@ -121,13 +137,27 @@ const commandTag = "ostiole-cmd"
 
 // Run implements Runner.
 func (h hostRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return h.RunOK(ctx, nil, name, args...)
+}
+
+// RunOK implements okRunner. systemd-run --wait returns 0 for a status in
+// ok, the way it does for any status SuccessExitStatus lists.
+func (h hostRunner) RunOK(ctx context.Context, ok []int, name string, args ...string) ([]byte, error) {
 	unit := fmt.Sprintf("%s-%d-%d", commandTag, os.Getpid(), h.seq.Add(1))
 	argv := []string{
 		"--unit=" + unit, "--wait", "--collect", "--quiet",
 		"--property=SyslogIdentifier=" + commandTag,
-		"--setenv=LC_ALL=C", "--setenv=LANG=C", "--setenv=DEBIAN_FRONTEND=noninteractive",
-		"--", name,
 	}
+	if len(ok) > 0 {
+		codes := make([]string, len(ok))
+		for i, c := range ok {
+			codes[i] = strconv.Itoa(c)
+		}
+		argv = append(argv, "--property=SuccessExitStatus="+strings.Join(codes, " "))
+	}
+	argv = append(argv,
+		"--setenv=LC_ALL=C", "--setenv=LANG=C", "--setenv=DEBIAN_FRONTEND=noninteractive",
+		"--", name)
 	said, runErr := h.inner.Run(ctx, "systemd-run", append(argv, args...)...)
 
 	// journald writes when it gets round to it, and the command has
