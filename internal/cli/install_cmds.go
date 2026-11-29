@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -73,7 +75,7 @@ want of --yes.`,
 				return err
 			}
 			units := func() error {
-				return writeUnitsOnly(cmd.Context(), cmd.OutOrStdout(), install.ExecSystemctl{}, unitsLayout(g.configDir), opts,
+				return writeUnitsOnly(cmd.Context(), cmd.OutOrStdout(), install.ExecSystemctl{}, unitsLayout(g.configDir), opts, dryRun,
 					func(ctx context.Context) error { return writeServiceUnits(ctx, g.configDir) })
 			}
 			if unitsOnly {
@@ -241,7 +243,16 @@ want of --yes.`,
 // nobody watching, so the rest of an install stays out: the prompt, the
 // firewall's restart that loses UPnP mappings and counters, the sweep of
 // other tables, a network handover nobody is there to confirm.
-func writeUnitsOnly(ctx context.Context, out io.Writer, sc install.Systemctl, lay install.Layout, opts install.Options, serviceUnits func(context.Context) error) error {
+func writeUnitsOnly(ctx context.Context, out io.Writer, sc install.Systemctl, lay install.Layout, opts install.Options, dryRun bool, serviceUnits func(context.Context) error) error {
+	rest := "the service units and the host files"
+	if lay.NetworkdConfDir != "" {
+		rest = "the networkd drop-in, " + rest
+	}
+	if dryRun {
+		fmt.Fprintf(out, "would write %s, %s, mask %s, and reload systemd\n",
+			strings.Join(slices.Sorted(maps.Keys(install.Units(lay, opts))), ", "), rest, strings.Join(install.KdumpUnits, " and "))
+		return nil
+	}
 	names, err := install.WriteUnits(ctx, sc, lay, opts)
 	if err != nil {
 		return err
@@ -255,7 +266,7 @@ func writeUnitsOnly(ctx context.Context, out io.Writer, sc install.Systemctl, la
 	if err := install.MaskKdump(ctx, sc); err != nil {
 		slog.Warn("could not mask kdump", "err", err)
 	}
-	fmt.Fprintf(out, "wrote %s, the service units and the host files\n", strings.Join(names, ", "))
+	fmt.Fprintf(out, "wrote %s, %s\n", strings.Join(names, ", "), rest)
 	return nil
 }
 

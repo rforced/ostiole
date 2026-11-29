@@ -49,7 +49,7 @@ func TestInstallUnitsOnlyWritesTheUnitsAndNothingElse(t *testing.T) {
 	host := install.Options{SysctlFile: filepath.Join(root, "sysctl.d", "99-ostiole.conf"),
 		ProtocolsFile: filepath.Join(root, "modprobe.d", "ostiole-protocols.conf"),
 		CoredumpFile:  filepath.Join(root, "coredump.conf.d", "ostiole.conf")}
-	err := writeUnitsOnly(t.Context(), &out, sc, lay, host, func(context.Context) error {
+	err := writeUnitsOnly(t.Context(), &out, sc, lay, host, false, func(context.Context) error {
 		services++
 		return nil
 	})
@@ -86,7 +86,37 @@ func TestInstallUnitsOnlyWritesTheUnitsAndNothingElse(t *testing.T) {
 	if _, err := os.Stat(lay.ConfigDir); err == nil {
 		t.Error("the configuration directory was made")
 	}
-	if got := out.String(); got != "wrote ostiole-firewall.service, ostiole.service, the service units and the host files\n" {
+	if got := out.String(); got != "wrote ostiole-firewall.service, ostiole.service, the networkd drop-in, the service units and the host files\n" {
+		t.Errorf("output = %q", got)
+	}
+}
+
+// With --dry-run it says what it would write, and writes nothing.
+func TestInstallUnitsOnlyDryRunChangesNothing(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	lay := install.Layout{BinDir: filepath.Join(root, "bin"), UnitDir: filepath.Join(root, "units"),
+		ConfigDir: filepath.Join(root, "etc"), BackupDir: filepath.Join(root, "backups"),
+		NetworkdConfDir: filepath.Join(root, "networkd.conf.d")}
+	host := install.Options{SysctlFile: filepath.Join(root, "sysctl.d", "99-ostiole.conf"),
+		ProtocolsFile: filepath.Join(root, "modprobe.d", "ostiole-protocols.conf"),
+		CoredumpFile:  filepath.Join(root, "coredump.conf.d", "ostiole.conf")}
+	sc := &recordingSystemctl{}
+	var out bytes.Buffer
+	err := writeUnitsOnly(t.Context(), &out, sc, lay, host, true, func(context.Context) error {
+		t.Error("the service units were written")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sc.calls) != 0 {
+		t.Errorf("systemctl calls = %q", sc.calls)
+	}
+	if left, _ := os.ReadDir(root); len(left) != 0 {
+		t.Errorf("wrote %v", left)
+	}
+	if got := out.String(); got != "would write ostiole-firewall.service, ostiole.service, the networkd drop-in, the service units and the host files, mask kdump.service and kdump-tools.service, and reload systemd\n" {
 		t.Errorf("output = %q", got)
 	}
 }
