@@ -227,6 +227,18 @@ async function loadIntoDraft() {
                 @change="set({ bucket: ($event.target as HTMLInputElement).value.trim() })"
               />
             </FormField>
+            <FormField
+              id="rb-prefix"
+              label="Prefix"
+              hint="One per router. Retention and Delete all touch only this folder."
+            >
+              <input
+                id="rb-prefix"
+                class="input"
+                :value="settings.prefix ?? ''"
+                @change="set({ prefix: ($event.target as HTMLInputElement).value.trim() })"
+              />
+            </FormField>
             <FormField id="rb-key" label="Key ID">
               <input
                 id="rb-key"
@@ -262,80 +274,56 @@ async function loadIntoDraft() {
             </FormField>
           </fieldset>
 
-          <fieldset class="min-w-0 space-y-4" :disabled="!auth.isAdmin">
-            <FormField
-              id="rb-prefix"
-              label="Prefix"
-              hint="One per router. Retention and Delete all touch only this folder."
-              class="max-w-md"
-            >
+          <fieldset class="form-row min-w-0" :disabled="!auth.isAdmin">
+            <FormField id="rb-preset" label="Take a copy">
+              <select
+                id="rb-preset"
+                class="input w-70 max-sm:w-full"
+                :value="presetFor(schedule)"
+                @change="
+                  ($event.target as HTMLSelectElement).value &&
+                  set({ schedule: ($event.target as HTMLSelectElement).value })
+                "
+              >
+                <option value="">Something else</option>
+                <option v-for="p in SCHEDULE_PRESETS" :key="p.value" :value="p.value">
+                  {{ p.label }}
+                </option>
+              </select>
+            </FormField>
+            <FormField id="rb-schedule" label="Schedule" hint="Router time.">
               <input
-                id="rb-prefix"
-                class="input"
-                :value="settings.prefix ?? ''"
-                @change="set({ prefix: ($event.target as HTMLInputElement).value.trim() })"
+                id="rb-schedule"
+                class="input w-32 font-mono max-sm:w-full"
+                :value="schedule"
+                :placeholder="DEFAULT_SCHEDULE"
+                @change="set({ schedule: ($event.target as HTMLInputElement).value })"
               />
             </FormField>
-
-            <div class="form-row max-w-2xl">
-              <FormField
-                id="rb-preset"
-                label="Take a copy"
-                hint="A scheduled run uploads after a change, or when the newest copy is about to expire."
-              >
-                <select
-                  id="rb-preset"
-                  class="input w-48 max-sm:w-full"
-                  :value="presetFor(schedule)"
-                  @change="
-                    ($event.target as HTMLSelectElement).value &&
-                    set({ schedule: ($event.target as HTMLSelectElement).value })
-                  "
-                >
-                  <option value="">Something else</option>
-                  <option v-for="p in SCHEDULE_PRESETS" :key="p.value" :value="p.value">
-                    {{ p.label }}
-                  </option>
-                </select>
-              </FormField>
-              <FormField id="rb-schedule" label="Schedule" hint="Router time.">
-                <input
-                  id="rb-schedule"
-                  class="input w-48 font-mono max-sm:w-full"
-                  :value="schedule"
-                  :placeholder="DEFAULT_SCHEDULE"
-                  @change="set({ schedule: ($event.target as HTMLInputElement).value })"
-                />
-              </FormField>
-            </div>
-
-            <div class="form-row max-w-2xl">
-              <FormField id="rb-keep" label="Keep copies" hint="0 keeps every copy.">
-                <input
-                  id="rb-keep"
-                  type="number"
-                  min="0"
-                  class="input w-32 max-sm:w-full"
-                  :value="settings.keep ?? 0"
-                  @change="set({ keep: Number(($event.target as HTMLInputElement).value) || 0 })"
-                />
-              </FormField>
-              <FormField
+            <FormField id="rb-keep" label="Keep copies" hint="0 keeps all.">
+              <input
+                id="rb-keep"
+                type="number"
+                min="0"
+                class="input w-28 max-sm:w-full"
+                :value="settings.keep ?? 0"
+                @change="set({ keep: Number(($event.target as HTMLInputElement).value) || 0 })"
+              />
+            </FormField>
+            <FormField id="rb-days" label="Days" hint="0 sets no expiry.">
+              <input
                 id="rb-days"
-                label="Days"
-                hint="0 writes no rule. Written to the bucket when a copy is uploaded."
-              >
-                <input
-                  id="rb-days"
-                  type="number"
-                  min="0"
-                  class="input w-32 max-sm:w-full"
-                  :value="settings.days ?? 0"
-                  @change="set({ days: Number(($event.target as HTMLInputElement).value) || 0 })"
-                />
-              </FormField>
-            </div>
+                type="number"
+                min="0"
+                class="input w-28 max-sm:w-full"
+                :value="settings.days ?? 0"
+                @change="set({ days: Number(($event.target as HTMLInputElement).value) || 0 })"
+              />
+            </FormField>
           </fieldset>
+          <p class="max-w-3xl text-ink-muted">
+            A scheduled run uploads only after a change, or before the newest copy expires.
+          </p>
 
           <p class="max-w-3xl text-ink-muted">
             The key needs write access. Keep copies also needs list and delete, and deleting needs
