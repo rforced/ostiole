@@ -24,12 +24,12 @@ func dnfRunner(t *testing.T) *fakeRunner {
 			"dnf -q --setopt=*.countme=0 --refresh check-update":                                             fixture(t, "dnf-check-update.txt"),
 			"dnf -q --setopt=*.countme=0 --cacheonly check-update --security":                                fixture(t, "dnf-check-update-security.txt"),
 			"rpm -q --qf %{NAME} %{EVR}\\n NetworkManager-libnm bash kernel kernel-core openssl-libs tzdata": fixture(t, "rpm-installed.txt"),
-			"dnf --setopt=*.countme=0 --cacheonly needs-restarting -r":                                       "Reboot is required to fully utilize these updates.",
+			"dnf --setopt=*.countme=0 --disablerepo=* needs-restarting -r":                                   "Reboot is required to fully utilize these updates.",
 		},
 		code: map[string]int{
 			"dnf -q --setopt=*.countme=0 --refresh check-update":              dnfPending,
 			"dnf -q --setopt=*.countme=0 --cacheonly check-update --security": dnfPending,
-			"dnf --setopt=*.countme=0 --cacheonly needs-restarting -r":        1,
+			"dnf --setopt=*.countme=0 --disablerepo=* needs-restarting -r":    1,
 		},
 	}
 }
@@ -216,9 +216,9 @@ func TestTheRebootIsAskedAboutAgainAtStart(t *testing.T) {
 		t.Fatal("the check found no reboot wanted")
 	}
 	// The router rebooted, and the daemon starts again.
-	run.say("dnf --setopt=*.countme=0 --cacheonly needs-restarting -r", "No core libraries or services have been updated since boot-up.\nReboot should not be necessary.")
+	run.say("dnf --setopt=*.countme=0 --disablerepo=* needs-restarting -r", "No core libraries or services have been updated since boot-up.\nReboot should not be necessary.")
 	run.mu.Lock()
-	delete(run.code, "dnf --setopt=*.countme=0 --cacheonly needs-restarting -r")
+	delete(run.code, "dnf --setopt=*.countme=0 --disablerepo=* needs-restarting -r")
 	run.mu.Unlock()
 	started := New(Options{PackageManager: "dnf", StateDir: dir, Run: run, Root: true, Log: discard()})
 	started.RecheckReboot(t.Context())
@@ -396,15 +396,24 @@ func TestPackageCommandsLeaveTheSandbox(t *testing.T) {
 	if _, err := m.Check(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"-- dnf -q --setopt=*.countme=0 --refresh check-update", "-- dnf --setopt=*.countme=0 --cacheonly needs-restarting -r"} {
+	for _, want := range []string{"-- dnf -q --setopt=*.countme=0 --refresh check-update", "-- dnf --setopt=*.countme=0 --disablerepo=* needs-restarting -r"} {
 		if !run.ranMatching("systemd-run --unit="+commandTag, "--wait", want) {
 			t.Errorf("%q ran inside the sandbox, where /var is read-only:\n%s", want, run.transcript())
 		}
 	}
-	// check-update's 100 is an answer, so systemd must not log the run as
-	// a failed unit.
-	if cmd := "-- dnf -q --setopt=*.countme=0 --refresh check-update"; !run.ranMatching("--property=SuccessExitStatus=100 ", cmd) {
-		t.Errorf("%q ran without SuccessExitStatus=100:\n%s", cmd, run.transcript())
+	// check-update's 100 and needs-restarting's 1 are answers, so systemd
+	// must not log those runs as failed units.
+	for status, cmd := range map[string]string{
+		"100": "-- dnf -q --setopt=*.countme=0 --refresh check-update",
+		"1":   "-- dnf --setopt=*.countme=0 --disablerepo=* needs-restarting -r",
+	} {
+		if !run.ranMatching("--property=SuccessExitStatus="+status+" ", cmd) {
+			t.Errorf("%q ran without SuccessExitStatus=%s:\n%s", cmd, status, run.transcript())
+		}
+	}
+	// The 1 came back as 0, so only dnf's words say a reboot waits.
+	if st := m.Status(); !st.RebootRequired {
+		t.Errorf("the reboot dnf asked for was lost: %+v", st)
 	}
 	// Neither our own descriptors nor a file the daemon can write will
 	// do, so the output is read back out of the journal — tagged, so it

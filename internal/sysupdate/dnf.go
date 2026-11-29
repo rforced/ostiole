@@ -3,6 +3,7 @@ package sysupdate
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 )
 
@@ -151,17 +152,23 @@ func (d dnf) UpgradeArgv(security bool, exclude []string, _ Pending) []string {
 }
 
 func (d dnf) RebootRequired(ctx context.Context, run Runner) (bool, string) {
-	// dnf 5 loads the repositories before it answers. At boot the network
-	// is not up yet, so without --cacheonly the check fails on DNS.
-	out, err := run.Run(ctx, d.Name(), noCountme, "--cacheonly", "needs-restarting", "-r")
-	// "Reboot is required" exits 1, and so do a missing plugin and a
-	// failed metadata load, so only the text counts as a yes.
-	if strings.Contains(string(out), "Reboot is required") {
+	// With every repository disabled dnf answers from the rpm database
+	// alone, and dnf 5 judges by its list of core packages rather than by
+	// advisories. Otherwise dnf 5 first loads each repository's file lists,
+	// which check-update never downloads: a cache-only run fails on every
+	// router, and one allowed to fetch them fails at boot on DNS.
+	//
+	// "Reboot is required" exits 1, and so does a missing plugin, so the
+	// status says nothing and only the text counts. A 1 is no failure for
+	// systemd to log while a reboot waits.
+	out, err := runOK(ctx, run, []int{1}, d.Name(), noCountme, "--disablerepo=*", "needs-restarting", "-r")
+	switch {
+	case strings.Contains(string(out), "Reboot is required"):
 		return true, "dnf needs-restarting says core libraries or services were updated"
-	}
-	if exitCode(err) == 0 {
+	case strings.Contains(string(out), "Reboot should not be necessary"):
 		return false, ""
 	}
+	slog.Warn("dnf needs-restarting gave no answer, so only a newer kernel counts as a reason to reboot", "err", err, "output", tail(out))
 	return kernelRebootHint(ctx, run)
 }
 
