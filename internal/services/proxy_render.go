@@ -296,8 +296,11 @@ func errorRoutes(records bool) *httpErrors {
 func (p *Proxy) httpApp(cfg *model.Config) *httpApp {
 	pr := cfg.Services.Proxy
 	plain := &httpServer{
-		Listen:            []string{fmt.Sprintf(":%d", pr.HTTPPortOr())},
-		AutomaticHTTPS:    autoHTTPS{Disable: true},
+		Listen:         []string{fmt.Sprintf(":%d", pr.HTTPPortOr())},
+		AutomaticHTTPS: autoHTTPS{Disable: true},
+		// Caddy's default adds h2 and h3. On a plain listener it warns at
+		// each load that it skipped them, and still answers cleartext HTTP/2.
+		Protocols:         []string{"h1"},
 		ReadHeaderTimeout: proxyHeaderTimeout,
 		IdleTimeout:       proxyIdleTimeout,
 		MaxHeaderBytes:    proxyMaxHeader,
