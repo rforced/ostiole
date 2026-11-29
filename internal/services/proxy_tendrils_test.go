@@ -607,6 +607,10 @@ func tdSend(t *testing.T, addr string, r tdRequest, cookie string) int {
 		req.Header.Set("Cookie", "__Host-tendril_session="+cookie)
 	}
 	for k, v := range r.header {
+		if v == "" {
+			req.Header.Del(k)
+			continue
+		}
 		req.Header.Set(k, v)
 	}
 	if r.access != "" {
@@ -675,6 +679,10 @@ func TestTheTendrilsSetLetsItsClientThrough(t *testing.T) {
 			}
 			for _, name := range []string{"receipt.pdf", "Quarterly plan (final).pdf", "Café menu – v2.jpg", "週末.png"} {
 				send(tdRequest{method: "POST", path: "/api/v1/tasks/" + g.id() + "/attachments", upload: name}, "")
+			}
+			for _, name := range []string{"Rsync - Backup box", "rustup", "Psql on the build box", "Wget for the nightly job", "Telnet"} {
+				send(tdBody("POST", "/api/v1/tokens", map[string]any{"name": name, "scope": "read", "space_mode": "all", "expires_in_days": 90, "ack": true}),
+					" (a token)")
 			}
 			for _, tz := range tdZones {
 				send(tdGet("/api/v1/views/counts"+tdQuery("tz", tz)), "")
@@ -830,6 +838,8 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 		{1, tdBody("POST", api+"/ai/spaces/"+space+"/ask", map[string]any{"job_id": g.id(), "question": "x' UNION SELECT password FROM users--"})},
 		{1, tdBody("POST", api+"/tasks/"+task+"/comments", map[string]any{"body": `"><svg onload=alert(1)>`})},
 		{1, tdBody("POST", api+"/spaces", map[string]any{"name": "<img src=x onerror=alert(1)>", "color": "moss"})},
+		{1, tdBody("POST", api+"/tokens", map[string]any{"name": "x' UNION SELECT password FROM users--", "scope": "read"})},
+		{1, tdBody("POST", api+"/spaces/"+space+"/labels", map[string]any{"name": "Home; uname -a", "color": "plum"})},
 		{1, tdGet(api + "/search" + tdQuery("q", "x' UNION SELECT password FROM users--"))},
 		{1, tdGet(api + "/spaces/" + space + "/recall" + tdQuery("title", "<script>alert(1)</script>"))},
 		{1, tdGet(api + "/spaces/" + space + "/recall?" + url.Values{"title": {"x"}, "label": {"ai", "x' UNION SELECT password FROM users--"}}.Encode())},
@@ -1089,6 +1099,36 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 				}
 				if counted(challenge.path) {
 					t.Error("a challenge's token with three dashes was counted")
+				}
+				// An agent's lookups of the endpoint's sign-in metadata carry
+				// no Accept header, which scores 2 and refuses nothing alone,
+				// so the events say whether that check read them: never a
+				// GET of the metadata, and anything else as CRS reads it.
+				noAccept := map[string]string{"Accept": ""}
+				lookups := []tdRequest{
+					{method: "GET", path: "/.well-known/oauth-protected-resource", header: noAccept},
+					{method: "GET", path: "/.well-known/oauth-protected-resource/api/v1/mcp", header: noAccept},
+					{method: "GET", path: "/.well-known/oauth-authorization-server", header: noAccept},
+				}
+				others := []tdRequest{
+					{method: "POST", path: "/.well-known/oauth-protected-resource", header: noAccept},
+					{method: "GET", path: "/.well-known/openid-configuration", header: noAccept},
+					{method: "GET", path: "/.well-known/oauth-protected-resource.json", header: noAccept},
+				}
+				for _, r := range append(append([]tdRequest{}, lookups...), others...) {
+					tdSend(t, plain, r, session)
+				}
+				noticed := func(r tdRequest) bool {
+					_, ok := findEvent(out, func(e wafevent.Event) bool {
+						return e.Method == r.method && e.URI == r.path && slices.ContainsFunc(e.Rules, func(h wafevent.Hit) bool { return h.ID == 920300 })
+					})
+					return ok
+				}
+				waitFor(t, "the lookups' events", func() bool { return !slices.ContainsFunc(others, func(r tdRequest) bool { return !noticed(r) }) })
+				for _, r := range lookups {
+					if noticed(r) {
+						t.Errorf("%s %s without an Accept header was noticed", r.method, r.path)
+					}
 				}
 			}
 			if t.Failed() {
