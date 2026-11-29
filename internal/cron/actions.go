@@ -82,6 +82,11 @@ type Actions struct {
 	// unforgotten says the record could not be removed before a run, so
 	// it is not rested on until a run has written a new one.
 	unforgotten bool
+	// failures counts the copies that failed in a row; failedAt and
+	// failedSum say when the last one did and of what.
+	failures  int
+	failedAt  time.Time
+	failedSum string
 }
 
 var _ Executor = (*Actions)(nil)
@@ -188,7 +193,8 @@ const refreshMargin = time.Hour
 // a backup, and it is always encrypted.
 //
 // A scheduled run sends nothing while the bucket already holds a copy of
-// what the router runs. Any other run was asked for and always uploads.
+// what the router runs, and waits a while after a copy that failed. Any
+// other run was asked for and always uploads.
 func (a *Actions) remoteBackup(ctx context.Context, c model.Cron) (string, error) {
 	a.copying.Lock()
 	defer a.copying.Unlock()
@@ -228,16 +234,40 @@ func (a *Actions) remoteBackup(ctx context.Context, c model.Cron) (string, error
 	if a.Users != nil {
 		users = a.Users()
 	}
-	sum := ""
+	sum, err := backup.Fingerprint(cfg, users)
+	if err != nil {
+		return "", err
+	}
 	if a.State != nil {
-		var err error
-		if sum, err = backup.Fingerprint(cfg, users); err != nil {
-			return "", err
-		}
 		last, ok := backup.ReadLast(a.State)
 		if ok && !a.unforgotten && bySchedule(ctx) && last.Sum == sum && !a.expiring(cfg, c, last) {
 			return fmt.Sprintf("nothing changed since %s; nothing uploaded", path.Base(last.Key)), nil
 		}
+	}
+	if bySchedule(ctx) && a.failures > 0 && sum == a.failedSum && a.now().Before(a.retryAt()) {
+		return "", errSkipped
+	}
+	// Deferred, so a client that panics on a reply counts as a failure. A
+	// copy that went up but could not be recorded counts too: the next run
+	// would only send it again.
+	done := false
+	defer func() {
+		switch {
+		case done:
+			a.failures = 0
+			return
+		case sum != a.failedSum:
+			a.failures = 0
+		}
+		a.failures++
+		// The minute the run ended in, as the ticks count them: from the
+		// moment it ended, every wait would come out a tick longer.
+		a.failedAt = a.now().Truncate(time.Minute)
+		a.failedSum = sum
+	}()
+	ctx, cancel := context.WithTimeout(ctx, RemoteBackupTimeout)
+	defer cancel()
+	if a.State != nil {
 		// Forgotten before anything is sent, so only a run that succeeds
 		// leaves a record and a failed one is run again in full.
 		if err := backup.ClearLast(a.State); err != nil {
@@ -255,18 +285,23 @@ func (a *Actions) remoteBackup(ctx context.Context, c model.Cron) (string, error
 	if err != nil {
 		return "", err
 	}
-	ctx, cancel := context.WithTimeout(ctx, RemoteBackupTimeout)
-	defer cancel()
 	report, err := a.Remote(ctx, r, cfg.System.Hostname, archive)
 	if err == nil && report.Key != "" && a.State != nil {
-		last := backup.Last{Sum: sum, Key: report.Key, At: archive.CreatedAt}
-		if err := last.Write(a.State); err != nil {
-			slog.Warn("could not record the remote backup; the next run uploads again", "err", err)
-		} else {
-			a.unforgotten = false
-		}
+		done = a.record(backup.Last{Sum: sum, Key: report.Key, At: archive.CreatedAt})
+	} else {
+		done = err == nil
 	}
 	return report.String(), err
+}
+
+// record writes what the bucket now holds, and says whether it could.
+func (a *Actions) record(last backup.Last) bool {
+	if err := last.Write(a.State); err != nil {
+		slog.Warn("could not record the remote backup", "err", err)
+		return false
+	}
+	a.unforgotten = false
+	return true
 }
 
 // pendingOn says the configuration in force has the copies on. Asked when
@@ -278,6 +313,17 @@ func (a *Actions) pendingOn() bool {
 	}
 	cfg := a.Config()
 	return cfg != nil && cfg.Backup.Remote.Enabled
+}
+
+// retryAfter is the longest a scheduled copy waits after one that failed.
+const retryAfter = 30 * time.Minute
+
+// retryAt is when a scheduled copy of what failed is tried again. The wait
+// doubles from a minute, so a schedule that checks every minute does not
+// knock on a bucket that refuses it every minute. A change is tried at
+// once, and its own failures wait from a minute again.
+func (a *Actions) retryAt() time.Time {
+	return a.failedAt.Add(min(time.Minute<<min(a.failures-1, 5), retryAfter))
 }
 
 // ExpiresBetweenRuns says whether the bucket can expire the newest remote

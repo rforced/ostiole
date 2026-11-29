@@ -88,6 +88,8 @@ type copier struct {
 	crash bool
 	// hold, when set, keeps an upload from finishing until it is closed.
 	hold chan struct{}
+	// slow is how long an upload takes on the clock.
+	slow time.Duration
 }
 
 func newCopier(t *testing.T) *copier {
@@ -137,6 +139,7 @@ func (c *copier) upload(_ context.Context, r model.RemoteBackup, _ string, a *ba
 		_, held = backup.ReadLast(c.actions.State)
 	}
 	c.mu.Lock()
+	c.now = c.now.Add(c.slow)
 	c.tries++
 	c.sending++
 	c.most = max(c.most, c.sending)
@@ -568,6 +571,136 @@ func TestCopiesSwitchedOnInAConfirmWindowWaitForIt(t *testing.T) {
 	}
 }
 
+// A schedule that checks every minute would knock on a bucket that refuses
+// the key every minute. After a failure the schedule waits a minute, then
+// twice as long each time, up to half an hour. A change, or somebody
+// asking, is tried at once, and a copy that goes up starts the wait over.
+func TestAFailedCopyWaitsBeforeTheScheduleTriesAgain(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	c.cfg.Backup.Remote.Schedule = "* * * * *"
+	c.fail(errors.New("the key was revoked"))
+	start := at(t, "2026-09-16 03:00")
+	minute := func(m int) {
+		c.set(start.Add(time.Duration(m) * time.Minute))
+	}
+	var tried []int
+	for m := 0; m <= 91; m++ {
+		minute(m)
+		before := c.attempts()
+		_, err := c.scheduled(t)
+		switch {
+		case c.attempts() > before:
+			tried = append(tried, m)
+		case !errors.Is(err, errSkipped):
+			t.Fatalf("minute %d: a run that reached no bucket returned %v, want it skipped", m, err)
+		}
+	}
+	if want := []int{0, 1, 3, 7, 15, 31, 61, 91}; fmt.Sprint(tried) != fmt.Sprint(want) {
+		t.Errorf("the schedule tried the bucket at minutes %v, want %v", tried, want)
+	}
+
+	// A change is tried at once, and its own failures wait from a minute.
+	tries := func(m int) bool {
+		t.Helper()
+		minute(m)
+		before := c.attempts()
+		_, err := c.scheduled(t)
+		if c.attempts() == before && !errors.Is(err, errSkipped) {
+			t.Fatalf("minute %d: a run that reached no bucket returned %v, want it skipped", m, err)
+		}
+		return c.attempts() > before
+	}
+	c.cfg.System.Hostname = "edge"
+	if got := []bool{tries(92), tries(93), tries(94)}; fmt.Sprint(got) != "[true true false]" {
+		t.Errorf("after a change the schedule tried the bucket at minutes 92 to 94: %v, want [true true false]", got)
+	}
+	if _, err := c.asked(t); errors.Is(err, errSkipped) {
+		t.Error("a copy somebody asked for waited behind the failures")
+	}
+
+	// A copy that goes up starts the wait over.
+	c.fail(nil)
+	if _, err := c.asked(t); err != nil {
+		t.Fatal(err)
+	}
+	c.fail(errors.New("the bucket did not answer"))
+	if _, err := c.asked(t); err == nil {
+		t.Fatal("a refused copy reported success")
+	}
+	if !tries(95) {
+		t.Error("after a copy went up, the next failure waited longer than a minute")
+	}
+}
+
+// The ticks come at the top of the minute and a run takes a moment, so the
+// wait counts from the minute the failure ended in.
+func TestTheWaitCountsInTicks(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	c.cfg.Backup.Remote.Schedule = "* * * * *"
+	c.fail(errors.New("the key was revoked"))
+	c.slow = 200 * time.Millisecond
+	start := at(t, "2026-09-16 03:00")
+	var tried []int
+	for m := 0; m <= 31; m++ {
+		c.set(start.Add(time.Duration(m)*time.Minute + 5*time.Millisecond))
+		before := c.attempts()
+		if _, err := c.scheduled(t); c.attempts() == before && !errors.Is(err, errSkipped) {
+			t.Fatalf("minute %d: %v", m, err)
+		}
+		if c.attempts() > before {
+			tried = append(tried, m)
+		}
+	}
+	if fmt.Sprint(tried) != "[0 1 3 7 15 31]" {
+		t.Errorf("tried the bucket at minutes %v, want [0 1 3 7 15 31]", tried)
+	}
+}
+
+// A copy that went up but could not be recorded would be sent again on
+// the next run, so the schedule waits after it as after a failure.
+func TestACopyThatCannotBeRecordedWaitsLikeAFailure(t *testing.T) {
+	t.Parallel()
+	for name, state := range map[string]backup.State{"full": &full{}, "read-only": &unwritable{}} {
+		c := newCopier(t)
+		c.actions.State = state
+		c.cfg.Backup.Remote.Schedule = "* * * * *"
+		start := at(t, "2026-09-16 03:00")
+		var tried []int
+		for m := range 4 {
+			c.set(start.Add(time.Duration(m) * time.Minute))
+			before := c.attempts()
+			if _, err := c.scheduled(t); err != nil && !errors.Is(err, errSkipped) {
+				t.Fatalf("%s: minute %d: %v", name, m, err)
+			}
+			if c.attempts() > before {
+				tried = append(tried, m)
+			}
+		}
+		if fmt.Sprint(tried) != "[0 1 3]" {
+			t.Errorf("%s: uploaded at minutes %v, want [0 1 3]", name, tried)
+		}
+	}
+}
+
+// A client that panics on a reply fails the run like any other, so the
+// schedule waits after it too.
+func TestACopyThatPanickedWaitsLikeAFailure(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	c.cfg.Backup.Remote.Schedule = "* * * * *"
+	c.crash = true
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = c.scheduled(t)
+	}()
+	c.crash = false
+	if _, err := c.scheduled(t); !errors.Is(err, errSkipped) {
+		t.Errorf("the run in the same minute as a copy that panicked = %v, want it skipped", err)
+	}
+}
+
 // "Back up now" and "Run it now" are somebody asking for a copy, so they
 // get one whatever the bucket holds. The schedule's own run then rests on
 // that copy.
@@ -982,6 +1115,11 @@ func TestRemoteBackupWithNoRecordUploadsEveryRun(t *testing.T) {
 
 // unwritable is a record that can be read and never changed, as on a
 // disk that has gone read-only.
+// full takes no new record, as a disk with no room left.
+type full struct{ memory }
+
+func (*full) WriteState(string, []byte) error { return errors.New("no space left on device") }
+
 type unwritable struct{ memory }
 
 func (*unwritable) WriteState(string, []byte) error { return errors.New("read-only file system") }
