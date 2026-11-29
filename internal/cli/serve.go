@@ -249,7 +249,14 @@ at your own.`,
 			packages.RecheckReboot(ctx)
 			updater := newUpdater(cfg, g.updatesDir(), g.updateClient())
 			actions := &cron.Actions{
-				Config:            eng.Effective,
+				Config: eng.Effective,
+				Saved: func() *model.Config {
+					cfg, err := eng.Store().Load()
+					if err != nil {
+						return nil
+					}
+					return cfg
+				},
 				Users:             as.Users,
 				Version:           version.Version,
 				BackupDir:         g.backupDir,

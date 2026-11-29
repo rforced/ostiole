@@ -400,6 +400,59 @@ func TestWakeCronSendsToTheDevice(t *testing.T) {
 	}
 }
 
+type lockedLog struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// A scheduled run that declines to start leaves the last run's result
+// standing, error and all, so the dashboard keeps its warning, and the
+// journal hears nothing of it.
+func TestASkippedRunLeavesTheLastResultStanding(t *testing.T) {
+	t.Parallel()
+	cfg := config(model.Cron{ID: "copy", Enabled: true, Schedule: "* * * * *", Kind: model.CronBackup})
+	ex := &fakeExec{err: errors.New("the key was revoked")}
+	log := &lockedLog{}
+	r := NewRunner(func() *model.Config { return cfg }, ex, slog.New(slog.NewTextHandler(log, nil)), "")
+	if err := r.RunNow(context.Background(), "copy", nil); err == nil {
+		t.Fatal("a refused run reported success")
+	}
+	before := statusOf(r, "copy")
+	ex.mu.Lock()
+	ex.err = errSkipped
+	ex.mu.Unlock()
+	r.Tick(context.Background(), at(t, "2026-09-16 03:01"))
+	waitFor(t, func() bool { return len(ex.calls()) == 2 && !statusOf(r, "copy").Running })
+	after := statusOf(r, "copy")
+	if after.LastError != before.LastError || after.LastOutput != before.LastOutput ||
+		after.LastRun == nil || !after.LastRun.Equal(*before.LastRun) {
+		t.Errorf("after a skipped run the status is %+v, want %+v left standing", after, before)
+	}
+	ex.mu.Lock()
+	ex.err = nil
+	ex.mu.Unlock()
+	// Waits for the scheduled run to give its turn back, which it does
+	// after anything it logs.
+	if err := r.RunNow(context.Background(), "copy", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := log.String(); got != "" {
+		t.Errorf("a skipped run logged %q", got)
+	}
+}
+
 // panicExec panics the way a library reading a malformed answer might.
 type panicExec struct{ calls atomic.Int32 }
 

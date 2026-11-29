@@ -519,6 +519,55 @@ func TestTheRunnerKeepsReportingACopyThatKeepsFailing(t *testing.T) {
 	}
 }
 
+// A configuration in its confirm window may yet be rolled back, so the
+// copy is of the one last confirmed, and goes where that one says.
+func TestTheCopyIsOfTheConfirmedConfiguration(t *testing.T) {
+	t.Parallel()
+	c := newCopier(t)
+	confirmed := c.cfg
+	confirmed.System.Hostname = "edge"
+	pending := config()
+	pending.System.Hostname = "pending"
+	pending.Backup.Remote = confirmed.Backup.Remote
+	pending.Backup.Remote.Prefix = "pending/"
+	c.actions.Config = func() *model.Config { return pending }
+	c.actions.Saved = func() *model.Config { return confirmed }
+	if _, err := c.asked(t); err != nil {
+		t.Fatal(err)
+	}
+	if c.sent == nil || c.sent.Config.System.Hostname != "edge" {
+		t.Fatalf("the copy holds %+v, want the confirmed configuration", c.sent)
+	}
+	if got := c.uploads(); len(got) != 1 || strings.HasPrefix(got[0], "pending/") {
+		t.Errorf("uploaded %v, want it under the confirmed prefix", got)
+	}
+}
+
+// The schedule runs from the configuration in force, so an apply that
+// switches the copies on starts it during its confirm window. The copy
+// waits for the confirmation rather than failing on the one confirmed.
+func TestCopiesSwitchedOnInAConfirmWindowWaitForIt(t *testing.T) {
+	t.Parallel()
+	for _, confirmed := range []*model.Config{config(), nil} {
+		c := newCopier(t)
+		pending := c.cfg
+		c.actions.Saved = func() *model.Config { return confirmed }
+		if _, err := c.scheduled(t); !errors.Is(err, errSkipped) {
+			t.Errorf("confirmed %v: the scheduled run = %v, want it skipped", confirmed != nil, err)
+		}
+		if _, err := c.asked(t); err == nil || !strings.Contains(err.Error(), "not confirmed") {
+			t.Errorf("confirmed %v: Back up now = %v, want it refused until the apply is confirmed", confirmed != nil, err)
+		}
+		if n := c.attempts(); n != 0 {
+			t.Errorf("confirmed %v: %d runs reached the bucket, want none", confirmed != nil, n)
+		}
+		pending.Backup.Remote.Enabled = false
+		if _, err := c.scheduled(t); err == nil || errors.Is(err, errSkipped) {
+			t.Errorf("confirmed %v: with the copies off in both the scheduled run = %v, want it refused", confirmed != nil, err)
+		}
+	}
+}
+
 // "Back up now" and "Run it now" are somebody asking for a copy, so they
 // get one whatever the bucket holds. The schedule's own run then rests on
 // that copy.

@@ -355,6 +355,10 @@ func bySchedule(ctx context.Context) bool {
 	return on
 }
 
+// errSkipped is a scheduled run declining to start: it leaves the last
+// run's result, error included, standing.
+var errSkipped = errors.New("skipped")
+
 // start runs a cron in the background, skipping it if the previous run is
 // still going: a backup that takes longer than its period should not pile
 // up on itself.
@@ -387,6 +391,12 @@ func (r *Runner) run(ctx context.Context, c model.Cron) error {
 
 	started := time.Now()
 	output, err := r.exec(ctx, c)
+	if errors.Is(err, errSkipped) {
+		r.mu.Lock()
+		res.running = false
+		r.mu.Unlock()
+		return nil
+	}
 	r.record(c.ID, started, time.Since(started), output, err)
 	return err
 }

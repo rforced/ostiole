@@ -32,6 +32,10 @@ const DefaultCommandTimeout = 5 * time.Minute
 type Actions struct {
 	// Config reads the configuration a backup is taken of.
 	Config func() *model.Config
+	// Saved reads the configuration as last confirmed, which is the one a
+	// remote copy is taken of: one in its confirm window may be rolled
+	// back. nil falls back to Config.
+	Saved func() *model.Config
 	// Users supplies accounts when a backup asks for them.
 	Users func() []auth.User
 	// Refresh fetches the address lists and country ranges.
@@ -193,17 +197,30 @@ func (a *Actions) remoteBackup(ctx context.Context, c model.Cron) (string, error
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if a.Config == nil {
+	read := a.Saved
+	if read == nil {
+		read = a.Config
+	}
+	if read == nil {
 		return "", errors.New("no configuration to back up")
 	}
-	cfg := a.Config()
-	if cfg == nil {
-		return "", errors.New("nothing is configured yet")
-	}
-	r := cfg.Backup.Remote
-	if !r.Enabled {
+	cfg := read()
+	if cfg == nil || !cfg.Backup.Remote.Enabled {
+		// Switched on by an apply still in its confirm window: the schedule
+		// runs from that one already, and the copy waits for it to be
+		// confirmed rather than failing.
+		if bySchedule(ctx) && a.pendingOn() {
+			return "", errSkipped
+		}
+		if a.pendingOn() {
+			return "", errors.New("remote backup is switched on by an apply that is not confirmed yet")
+		}
+		if cfg == nil {
+			return "", errors.New("nothing is configured yet")
+		}
 		return "", errors.New("remote backup is off")
 	}
+	r := cfg.Backup.Remote
 	if a.Remote == nil {
 		return "", errors.New("this router cannot reach a bucket from here")
 	}
@@ -250,6 +267,17 @@ func (a *Actions) remoteBackup(ctx context.Context, c model.Cron) (string, error
 		}
 	}
 	return report.String(), err
+}
+
+// pendingOn says the configuration in force has the copies on. Asked when
+// the confirmed one has them off, it means an apply in its confirm window
+// switched them on.
+func (a *Actions) pendingOn() bool {
+	if a.Saved == nil || a.Config == nil {
+		return false
+	}
+	cfg := a.Config()
+	return cfg != nil && cfg.Backup.Remote.Enabled
 }
 
 // ExpiresBetweenRuns says whether the bucket can expire the newest remote
