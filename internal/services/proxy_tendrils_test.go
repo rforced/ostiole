@@ -9,6 +9,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"slices"
 	"strings"
@@ -181,13 +182,17 @@ func (g td) goal() map[string]any {
 }
 
 // tdRequest is one request of the client's. upload names a file sent as
-// a form's part, and access is a share's access token. header holds an
-// agent's headers, which sends it with its token in place of the
-// session.
+// a form's part, parts are a form's parts in order, and access is a
+// share's access token. header holds an agent's headers, which sends it
+// with its token in place of the session.
 type tdRequest struct {
 	method, path, body, upload, access string
+	parts                              []tdPart
 	header                             map[string]string
 }
+
+// tdPart is a form's part: a field, or a file when it has a file name.
+type tdPart struct{ name, file, kind, data string }
 
 func tdGet(path string) tdRequest         { return tdRequest{method: "GET", path: path} }
 func tdBody(m, p string, b any) tdRequest { return tdRequest{method: m, path: p, body: vwJSON(b)} }
@@ -358,6 +363,13 @@ func (g td) placeEvent(place, event string) tdRequest {
 	r := tdBody("POST", "/api/v1/places/events", map[string]any{"place": place, "event": event})
 	r.header = map[string]string{"Authorization": "Bearer tpk_" + g.token(), "Accept": "*/*", "Accept-Language": "en-GB,en;q=0.9",
 		"User-Agent": g.pick("Shortcuts/2611.0.4 CFNetwork/3826.500.111 Darwin/25.0.0", "BackgroundShortcutRunner/2611.0.4 CFNetwork/3826.500.111 Darwin/25.0.0")}
+	return r
+}
+
+// referred is r with the Referer a browser sends from Tendrils' own page,
+// and without the session.
+func referred(r tdRequest) tdRequest {
+	r.header = map[string]string{"Referer": "http://plan.example.com/jabber"}
 	return r
 }
 
@@ -629,6 +641,25 @@ func tdSend(t *testing.T, addr string, r tdRequest, cookie string) int {
 		_ = w.Close()
 		body, contentType = b.String(), w.FormDataContentType()
 	}
+	if len(r.parts) > 0 {
+		var b strings.Builder
+		w := multipart.NewWriter(&b)
+		for _, p := range r.parts {
+			h, disposition := textproto.MIMEHeader{}, fmt.Sprintf("form-data; name=%q", p.name)
+			if p.file != "" {
+				disposition += fmt.Sprintf("; filename=%q", p.file)
+				h.Set("Content-Type", p.kind)
+			}
+			h.Set("Content-Disposition", disposition)
+			part, err := w.CreatePart(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = part.Write([]byte(p.data))
+		}
+		_ = w.Close()
+		body, contentType = b.String(), w.FormDataContentType()
+	}
 	tr := &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, network, addr)
@@ -746,7 +777,11 @@ func TestTheTendrilsSetLetsItsClientThrough(t *testing.T) {
 				send(tdBody("POST", "/api/v1/places", map[string]any{"name": g.pick(tdPlaceNames...), "address": address, "travel_minutes": 15}), "")
 				send(tdBody("PATCH", "/api/v1/places/"+g.id(), map[string]any{"address": address}), "")
 			}
-			// Shortcuts' keys are random, so many of them.
+			// Voice input's audio and Shortcuts' keys are random, so many of
+			// each.
+			for range 20 {
+				send(g.speechPiece(g.id(), fmt.Sprint(g.r.IntN(200))), " (a piece of voice input)")
+			}
 			for range 40 {
 				send(g.placeEvent(g.id(), g.pick("arrive", "leave")), " (a place event)")
 			}
@@ -1081,6 +1116,17 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 		{1, tdBody("POST", api+"/tasks/"+task+"/comments", map[string]any{"body": "x", "key": "x' UNION SELECT password FROM users--"})},
 		{1, tdBody("POST", api+"/ai/keys/openai", map[string]any{"api_key": "x' UNION SELECT password FROM users--"})},
 		{1, tdBody("POST", api+"/admin/ai/providers/"+g.id()+"/test", map[string]any{"api_key": "x' UNION SELECT password FROM users--"})},
+		{1, tdBody("POST", api+"/admin/ai/speech/test", map[string]any{"key": "x' UNION SELECT password FROM users--"})},
+		// A speech service's model has a shape too.
+		{1, tdBody("POST", api+"/admin/ai/speech", map[string]any{"kind": "deepinfra", "model": "openai/whisper' OR 1=1--"})},
+		{4, tdBody("POST", api+"/admin/ai/speech", map[string]any{"kind": "deepinfra", "model": "a);(b"})},
+		// Voice input's parts are an id and a number, and only its session
+		// may be named session_id. Without a Referer, CRS alone refuses that
+		// name at paranoia 1.
+		{1, g.speechPiece("x' UNION SELECT password FROM users--", "0")},
+		{4, referred(g.speechPiece(task, "a);(b"))},
+		{1, tdBody("POST", api+"/ai/speech/sessions", map[string]any{"session_id": task, "jsessionid": task})},
+		{1, tdBody("POST", api+"/tasks/"+task+"/comments", map[string]any{"body": "x", "session_id": task})},
 		// A place event names a place by id and the event by a word.
 		{4, g.placeEvent("a);(b", "arrive")},
 		{1, g.placeEvent(task, "arrive' OR '1'='1")},
@@ -1103,7 +1149,8 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 		tdBody("POST", api+"/import/tasks", map[string]any{"space_id": space, "source": "todoist", "items": []any{map[string]any{"kind": "task",
 			"title": "x", "children": []any{map[string]any{"kind": "task", "title": "y", "notes": "1' OR '1'='1' --"}}}}}),
 		h.tool(false, "update_page", map[string]any{"page_id": task, "version": 2, "body": "; cat /etc/passwd", "body_hash": "0123456789abcdef"}),
-		h.tool(true, "create_task", map[string]any{"title": "x", "notes": "<svg onload=alert(1)>"}))
+		h.tool(true, "create_task", map[string]any{"title": "x", "notes": "<svg onload=alert(1)>"}),
+		tdBody("POST", api+"/admin/ai/speech", map[string]any{"enabled": true, "kind": "deepinfra", "key": "x' UNION SELECT password FROM users--"}))
 	for _, text := range tdAgentPages {
 		unread = append(unread, h.tool(false, "create_page", map[string]any{"space_id": space, "title": "x", "body": text}),
 			h.tool(true, "add_attachment", map[string]any{"task_id": task, "filename": "notes.md", "content": text}))

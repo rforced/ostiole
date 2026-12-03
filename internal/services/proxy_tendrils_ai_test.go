@@ -1,6 +1,7 @@
 package services
 
 import (
+	"encoding/hex"
 	"fmt"
 	"strings"
 )
@@ -171,7 +172,7 @@ func (g td) mcpRequests(legacy bool) []tdRequest {
 // use.
 func (g td) aiRequests() []tdRequest {
 	const api = "/api/v1"
-	space, task, job := g.id(), g.id(), g.id()
+	space, task, job, speech := g.id(), g.id(), g.id(), g.id()
 	provider := map[string]any{"kind": g.pick("openai", "anthropic", "openai_compatible"), "label": g.pick("Ollama on the NAS", "Sam's key (work)"),
 		"base_url": g.baseURL(), "api_key": g.secret(), "models": map[string]any{"fast": g.model(), "smart": g.model()}, "local": true,
 		"structured": true, "max_parallel": 2, "ctx_chars": 32000, "enabled": true, "position": 1,
@@ -212,7 +213,35 @@ func (g td) aiRequests() []tdRequest {
 		tdBody("POST", api+"/ai/rescue", map[string]any{"job_id": g.id(), "tz": g.pick(tdZones...), "hint": g.agentText()}),
 		{method: "POST", path: api + "/ai/rescue/card/dismiss"},
 		tdBody("PUT", api+"/ai/settings", map[string]any{"ask_notes": true, "rescue_notes": false, "briefing_time": g.clock()}),
+		// Voice input: a session, its pieces of audio, Jabber reading them as
+		// they come, its end, and what an admin sets up for it.
+		tdBody("PUT", api+"/ai/settings", map[string]any{"voice_input": true, "voice_dest": hex.EncodeToString(g.bytes(16))}),
+		tdBody("POST", api+"/ai/speech/sessions", map[string]any{"session_id": speech}),
+		g.speechPiece(speech, "0"),
+		g.speechPiece(speech, fmt.Sprint(1+g.r.IntN(199))),
+		tdBody("POST", api+"/ai/capture/jabber", map[string]any{"job_id": g.id(), "text": g.dump(), "space_ids": []string{space},
+			"default": map[string]any{"space_id": space, "parent_id": nil}, "tz": g.pick(tdZones...), "live": map[string]any{"session_id": speech, "seq": 3}}),
+		tdBody("POST", api+"/ai/speech/sessions/end", map[string]any{"session_id": speech}),
+		tdBody("PUT", api+"/admin/ai/speech", map[string]any{"enabled": true, "kind": "deepinfra", "model": g.speechModel(), "key": g.secret(),
+			"max_parallel": 8}),
+		tdBody("PUT", api+"/admin/ai/speech", map[string]any{"enabled": false}),
+		{method: "POST", path: api + "/admin/ai/speech/test"},
+		{method: "DELETE", path: api + "/admin/ai/speech"},
 	}
+}
+
+// speechPiece is a piece of voice input as the client sends it: the
+// session, the piece's number and up to 15 seconds of WAV, in that order.
+func (g td) speechPiece(session, seq string) tdRequest {
+	wav := "RIFF" + string(g.bytes(40+32*(500+g.r.IntN(14500))))
+	return tdRequest{method: "POST", path: "/api/v1/ai/speech/pieces", parts: []tdPart{{name: "session_id", data: session},
+		{name: "seq", data: seq}, {name: "audio", file: "piece.wav", kind: "audio/wav", data: wav}}}
+}
+
+// speechModel is a speech service's model, owner and name.
+func (g td) speechModel() string {
+	return g.pick("openai/whisper-large-v3-turbo", "Qwen/Qwen3-ASR-0.6B", "nvidia/Nemotron-3.5-ASR-Streaming-Multilingual-0.6b",
+		"mistralai/Voxtral-Mini-3B-2507", "distil-whisper/distil-large-v3")
 }
 
 // dump is a Jabber capture: a few thousand characters of whatever comes
