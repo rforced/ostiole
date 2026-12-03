@@ -8,7 +8,7 @@
 #   fixed [6]int64 stopWatches array, skip GetField filtering when there
 #   are no exceptions, and compare plain exceptions with strings.EqualFold
 #   while lowercasing lazily only for regex exceptions.
-#   Upstream: PR #1750 (2026-10-12) and issue #1856, open at 1cfa4f9.
+#   Upstream: PR #1750 (2026-10-12) and issue #1856, open at 4cc95a3.
 diff --git a/internal/corazawaf/rule.go b/internal/corazawaf/rule.go
 index 0f20b88..f61ef8c 100644
 --- a/internal/corazawaf/rule.go

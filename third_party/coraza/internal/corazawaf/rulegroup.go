@@ -359,7 +359,6 @@ func NewRuleGroup() RuleGroup {
 	return RuleGroup{}
 }
 
-// Changed by Ostiole: empty transformation cache at end of phase and bound its size (upstream PR #1865).
 // maxRetainedTransformationCacheEntries is the size past which a phase's
 // transformation cache is dropped rather than emptied in place.
 const maxRetainedTransformationCacheEntries = 8192

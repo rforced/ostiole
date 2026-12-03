@@ -3,7 +3,7 @@
 #   in-memory bodies in one write without a 32 KiB scratch buffer, and
 #   BodyBuffer.Reset drops buffers larger than 64 KiB instead of pinning
 #   them in txPool.
-#   Upstream: PR #1751 (2026-10-12), open at 1cfa4f9.
+#   Upstream: PR #1751 (2026-10-12), open at 4cc95a3.
 diff --git a/internal/corazawaf/body_buffer.go b/internal/corazawaf/body_buffer.go
 index ba0de41..9613f81 100644
 --- a/internal/corazawaf/body_buffer.go

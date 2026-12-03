@@ -1782,7 +1782,6 @@ func (tx *Transaction) Close() error {
 	}
 
 	tx.variables.reset()
-	// Changed by Ostiole: cache is emptied at phase end (upstream PR #1865).
 	// Each phase empties the cache when it ends, so entries are only left here when a
 	// phase did not finish, for instance after a panic in a rule that the caller
 	// recovered (net/http does). They point to values the collections have just
