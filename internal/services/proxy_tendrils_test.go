@@ -106,6 +106,11 @@ var tdQuestions = []string{"What are the top three tasks to complete in the spac
 // tdSearches are what people type into the search box.
 var tdSearches = []string{"plumber", "Sam's", "café", "trip, day", "Q4 — work", "who", "schema (item 43)", "information_schema", `\d+ in the parser`, "http/3"}
 
+// tdToolTitles are titles of tasks and pages about a tool, which begin
+// with its name, as one called "GZIP compression" did on a server in use.
+var tdToolTitles = []string{"GZIP compression", "Rustup on the laptop", "Wget the nightly build", "Tmux config cleanup",
+	"Sudo rules for the build box", "Rsync the photos to the NAS", "Mysql dump before the move", "Grep the old logs for 502s"}
+
 func (g td) title() string { return g.pick(tdTitles...) }
 func (g td) prose() string { return g.pick(tdProse...) }
 
@@ -684,6 +689,23 @@ func TestTheTendrilsSetLetsItsClientThrough(t *testing.T) {
 				send(tdBody("POST", "/api/v1/tokens", map[string]any{"name": name, "scope": "read", "space_mode": "all", "expires_in_days": 90, "ack": true}),
 					" (a token)")
 			}
+			// Titles that begin with a tool's name, wherever a title goes.
+			for _, title := range tdToolTitles {
+				send(tdBody("POST", "/api/v1/tasks", map[string]any{"id": g.id(), "space_id": g.id(), "kind": "task", "title": title}), " (a title)")
+				send(tdBody("PATCH", "/api/v1/tasks/"+g.id(), map[string]any{"title": title, "version": 2}), " (a title)")
+				send(tdBody("POST", "/api/v1/tasks/similar", map[string]any{"items": []any{map[string]any{"key": "k1", "title": title, "space_id": g.id()}}}),
+					" (a title)")
+				send(tdBody("POST", "/api/v1/import/tasks", map[string]any{"space_id": g.id(), "source": "todoist", "items": []any{
+					map[string]any{"kind": "list", "title": title, "children": []any{map[string]any{"kind": "task", "title": title}}}}}), " (a title)")
+				send(tdBody("POST", "/api/v1/spaces/"+g.id()+"/pages", map[string]any{"title": title, "body": "x"}), " (a title)")
+				send(tdGet("/api/v1/spaces/"+g.id()+"/recall"+tdQuery("title", title)), " (a title)")
+				send(g.tool(false, "create_task", map[string]any{"title": title}), " (an agent's title)")
+				send(g.tool(true, "create_page", map[string]any{"space_id": g.id(), "title": title, "body": "x"}), " (an agent's title)")
+				send(tdBody("POST", "/api/v1/ai/capture/jabber", map[string]any{"text": "x", "space_ids": []string{g.id()}, "previous": []string{title}}),
+					" (a retried capture's rows)")
+				send(tdBody("POST", "/api/v1/ai/capture/break-down", map[string]any{"task_id": g.id(), "previous": []string{title, "x"}}),
+					" (a retried capture's rows)")
+			}
 			for _, tz := range tdZones {
 				send(tdGet("/api/v1/views/counts"+tdQuery("tz", tz)), "")
 			}
@@ -805,10 +827,10 @@ type tdAttack struct {
 // set reads as paranoia 1 does, keeps what CRS alone refuses there but a
 // command run under another or after a backtick, which plain sentences and
 // Markdown code spell, a link to the machine itself, a word and a bracket,
-// a semicolon and a word, JavaScript run without brackets and a database's
-// name. A page's
-// body and a task's notes are not read at all where they go, and are read
-// as text elsewhere.
+// a semicolon and a word, JavaScript run without brackets, a database's
+// name and, in a title, a command after a separator. A page's body and a
+// task's notes are not read at all where they go, and are read as text
+// elsewhere.
 func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 	t.Parallel()
 	g := td{vw{rand.New(rand.NewPCG(7, 22))}}
@@ -840,6 +862,10 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 		{1, tdBody("POST", api+"/spaces", map[string]any{"name": "<img src=x onerror=alert(1)>", "color": "moss"})},
 		{1, tdBody("POST", api+"/tokens", map[string]any{"name": "x' UNION SELECT password FROM users--", "scope": "read"})},
 		{1, tdBody("POST", api+"/spaces/"+space+"/labels", map[string]any{"name": "Home; uname -a", "color": "plum"})},
+		{1, tdBody("POST", api+"/tasks/similar", map[string]any{"items": []any{map[string]any{"key": "k1", "title": "<script>alert(1)</script>"}}})},
+		// A title may begin with a command's name; a name may not.
+		{1, tdBody("POST", api+"/spaces", map[string]any{"name": "Gzip the old logs", "color": "moss"})},
+		{1, g.tool(false, "create_label", map[string]any{"space_id": space, "name": "Rsync the photos"})},
 		{1, tdGet(api + "/search" + tdQuery("q", "x' UNION SELECT password FROM users--"))},
 		{1, tdGet(api + "/spaces/" + space + "/recall" + tdQuery("title", "<script>alert(1)</script>"))},
 		{1, tdGet(api + "/spaces/" + space + "/recall?" + url.Values{"title": {"x"}, "label": {"ai", "x' UNION SELECT password FROM users--"}}.Encode())},
