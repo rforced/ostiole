@@ -56,6 +56,12 @@ describe('gateways', () => {
     ])
   })
 
+  it('draws lost probes apart from every line, and each family apart', () => {
+    const { series, bars } = historySeries(['IPv4', 'IPv6'])
+    const colors = [...series, ...bars].map((s) => s.color)
+    expect(new Set(colors).size).toBe(colors.length)
+  })
+
   it('adds a probe to its second, and lets go of what left the window', () => {
     let rows: Array<Array<number | null | undefined>> = [[800, 3, 3, 3, 0]]
     rows = addProbe(

@@ -93,6 +93,10 @@
      under protanopia and deuteranopia (the palette validator's checks). */
   --chart-down: var(--color-sky-600);
   --chart-up: var(--color-orange-600);
+  /* A gateway's lost probes, a family each: the down red of its strip, then
+     a step apart in lightness so the two families stay told apart. */
+  --chart-loss: var(--color-red-600);
+  --chart-loss-2: var(--color-red-900);
 }
 
 .dark {
@@ -139,6 +143,8 @@
   /* The same two steps pass on the dark card as well. */
   --chart-down: var(--color-sky-600);
   --chart-up: var(--color-orange-600);
+  --chart-loss: var(--color-red-300);
+  --chart-loss-2: var(--color-red-600);
 }
 
 /* Utilities read the variables, so a class works in both modes. */

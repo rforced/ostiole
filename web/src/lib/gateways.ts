@@ -25,6 +25,12 @@ export const FAMILIES = ['IPv4', 'IPv6']
 /** The chart's colours, a family each: Traffic's two. */
 const COLORS: Record<string, string> = { IPv4: 'var(--chart-down)', IPv6: 'var(--chart-up)' }
 
+/** The lost bars' colours, a family each, in the red of a gateway that is down. */
+const LOSS_COLORS: Record<string, string> = {
+  IPv4: 'var(--chart-loss)',
+  IPv6: 'var(--chart-loss-2)',
+}
+
 /** What each kind of event says, as the router searches it (gateway.eventWords). */
 export const EVENT_WORDS: Record<string, string> = {
   down: 'down',
@@ -163,7 +169,7 @@ export function historySeries(families: string[]) {
     bars: families.map((f, k) => ({
       index: 1 + families.length * 3 + k,
       name: `${f} lost`,
-      color: COLORS[f] ?? 'currentColor',
+      color: LOSS_COLORS[f] ?? 'currentColor',
     })),
   }
 }

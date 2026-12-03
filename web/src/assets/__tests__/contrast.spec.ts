@@ -155,6 +155,9 @@ function graphics(t: Tokens) {
   add('knob', 'accent', at(t, 'on-fill'), at(t, 'accent'))
   // Traffic's lines on the card they are drawn on.
   for (const line of ['chart-down', 'chart-up']) add(line, 'surface', at(t, line), at(t, 'surface'))
+  // A gateway's lost bars, a family each.
+  for (const bar of ['chart-loss', 'chart-loss-2'])
+    add(bar, 'surface', at(t, bar), at(t, 'surface'))
   // A gateway's strip: up, slow or losing packets, and down, on the card.
   for (const fill of ['ok-fill', 'warn-fill', 'bad-fill'])
     add(fill, 'surface', at(t, fill), at(t, 'surface'))
@@ -170,5 +173,11 @@ describe.each([
   })
   it.each(graphics(tokens(selector)))('%s edge on %s', (_what, _ground, ratio) => {
     expect(ratio).toBeGreaterThanOrEqual(NON_TEXT)
+  })
+  // A gateway's two families lose probes in bars a pixel wide and a pixel
+  // apart, so their reds differ in lightness, not only in hue.
+  it("tells the two families' lost bars apart", () => {
+    const t = tokens(selector)
+    expect(contrast(at(t, 'chart-loss'), at(t, 'chart-loss-2'))).toBeGreaterThanOrEqual(2)
   })
 })
