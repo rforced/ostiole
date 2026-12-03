@@ -227,6 +227,10 @@ func (g td) aiRequests() []tdRequest {
 		tdBody("PUT", api+"/admin/ai/speech", map[string]any{"enabled": false}),
 		{method: "POST", path: api + "/admin/ai/speech/test"},
 		{method: "DELETE", path: api + "/admin/ai/speech"},
+		// The weekly review's check-ins.
+		tdGet(api + "/reviews/checkins"),
+		tdBody("POST", api+"/ai/review/checkins", map[string]any{"job_id": job}),
+		tdBody("PUT", api+"/ai/settings", map[string]any{"review_checkins": true}),
 	}
 }
 
