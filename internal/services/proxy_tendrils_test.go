@@ -111,6 +111,13 @@ var tdSearches = []string{"plumber", "Sam's", "café", "trip, day", "Q4 — work
 var tdToolTitles = []string{"GZIP compression", "Rustup on the laptop", "Wget the nightly build", "Tmux config cleanup",
 	"Sudo rules for the build box", "Rsync the photos to the NAS", "Mysql dump before the move", "Grep the old logs for 502s"}
 
+// tdPlaceNames and tdAddresses are a saved place's name and address, as
+// people type or paste them.
+var tdPlaceNames = []string{"Home", "Work", "Gym (downtown)", "Sam's place", "Café du Port", "Mum & Dad's"}
+
+var tdAddresses = []string{"7 Rue de l'Exemple, 00000 Ville", "4100 Sample Ave NW, Suite #210, Exampletown, ST 00000", "Musterstraße 5, 00000 Musterstadt",
+	"例県例市例町1-2-3", "c/o Sam O'Neill, 7 Example Rd (back door)", "Unit 3/14 Example St; ring twice", "Flat 2, 1 Example Way - side gate"}
+
 func (g td) title() string { return g.pick(tdTitles...) }
 func (g td) prose() string { return g.pick(tdProse...) }
 
@@ -298,7 +305,26 @@ func (g td) requests() []tdRequest {
 		return g.pick("Sleep is worth more than one more episode", "Time to stretch", "Watch your posture!", "Kill the screen, read a chapter",
 			"Drink water (a full glass)", "Who's walking the dog?", "", g.title())
 	}
+	place := g.id()
 	return append(rs,
+		// Saved places, a task's arrive and leave tags, an event's place, and
+		// the keys iPhone Shortcuts tells of an arrival with.
+		tdGet(api+"/places"),
+		tdGet(api+"/places/links"),
+		tdGet(api+"/places/"+place+"/tasks"),
+		tdBody("POST", api+"/places", map[string]any{"name": g.pick(tdPlaceNames...), "address": g.pick(tdAddresses...), "travel_minutes": 20}),
+		tdBody("PATCH", api+"/places/"+place, map[string]any{"name": g.pick(tdPlaceNames...), "address": g.pick(tdAddresses...), "travel_minutes": nil}),
+		tdBody("PATCH", api+"/places/"+place, map[string]any{"address": nil}),
+		tdRequest{method: "DELETE", path: api + "/places/" + place},
+		tdGet(api+"/places/keys"),
+		tdBody("POST", api+"/places/keys", map[string]any{"name": g.pick("Phone", "Sam's iPhone", "Work phone (old)")}),
+		tdRequest{method: "DELETE", path: api + "/places/keys/" + g.id()},
+		tdBody("PUT", api+"/tasks/"+task+"/places", map[string]any{"links": []any{map[string]any{"place_id": place, "event": "arrive"},
+			map[string]any{"place_id": g.id(), "event": "leave"}}}),
+		tdBody("PUT", api+"/tasks/"+task+"/places", map[string]any{"links": []any{}}),
+		tdBody("PUT", api+"/tasks/"+task+"/place", map[string]any{"place_id": place}),
+		tdRequest{method: "DELETE", path: api + "/tasks/" + task + "/place"},
+		g.placeEvent(place, g.pick("arrive", "leave")),
 		tdBody("PUT", api+"/tasks/"+task+"/nudge", map[string]any{"enabled": true, "kind": "times", "times": []string{g.clock(), g.clock()},
 			"vary": true, "message": message()}),
 		tdBody("PUT", api+"/tasks/"+task+"/nudge", map[string]any{"enabled": true, "kind": "interval", "every_minutes": 90,
@@ -323,6 +349,16 @@ func (g td) requests() []tdRequest {
 		g.tool(false, "create_task", map[string]any{"title": g.title(), "kind": "event", "start": day + "T18:00", "end": day + "T19:30",
 			"location": g.pick(tdPlaces...)}),
 		g.tool(false, "update_task", map[string]any{"task_id": task, "version": 2, "location": g.pick(tdPlaces...)}))
+}
+
+// placeEvent is iPhone Shortcuts telling of an arrival at a place or a
+// leaving, with a key in place of the session, as Tendrils' guide sets it
+// up.
+func (g td) placeEvent(place, event string) tdRequest {
+	r := tdBody("POST", "/api/v1/places/events", map[string]any{"place": place, "event": event})
+	r.header = map[string]string{"Authorization": "Bearer tpk_" + g.token(), "Accept": "*/*", "Accept-Language": "en-GB,en;q=0.9",
+		"User-Agent": g.pick("Shortcuts/2611.0.4 CFNetwork/3826.500.111 Darwin/25.0.0", "BackgroundShortcutRunner/2611.0.4 CFNetwork/3826.500.111 Darwin/25.0.0")}
+	return r
 }
 
 // tdRoutes are the server's routes, every one, whose paths CRS reads for
@@ -706,6 +742,14 @@ func TestTheTendrilsSetLetsItsClientThrough(t *testing.T) {
 				send(tdBody("POST", "/api/v1/ai/capture/break-down", map[string]any{"task_id": g.id(), "previous": []string{title, "x"}}),
 					" (a retried capture's rows)")
 			}
+			for _, address := range tdAddresses {
+				send(tdBody("POST", "/api/v1/places", map[string]any{"name": g.pick(tdPlaceNames...), "address": address, "travel_minutes": 15}), "")
+				send(tdBody("PATCH", "/api/v1/places/"+g.id(), map[string]any{"address": address}), "")
+			}
+			// Shortcuts' keys are random, so many of them.
+			for range 40 {
+				send(g.placeEvent(g.id(), g.pick("arrive", "leave")), " (a place event)")
+			}
 			for _, tz := range tdZones {
 				send(tdGet("/api/v1/views/counts"+tdQuery("tz", tz)), "")
 			}
@@ -865,7 +909,10 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 		{1, tdBody("POST", api+"/tasks/similar", map[string]any{"items": []any{map[string]any{"key": "k1", "title": "<script>alert(1)</script>"}}})},
 		// A title may begin with a command's name; a name may not.
 		{1, tdBody("POST", api+"/spaces", map[string]any{"name": "Gzip the old logs", "color": "moss"})},
+		{1, tdBody("POST", api+"/places", map[string]any{"name": "Wget the nightly build", "address": "x"})},
 		{1, g.tool(false, "create_label", map[string]any{"space_id": space, "name": "Rsync the photos"})},
+		{1, tdBody("POST", api+"/places", map[string]any{"name": "Home", "address": "<script>alert(1)</script>"})},
+		{1, tdBody("POST", api+"/places/"+task, map[string]any{"address": "x' UNION SELECT password FROM users--"})},
 		{1, tdGet(api + "/search" + tdQuery("q", "x' UNION SELECT password FROM users--"))},
 		{1, tdGet(api + "/spaces/" + space + "/recall" + tdQuery("title", "<script>alert(1)</script>"))},
 		{1, tdGet(api + "/spaces/" + space + "/recall?" + url.Values{"title": {"x"}, "label": {"ai", "x' UNION SELECT password FROM users--"}}.Encode())},
@@ -1034,6 +1081,9 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 		{1, tdBody("POST", api+"/tasks/"+task+"/comments", map[string]any{"body": "x", "key": "x' UNION SELECT password FROM users--"})},
 		{1, tdBody("POST", api+"/ai/keys/openai", map[string]any{"api_key": "x' UNION SELECT password FROM users--"})},
 		{1, tdBody("POST", api+"/admin/ai/providers/"+g.id()+"/test", map[string]any{"api_key": "x' UNION SELECT password FROM users--"})},
+		// A place event names a place by id and the event by a word.
+		{4, g.placeEvent("a);(b", "arrive")},
+		{1, g.placeEvent(task, "arrive' OR '1'='1")},
 	}
 	// The subtests run at once, so nothing draws from g inside them.
 	session := g.token()
