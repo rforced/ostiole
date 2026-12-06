@@ -649,6 +649,11 @@ func (v *validator) blocking(c *Config, zones map[string]bool, aliases map[strin
 
 	never := c.NeverBlocked()
 	delegated := c.DelegatedDomains()
+	for i, l := range b.Lists {
+		if len(l.AIServices) > 0 {
+			v.aiList(fmt.Sprintf("blocking.lists[%d]", i), l, never, delegated)
+		}
+	}
 	for i, d := range b.Deny {
 		path := fmt.Sprintf("blocking.deny[%d]", i)
 		v.blockName(path, d)
@@ -701,6 +706,36 @@ func (v *validator) blocking(c *Config, zones map[string]bool, aliases map[strin
 	if b.MaxDomains < 0 || b.MaxDomains > MaxBlockedDomains {
 		v.add("blocking.maxDomains", "%d must be 0-%d (0 means the default); dnsmasq holds about 90 MB per million names",
 			b.MaxDomains, MaxBlockedDomains)
+	}
+}
+
+// aiList checks a list of AI services: no source of its own, services the
+// table has, each once, and none over a name this router keeps for itself.
+func (v *validator) aiList(path string, l BlockList, never, delegated []string) {
+	if l.URL != "" || l.Format != "" || l.RefreshHours != 0 {
+		v.add(path, "a list of AI services comes with the release; it takes no URL, format or refresh")
+	}
+	seen := map[string]bool{}
+	for j, id := range l.AIServices {
+		at := fmt.Sprintf("%s.aiServices[%d]", path, j)
+		s, ok := AIServiceByID(id)
+		if !ok {
+			v.add(at, "unknown AI service %q", id)
+			continue
+		}
+		if seen[id] {
+			v.add(at, "duplicate AI service %q", id)
+			continue
+		}
+		seen[id] = true
+		for _, d := range s.Domains {
+			if n, hit := firstCovered(d, never); hit {
+				v.add(at, "%s covers %q, a name this router answers for; blocking it would take the UI away from anyone reaching it by name", s.Name, n)
+			}
+			if n, hit := firstCovered(d, delegated); hit {
+				v.add(at, "%s covers %q, a domain override; blocking it would undo the delegation", s.Name, n)
+			}
+		}
 	}
 }
 

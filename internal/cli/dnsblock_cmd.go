@@ -50,6 +50,8 @@ answers the question every support conversation starts with.`,
 			for _, s := range statuses {
 				note := ""
 				switch {
+				case len(s.Services) > 0:
+					note = "AI services: " + strings.Join(s.Services, ", ")
 				case s.LastError != "":
 					note = s.LastError
 				case s.Stale:
@@ -58,7 +60,10 @@ answers the question every support conversation starts with.`,
 					note = fmt.Sprintf("%d lines skipped", s.Skipped)
 				}
 				fetched := "never"
-				if !s.FetchedAt.IsZero() {
+				switch {
+				case len(s.Services) > 0:
+					fetched = "built in"
+				case !s.FetchedAt.IsZero():
 					fetched = s.FetchedAt.Local().Format(time.RFC3339)
 				}
 				fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\t%s\n",
@@ -172,7 +177,7 @@ func newDNSBlockWhyCmd(g *globals) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			f := dnsblock.Lookup(dnsblock.OptionsFor(cfg), g.blocklists(), args[0])
+			f := dnsblock.Lookup(g.blocklists().Options(cfg), g.blocklists(), args[0])
 			out := cmd.OutOrStdout()
 			switch {
 			case f.Reason == dnsblock.ReasonNotAName:

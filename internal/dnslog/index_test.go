@@ -1,6 +1,7 @@
 package dnslog
 
 import (
+	"slices"
 	"testing"
 
 	"ostiole/internal/dnsblock"
@@ -27,9 +28,10 @@ func testCache(t *testing.T) (*dnsblock.Cache, dnsblock.Options) {
 		Enabled:   true,
 		UseLists:  true,
 		Mode:      model.BlockNXDomain,
-		Lists:     []string{"one", "two"},
+		Lists:     []string{"one", "two", "ai"},
 		Allow:     []string{"good.example.com"},
 		Deny:      []string{"bad.example.org"},
+		AILists:   []dnsblock.AIList{{Name: "ai", Domains: []string{"claude.ai"}}},
 		Never:     []string{"lan"},
 		Delegated: []string{"ts.net"},
 		Canary:    true,
@@ -61,6 +63,7 @@ func TestIndexDecidesLikeLookup(t *testing.T) {
 		"host.lan",                 // a name this router answers for
 		"peer.ts.net",              // delegated
 		"use-application-dns.net",  // the canary
+		"sub.claude.ai",            // an AI list
 		"unlisted.example",         // nothing has it
 		"notexample.com",           // shares a prefix with a listed name
 		"example.com.evil.example", // holds a listed name as a label
@@ -69,7 +72,7 @@ func TestIndexDecidesLikeLookup(t *testing.T) {
 	for _, name := range names {
 		want := dnsblock.Lookup(o, c, name)
 		got := x.Decide(name)
-		if got.Blocked != want.Blocked || got.Reason != want.Reason || got.Matched != want.Matched {
+		if got.Blocked != want.Blocked || got.Reason != want.Reason || got.Matched != want.Matched || !slices.Equal(got.Lists, want.Lists) {
 			t.Errorf("%q: index %+v, lookup %+v", name, got, want)
 		}
 		if len(got.Lists) != len(want.Lists) {
@@ -117,5 +120,21 @@ func TestIndexSkipsAListWithNoFileYet(t *testing.T) {
 	}
 	if f := x.Decide("tracker.example.net"); !f.Blocked || f.Matched != "tracker.example.net" {
 		t.Errorf("tracker.example.net: %+v", f)
+	}
+}
+
+// An AI list needs no cache: its names come with the options.
+func TestIndexHoldsAnAIListWithoutACache(t *testing.T) {
+	t.Parallel()
+	_, o := testCache(t)
+	x, err := Build(o, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := x.Decide("sub.claude.ai"); !f.Blocked || !slices.Equal(f.Lists, []string{"ai"}) {
+		t.Errorf("sub.claude.ai: %+v", f)
+	}
+	if f := x.Decide("ads.example.com"); f.Reason == dnsblock.ReasonList {
+		t.Errorf("a cached list answered without a cache: %+v", f)
 	}
 }

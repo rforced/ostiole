@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -174,5 +175,37 @@ func TestDNSBlockWithListsOffStillWritesTheDenyList(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "local=/typed.example.com/") {
 		t.Errorf("the lists are off and the deny list went with them:\n%s", raw)
+	}
+}
+
+// An apply leaves its options where a refresh, a lookup and the query log
+// read them, and DNS going away takes them too.
+func TestDNSBlockApplyRecordsWhatItInstalled(t *testing.T) {
+	d, _ := blockBackend(t)
+	cfg := blockingConfig()
+	cfg.Blocking.Lists = append(cfg.Blocking.Lists, model.BlockList{Name: "ai", Enabled: true, AIServices: []string{"poe"}})
+	files, _ := d.Render(cfg)
+	if err := d.Apply(context.Background(), files); err != nil {
+		t.Fatal(err)
+	}
+	o := d.Cache.Options(&model.Config{})
+	if !o.Enabled || len(o.AILists) != 1 || !slices.Equal(o.AILists[0].Domains, []string{"poe.com"}) {
+		t.Errorf("recorded %+v", o)
+	}
+	// An apply that fails leaves the record on what dnsmasq still has.
+	cfg.Blocking.Lists[1].AIServices = []string{"chatgpt"}
+	d.Max = 1
+	files, _ = d.Render(cfg)
+	if err := d.Apply(context.Background(), files); err == nil {
+		t.Fatal("an apply over the ceiling went through")
+	}
+	if o := d.Cache.Options(&model.Config{}); len(o.AILists) != 1 || !slices.Equal(o.AILists[0].Domains, []string{"poe.com"}) {
+		t.Errorf("a failed apply moved the record: %+v", o.AILists)
+	}
+	if err := d.Apply(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if o := d.Cache.Options(&model.Config{}); o.Enabled {
+		t.Errorf("the record outlived the DNS server: %+v", o)
 	}
 }

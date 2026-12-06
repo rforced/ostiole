@@ -210,13 +210,13 @@ func (r *Refresher) due(l model.BlockList) bool {
 	return time.Since(at) >= RefreshPeriod(l)
 }
 
-// Push renders the merged list and hands it to the Loader. It is also what
-// an apply calls when the settings changed but no list did.
+// Push renders the merged list under the options in force and hands it to
+// the Loader.
 func (r *Refresher) Push(ctx context.Context, cfg *model.Config) {
 	if r.Loader == nil {
 		return
 	}
-	o := OptionsFor(cfg)
+	o := r.Cache.Options(cfg)
 	if r.Max > 0 {
 		o.Max = r.Max
 	}

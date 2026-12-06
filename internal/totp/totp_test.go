@@ -211,10 +211,10 @@ func TestURI(t *testing.T) {
 	cases := []struct {
 		name, secret, issuer, account, label string
 	}{
-		{"plain", canonical, "Ostiole", "josh", "Ostiole:josh"},
-		{"space and at sign", canonical, "Ostiole router", "josh@example.net", "Ostiole router:josh@example.net"},
-		{"no issuer", canonical, "", "josh", "josh"},
-		{"secret as spelled with padding", strings.ToLower(base32.StdEncoding.EncodeToString(key)), "Ostiole", "josh", "Ostiole:josh"},
+		{"plain", canonical, "Ostiole", "alice", "Ostiole:alice"},
+		{"space and at sign", canonical, "Ostiole router", "alice@example.net", "Ostiole router:alice@example.net"},
+		{"no issuer", canonical, "", "alice", "alice"},
+		{"secret as spelled with padding", strings.ToLower(base32.StdEncoding.EncodeToString(key)), "Ostiole", "alice", "Ostiole:alice"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

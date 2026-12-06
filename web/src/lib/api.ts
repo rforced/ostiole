@@ -7,6 +7,7 @@
  */
 
 import type {
+  AIService,
   Account,
   Actor,
   AddPasskeyRequest,
@@ -677,6 +678,7 @@ export const api = {
   blocking: {
     status: () => get<BlockingState>('/blocking'),
     catalog: () => get<CatalogEntry[]>('/blocking/catalog'),
+    aiServices: () => get<AIService[]>('/blocking/ai-services'),
     lookup: (name: string) => get<Finding>(`/blocking/lookup?name=${encodeURIComponent(name)}`),
     refresh: (name: string) =>
       post<BlocklistRefreshReply>(`/blocking/lists/${encodeURIComponent(name)}/refresh`),

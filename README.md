@@ -26,8 +26,9 @@ configuration: systemd-networkd, dnsmasq, unbound, chrony, miniupnpd, pppd and h
   routing per rule, and answers sent back out of the WAN a connection came in on.
 - **DHCP and DNS:** DHCP for IPv4 and IPv6, router advertisements and static leases. DNS forwarded
   in the clear or over TLS, or resolved recursively. Host and domain overrides, DHCP client names
-  in DNS, block lists with allow and block exceptions. Clients that use another resolver can be
-  redirected or blocked. A query log kept in memory, off by default.
+  in DNS, block lists with allow and block exceptions, including built-in lists of AI services
+  picked by name (ChatGPT, Claude, Gemini, their APIs and others). Clients that use another
+  resolver can be redirected or blocked. A query log kept in memory, off by default.
 - **Other services:** UPnP, NAT-PMP and PCP; NTP from the NTP Pool or servers you choose, NTS
   optional, served to the LAN; dynamic DNS through Cloudflare; Wake on LAN.
 - **Reverse proxy:** Caddy and Coraza, installed with `--with-proxy`. It publishes sites behind the

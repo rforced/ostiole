@@ -10,10 +10,16 @@ import { api } from '@/lib/api'
 import { errorMessage } from '@/lib/async'
 import { formatCount } from '@/lib/format'
 import { nameProblem } from '@/lib/names'
-import type { BlockList, CatalogEntry, ListFormat } from '@/lib/types.gen'
+import type { AIService, BlockList, CatalogEntry, ListFormat } from '@/lib/types.gen'
 import { useConfigStore } from '@/stores/config'
+import AIServicePicker from '@/views/services/dns/AIServicePicker.vue'
 
-const props = defineProps({ list: { type: Object as PropType<BlockList | null>, default: null } })
+const props = defineProps({
+  list: { type: Object as PropType<BlockList | null>, default: null },
+  /** The AI services this release knows; null while they are read. */
+  services: { type: Array as PropType<AIService[] | null>, default: null },
+  servicesError: { type: String, default: '' },
+})
 const open = defineModel('open', { type: Boolean, default: false })
 
 const config = useConfigStore()
@@ -26,7 +32,13 @@ interface BlockListForm {
   format: ListFormat | ''
   refreshHours: number | ''
   enabled: boolean
+  aiServices: string[]
 }
+
+/** The menu's value for a list of AI services, which no catalog name can take. */
+const AI_PICK = ':ai-services'
+/** Whether the list holds AI services rather than names fetched or loaded. */
+const ai = ref(false)
 
 const catalog = ref<CatalogEntry[]>([])
 /** Why the published lists did not load; the form still works without them. */
@@ -41,6 +53,7 @@ function blank(): BlockListForm {
     format: '',
     refreshHours: '',
     enabled: true,
+    aiServices: [],
   }
 }
 
@@ -62,7 +75,8 @@ watch(
     error.value = ''
     chosen.value = ''
     const l = props.list
-    form.value = l ? { ...blank(), ...l } : blank()
+    form.value = l ? { ...blank(), ...l, aiServices: [...(l.aiServices ?? [])] } : blank()
+    ai.value = Boolean(l?.aiServices?.length)
     if (!catalog.value.length) {
       try {
         catalog.value = await api.blocking.catalog()
@@ -76,10 +90,39 @@ watch(
   { immediate: true },
 )
 
+/** The first of base, base_2, base_3 that no list has. */
+function freeName(base: string) {
+  const taken = new Set(config.blockLists.map((l) => l.name))
+  let name = base
+  for (let n = 2; taken.has(name); n++) name = `${base}_${n}`
+  return name
+}
+
+/** The list's services as saved, whose order a box put back returns to. */
+const savedServices = computed(
+  () =>
+    config.saved?.blocking?.lists?.find((l) => l.name === props.list?.name)?.aiServices ??
+    props.list?.aiServices ??
+    [],
+)
+
 /** Picking a published list fills the form in; everything stays editable. */
 function pick(name: string) {
+  if (!name) {
+    if (ai.value) {
+      ai.value = false
+      form.value = blank()
+    }
+    return
+  }
+  if (name === AI_PICK) {
+    ai.value = true
+    form.value = { ...form.value, name: freeName('ai_services'), description: 'AI services' }
+    return
+  }
   const e = catalog.value.find((c) => c.name === name)
   if (!e) return
+  ai.value = false
   form.value = {
     ...form.value,
     name: e.name,
@@ -97,6 +140,18 @@ function save() {
   const previous = props.list?.name ?? name
   if (name !== props.list?.name && config.blockLists.some((l) => l.name === name)) {
     error.value = `A list called ${name} already exists.`
+    return
+  }
+  if (ai.value) {
+    if (!form.value.aiServices.length) {
+      error.value = 'Tick at least one AI service.'
+      return
+    }
+    const out: BlockList = { name, enabled: form.value.enabled }
+    if (form.value.description) out.description = form.value.description
+    out.aiServices = [...form.value.aiServices]
+    config.upsertBlockList(out, previous)
+    open.value = false
     return
   }
   const url = form.value.url.trim()
@@ -118,7 +173,11 @@ function save() {
   <AppDialog
     v-model:open="open"
     :title="list ? `List ${list.name}` : 'Add block list'"
-    description="Fetched on a schedule and cached on this router."
+    :description="
+      ai
+        ? 'The names come with each release of Ostiole and change only with an update.'
+        : 'Fetched on a schedule and cached on this router.'
+    "
   >
     <form id="block-list-form" class="space-y-4" @submit.prevent="save">
       <FormField
@@ -134,6 +193,9 @@ function save() {
           @change="pick(($event.target as HTMLSelectElement).value)"
         >
           <option value="">Choose</option>
+          <optgroup label="Built in">
+            <option :value="AI_PICK">AI services, picked by name</option>
+          </optgroup>
           <optgroup v-for="[category, entries] in grouped" :key="category" :label="category">
             <option v-for="e in entries" :key="e.name" :value="e.name">
               {{ e.title }}, about {{ formatCount(e.names) }} names
@@ -157,6 +219,7 @@ function save() {
           />
         </FormField>
         <FormField
+          v-if="!ai"
           id="bl-format"
           label="Written as"
           hint="Leave on automatic unless it is read wrongly."
@@ -176,7 +239,21 @@ function save() {
         <input id="bl-desc" v-model="form.description" class="input" />
       </FormField>
 
+      <div v-if="ai">
+        <ErrorLine v-if="servicesError" class="text-sm">
+          The AI services did not load: {{ servicesError }}
+        </ErrorLine>
+        <p v-else-if="!services" class="text-ink-muted">Reading…</p>
+        <AIServicePicker
+          v-else
+          v-model="form.aiServices"
+          :services="services"
+          :saved="savedServices"
+        />
+      </div>
+
       <FormField
+        v-if="!ai"
         id="bl-url"
         label="Fetch from"
         hint="Empty: a list loaded by hand. Plain http only from inside the network."
@@ -184,7 +261,7 @@ function save() {
         <input id="bl-url" v-model="form.url" class="input font-mono" spellcheck="false" />
       </FormField>
 
-      <div class="fields">
+      <div v-if="!ai" class="fields">
         <FormField
           v-if="form.url"
           id="bl-refresh"

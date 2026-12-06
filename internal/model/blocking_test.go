@@ -209,3 +209,96 @@ func TestCountryAliasRefusesWhatIsNotACode(t *testing.T) {
 		t.Error("a country alias with no countries was accepted")
 	}
 }
+
+func TestAIServicesAreKnownOnce(t *testing.T) {
+	c := starterForBlocking()
+	ai := func(ids ...string) {
+		c.Blocking.Lists = []BlockList{{Name: "ai", Enabled: true, AIServices: ids}}
+	}
+	ai("chatgpt", "anthropic_api")
+	if err := c.Validate(); err != nil {
+		t.Fatalf("known services were refused: %v", err)
+	}
+	for _, bad := range [][]string{{"chatgpt", "chatgpt"}, {"clippy"}, {"ChatGPT"}} {
+		ai(bad...)
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "blocking.lists[0].aiServices") {
+			t.Errorf("%v: %v", bad, err)
+		}
+	}
+	// Two lists may share a service, as two published lists share names.
+	c.Blocking.Lists = []BlockList{{Name: "a", AIServices: []string{"poe"}}, {Name: "b", AIServices: []string{"poe"}}}
+	if err := c.Validate(); err != nil {
+		t.Errorf("two lists sharing a service: %v", err)
+	}
+	for _, l := range []BlockList{
+		{Name: "ai", AIServices: []string{"poe"}, URL: "https://lists.example.com/ai.txt"},
+		{Name: "ai", AIServices: []string{"poe"}, Format: FormatDomains},
+		{Name: "ai", AIServices: []string{"poe"}, RefreshHours: 6},
+	} {
+		c.Blocking.Lists = []BlockList{l}
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "comes with the release") {
+			t.Errorf("%+v: %v", l, err)
+		}
+	}
+	c.Services.DNS.DomainOverrides = []DomainOverride{{Domain: "corp.claude.ai", Servers: []string{"192.0.2.53"}}}
+	ai("claude")
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "undo the delegation") {
+		t.Errorf("blocking a service over a domain override: %v", err)
+	}
+	c.Services.DNS.DomainOverrides = nil
+	c.Services.DNS.HostOverrides = []HostOverride{{Hostname: "chat", Domain: "mistral.ai", IP: "192.0.2.10"}}
+	ai("le_chat")
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "take the UI away") {
+		t.Errorf("blocking a service over a name this router answers for: %v", err)
+	}
+}
+
+// Every service has a unique ID that config keys can hold, a known kind
+// and valid names, and no name is in two services: a name in two would
+// keep blocking after one of them is unticked.
+func TestAIServiceTable(t *testing.T) {
+	ids := map[string]bool{}
+	owner := map[string]string{}
+	for _, s := range AIServices() {
+		if !nameRe.MatchString(s.ID) || ids[s.ID] {
+			t.Errorf("ID %q is a duplicate or not a valid name", s.ID)
+		}
+		ids[s.ID] = true
+		if s.Kind != AIKindAssistant && s.Kind != AIKindDeveloper {
+			t.Errorf("%s: kind %q", s.ID, s.Kind)
+		}
+		if s.Name == "" || len(s.Domains) == 0 {
+			t.Errorf("%s: no name or no domains", s.ID)
+		}
+		for _, d := range s.Domains {
+			if len(d) > 253 || !blockNameRe.MatchString(d) || strings.ToLower(d) != d {
+				t.Errorf("%s: %q is not a name", s.ID, d)
+			}
+			for other, o := range owner {
+				if CoversName(other, d) || CoversName(d, other) {
+					t.Errorf("%s's %q overlaps %s's %q", s.ID, d, o, other)
+				}
+			}
+			owner[d] = s.ID
+		}
+	}
+	if _, ok := AIServiceByID("chatgpt"); !ok {
+		t.Error("chatgpt is not found by its ID")
+	}
+}
+
+// A shipped ID stays in the table. A saved list naming one the table lost
+// is refused at every save until the operator unticks it, so retiring a
+// service takes a migration step that strips its ID, not a deletion here.
+func TestAIServiceIDsStay(t *testing.T) {
+	for _, id := range []string{
+		"chatgpt", "claude", "gemini", "copilot", "meta_ai", "grok", "perplexity", "deepseek",
+		"le_chat", "qwen", "kimi", "character_ai", "poe", "midjourney",
+		"openai_api", "anthropic_api", "gemini_api", "mistral_api", "deepseek_api", "xai_api",
+		"openrouter", "github_copilot", "cursor",
+	} {
+		if _, ok := AIServiceByID(id); !ok {
+			t.Errorf("%s is gone from the table", id)
+		}
+	}
+}

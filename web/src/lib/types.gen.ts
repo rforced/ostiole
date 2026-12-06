@@ -702,6 +702,7 @@ export interface BlockList {
   description?: string
   enabled: boolean
   url?: string
+  aiServices?: string[]
   format?: ListFormat
   refreshHours?: number
 }
@@ -2589,6 +2590,7 @@ export interface DnsblockStatus {
   fetchedAt?: string
   lastError?: string
   lastTriedAt?: string
+  services?: string[]
   stale: boolean
 }
 
@@ -2641,6 +2643,14 @@ export interface CatalogEntry {
   format: ListFormat | ''
   category: string
   names: number
+}
+
+export interface AIService {
+  id: string
+  name: string
+  kind: string
+  domains: string[] | null
+  note?: string
 }
 
 export interface Finding {

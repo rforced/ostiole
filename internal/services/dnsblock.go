@@ -125,6 +125,9 @@ func (d *DNSBlock) Apply(ctx context.Context, files network.Files) error {
 				err = rerr
 			}
 		}
+		if rerr := d.Cache.SaveApplied(nil); rerr != nil {
+			err = rerr
+		}
 		return err
 	}
 	var o dnsblock.Options
@@ -143,6 +146,11 @@ func (d *DNSBlock) Apply(ctx context.Context, files network.Files) error {
 		res, rerr = dnsblock.Render(w, o, d.Cache)
 		return rerr
 	}); err != nil {
+		return err
+	}
+	// Recorded only once dnsmasq has it, so a failed apply leaves the
+	// record on what is still installed.
+	if err := d.Cache.SaveApplied(&o); err != nil {
 		return err
 	}
 	// What the merge came to is what the UI compares against the ceiling.

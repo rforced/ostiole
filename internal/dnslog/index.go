@@ -25,12 +25,10 @@ type Index struct {
 	lists map[string][]uint64
 }
 
-// Build reads every enabled list out of the cache.
+// Build reads every enabled list out of the cache, or out of the options
+// for an AI list.
 func Build(o dnsblock.Options, c *dnsblock.Cache) (*Index, error) {
 	x := &Index{opts: o, seed: maphash.MakeSeed(), lists: make(map[string][]uint64, len(o.Lists))}
-	if c == nil {
-		return x, nil
-	}
 	for _, list := range o.Lists {
 		hashes, err := x.read(c, list)
 		switch {
@@ -65,9 +63,21 @@ func (x *Index) Decide(name string) dnsblock.Finding {
 // whether a rebuild is due.
 func (x *Index) Options() dnsblock.Options { return x.opts }
 
-// read hashes one cached list. The file holds one name per line, sorted by
-// reversed labels and already reduced.
+// read hashes one list: an AI list's names from the options, any other
+// from its cached file, which holds one name per line, sorted by reversed
+// labels and already reduced.
 func (x *Index) read(c *dnsblock.Cache, list string) ([]uint64, error) {
+	if names, ok := x.opts.AIDomains(list); ok {
+		out := make([]uint64, 0, len(names))
+		for _, n := range names {
+			out = append(out, maphash.String(x.seed, dnsblock.ReverseLabels(n)))
+		}
+		slices.Sort(out)
+		return out, nil
+	}
+	if c == nil {
+		return nil, fs.ErrNotExist
+	}
 	rc, err := c.Open(list)
 	if err != nil {
 		return nil, err

@@ -270,6 +270,7 @@ var routeDocs = map[string]routeDoc{
 
 	"GET /api/v1/blocking":                       {summary: "What DNS blocking is doing: the lists, how many names they hold, and when they were last fetched.", role: auth.RoleViewer},
 	"GET /api/v1/blocking/catalog":               {summary: "The published blocklists Ostiole offers to subscribe to.", role: auth.RoleViewer},
+	"GET /api/v1/blocking/ai-services":           {summary: "The AI services DNS blocking can block, with the names each is reached at.", role: auth.RoleViewer},
 	"GET /api/v1/blocking/lookup":                {summary: "Whether a name is blocked, and which list blocks it.", role: auth.RoleViewer},
 	"POST /api/v1/blocking/refresh":              {summary: "Fetch every DNS blocklist now.", role: auth.RoleOperator},
 	"POST /api/v1/blocking/lists/{name}/refresh": {summary: "Fetch one DNS blocklist now.", role: auth.RoleOperator},

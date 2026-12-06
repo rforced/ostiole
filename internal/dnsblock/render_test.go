@@ -270,3 +270,47 @@ func TestRenderWithNothingEnabled(t *testing.T) {
 		t.Errorf("wrote entries for lists that are off:\n%s", out)
 	}
 }
+
+// An AI list renders its services' names under the same rules as any
+// list: allowed names come back out, an ID the table lost adds nothing,
+// and the list goes when it or the lists are switched off.
+func TestRenderAILists(t *testing.T) {
+	cfg := testConfig()
+	cfg.Blocking.Lists = []model.BlockList{{Name: "ai", Enabled: true, AIServices: []string{"chatgpt", "gone"}}}
+	cfg.Blocking.Allow = []string{"chat.openai.com"}
+	out, res := render(t, cfg, testCache(t))
+	for _, want := range []string{"local=/chatgpt.com/", "local=/oaistatic.com/", "server=/chat.openai.com/#"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "local=/chat.openai.com/") || strings.Contains(out, "claude.ai") {
+		t.Errorf("an allowed or unticked name was blocked:\n%s", out)
+	}
+	if res.Domains != 4 {
+		t.Errorf("Domains = %d; want 4", res.Domains)
+	}
+	cfg.Blocking.Lists[0].Enabled = false
+	if out, _ := render(t, cfg, testCache(t)); strings.Contains(out, "chatgpt.com") {
+		t.Errorf("a list switched off still blocks:\n%s", out)
+	}
+	cfg.Blocking.Lists[0].Enabled = true
+	cfg.Blocking.Enabled = false
+	if out, _ := render(t, cfg, testCache(t)); strings.Contains(out, "chatgpt.com") {
+		t.Errorf("the lists are off and an AI list still blocks:\n%s", out)
+	}
+}
+
+func TestRenderAIListsLeaveOwnNamesAlone(t *testing.T) {
+	cfg := testConfig()
+	cfg.Blocking.Lists = append(cfg.Blocking.Lists, model.BlockList{Name: "ai", Enabled: true, AIServices: []string{"claude", "poe"}})
+	cfg.Services.DNS.DomainOverrides = []model.DomainOverride{{Domain: "claude.ai", Servers: []string{"192.0.2.53"}}}
+	cfg.Services.DNS.HostOverrides = []model.HostOverride{{Hostname: "poe", Domain: "com", IP: "192.0.2.10"}}
+	out, _ := render(t, cfg, testCache(t))
+	if strings.Contains(out, "claude.ai") || strings.Contains(out, "/poe.com/") {
+		t.Errorf("an own or delegated name was blocked:\n%s", out)
+	}
+	if !strings.Contains(out, "local=/claude.com/") {
+		t.Errorf("the rest of the service went with it:\n%s", out)
+	}
+}

@@ -114,3 +114,42 @@ func TestABlocklistRefreshThePublisherFailsIsLogged(t *testing.T) {
 		t.Errorf("the log holds:\n%s", got)
 	}
 }
+
+// The AI services table reaches the UI whole.
+func TestAIServicesAreServed(t *testing.T) {
+	t.Parallel()
+	srv, _ := newBlockingServer(t)
+	resp, raw := do(t, srv, http.MethodGet, "/api/v1/blocking/ai-services", nil)
+	var got []model.AIService
+	if err := json.Unmarshal(raw, &got); resp.StatusCode != http.StatusOK || err != nil {
+		t.Fatalf("ai-services: %d %s", resp.StatusCode, raw)
+	}
+	if len(got) != len(model.AIServices()) || got[0].ID != model.AIServices()[0].ID || len(got[0].Domains) == 0 {
+		t.Errorf("ai-services = %+v", got)
+	}
+}
+
+// An AI list takes no upload and has no cached names to page through, and
+// the state names its services.
+func TestAnAIListTakesNoUpload(t *testing.T) {
+	t.Parallel()
+	srv, cache := newBlockingServer(t, model.BlockList{Name: "ai", Enabled: true, AIServices: []string{"poe"}})
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/blocking/lists/ai/import", "upload.example.com\n")
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "come with the release") {
+		t.Errorf("import: %d %s", resp.StatusCode, raw)
+	}
+	if _, ok := cache.Meta("ai"); ok {
+		t.Error("the upload was kept")
+	}
+	if resp, raw := do(t, srv, http.MethodGet, "/api/v1/blocking/lists/ai/names", nil); resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("names: %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = do(t, srv, http.MethodGet, "/api/v1/blocking", nil)
+	var state struct{ Lists []dnsblock.Status }
+	if err := json.Unmarshal(raw, &state); resp.StatusCode != http.StatusOK || err != nil {
+		t.Fatalf("state: %d %s", resp.StatusCode, raw)
+	}
+	if len(state.Lists) != 1 || !slices.Equal(state.Lists[0].Services, []string{"Poe"}) || state.Lists[0].Domains != 1 {
+		t.Errorf("lists %+v", state.Lists)
+	}
+}

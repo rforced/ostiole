@@ -9,6 +9,7 @@ import (
 	"ostiole/internal/dnsblock"
 	"ostiole/internal/dnsprovider"
 	"ostiole/internal/feeds"
+	"ostiole/internal/model"
 	"ostiole/internal/modem"
 	"ostiole/internal/requestlog"
 	"ostiole/internal/wg"
@@ -19,6 +20,7 @@ var servicesAPITypes = []reflect.Type{
 	reflect.TypeFor[blocklistRefreshReply](),
 	reflect.TypeFor[blocklistImportReply](),
 	reflect.TypeFor[dnsblock.CatalogEntry](),
+	reflect.TypeFor[model.AIService](),
 	reflect.TypeFor[dnsblock.Finding](),
 	reflect.TypeFor[dnsblock.Page](),
 	reflect.TypeFor[feeds.Status](),

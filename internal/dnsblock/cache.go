@@ -64,6 +64,9 @@ type Status struct {
 	FetchedAt   *time.Time       `json:"fetchedAt,omitempty"`
 	LastError   string           `json:"lastError,omitempty"`
 	LastTriedAt *time.Time       `json:"lastTriedAt,omitempty"`
+	// Services names an AI list's services. Its names come with the
+	// release, so it is never fetched and never stale.
+	Services []string `json:"services,omitempty"`
 	// Stale is true when the cache is older than twice the refresh period,
 	// which usually means the router cannot reach the publisher.
 	Stale bool `json:"stale"`
@@ -209,6 +212,64 @@ func (c *Cache) SaveMerged(res Result) error {
 	return nil
 }
 
+// appliedName holds the options the last apply installed. A refresh, a
+// lookup and the query log work from them, not from what this release
+// would render, which waits for an apply (ADR-0038): a release that changes
+// the AI services table changes nothing until then.
+const appliedName = "applied-options.json"
+
+// SaveApplied records the options an apply installed, or forgets them when
+// o is nil, which is the DNS server being switched off.
+func (c *Cache) SaveApplied(o *Options) error {
+	if c == nil {
+		return nil
+	}
+	path := filepath.Join(c.Dir, appliedName)
+	if o == nil {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	raw, err := json.Marshal(o)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(c.Dir, 0o700); err != nil {
+		return err
+	}
+	return atomicfile.Write(path, raw, 0o600)
+}
+
+// Options are the options in force: the last apply's, or cfg's before
+// there was one. The file is read each time, since the CLI and the daemon
+// each hold a cache of their own over the same directory.
+func (c *Cache) Options(cfg *model.Config) Options {
+	if o, ok := c.applied(); ok {
+		return o
+	}
+	return OptionsFor(cfg)
+}
+
+// applied reads the record. One that says the DNS server is off is no
+// record: switching it off removes the file, so only damage leaves that.
+// A damaged record is left for the next apply to replace, not removed:
+// a read that failed for a moment would otherwise lose a good one.
+func (c *Cache) applied() (Options, bool) {
+	if c == nil {
+		return Options{}, false
+	}
+	raw, err := os.ReadFile(filepath.Join(c.Dir, appliedName))
+	if err != nil {
+		return Options{}, false
+	}
+	var o Options
+	if json.Unmarshal(raw, &o) != nil || !o.Enabled {
+		return Options{}, false
+	}
+	return o, true
+}
+
 // Merged returns what the last installed merge came to.
 func (c *Cache) Merged() (Result, bool) {
 	c.mu.RLock()
@@ -248,7 +309,9 @@ func (c *Cache) Forget(name string) {
 func (c *Cache) Prune(cfg *model.Config) {
 	keep := map[string]bool{}
 	for _, l := range cfg.Blocking.Lists {
-		keep[l.Name] = true
+		// An AI list's names come from the options; whatever a list of the
+		// same name left in the cache is nobody's now.
+		keep[l.Name] = len(l.AIServices) == 0
 	}
 	c.mu.RLock()
 	var gone []string
@@ -277,7 +340,7 @@ func (c *Cache) sweep() {
 	var removed []string
 	for _, e := range entries {
 		base, ok := strings.CutSuffix(e.Name(), ".json")
-		if !ok || e.IsDir() || e.Name() == mergedName {
+		if !ok || e.IsDir() || e.Name() == mergedName || e.Name() == appliedName {
 			continue
 		}
 		path := filepath.Join(c.Dir, e.Name())
@@ -330,6 +393,16 @@ func (c *Cache) Statuses(cfg *model.Config) []Status {
 	defer c.mu.RUnlock()
 	now := time.Now()
 	for _, l := range cfg.Blocking.Lists {
+		if len(l.AIServices) > 0 {
+			st := Status{Name: l.Name, Enabled: l.Enabled, Domains: len(model.AIServiceDomains(l.AIServices))}
+			for _, id := range l.AIServices {
+				if s, ok := model.AIServiceByID(id); ok {
+					st.Services = append(st.Services, s.Name)
+				}
+			}
+			out = append(out, st)
+			continue
+		}
 		st := Status{Name: l.Name, URL: l.URL, Format: l.FormatOrAuto(), Enabled: l.Enabled}
 		if m, ok := c.meta[l.Name]; ok {
 			st.Domains = m.Domains
@@ -361,6 +434,10 @@ func (c *Cache) Total(cfg *model.Config) int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for _, l := range cfg.Blocking.EnabledLists() {
+		if len(l.AIServices) > 0 {
+			n += len(model.AIServiceDomains(l.AIServices))
+			continue
+		}
 		n += c.meta[l.Name].Domains
 	}
 	return n

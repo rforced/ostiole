@@ -55,5 +55,5 @@ func (w *Watcher) tick() {
 		w.Log.Configure(model.QueryLog{}, 0, dnsblock.Options{}, nil)
 		return
 	}
-	w.Log.Configure(cfg.Services.DNS.QueryLog, cfg.System.Logging.MemoryKeep(), dnsblock.OptionsFor(cfg), w.Cache)
+	w.Log.Configure(cfg.Services.DNS.QueryLog, cfg.System.Logging.MemoryKeep(), w.Cache.Options(cfg), w.Cache)
 }

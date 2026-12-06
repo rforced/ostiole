@@ -107,6 +107,36 @@ test('the lookup says which list blocks a name, and an allow entry beats it', as
   await expect(page.getByText('Not blocked: Exceptions allow ads.example.com')).toBeVisible()
 })
 
+test('a list of AI services blocks their names until it is switched off', async ({ page }) => {
+  await login(page)
+  await page.goto('/services/dns#blocking')
+
+  await page.getByRole('button', { name: 'Add list' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Start from a published list').selectOption(':ai-services')
+  await expect(dialog.getByLabel('Fetch from')).toHaveCount(0)
+  await dialog.getByLabel('ChatGPT', { exact: true }).check()
+  await dialog.getByRole('button', { name: 'Save to draft' }).click()
+
+  const row = page.getByRole('row').filter({ hasText: 'ai_services' })
+  await expect(row).toContainText('AI services: ChatGPT')
+  await expect(row).toContainText('built in')
+  await applyAndConfirm(page)
+
+  const query = page.getByLabel('Name', { exact: true })
+  await query.fill('ios.chat.openai.com')
+  await page.getByRole('button', { name: 'Look up' }).click()
+  await expect(
+    page.getByText('Blocked: a list has chat.openai.com, which covers it.'),
+  ).toBeVisible()
+
+  await row.getByLabel('ai_services enabled').uncheck()
+  await applyAndConfirm(page)
+  await query.fill('ios.chat.openai.com')
+  await page.getByRole('button', { name: 'Look up' }).click()
+  await expect(page.getByText('Not blocked: no list has it.')).toBeVisible()
+})
+
 test('a name this router answers for is never blocked', async ({ page }) => {
   await login(page)
   await page.goto('/services/dns#blocking')

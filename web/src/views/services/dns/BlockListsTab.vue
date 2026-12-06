@@ -18,6 +18,7 @@ import { api } from '@/lib/api'
 import { useAsync } from '@/lib/async'
 import { formatCount, formatWhen } from '@/lib/format'
 import type {
+  AIService,
   BlockingLimitsInfo,
   BlockingState,
   BlockList,
@@ -104,7 +105,25 @@ function costMB(n: number) {
 const load = useAsync(async () => {
   status.value = await api.blocking.status()
 })
-onMounted(load.run)
+/** The AI services this release knows, for the lists made of them. */
+const aiTable = ref<AIService[] | null>(null)
+const loadAI = useAsync(async () => {
+  aiTable.value = await api.blocking.aiServices()
+})
+onMounted(() => {
+  void load.run()
+  void loadAI.run()
+})
+
+const aiByID = computed(() => new Map((aiTable.value ?? []).map((s) => [s.id, s])))
+/** How many names a list of AI services comes to, as the draft has it. */
+function aiNames(l: BlockList) {
+  if (!aiTable.value) {
+    const applied = fetched.value[l.name]
+    return applied?.services?.length ? applied.domains : undefined
+  }
+  return (l.aiServices ?? []).reduce((n, id) => n + (aiByID.value.get(id)?.domains?.length ?? 0), 0)
+}
 
 const refresh = useAsync(async (name: string) => {
   which.value = name || 'all'
@@ -137,13 +156,19 @@ function describe(report?: DnsblockReport) {
   return `Refreshed: ${parts.join(', ')}.`
 }
 
+/** A table that failed to load is asked for again when a dialog opens. */
+function retryAI() {
+  if (!aiTable.value && !loadAI.busy.value) void loadAI.run()
+}
 function add() {
   editing.value = null
   open.value = true
+  retryAI()
 }
 function edit(l: BlockList) {
   editing.value = l
   open.value = true
+  retryAI()
 }
 
 /** The list whose names are open. */
@@ -162,6 +187,9 @@ async function readNames(q: string, offset: number, limit: number) {
 
 /** Where a list's names come from, for the table. */
 function source(l: BlockList) {
+  if (l.aiServices?.length) {
+    return `AI services: ${l.aiServices.map((id) => aiByID.value.get(id)?.name ?? id).join(', ')}`
+  }
   if (l.url) return l.url
   return 'loaded by hand'
 }
@@ -169,7 +197,7 @@ function source(l: BlockList) {
 /** In the order they were added until a header says otherwise. */
 const sort = useSort(() => config.blockLists, {
   name: byText((l) => l.name),
-  names: byNumber((l) => fetched.value[l.name]?.domains),
+  names: byNumber((l) => (l.aiServices?.length ? aiNames(l) : fetched.value[l.name]?.domains)),
   blocked: byNumber((l) => counts.value[l.name]?.blocked),
   source: byText(source),
   fetched: byTime((l) => fetched.value[l.name]?.fetchedAt),
@@ -326,7 +354,11 @@ const lists = sort.sorted
               </label>
             </td>
             <td class="num font-mono text-code" data-label="Names">
-              <template v-if="fetched[l.name]?.fetchedAt">
+              <template v-if="l.aiServices?.length">
+                <template v-if="aiNames(l) != null">{{ formatCount(aiNames(l) ?? 0) }}</template>
+                <span v-else class="text-ink-muted">&mdash;</span>
+              </template>
+              <template v-else-if="fetched[l.name]?.fetchedAt">
                 <button
                   v-if="fetched[l.name]?.domains"
                   type="button"
@@ -355,13 +387,22 @@ const lists = sort.sorted
               <span v-else class="text-ink-muted">&mdash;</span>
             </td>
             <td class="max-w-xs max-sm:max-w-none" data-label="Source">
-              <div class="font-mono text-code break-all text-ink-muted">{{ source(l) }}</div>
-              <div v-if="fetched[l.name]?.format" class="text-xs text-ink-muted">
+              <div
+                class="text-code text-ink-muted"
+                :class="l.aiServices?.length ? 'break-words' : 'font-mono break-all'"
+              >
+                {{ source(l) }}
+              </div>
+              <div
+                v-if="!l.aiServices?.length && fetched[l.name]?.format"
+                class="text-xs text-ink-muted"
+              >
                 read as {{ fetched[l.name]?.format }}
               </div>
             </td>
             <td class="text-code" data-label="Fetched">
-              <span v-if="fetched[l.name]?.lastError" class="text-sm text-bad">
+              <span v-if="l.aiServices?.length" class="text-ink-muted">built in</span>
+              <span v-else-if="fetched[l.name]?.lastError" class="text-sm text-bad">
                 {{ fetched[l.name]?.lastError }}
               </span>
               <template v-else>
@@ -402,7 +443,12 @@ const lists = sort.sorted
       </table>
     </SectionCard>
 
-    <BlockListDialog v-model:open="open" :list="editing" />
+    <BlockListDialog
+      v-model:open="open"
+      :list="editing"
+      :services="aiTable"
+      :services-error="loadAI.error.value"
+    />
     <ListContentsDialog
       v-model:open="showingOpen"
       :title="`Names on ${showing?.name ?? ''}`"

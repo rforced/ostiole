@@ -25,6 +25,7 @@ type BlocklistRefresher interface {
 func (a *api) registerBlocking(mux *router) {
 	mux.HandleFunc("GET /api/v1/blocking", a.read(a.blockingStatus))
 	mux.HandleFunc("GET /api/v1/blocking/catalog", a.read(a.blockingCatalog))
+	mux.HandleFunc("GET /api/v1/blocking/ai-services", a.read(a.blockingAIServices))
 	mux.HandleFunc("GET /api/v1/blocking/lookup", a.read(a.blockingLookup))
 	mux.HandleFunc("POST /api/v1/blocking/refresh", a.write(a.refreshBlocklists))
 	mux.HandleFunc("POST /api/v1/blocking/lists/{name}/refresh", a.write(a.refreshBlocklist))
@@ -162,6 +163,11 @@ func (a *api) blockingCatalog(w http.ResponseWriter, _ *http.Request) error {
 	return nil
 }
 
+func (a *api) blockingAIServices(w http.ResponseWriter, _ *http.Request) error {
+	writeJSON(w, http.StatusOK, model.AIServices())
+	return nil
+}
+
 // blockingLookup answers "why is this name blocked?", which is the question
 // every support conversation about DNS blocking starts with.
 func (a *api) blockingLookup(w http.ResponseWriter, r *http.Request) error {
@@ -173,7 +179,7 @@ func (a *api) blockingLookup(w http.ResponseWriter, r *http.Request) error {
 	if cfg == nil || a.blockCache == nil {
 		return &unavailable{errors.New("nothing is configured yet")}
 	}
-	writeJSON(w, http.StatusOK, dnsblock.Lookup(dnsblock.OptionsFor(cfg), a.blockCache, name))
+	writeJSON(w, http.StatusOK, dnsblock.Lookup(a.blockCache.Options(cfg), a.blockCache, name))
 	return nil
 }
 
@@ -202,7 +208,7 @@ func (a *api) refreshBlocklist(w http.ResponseWriter, r *http.Request) error {
 		return &unavailable{errors.New("nothing is refreshing blocklists on this router")}
 	}
 	name := r.PathValue("name")
-	if err := a.knownList(name); err != nil {
+	if _, err := a.knownList(name); err != nil {
 		return err
 	}
 	ctx, cancel := refreshContext(r)
@@ -230,8 +236,12 @@ func (a *api) blocklistNames(w http.ResponseWriter, r *http.Request) error {
 		return &unavailable{errors.New("nothing is holding blocklists on this router")}
 	}
 	name := r.PathValue("name")
-	if err := a.knownList(name); err != nil {
+	l, err := a.knownList(name)
+	if err != nil {
 		return err
+	}
+	if len(l.AIServices) > 0 {
+		return &badRequest{fmt.Errorf("%s is a list of AI services; its names are the services'", name)}
 	}
 	page, err := a.blockCache.Browse(name, r.URL.Query().Get("q"), offset, limit)
 	if err != nil {
@@ -241,16 +251,18 @@ func (a *api) blocklistNames(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// knownList refuses a name the running configuration has no list for.
-func (a *api) knownList(name string) error {
+// knownList finds a list in the running configuration, refusing a name it
+// has no list for.
+func (a *api) knownList(name string) (*model.BlockList, error) {
 	cfg := a.engine.Effective()
 	if cfg == nil {
-		return &unavailable{errors.New("nothing is configured yet")}
+		return nil, &unavailable{errors.New("nothing is configured yet")}
 	}
-	if _, ok := cfg.Blocking.List(name); !ok {
-		return &notFound{fmt.Errorf("there is no list called %q", name)}
+	l, ok := cfg.Blocking.List(name)
+	if !ok {
+		return nil, &notFound{fmt.Errorf("there is no list called %q", name)}
 	}
-	return nil
+	return l, nil
 }
 
 // importBlocklist takes a list as the request body, which is how a router with
@@ -267,6 +279,9 @@ func (a *api) importBlocklist(w http.ResponseWriter, r *http.Request) error {
 	l, ok := cfg.Blocking.List(name)
 	if !ok {
 		return &badRequest{fmt.Errorf("there is no list called %q", name)}
+	}
+	if len(l.AIServices) > 0 {
+		return &badRequest{fmt.Errorf("%s is a list of AI services; its names come with the release", name)}
 	}
 	defer r.Body.Close()
 	domains, skipped, format, err := dnsblock.ParseStream(io.LimitReader(r.Body, dnsblock.MaxBytes+1), l.FormatOrAuto())

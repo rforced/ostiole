@@ -49,9 +49,14 @@ const (
 type Has func(list, key string) (string, bool)
 
 // Lookup works out what this router would do with a name, and why, reading
-// the lists off the disk.
+// the lists off the disk and an AI list's names from the options.
 func Lookup(o Options, c *Cache, name string) Finding {
-	return Decide(o, func(list, key string) (string, bool) { return coveringName(c, list, key) }, name)
+	return Decide(o, func(list, key string) (string, bool) {
+		if d, ok := o.AIDomains(list); ok {
+			return coveringEntry(d, key)
+		}
+		return coveringName(c, list, key)
+	}, name)
 }
 
 // Decide is the order every question about a name is answered in: never,

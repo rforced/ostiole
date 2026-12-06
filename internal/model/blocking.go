@@ -87,6 +87,10 @@ type BlockList struct {
 	Description string `json:"description,omitempty"`
 	Enabled     bool   `json:"enabled"`
 	URL         string `json:"url,omitempty"`
+	// AIServices makes this a list of the AI services named, by ID. Its
+	// names come with the release rather than over the wire, so it has no
+	// URL, format or refresh.
+	AIServices []string `json:"aiServices,omitempty"`
 	// Format is how to read it; empty means work it out.
 	Format ListFormat `json:"format,omitempty"`
 	// RefreshHours is how often to fetch; zero means once a day. Nothing is
@@ -256,4 +260,14 @@ func CoversName(parent, name string) bool {
 	parent = strings.ToLower(strings.Trim(strings.TrimSpace(parent), "."))
 	name = strings.ToLower(strings.Trim(strings.TrimSpace(name), "."))
 	return parent != "" && (parent == name || strings.HasSuffix(name, "."+parent))
+}
+
+// firstCovered finds the first of names that blocking parent would block.
+func firstCovered(parent string, names []string) (string, bool) {
+	for _, n := range names {
+		if CoversName(parent, n) {
+			return n, true
+		}
+	}
+	return "", false
 }

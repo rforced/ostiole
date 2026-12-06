@@ -38,6 +38,12 @@ type Options struct {
 	Lists []string `json:"lists,omitempty"`
 	Allow []string `json:"allow,omitempty"`
 	Deny  []string `json:"deny,omitempty"`
+	// AILists are the lists in Lists that hold AI services, with the names
+	// the table gave them when the options were made. They are kept here
+	// rather than read from the table at render time, so a release that
+	// changes the table shows as drift and waits for an apply
+	// (Cache.Options).
+	AILists []AIList `json:"aiLists,omitempty"`
 	// Never is what this router answers for itself. It is filtered out of the
 	// blocklist but never carved out, because sending the local domain
 	// upstream would be worse than blocking it.
@@ -71,9 +77,39 @@ func OptionsFor(cfg *model.Config) Options {
 	if b.Enabled {
 		for _, l := range b.EnabledLists() {
 			o.Lists = append(o.Lists, l.Name)
+			if len(l.AIServices) > 0 {
+				o.AILists = append(o.AILists, AIList{Name: l.Name, Domains: aiNames(l.AIServices)})
+			}
 		}
 	}
 	return o
+}
+
+// AIList is a list of AI services as the options carry it: the names its
+// services are reached at, normalized and reduced like a cached list.
+type AIList struct {
+	Name    string   `json:"name"`
+	Domains []string `json:"domains"`
+}
+
+// AIDomains finds the names of an AI list among the options. ok is false
+// for a list read from the cache.
+func (o Options) AIDomains(list string) (domains []string, ok bool) {
+	for _, l := range o.AILists {
+		if l.Name == list {
+			return l.Domains, true
+		}
+	}
+	return nil, false
+}
+
+func aiNames(ids []string) []string {
+	keys := reducedKeys(normalizeAll(model.AIServiceDomains(ids)))
+	out := make([]string, len(keys))
+	for i, k := range keys {
+		out[i] = ReverseLabels(k)
+	}
+	return out
 }
 
 // TooManyError says the merged list is bigger than the ceiling allows, and
@@ -259,6 +295,12 @@ func openSources(o Options, c *Cache, extra []string) []*source {
 		srcs = append(srcs, &source{mem: reducedKeys(extra)})
 	}
 	for _, name := range o.Lists {
+		if d, ok := o.AIDomains(name); ok {
+			if keys := reducedKeys(d); len(keys) > 0 {
+				srcs = append(srcs, &source{mem: keys})
+			}
+			continue
+		}
 		rc, err := c.Open(name)
 		if err != nil {
 			continue // never fetched, or fetched and then lost; not fatal
