@@ -97,6 +97,8 @@ func TestOnlyTheDenyRulesReadAsBlocking(t *testing.T) {
 	profiles := []model.WAFProfile{
 		{RefuseMultipart: true, Exclusions: []model.WAFExclusion{{Rule: "942100", Path: "/search"}, {Rule: "920273", Target: "ARGS:q"}}},
 		{PassLargeBodies: true},
+		{AICrawlers: model.AICrawlers{Training: "block", Search: "log", Assistants: "block"}},
+		{AICrawlers: model.AICrawlers{Training: "log", Search: "block", Assistants: "log"}},
 	}
 	var deny, other int
 	for _, p := range profiles {

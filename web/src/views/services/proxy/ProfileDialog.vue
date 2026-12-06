@@ -7,7 +7,7 @@ import ErrorLine from '@/components/ErrorLine.vue'
 import FormField from '@/components/FormField.vue'
 import ToggleRow from '@/components/ToggleRow.vue'
 import { proxyNameProblem } from '@/lib/names'
-import type { WAFProfile } from '@/lib/types.gen'
+import type { AICrawlers, WAFProfile } from '@/lib/types.gen'
 import { useConfigStore } from '@/stores/config'
 
 const props = defineProps({
@@ -31,6 +31,26 @@ const APPLICATIONS = [
   'cavu',
 ]
 
+/** The kinds of AI crawler, as AICrawlers names them. */
+const CRAWLERS = [
+  {
+    key: 'training',
+    label: 'Training crawlers',
+    hint: 'Matches GPTBot, ClaudeBot, CCBot and others.',
+  },
+  {
+    key: 'search',
+    label: 'AI search crawlers',
+    hint: 'Matches OAI-SearchBot, PerplexityBot and others.',
+  },
+  {
+    key: 'assistants',
+    label: 'Assistants fetching for a person',
+    hint: 'Matches ChatGPT-User, Claude-User and others.',
+  },
+] as const
+type CrawlerKind = (typeof CRAWLERS)[number]['key']
+
 /** An empty number is the default, which its placeholder shows. */
 interface ProfileForm {
   id: string
@@ -49,6 +69,7 @@ interface ProfileForm {
   maxNameDepth: number | ''
   maxNameLength: number | ''
   refuseMultipart: boolean
+  crawlers: Record<CrawlerKind, string>
 }
 
 function blank(): ProfileForm {
@@ -69,6 +90,7 @@ function blank(): ProfileForm {
     maxNameDepth: '',
     maxNameLength: '',
     refuseMultipart: false,
+    crawlers: { training: '', search: '', assistants: '' },
   }
 }
 
@@ -101,6 +123,11 @@ watch(
       maxNameDepth: w.maxNameDepth || '',
       maxNameLength: w.maxNameLength || '',
       refuseMultipart: Boolean(w.refuseMultipart),
+      crawlers: {
+        training: w.aiCrawlers?.training ?? '',
+        search: w.aiCrawlers?.search ?? '',
+        assistants: w.aiCrawlers?.assistants ?? '',
+      },
     }
   },
   { immediate: true },
@@ -141,6 +168,9 @@ function save() {
   if (Number(f.maxNameDepth)) profile.maxNameDepth = Number(f.maxNameDepth)
   if (Number(f.maxNameLength)) profile.maxNameLength = Number(f.maxNameLength)
   if (f.refuseMultipart) profile.refuseMultipart = true
+  const crawlers: AICrawlers = {}
+  for (const { key } of CRAWLERS) if (f.crawlers[key]) crawlers[key] = f.crawlers[key]
+  if (Object.keys(crawlers).length) profile.aiCrawlers = crawlers
   // The exclusions card edits those; a rename takes them along.
   const exclusions = config.proxy.wafProfiles?.find((w) => w.id === f.previousId)?.exclusions
   if (exclusions?.length) profile.exclusions = exclusions
@@ -307,6 +337,33 @@ function save() {
           label="Refuse multipart bodies"
           hint="For a site that takes no uploads. Excluding rule 19008 lets them through on an upload path."
         />
+      </fieldset>
+
+      <fieldset class="field-group">
+        <legend>AI crawlers</legend>
+        <div class="fields">
+          <FormField
+            v-for="c in CRAWLERS"
+            :id="`waf-crawlers-${c.key}`"
+            :key="c.key"
+            :label="c.label"
+            :hint="c.hint"
+          >
+            <select
+              :id="`waf-crawlers-${c.key}`"
+              v-model="form.crawlers[c.key]"
+              class="input w-32 max-sm:w-full"
+            >
+              <option value="">Allow</option>
+              <option value="log">Log</option>
+              <option value="block">Block</option>
+            </select>
+          </FormField>
+        </div>
+        <p class="text-sm text-ink-muted">
+          A crawler is known by the name it sends, so one that hides it gets through. Log adds an
+          event for every visit.
+        </p>
       </fieldset>
 
       <fieldset class="field-group">

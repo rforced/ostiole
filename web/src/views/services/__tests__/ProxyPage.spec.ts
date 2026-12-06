@@ -579,6 +579,45 @@ describe('ProfileDialog', () => {
       passLargeBodies: true,
     })
   })
+
+  // Each kind of AI crawler is saved only when it is logged or blocked, so
+  // an untouched profile saves as it was and Allow everywhere drops the block.
+  it('saves the AI crawler kinds that are set and nothing else', async () => {
+    const profile = { id: 'blog', mode: 'block', aiCrawlers: { training: 'block', search: 'log' } }
+    const store = useConfigStore()
+    store.saved = withProxy(proxy({ wafProfiles: [profile] }))
+    store.replaceDraft(store.saved)
+    const mountIt = () =>
+      mount(ProfileDialog, {
+        props: { open: true, profile: must(store.proxy.wafProfiles)[0] },
+        global: { stubs: { AppDialog: { template: '<div><slot /><slot name="footer" /></div>' } } },
+      })
+    let wrapper = mountIt()
+    await flushPromises()
+    expect(wrapper.get<HTMLSelectElement>('#waf-crawlers-training').element.value).toBe('block')
+    expect(wrapper.get<HTMLSelectElement>('#waf-crawlers-search').element.value).toBe('log')
+    expect(wrapper.get<HTMLSelectElement>('#waf-crawlers-assistants').element.value).toBe('')
+    await wrapper.find('form').trigger('submit')
+    expect(store.dirty).toBe(false)
+
+    wrapper = mountIt()
+    await flushPromises()
+    await wrapper.get('#waf-crawlers-search').setValue('')
+    await wrapper.get('#waf-crawlers-assistants').setValue('block')
+    await wrapper.find('form').trigger('submit')
+    expect(must(store.proxy.wafProfiles)[0]?.aiCrawlers).toEqual({
+      training: 'block',
+      assistants: 'block',
+    })
+
+    wrapper = mountIt()
+    await flushPromises()
+    for (const kind of ['training', 'assistants']) {
+      await wrapper.get(`#waf-crawlers-${kind}`).setValue('')
+    }
+    await wrapper.find('form').trigger('submit')
+    expect(must(store.proxy.wafProfiles)[0]).toEqual({ id: 'blog', mode: 'block' })
+  })
 })
 
 /** Services as a saved configuration has them, with no proxy unless given. */

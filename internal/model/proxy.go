@@ -216,8 +216,22 @@ type WAFProfile struct {
 	MaxNameLength int `json:"maxNameLength,omitempty"`
 	// RefuseMultipart refuses every multipart body, for a site that takes
 	// no uploads; an exclusion of rule 19008 lets them through on a path.
-	RefuseMultipart bool           `json:"refuseMultipart,omitempty"`
-	Exclusions      []WAFExclusion `json:"exclusions,omitempty"`
+	RefuseMultipart bool `json:"refuseMultipart,omitempty"`
+	// AICrawlers is what the profile does with each kind of AI crawler.
+	AICrawlers AICrawlers     `json:"aiCrawlers,omitzero"`
+	Exclusions []WAFExclusion `json:"exclusions,omitempty"`
+}
+
+// AICrawlers lets each kind of AI crawler through (empty), logs it or
+// blocks it, by the name it sends as its User-Agent. A block follows the
+// profile's mode, so detect mode logs it as what would have been blocked.
+type AICrawlers struct {
+	// Training crawlers collect pages to train models or build datasets.
+	Training string `json:"training,omitempty"`
+	// Search crawlers index pages for an assistant's answers.
+	Search string `json:"search,omitempty"`
+	// Assistants fetch one page because a person asked about it.
+	Assistants string `json:"assistants,omitempty"`
 }
 
 // WAFExclusion switches a rule off, for one path or one variable when
@@ -245,6 +259,9 @@ var ProxyPolicies = []string{"", "round_robin", "least_conn", "ip_hash", "cookie
 
 // WAFModes are what a profile does with a request that scores.
 var WAFModes = []string{"", "detect", "block"}
+
+// AICrawlerActions are what a profile does with one kind of AI crawler.
+var AICrawlerActions = []string{"", "log", "block"}
 
 // WAFApplications are the exclusion sets a profile can load, in the order
 // the UI offers them.

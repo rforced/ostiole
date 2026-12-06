@@ -614,7 +614,14 @@ export interface WAFProfile {
   maxNameDepth?: number
   maxNameLength?: number
   refuseMultipart?: boolean
+  aiCrawlers?: AICrawlers
   exclusions?: WAFExclusion[]
+}
+
+export interface AICrawlers {
+  training?: string
+  search?: string
+  assistants?: string
 }
 
 export interface WAFExclusion {

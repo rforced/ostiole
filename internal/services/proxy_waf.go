@@ -59,7 +59,8 @@ const cloudflareCookies = `^(?:__cf_bm|__cflb|__cfruid|__cfseq.*|__cfwaitingroom
 // The first rule ID Ostiole writes. CRS reserves 10000-99999 for local
 // rules, and everything below is a counter from here, which
 // model.MaxWAFExclusions keeps under the fixed request rules at 19001-19010
-// (wafRequestRules). Ostiole's own exclusion sets take a thousand each from
+// (wafRequestRules) and the AI crawler rules at 19101-19113
+// (wafCrawlerRules). Ostiole's own exclusion sets take a thousand each from
 // 20000: vaultwarden 20000-20999, jellyfin 21000-21999, tendrils
 // 22000-22999, cavu 23000-23999.
 const wafRuleBase = 10000
@@ -232,6 +233,7 @@ func wafDirectives(dir string, w model.WAFProfile, siteID string, redact ...stri
 		fmt.Fprintf(&b, "SecRule REQUEST_URI \"@beginsWith %s\" \"id:%d,phase:1,pass,nolog,%s\"\n", e.Path, id, ctl)
 	}
 	wafRequestRules(&b, w)
+	wafCrawlerRules(&b, w)
 	b.WriteString("Include @owasp_crs/*.conf\n")
 	// Cloudflare's cookies are for Cloudflare, and a browser sends them to
 	// every name under a zone once one name in it has been through

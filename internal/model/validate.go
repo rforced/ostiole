@@ -1594,6 +1594,13 @@ func (v *validator) wafProfile(path string, w WAFProfile, ids map[string]string)
 	if n := w.MaxNameLength; n != 0 && (n < 16 || n > 8192) {
 		v.add(path+".maxNameLength", "%d must be 0 or 16-8192", n)
 	}
+	for _, k := range []struct{ field, action string }{
+		{"training", w.AICrawlers.Training}, {"search", w.AICrawlers.Search}, {"assistants", w.AICrawlers.Assistants},
+	} {
+		if !slices.Contains(AICrawlerActions, k.action) {
+			v.add(path+".aiCrawlers."+k.field, "%q must be log or block", k.action)
+		}
+	}
 	if len(w.Exclusions) > MaxWAFExclusions {
 		v.add(path+".exclusions", "%d exclusions; a profile takes at most %d", len(w.Exclusions), MaxWAFExclusions)
 	}

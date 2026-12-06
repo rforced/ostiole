@@ -70,7 +70,8 @@ const (
 // match on one under detection-only is what would have been blocked.
 var blockingRules = []int{949110, 959100,
 	10000, 10005, 10006, 10007, 10008,
-	19001, 19002, 19003, 19004, 19005, 19006, 19007, 19008, 19010}
+	19001, 19002, 19003, 19004, 19005, 19006, 19007, 19008, 19010,
+	19101, 19102, 19103}
 
 // Verdict is what came of a transaction: stopped, what would have been
 // stopped with the engine on, or only matched.

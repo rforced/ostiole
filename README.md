@@ -32,7 +32,9 @@ configuration: systemd-networkd, dnsmasq, unbound, chrony, miniupnpd, pppd and h
   optional, served to the LAN; dynamic DNS through Cloudflare; Wake on LAN.
 - **Reverse proxy:** Caddy and Coraza, installed with `--with-proxy`. It publishes sites behind the
   router by hostname, with the router's certificates, pools of health-checked backends, an access
-  list, and a web application firewall (OWASP Core Rule Set) that blocks or only detects.
+  list, and a web application firewall (OWASP Core Rule Set) that blocks or only detects. AI
+  crawlers can be logged or blocked per profile: training crawlers, AI search crawlers and
+  assistants fetching a page for a person, each on its own.
 - **Traffic shaping:** CAKE with a line speed per interface, priority by rule, and a lower priority
   for a host with too many connections. A live view of the queues.
 - **VPN:** WireGuard tunnels. Tailscale, with subnet routes, the router as an exit node, and your

@@ -1021,6 +1021,8 @@ func TestValidateWAFProfiles(t *testing.T) {
 		{"nesting past PHP's own limit", func(w *WAFProfile) { w.MaxNameDepth = 65 }, "services.proxy.wafProfiles[0].maxNameDepth"},
 		{"name cap too short", func(w *WAFProfile) { w.MaxNameLength = 15 }, "services.proxy.wafProfiles[0].maxNameLength"},
 		{"name cap too long", func(w *WAFProfile) { w.MaxNameLength = 8193 }, "services.proxy.wafProfiles[0].maxNameLength"},
+		{"unknown crawler action", func(w *WAFProfile) { w.AICrawlers.Search = "deny" }, "services.proxy.wafProfiles[0].aiCrawlers.search"},
+		{"detect is not a crawler action", func(w *WAFProfile) { w.AICrawlers.Assistants = "detect" }, "services.proxy.wafProfiles[0].aiCrawlers.assistants"},
 		// More would number a path exclusion into the fixed request rules.
 		{"too many exclusions", func(w *WAFProfile) {
 			w.Exclusions = slices.Repeat([]WAFExclusion{{Rule: "942100", Path: "/a"}}, MaxWAFExclusions+1)
