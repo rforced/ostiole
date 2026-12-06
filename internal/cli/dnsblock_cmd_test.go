@@ -108,3 +108,28 @@ func TestStatusShowsAnAIList(t *testing.T) {
 		}
 	}
 }
+
+// A list applied but never fetched reads as never fetched.
+func TestStatusShowsAListNeverFetched(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfg := model.Starter(model.StarterOptions{Hostname: "gateway"})
+	cfg.Services.DNS.Enabled = true
+	cfg.Services.DNS.Domain = "lan"
+	cfg.Services.DNS.Upstreams = []string{"1.1.1.1"}
+	cfg.Blocking.Enabled = true
+	cfg.Blocking.Lists = []model.BlockList{{Name: "ads", Enabled: true, URL: "https://lists.example.com/ads.txt"}}
+	if _, err := store.New(dir).Save(cfg, "", store.Author{}); err != nil {
+		t.Fatal(err)
+	}
+	cmd := newDNSBlockCmd(&globals{configDir: dir})
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs(nil)
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); !strings.Contains(got, "never") || !strings.Contains(got, "stale") {
+		t.Errorf("status said:\n%s", got)
+	}
+}

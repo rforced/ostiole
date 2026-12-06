@@ -63,7 +63,7 @@ answers the question every support conversation starts with.`,
 				switch {
 				case len(s.Services) > 0:
 					fetched = "built in"
-				case !s.FetchedAt.IsZero():
+				case s.FetchedAt != nil:
 					fetched = s.FetchedAt.Local().Format(time.RFC3339)
 				}
 				fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\t%s\n",
