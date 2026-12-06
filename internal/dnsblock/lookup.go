@@ -86,11 +86,12 @@ func Decide(o Options, has Has, name string) Finding {
 
 	// Every list that carries it is worth reporting, even once the first
 	// one has settled the answer. Lists is empty while the lists are off.
+	// The most specific entry decides; on a tie the deny list comes first.
 	for _, list := range o.Lists {
 		if m, hit := has(list, key); hit {
 			f.Blocked = true
 			f.Lists = append(f.Lists, list)
-			if f.Matched == "" {
+			if len(m) > len(f.Matched) {
 				f.Reason, f.Matched = ReasonList, m
 			}
 		}
@@ -113,19 +114,20 @@ func Decide(o Options, has Has, name string) Finding {
 	return f
 }
 
-// coveringEntry finds the entry in a hand-written list that sits at or
-// above key, and returns it as a name.
+// coveringEntry finds the most specific entry in a hand-written list that
+// sits at or above key, and returns it as a name.
 func coveringEntry(entries []string, key string) (string, bool) {
+	best := ""
 	for _, e := range entries {
 		n, ok := Normalize(e)
 		if !ok {
 			continue
 		}
-		if covers(ReverseLabels(n), key) {
-			return n, true
+		if covers(ReverseLabels(n), key) && len(n) > len(best) {
+			best = n
 		}
 	}
-	return "", false
+	return best, best != ""
 }
 
 // coveringName looks for an entry in a cached list that sits at or above

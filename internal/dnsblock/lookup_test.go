@@ -25,6 +25,29 @@ func TestLookupSaysWhichListAndPrefersTheDenyList(t *testing.T) {
 	}
 }
 
+// The most specific entry decides, whichever list or deny entry comes
+// first.
+func TestLookupTakesTheMostSpecificEntry(t *testing.T) {
+	split := NewCache(t.TempDir())
+	for name, names := range map[string][]string{"parent": {"example.com"}, "child": {"ads.example.com"}} {
+		if err := split.Save(Meta{Name: name}, names); err != nil {
+			t.Fatal(err)
+		}
+	}
+	o := OptionsFor(testConfig())
+	for _, lists := range [][]string{{"parent", "child"}, {"child", "parent"}} {
+		o.Lists = lists
+		if f := Lookup(o, split, "x.ads.example.com"); f.Reason != ReasonList || f.Matched != "ads.example.com" || len(f.Lists) != 2 {
+			t.Errorf("lists %v: %+v", lists, f)
+		}
+	}
+	o.Lists = nil
+	o.Deny = []string{"example.com", "ads.example.com"}
+	if f := Lookup(o, split, "x.ads.example.com"); f.Reason != ReasonDeny || f.Matched != "ads.example.com" {
+		t.Errorf("deny: %+v", f)
+	}
+}
+
 // With the lists off the deny list and the canary still answer, and a name
 // nothing names is reported as "the lists are off", not "no list has it".
 func TestLookupWithListsOff(t *testing.T) {
