@@ -326,7 +326,10 @@ func (l *Log) tally(e Entry) {
 	if e.Status != StatusBlocked {
 		return
 	}
-	alone := e.Lists != 0 && e.Lists&(e.Lists-1) == 0
+	// A name something else blocks too stays blocked without the list, so
+	// the list is not its only reason.
+	others := e.Others || e.Reason == ReasonDeny
+	alone := !others && e.Lists != 0 && e.Lists&(e.Lists-1) == 0
 	for i, name := range l.names {
 		if e.Lists&(1<<uint(i)) == 0 {
 			continue

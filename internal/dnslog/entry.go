@@ -22,6 +22,9 @@ type Entry struct {
 	Status Status
 	// Reason is why a blocked name was blocked.
 	Reason Reason
+	// Others is the deny list or the canary blocking it too, so no list was
+	// its only reason.
+	Others bool
 	// Lists is one bit per interned list name; see Log.ListNames.
 	Lists uint64
 	// Answer is the first address answered, for an answered query.

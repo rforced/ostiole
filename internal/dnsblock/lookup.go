@@ -21,6 +21,9 @@ type Finding struct {
 	// allow list, a name this router answers for, a domain it has delegated,
 	// or the Firefox canary.
 	Reason string `json:"reason,omitempty"`
+	// Others is the deny list or the canary blocking it, whichever
+	// decided: the lists are then not its only reason.
+	Others bool `json:"-"`
 	// Lists names every enabled list that carries it, so "which one do I
 	// turn off" has an answer.
 	Lists []string `json:"lists,omitempty"`
@@ -97,13 +100,13 @@ func Decide(o Options, has Has, name string) Finding {
 		}
 	}
 	if m, hit := coveringEntry(o.Deny, key); hit {
-		f.Blocked = true
+		f.Blocked, f.Others = true, true
 		if f.Matched == "" || len(m) >= len(f.Matched) {
 			f.Reason, f.Matched = ReasonDeny, m
 		}
 	}
 	if o.Canary && (target == FirefoxCanary || strings.HasSuffix(target, "."+FirefoxCanary)) {
-		f.Blocked = true
+		f.Blocked, f.Others = true, true
 		if f.Matched == "" {
 			f.Reason, f.Matched = ReasonCanary, FirefoxCanary
 		}

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -111,5 +112,23 @@ func TestParseLineRefusesWhatItCannotRead(t *testing.T) {
 	s, _, err := ParseLine([]byte(`{"time":"2026-09-27T00:00:00Z","client":"10.0.0.1","name":"a","type":"65","status":"nxdomain","reason":"deny","answer":"::1"}`))
 	if err != nil || s.Type != 65 || s.Status != StatusNXDomain || s.Reason != ReasonDeny || s.Answer != netip.IPv6Loopback() {
 		t.Errorf("read %+v, %v", s, err)
+	}
+}
+
+// Being blocked by more than a list survives the files, and an answer
+// without it writes nothing for it.
+func TestOthersRoundTripsThroughAFile(t *testing.T) {
+	t.Parallel()
+	for _, others := range []bool{true, false} {
+		e := Entry{Seq: 1, Time: time.Now().UTC().Truncate(time.Second), Name: "ab.example.test", Type: 1,
+			Status: StatusBlocked, Reason: ReasonList, Others: others}
+		line := appendRow(nil, &e, []string{"made-up-list-1"})
+		if got := strings.Contains(string(line), `"others"`); got != others {
+			t.Errorf("others %v wrote %s", others, line)
+		}
+		s, _, err := ParseLine(line)
+		if err != nil || s.Others != others {
+			t.Errorf("others %v read back %+v, %v", others, s, err)
+		}
 	}
 }

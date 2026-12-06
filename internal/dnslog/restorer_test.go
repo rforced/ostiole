@@ -189,3 +189,23 @@ func TestRestorerRefusesOnceTheLogMovedOn(t *testing.T) {
 		t.Errorf("after a clear: %d held, newest %d, on %v", total, l.Newest(), l.Enabled())
 	}
 }
+
+// A list is a name's only reason when the deny list did not block it
+// too.
+func TestAloneLeavesOutWhatOthersBlock(t *testing.T) {
+	t.Parallel()
+	now := time.Now().Add(-time.Hour)
+	l, r := restorer(t, model.QueryLog{Enabled: true}, week, 3)
+	for i, reason := range []Reason{ReasonList, ReasonDeny, ReasonList} {
+		s := stored(uint64(i+1), now.Add(time.Duration(i)*time.Second), fmt.Sprintf("n%d.example.test", i), StatusBlocked, "made-up-list-1")
+		s.Reason = reason
+		s.Others = i == 2
+		r.Push(s)
+	}
+	if n := done(t, r, 0); n != 3 {
+		t.Fatalf("kept %d, want 3", n)
+	}
+	if counts, _ := l.ListCounts(); counts["made-up-list-1"] != (ListCount{Blocked: 3, Alone: 1}) {
+		t.Errorf("counts %v", counts)
+	}
+}

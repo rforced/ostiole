@@ -48,6 +48,20 @@ func TestLookupTakesTheMostSpecificEntry(t *testing.T) {
 	}
 }
 
+// A deny entry above a list's more specific one blocks the name too, so
+// the list is not its only reason.
+func TestLookupSaysWhenMoreThanAListBlocks(t *testing.T) {
+	c := testCache(t)
+	cfg := testConfig()
+	cfg.Blocking.Deny = []string{"example.com"}
+	if f := Lookup(OptionsFor(cfg), c, "x.ads.example.com"); f.Reason != ReasonList || !f.Others {
+		t.Errorf("%+v", f)
+	}
+	if f := Lookup(OptionsFor(testConfig()), c, "x.ads.example.com"); f.Others {
+		t.Errorf("lists alone: %+v", f)
+	}
+}
+
 // With the lists off the deny list and the canary still answer, and a name
 // nothing names is reported as "the lists are off", not "no list has it".
 func TestLookupWithListsOff(t *testing.T) {

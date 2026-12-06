@@ -30,6 +30,7 @@ type fileRow struct {
 	Type   string    `json:"type"`
 	Status string    `json:"status"`
 	Reason string    `json:"reason,omitempty"`
+	Others bool      `json:"others,omitempty"`
 	Lists  []string  `json:"lists,omitempty"`
 	Answer string    `json:"answer,omitempty"`
 }
@@ -61,7 +62,7 @@ func (l *Log) Files() logfile.Log {
 func appendRow(buf []byte, e *Entry, names []string) []byte {
 	r := fileRow{
 		Seq: e.Seq, Time: e.Time, Name: e.Name,
-		Type: TypeName(e.Type), Status: e.Status.String(), Reason: e.Reason.String(),
+		Type: TypeName(e.Type), Status: e.Status.String(), Reason: e.Reason.String(), Others: e.Others,
 	}
 	if e.Client.IsValid() {
 		r.Client = e.Client.String()
@@ -87,7 +88,7 @@ func ParseLine(line []byte) (Stored, time.Time, error) {
 	if err := json.Unmarshal(line, &r); err != nil {
 		return Stored{}, time.Time{}, err
 	}
-	e := Entry{Seq: r.Seq, Time: r.Time, Name: r.Name, Reason: parseReason(r.Reason)}
+	e := Entry{Seq: r.Seq, Time: r.Time, Name: r.Name, Reason: parseReason(r.Reason), Others: r.Others}
 	var err error
 	if r.Client != "" {
 		if e.Client, err = netip.ParseAddr(r.Client); err != nil {

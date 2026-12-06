@@ -80,6 +80,7 @@ func classifyReply(x *Index, r reply) (Entry, []string) {
 	if e.Status != StatusBlocked {
 		return e, nil
 	}
+	e.Others = f.Others
 	switch f.Reason {
 	case dnsblock.ReasonDeny:
 		e.Reason = ReasonDeny
