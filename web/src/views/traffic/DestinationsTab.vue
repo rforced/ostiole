@@ -258,9 +258,10 @@ const countryOptions = computed(() => {
 /** What the Recording card says of the country table. */
 const geoLine = computed(() => {
   const g = geo.value
-  if (!g?.enabled) return countries.value && enabled.value ? 'Apply the draft to download it.' : ''
-  const from = g.source === 'maxmind' ? 'MaxMind' : 'the regional registries'
-  if (!g.fetchedAt) return `Not downloaded from ${from} yet.`
+  if (!g) return ''
+  if (!g.enabled) return countries.value && enabled.value ? 'Apply the draft to download it.' : ''
+  const from = g.source === 'maxmind' ? 'MaxMind' : g.source ? 'the regional registries' : ''
+  if (!g.fetchedAt) return from ? `Not downloaded from ${from} yet.` : 'Not downloaded yet.'
   return `From ${from}: ${formatCount(g.ranges ?? 0)} ranges, fetched ${formatWhen(g.fetchedAt)}.`
 })
 /** Six columns always, Device unless one is chosen, and Country while the table is on. */

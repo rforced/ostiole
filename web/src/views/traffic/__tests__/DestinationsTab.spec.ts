@@ -69,11 +69,14 @@ async function open({
   enabled = true,
   role = 'admin',
   page = {},
+  pending,
 }: {
   traffic?: Traffic | null
   enabled?: boolean
   role?: string
   page?: Partial<ServerTrafficDestinations>
+  /** A first read that has not landed. */
+  pending?: Promise<ServerTrafficDestinations>
 } = {}) {
   useAuthStore().user = sessionOf({ username: role, role })
   const config = useConfigStore()
@@ -100,6 +103,7 @@ async function open({
     geo: { enabled: false },
     ...page,
   })
+  if (pending) vi.mocked(api.traffic.destinations).mockReturnValue(pending)
   vi.mocked(api.traffic.devices).mockResolvedValue(
     fixture<TrafficDevices>({ devices: [{ id: 'a8:bb:cc:00:00:05', name: 'laptop' }] }),
   )
@@ -611,6 +615,24 @@ describe('DestinationsTab', () => {
       expect(w.find('select[aria-label="Country"]').exists()).toBe(false)
       expect(lastAsked()).not.toHaveProperty('country')
       expect(lastAsked()).toMatchObject({ sort: 'total', dir: 'desc' })
+    })
+
+    // Until the first read lands the router's state is not known.
+    it('says nothing of the table before the first read lands', async () => {
+      const { w } = await open({
+        traffic: { devices: true, destinations: { enabled: true, countries: true } },
+        pending: new Promise(() => {}),
+      })
+      expect(w.text()).not.toContain('Apply the draft to download it.')
+    })
+
+    it('does not name a source the router has not said', async () => {
+      const { w } = await open({
+        traffic: { devices: true, destinations: { enabled: true, countries: true } },
+        page: { geo: { enabled: true } },
+      })
+      expect(w.text()).toContain('Not downloaded yet.')
+      expect(w.text()).not.toContain('Not downloaded from')
     })
 
     it('shows the error of the last fetch', async () => {
