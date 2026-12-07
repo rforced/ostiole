@@ -80,6 +80,7 @@ func (k *contacts) get(dev, dest string) *contact {
 // kept no further back than cut. It says when the pair was last contacted
 // before, and whether it is new to the record.
 func (k *contacts) touch(dev, dest string, now, cut int64) (p *contact, prev int64, fresh bool) {
+	k.rewind(now)
 	if p = k.get(dev, dest); p != nil {
 		prev = p.last
 		p.first, p.last = max(p.first, cut), now
@@ -89,18 +90,44 @@ func (k *contacts) touch(dev, dest string, now, cut int64) (p *contact, prev int
 	return k.add(dev, dest, now, now), 0, true
 }
 
-// restore takes a pair from the files: its first contact the earliest the
-// files and memory know, no further back than cut, and its last the latest.
-func (k *contacts) restore(dev, dest string, first, last, cut int64) {
-	if p := k.get(dev, dest); p != nil {
-		p.first = max(min(p.first, first), cut)
-		if last > p.last {
-			p.last = last
-			k.raise(p)
-		}
+// restore takes a pair from the files at now: its first contact the earliest
+// the files and memory know, no further back than cut, and its last the
+// latest, no later than now. A line from before cut is not taken.
+func (k *contacts) restore(dev, dest string, first, last, cut, now int64) {
+	k.rewind(now)
+	last = min(last, now)
+	if last < cut {
 		return
 	}
-	k.add(dev, dest, max(first, cut), last)
+	first = min(first, last)
+	if p := k.get(dev, dest); p != nil {
+		if last > p.last {
+			p.last = k.ordered(last)
+			k.raise(p)
+		}
+		p.first = max(min(p.first, first), cut)
+		return
+	}
+	k.add(dev, dest, max(first, cut), k.ordered(last))
+}
+
+// rewind sets back every pair last contacted after now, which is what a
+// clock set back leaves, so the lists stay in the order of last contact and
+// expire never waits behind a pair from the future.
+func (k *contacts) rewind(now int64) {
+	for p := k.newest; p != nil && p.last > now; p = p.older {
+		p.last = now
+		p.first = min(p.first, now)
+	}
+}
+
+// ordered is t, or the last contact of the newest pair when that is later,
+// for a line restored out of order.
+func (k *contacts) ordered(t int64) int64 {
+	if k.newest != nil && k.newest.last > t {
+		return k.newest.last
+	}
+	return t
 }
 
 // add makes room for a pair, evicting from the device holding the most,
@@ -267,13 +294,13 @@ func (c *Counter) ClearSeen() {
 	c.seenRecs.reset()
 }
 
-// RestoreSeen puts back a pair from its file. It is for a restore, after
-// BeginRestore.
-func (c *Counter) RestoreSeen(l SeenLine) {
+// RestoreSeen puts back a pair from its file, as of when the restore began.
+// It is for a restore, after BeginRestore.
+func (c *Counter) RestoreSeen(l SeenLine, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.destOn {
 		return
 	}
-	c.contacts.restore(l.Device, l.Destination, l.First.Unix(), l.Time.Unix(), c.now().Add(-c.destKeep).Unix())
+	c.contacts.restore(l.Device, l.Destination, l.First.Unix(), l.Time.Unix(), now.Add(-c.destKeep).Unix(), now.Unix())
 }

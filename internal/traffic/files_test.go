@@ -321,7 +321,7 @@ func writeFiles(t *testing.T, r *router, w *logfile.Writer) fileLines {
 	if _, err := logfile.Stream(w.Dir, SeenFile, SeenFileVersion, math.MaxInt, time.Time{}, ParseSeen,
 		func(l SeenLine) {
 			got.seen++
-			fresh.c.RestoreSeen(l)
+			fresh.c.RestoreSeen(l, fresh.now)
 		}); err != nil {
 		t.Fatal(err)
 	}

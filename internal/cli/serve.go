@@ -940,7 +940,7 @@ func readTraffic(cfg *model.Config, counter *traffic.Counter, files *logfile.Wri
 			stats[traffic.DestinationsFile] = st
 			since = readSince(started, kept(traffic.SeenFile), cfg.System.Logging.MemoryKeep())
 			st, err = logfile.Stream(files.Dir, traffic.SeenFile, traffic.SeenFileVersion, math.MaxInt,
-				since, traffic.ParseSeen, counter.RestoreSeen)
+				since, traffic.ParseSeen, func(l traffic.SeenLine) { counter.RestoreSeen(l, started) })
 			if err != nil {
 				log.Warn("could not read all of the first contacts' files back", "err", err)
 			}

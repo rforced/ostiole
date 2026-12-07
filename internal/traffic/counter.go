@@ -309,6 +309,7 @@ func (c *Counter) follow(now time.Time) bool {
 		c.destSize = cfg.Traffic.Destinations.Size()
 		c.destKeep = cfg.System.Logging.MemoryKeep()
 		c.contacts.limit(cfg.Traffic.Destinations.Contacts())
+		c.contacts.rewind(now.Unix())
 		c.contacts.expire(now.Add(-c.destKeep).Unix())
 	}
 	if !dest {

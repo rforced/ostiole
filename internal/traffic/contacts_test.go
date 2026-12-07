@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -43,8 +44,8 @@ func (k *contacts) verify(t *testing.T) {
 	listed, prev := 0, int64(0)
 	var last *contact
 	for p := k.oldest; p != nil; p = p.newer {
-		if p.older != last || p.last < prev {
-			t.Fatalf("the list of every pair is broken at %q", p.dest)
+		if p.older != last || p.last < prev || p.first > p.last {
+			t.Fatalf("the list of every pair is broken at %q (first %d, last %d)", p.dest, p.first, p.last)
 		}
 		listed++
 		prev, last = p.last, p
@@ -351,7 +352,7 @@ func TestFirstIsNeverOlderThanTheMemoryDays(t *testing.T) {
 	fresh.c.BeginRestore(fresh.now)
 	for _, l := range written {
 		l.First = start
-		fresh.c.RestoreSeen(l)
+		fresh.c.RestoreSeen(l, fresh.now)
 	}
 	fresh.c.EndRestore(fresh.now)
 	p := fresh.c.contacts.get("10.0.0.5", "198.51.100.7")
@@ -377,7 +378,7 @@ func TestRestoreSeenRebuildsFirstAndLast(t *testing.T) {
 		{Time: at(1 * day), Device: "a", Destination: "x", First: at(3 * day)},
 		{Time: at(12 * time.Hour), Device: "b", Destination: "w", First: at(12 * time.Hour)},
 	} {
-		r.c.RestoreSeen(l)
+		r.c.RestoreSeen(l, r.now)
 		r.c.contacts.verify(t)
 	}
 	r.c.EndRestore(r.now)
@@ -496,4 +497,91 @@ func TestSwitchingDestinationsOffAndOnCountsOpenConnectionsAgain(t *testing.T) {
 	if got := lines(&r.c.seenRecs); len(got) != 1 {
 		t.Errorf("lines for the contact: %+v", got)
 	}
+}
+
+// A clock set back leaves pairs from the future; they are pulled back to
+// now, so the list stays in order and what is idle still expires.
+func TestAClockSetBackDoesNotStallTheExpiry(t *testing.T) {
+	t.Parallel()
+	k := &contacts{size: 10}
+	k.touch("a", "1", 10_000, 0)
+	k.touch("b", "1", 10_100, 0)
+	k.verify(t)
+	k.touch("c", "1", 100, 0)
+	k.verify(t)
+	if a, b := k.get("a", "1"), k.get("b", "1"); a.last != 100 || b.last != 100 || a.first > 100 || b.first > 100 {
+		t.Errorf("a %+v, b %+v", a, b)
+	}
+	k.expire(101)
+	k.verify(t)
+	if k.n != 0 {
+		t.Errorf("held %v", k.held())
+	}
+	k.touch("a", "1", 10_000, 0)
+	k.rewind(500)
+	k.verify(t)
+	if p := k.get("a", "1"); p.last != 500 || p.first != 500 {
+		t.Errorf("rewound to %+v", p)
+	}
+}
+
+// After the clock is set back a line never has a first after its time, and a
+// pair from the future is first seen now. A connection that ends is counted
+// whatever the clock says, which is how a contact can arrive out of order.
+func TestAClockSetBackWritesLinesTheRestoreAccepts(t *testing.T) {
+	t.Parallel()
+	r := destRouter(t)
+	r.step(5*time.Second, tcp(1, "10.0.0.5", "198.51.100.7", 443, 100, 100))
+	r.step(30*time.Hour, tcp(1, "10.0.0.5", "198.51.100.7", 443, 200, 200))
+	r.now = r.now.Add(-48 * time.Hour)
+	r.c.end(tcp(9, "10.0.0.5", "198.51.100.7", 443, 10, 10))
+	written := lines(&r.c.seenRecs)
+	if len(written) < 2 {
+		t.Fatalf("lines = %+v", written)
+	}
+	for _, l := range written {
+		raw, err := json.Marshal(l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ParseSeen(raw); err != nil {
+			t.Errorf("line %s: %v", raw, err)
+		}
+	}
+	if d := seenRow(t, r); !d.New || d.FirstSeen.After(r.now) {
+		t.Errorf("after the clock was set back: %+v, now %v", d, r.now)
+	}
+	r.c.contacts.verify(t)
+}
+
+// A restore counts from when it began, however long it takes: a line at the
+// edge of the memory days is kept with a first no later than its time, one
+// from the future is taken as now, and lines out of order keep the list in order.
+func TestRestoreSeenCountsFromWhenTheRestoreBegan(t *testing.T) {
+	t.Parallel()
+	r := destRouter(t)
+	keep := r.cfg.System.Logging.MemoryKeep()
+	started := r.now
+	r.c.BeginRestore(started)
+	r.now = started.Add(10 * time.Second)
+	edge := started.Add(-keep + 5*time.Second)
+	r.c.RestoreSeen(SeenLine{Time: edge, Device: "a", Destination: "x", First: started.Add(-keep - time.Hour)}, started)
+	r.c.RestoreSeen(SeenLine{Time: started.Add(-keep - time.Second), Device: "a", Destination: "old", First: started.Add(-keep - time.Hour)}, started)
+	r.c.RestoreSeen(SeenLine{Time: started.Add(time.Hour), Device: "b", Destination: "y", First: started.Add(time.Hour)}, started)
+	r.c.RestoreSeen(SeenLine{Time: started.Add(-time.Hour), Device: "c", Destination: "z", First: started.Add(-2 * time.Hour)}, started)
+	r.c.contacts.verify(t)
+	if got, want := r.c.contacts.held(), []string{"a/x", "b/y", "c/z"}; !slices.Equal(got, want) {
+		t.Fatalf("held %v, want %v", got, want)
+	}
+	if p := r.c.contacts.get("a", "x"); p.first != started.Add(-keep).Unix() || p.last != edge.Unix() {
+		t.Errorf("a/x first %v last %v", time.Unix(p.first, 0), time.Unix(p.last, 0))
+	}
+	if p := r.c.contacts.get("b", "y"); p.first != started.Unix() || p.last != started.Unix() {
+		t.Errorf("b/y first %v last %v", time.Unix(p.first, 0), time.Unix(p.last, 0))
+	}
+	if p := r.c.contacts.get("c", "z"); p.last != started.Unix() {
+		t.Errorf("c/z, restored out of order, last %v", time.Unix(p.last, 0))
+	}
+	r.c.EndRestore(started)
+	r.c.contacts.verify(t)
 }
