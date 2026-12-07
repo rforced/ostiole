@@ -53,12 +53,13 @@ jobs:
           bun-version: 1.4.5
       - run: bun install --frozen-lockfile
       # glob and minimatch are fixed only in majors that no dependant allows:
-      # glob 13.0.7 (fix 14.0.6, GHSA-qxr8-q827-836c) is held by js-beautify
-      # 2.0.3 (^13.0.6); minimatch 10.2.6 (GHSA-g3hv-75wg-m249, fix 11.0.1;
-      # GHSA-c859-jr93-m5j4, fix 11.0.8) by glob 13 (^10.2.2) and editorconfig
+      # glob 13.0.7 (fix 14.0.6, GHSA-qxr8-q827-836c and GHSA-c6wh-w8c3-cv3g)
+      # is held by js-beautify 2.0.3 (^13.0.6); minimatch 10.2.6
+      # (GHSA-g3hv-75wg-m249, fix 11.0.1; GHSA-c859-jr93-m5j4, fix 11.0.8)
+      # by glob 13 (^10.2.2) and editorconfig
       # 3.0.2 (~10.2.4). All sit under @vue/test-utils > js-beautify, a dev-only test
       # dependency that never sees untrusted input.
-      - run: bun audit --ignore=GHSA-g3hv-75wg-m249 --ignore=GHSA-qxr8-q827-836c --ignore=GHSA-c859-jr93-m5j4
+      - run: bun audit --ignore=GHSA-g3hv-75wg-m249 --ignore=GHSA-qxr8-q827-836c --ignore=GHSA-c859-jr93-m5j4 --ignore=GHSA-c6wh-w8c3-cv3g
 
   gitleaks:
     name: gitleaks

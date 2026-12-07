@@ -174,7 +174,7 @@ tasks:
     desc: Dependency vulnerability scans
     cmds:
       - task: go:vuln
-      - cmd: cd web && bun audit --ignore=GHSA-g3hv-75wg-m249 --ignore=GHSA-qxr8-q827-836c --ignore=GHSA-c859-jr93-m5j4
+      - cmd: cd web && bun audit --ignore=GHSA-g3hv-75wg-m249 --ignore=GHSA-qxr8-q827-836c --ignore=GHSA-c859-jr93-m5j4 --ignore=GHSA-c6wh-w8c3-cv3g
 
   ci:
     desc: What CI runs
