@@ -122,8 +122,8 @@ func (m *Manager) set(st State, version, msg string, done, total int64) {
 }
 
 // Check looks for a newer release on the channel and records what it
-// found. Every check goes through here, so pressing the button on the
-// page warms the same cache the nightly cron does.
+// found. A check of the channel the router follows goes through here, so
+// pressing the button on the page warms the same cache the nightly cron does.
 func (m *Manager) Check(ctx context.Context, ch Channel) (*Check, error) {
 	chk, err := m.Client.Check(ctx, m.Current, ch)
 	now := time.Now()

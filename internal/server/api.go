@@ -663,7 +663,14 @@ func (a *api) updateCheck(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	chk, err := a.updater.Check(r.Context(), ch)
+	var chk *update.Check
+	if ch == update.Channel(a.updates().OstioleChannel()) {
+		chk, err = a.updater.Check(r.Context(), ch)
+	} else {
+		// A draft's channel is not the one this router follows, and the
+		// cache holds what it found about that one.
+		chk, err = a.updater.Client.Check(r.Context(), a.updater.Current, ch)
+	}
 	if err != nil {
 		return &upstream{err}
 	}

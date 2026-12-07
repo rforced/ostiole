@@ -7,6 +7,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -160,5 +161,57 @@ func TestUpdateApplyWithoutAnUpdater(t *testing.T) {
 	srv, _, _ := roleServer(t)
 	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/update/apply", nil); resp.StatusCode != http.StatusServiceUnavailable {
 		t.Errorf("apply: %d %s, want 503", resp.StatusCode, raw)
+	}
+}
+
+// The button checks the channel the page shows, which may be a draft's.
+// Only a check of the channel the router follows is written down; one of
+// another channel is answered and forgotten, or the dashboard would lose
+// the warning for the release it does follow.
+func TestUpdateCheckOfAnotherChannelLeavesTheCacheAlone(t *testing.T) {
+	t.Parallel()
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		rel := func(tag string, pre bool) map[string]any {
+			return map[string]any{
+				"tag_name": tag, "prerelease": pre, "published_at": "2026-09-15T00:00:00Z",
+				"body": "Security-Release: yes", "html_url": "https://example.com/" + tag,
+				"assets": []map[string]any{{"name": update.AssetName(tag[1:]), "browser_download_url": "https://example.com/x", "size": 1}},
+			}
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]any{rel("v0.5.0-beta.1", true), rel("v0.4.0", false)})
+	}))
+	t.Cleanup(github.Close)
+	var m *update.Manager
+	srv, _ := updaterServer(t, func(dir string) *update.Manager {
+		m = checkedUpdater(dir)
+		m.Client = &update.Client{Repo: update.DefaultRepo, BaseURL: github.URL, RetryWait: time.Millisecond}
+		return m
+	})
+	before := m.Cached()
+
+	check := func(channel string) update.Check {
+		t.Helper()
+		resp, raw := do(t, srv, http.MethodGet, "/api/v1/update/check?channel="+channel, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %s", channel, resp.StatusCode, raw)
+		}
+		var body updateCheckReply
+		if err := json.Unmarshal(raw, &body); err != nil || body.Check == nil {
+			t.Fatalf("%s: %s, %v", channel, raw, err)
+		}
+		return *body.Check
+	}
+	if got := check("beta"); got.Channel != update.Beta || got.Latest != "0.5.0-beta.1" || !got.Available {
+		t.Errorf("the page is shown %+v, want what the beta channel has", got)
+	}
+	if after := m.Cached(); !reflect.DeepEqual(after, before) {
+		t.Errorf("a check of the beta channel changed what is known about stable:\n%+v\n%+v", after, before)
+	}
+
+	if got := check("stable"); got.Channel != update.Stable || got.Latest != "0.4.0" {
+		t.Errorf("stable = %+v", got)
+	}
+	if after := m.Cached(); !after.LastCheck.After(before.LastCheck) || after.Channel != update.Stable {
+		t.Errorf("a check of the channel in force was not written down: %+v", after)
 	}
 }

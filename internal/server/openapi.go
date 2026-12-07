@@ -257,7 +257,7 @@ var routeDocs = map[string]routeDoc{
 	"POST /api/v1/users/{name}/password":           {summary: "Set another account's password, ending its sessions.", role: auth.RoleAdmin},
 	"POST /api/v1/users/{name}/username":           {summary: "Rename an account, keeping its role and sessions.", role: auth.RoleAdmin},
 	"DELETE /api/v1/users/{name}/mfa":              {summary: "Remove another account's authenticator app and passkeys; not your own. Answers with the account list.", role: auth.RoleAdmin},
-	"GET /api/v1/update/check":                     {summary: "Ask GitHub now whether a newer release exists, and cache the answer.", role: auth.RoleAdmin},
+	"GET /api/v1/update/check":                     {summary: "Ask GitHub now whether a newer release exists. Only the answer for the channel this router follows is cached.", role: auth.RoleAdmin},
 	"POST /api/v1/update/apply":                    {summary: "Download and install a release.", role: auth.RoleAdmin},
 	"POST /api/v1/system/updates/apply":            {summary: "Install the distro packages the update mode allows. The body may ask for security fixes alone and name packages never to upgrade; without them the configuration decides.", role: auth.RoleAdmin},
 	"POST /api/v1/system/reboot":                   {summary: "Reboot this router.", role: auth.RoleAdmin},
