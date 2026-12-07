@@ -84,6 +84,7 @@ func TestParseRegistryRefusals(t *testing.T) {
 		{"ipv4 summary short", strings.Replace(good, "|ipv4|*|1|summary", "|ipv4|*|2|summary", 1), "ipv4 records, its summary says 2"},
 		{"ipv6 summary long", strings.Replace(good, "|ipv6|*|1|summary", "|ipv6|*|0|summary", 1), "ipv6 records, its summary says 0"},
 		{"a record the summary does not count", good + "arin|US|ipv4|192.0.2.64|64|20200101|available|x\n", "ipv4 records, its summary says 1"},
+		{"a second summary", good + "arin|*|ipv4|*|1|summary\n", "second ipv4 summary"},
 		{"no ipv6 summary", strings.Replace(good, "arin|*|ipv6|*|1|summary\n", "", 1), "no ipv6 summary"},
 		{"summary that is not a number", strings.Replace(good, "|ipv4|*|1|summary", "|ipv4|*|many|summary", 1), "not a number"},
 		{"another registry's header", registryBody("ripencc", goodV4, goodV6), "does not name arin"},
@@ -159,6 +160,8 @@ func TestReadCacheRefusals(t *testing.T) {
 		t.Fatalf("a good file: %v, %d, %v", at, n, err)
 	}
 	for name, body := range map[string]string{
+		"a time of zero":   "ostiole-registry|1|arin|0|2\n" + rows,
+		"a negative time":  "ostiole-registry|1|arin|-62135596800|2\n" + rows,
 		"empty":            "",
 		"the wrong count":  "ostiole-registry|1|arin|1796000000|3\n" + rows,
 		"too short":        "ostiole-registry|1|arin|1796000000|1\n" + rows,
@@ -173,5 +176,44 @@ func TestReadCacheRefusals(t *testing.T) {
 		if _, _, err := readCache(write(body), "arin", nil); err == nil {
 			t.Errorf("%s: read", name)
 		}
+	}
+}
+
+// A file larger than a download could be is not read, and a first line that
+// would not fit where it was left is not written over the rows.
+func TestCacheFilesAreBounded(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	big := filepath.Join(dir, "registry-arin.txt")
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(registryDownload + 1); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, _, err := readCache(big, "arin", nil); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Errorf("a file past the limit: err = %v", err)
+	}
+
+	path := filepath.Join(dir, "registry-ripencc.txt")
+	out := newCacheOut(path, dir, "ripencc")
+	out.add("DE", "ipv4", "192.0.2.0", "64")
+	if err := out.commit(time.Unix(10_000_000_000, 0)); err == nil {
+		t.Error("a first line of another width was written")
+	}
+	out.discard()
+	if exists(path) {
+		t.Error("the file was put in place")
+	}
+
+	out = newCacheOut(path, dir, "ripencc")
+	out.add("DE", "ipv4", "192.0.2.0", "64")
+	if err := out.commit(time.Unix(1796000000, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if at, n, err := readCache(path, "ripencc", nil); err != nil || n != 1 || at.Unix() != 1796000000 {
+		t.Errorf("a good file: %v, %d, %v", at, n, err)
 	}
 }

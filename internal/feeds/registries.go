@@ -157,6 +157,9 @@ func parseRegistry(name string, r io.Reader, keep func(k kept, country, family, 
 			if err != nil || n < 0 {
 				return fmt.Errorf("line %d: the summary count %q is not a number", line, f[4])
 			}
+			if seen[fam] {
+				return fmt.Errorf("line %d: a second %s summary", line, f[2])
+			}
 			sum[fam], seen[fam] = n, true
 			continue
 		}
@@ -215,6 +218,9 @@ func readCache(path, name string, add func(kept) error) (time.Time, int, error) 
 		return time.Time{}, 0, err
 	}
 	defer f.Close()
+	if st, err := f.Stat(); err == nil && st.Size() > registryDownload {
+		return time.Time{}, 0, fmt.Errorf("the file is larger than %d bytes", registryDownload)
+	}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 1024), registryLine)
 	if !sc.Scan() {
@@ -226,7 +232,7 @@ func readCache(path, name string, add func(kept) error) (time.Time, int, error) 
 	}
 	at, err1 := strconv.ParseInt(h[3], 10, 64)
 	want, err2 := strconv.Atoi(h[4])
-	if err1 != nil || err2 != nil || want < 0 {
+	if err1 != nil || err2 != nil || at <= 0 || want < 0 {
 		return time.Time{}, 0, errors.New("the first line does not read")
 	}
 	n := 0
@@ -259,11 +265,12 @@ func readCache(path, name string, add func(kept) error) (time.Time, int, error) 
 // write that fails stays failed: the download goes on, and the table is
 // built from memory.
 type cacheOut struct {
-	f    *atomicfile.File
-	w    *bufio.Writer
-	name string
-	n    int
-	err  error
+	f       *atomicfile.File
+	w       *bufio.Writer
+	name    string
+	n       int
+	headLen int
+	err     error
 }
 
 func newCacheOut(path, dir, name string) *cacheOut {
@@ -275,7 +282,11 @@ func newCacheOut(path, dir, name string) *cacheOut {
 		return o
 	}
 	o.w = bufio.NewWriterSize(o.f, 64<<10)
-	o.err = o.header(time.Now(), 0, o.w)
+	var head strings.Builder
+	if o.err = o.header(time.Now(), 0, &head); o.err == nil {
+		o.headLen = head.Len()
+		_, o.err = o.w.WriteString(head.String())
+	}
 	return o
 }
 
@@ -304,6 +315,9 @@ func (o *cacheOut) commit(at time.Time) error {
 	var head strings.Builder
 	if err := o.header(at, o.n, &head); err != nil {
 		return err
+	}
+	if head.Len() != o.headLen {
+		return errors.New("the first line would not fit where it was left")
 	}
 	if _, err := o.f.WriteAt([]byte(head.String()), 0); err != nil {
 		return err

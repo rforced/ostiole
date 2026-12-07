@@ -253,6 +253,27 @@ func TestBuilderOverlapsAndOrder(t *testing.T) {
 	}
 }
 
+// Two ranges that are the same but for their country come out the same
+// whichever arrived first.
+func TestBuilderTiesAreBrokenByCountry(t *testing.T) {
+	t.Parallel()
+	for _, order := range [][]string{{"us", "de"}, {"de", "us"}} {
+		b := newBuilder(1 << 20)
+		for _, cc := range order {
+			if err := b.add4(v4r(10, 20, cc)); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.add6(v6r("2001:db8::", "2001:db8::ff", cc)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := b.finish("registries", time.Time{})
+		if len(got.v4) != 1 || string(got.v4[0].cc[:]) != "de" || len(got.v6) != 1 || string(got.v6[0].cc[:]) != "de" {
+			t.Errorf("arrived %v: v4 %v, v6 %v", order, got.v4, got.v6)
+		}
+	}
+}
+
 // A builder at its cap merges what it holds once more; if that frees less
 // than a quarter it stops, and its slices grow by a fixed step.
 func TestBuilderCap(t *testing.T) {

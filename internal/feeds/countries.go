@@ -789,7 +789,7 @@ func next6(a [16]byte) [16]byte {
 // dropped when it ends inside it too.
 func mergeV4(s []v4Range) []v4Range {
 	slices.SortFunc(s, func(a, b v4Range) int {
-		return cmp.Or(cmp.Compare(a.from, b.from), cmp.Compare(a.to, b.to))
+		return cmp.Or(cmp.Compare(a.from, b.from), cmp.Compare(a.to, b.to), bytes.Compare(a.cc[:], b.cc[:]))
 	})
 	out := s[:0]
 	for _, r := range s {
@@ -816,7 +816,7 @@ func mergeV4(s []v4Range) []v4Range {
 
 func mergeV6(s []v6Range) []v6Range {
 	slices.SortFunc(s, func(a, b v6Range) int {
-		return cmp.Or(bytes.Compare(a.from[:], b.from[:]), bytes.Compare(a.to[:], b.to[:]))
+		return cmp.Or(bytes.Compare(a.from[:], b.from[:]), bytes.Compare(a.to[:], b.to[:]), bytes.Compare(a.cc[:], b.cc[:]))
 	})
 	out := s[:0]
 	for _, r := range s {
