@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,6 +66,7 @@ type registryServer struct {
 	status map[string]int
 	hold   map[string]chan struct{}
 	hits   map[string]int
+	order  []string
 }
 
 func newRegistryServer(t *testing.T) *registryServer {
@@ -74,6 +76,7 @@ func newRegistryServer(t *testing.T) *registryServer {
 		name := strings.TrimPrefix(r.URL.Path, "/")
 		s.mu.Lock()
 		s.hits[name]++
+		s.order = append(s.order, name)
 		body, status, hold := s.bodies[name], s.status[name], s.hold[name]
 		s.mu.Unlock()
 		if hold != nil {
@@ -950,6 +953,73 @@ func TestViewsRaceWithSwitches(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+func (s *registryServer) asked() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.order)
+}
+
+// A registry is asked a day's spread after its month, worked out from its
+// own fetch time: the same on every read, different between fetches.
+func TestRegistryJitter(t *testing.T) {
+	t.Parallel()
+	base := time.Unix(1796000000, 0)
+	seen := map[time.Duration]bool{}
+	for i := range 200 {
+		at := base.Add(time.Duration(i) * time.Second)
+		j := jitter("arin", at)
+		if j < 0 || j >= 24*time.Hour || j != jitter("arin", at) || j%time.Second != 0 {
+			t.Fatalf("jitter = %v", j)
+		}
+		seen[j] = true
+	}
+	if len(seen) < 100 {
+		t.Errorf("200 fetch times gave %d distinct jitters", len(seen))
+	}
+	if jitter("arin", base) == jitter("apnic", base) && jitter("arin", base.Add(time.Second)) == jitter("apnic", base.Add(time.Second)) {
+		t.Error("two registries fetched together share a jitter")
+	}
+
+	r := &registry{name: "arin", held: true, fetched: base}
+	month := base.Add(registryPeriod + jitter("arin", base))
+	for _, c := range []struct {
+		at  time.Time
+		due bool
+	}{{month.Add(-time.Minute), false}, {month.Add(time.Minute), true}} {
+		if got := r.due(c.at); got != c.due {
+			t.Errorf("due at %v = %v, want %v", c.at.Sub(month), got, c.due)
+		}
+	}
+}
+
+// A pass asks the registries in the order shuffle gives, a different one now
+// and then.
+func TestRegistriesAreAskedInAShuffledOrder(t *testing.T) {
+	t.Parallel()
+	s := newRegistryServer(t)
+	c := newCountries(t.TempDir(), s)
+	c.shuffle = func(names []string) { slices.Reverse(names) }
+	c.pass(context.Background(), countriesOn(""))
+	if got := strings.Join(s.asked(), " "); got != "afrinic lacnic apnic ripencc arin" {
+		t.Errorf("asked %s", got)
+	}
+
+	orders := map[string]bool{}
+	for range 12 {
+		s := newRegistryServer(t)
+		c := newCountries(t.TempDir(), s)
+		c.pass(context.Background(), countriesOn(""))
+		got := s.asked()
+		if len(got) != 5 {
+			t.Fatalf("asked %v", got)
+		}
+		orders[strings.Join(got, " ")] = true
+	}
+	if len(orders) < 2 {
+		t.Errorf("twelve passes asked in one order: %v", orders)
+	}
 }
 
 // The real registries are reached over the internet's public addresses

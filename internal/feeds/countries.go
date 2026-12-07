@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"net/netip"
 	"os"
@@ -101,6 +102,8 @@ type Countries struct {
 	registryCap, maxMindCap int64
 	maxDownload             int64
 	timeout                 time.Duration
+	// shuffle puts the registries in the order a pass asks them.
+	shuffle func([]string)
 }
 
 // maxMindTried is what the pass remembers of the zip it last read.
@@ -126,6 +129,9 @@ func NewCountries(dir string, f *Fetcher) *Countries {
 		maxMindCap:  model.CountryMaxMindBytes / 2,
 		maxDownload: registryDownload,
 		timeout:     registryTimeout,
+		shuffle: func(names []string) {
+			rand.Shuffle(len(names), func(i, j int) { names[i], names[j] = names[j], names[i] }) //nolint:gosec // only the order of five fetches
+		},
 	}
 	c.reset()
 	return c
@@ -135,7 +141,7 @@ func (c *Countries) reset() {
 	c.loaded = false
 	c.regs = make(map[string]*registry, len(registries))
 	for _, r := range registries {
-		c.regs[r.name] = &registry{}
+		c.regs[r.name] = &registry{name: r.name}
 	}
 	c.source, c.mm, c.askErr, c.buildErr = "", maxMindTried{}, "", ""
 }
@@ -355,12 +361,17 @@ func (c *Countries) passRegistries(ctx context.Context) {
 		c.rebuild()
 	}
 	c.publish()
-	for _, r := range registries {
+	names := make([]string, len(registries))
+	for i, r := range registries {
+		names[i] = r.name
+	}
+	c.shuffle(names)
+	for _, name := range names {
 		if ctx.Err() != nil {
 			return
 		}
-		if c.regs[r.name].due(time.Now()) {
-			c.fetchRegistry(ctx, r.name)
+		if c.regs[name].due(time.Now()) {
+			c.fetchRegistry(ctx, name)
 			c.publish()
 		}
 	}
@@ -547,7 +558,7 @@ func (c *Countries) passMaxMind(ctx context.Context, cfg *model.Config, key stri
 	}
 	now := time.Now()
 	st, statErr := os.Stat(filepath.Join(c.dir, maxMindFile))
-	wanted := statErr != nil || (!aliasesUseMaxMind(cfg) && now.Sub(st.ModTime()) >= registryPeriod)
+	wanted := statErr != nil || (!aliasesUseMaxMind(cfg) && now.Sub(st.ModTime()) >= registryPeriod+jitter(sourceMaxMind, st.ModTime()))
 	if !wanted {
 		// Whatever stopped the last ask has been seen to: a kept zip that
 		// an alias refresh brought, or one that is not due.

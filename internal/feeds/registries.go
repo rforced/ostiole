@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"math"
 	"net/netip"
@@ -317,8 +318,17 @@ func (o *cacheOut) discard() {
 	}
 }
 
+// jitter spreads the monthly fetches of different routers over a day. It is
+// worked out from the fetch itself, so a restart reads the same one.
+func jitter(name string, fetched time.Time) time.Duration {
+	h := fnv.New64a()
+	_, _ = fmt.Fprintf(h, "%s|%d", name, fetched.Unix())
+	return time.Duration(h.Sum64()%86400) * time.Second
+}
+
 // registry is what the table knows of one registry's file.
 type registry struct {
+	name    string
 	held    bool
 	fetched time.Time
 	// fails counts the failures in a row; failedAt is the last, and started
@@ -349,7 +359,7 @@ func (r *registry) due(now time.Time) bool {
 	if r.fails > 0 && now.Before(r.failedAt.Add(r.wait())) {
 		return false
 	}
-	return !r.held || now.Sub(r.fetched) >= registryPeriod
+	return !r.held || now.Sub(r.fetched) >= registryPeriod+jitter(r.name, r.fetched)
 }
 
 func (c *Countries) writeTried(name string, r *registry) {
