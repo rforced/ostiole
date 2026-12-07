@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -174,5 +175,53 @@ func TestAFailedUpdateSaysWhyAndCanBeRetried(t *testing.T) {
 				t.Errorf("binary after the second press = %q", raw)
 			}
 		})
+	}
+}
+
+// A security release installed by hand fixes nothing more, so a plain
+// release that came out after it is not one.
+func TestCachedForgetsASecurityReleaseThatIsInstalled(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		current  string
+		security []string
+		want     []string
+	}{
+		"not installed yet":     {"0.2.0", []string{"v0.3.0"}, []string{"v0.3.0"}},
+		"installed by hand":     {"0.3.0", []string{"v0.3.0"}, nil},
+		"one of two is behind":  {"0.3.0", []string{"v0.4.0", "v0.3.0"}, []string{"v0.4.0"}},
+		"a build made from it":  {"v0.3.0-4-gabc1234", []string{"v0.3.0"}, nil},
+		"the newest is the fix": {"0.3.0", []string{"v0.5.0"}, []string{"v0.5.0"}},
+	} {
+		m := &Manager{Current: tc.current, Cache: NewCache(t.TempDir())}
+		m.Cache.Update(func(s *Snapshot) {
+			*s = Snapshot{
+				LastCheck: time.Now(), Channel: Stable, Latest: "0.5.0", Available: true,
+				Security: true, SecurityReleases: slices.Clone(tc.security),
+			}
+		})
+		got := m.Cached()
+		if !got.Available || got.Security != (len(tc.want) > 0) || !slices.Equal(got.SecurityReleases, tc.want) {
+			t.Errorf("%s: %+v, want security releases %q", name, got, tc.want)
+		}
+		if !slices.Equal(m.Cache.Snapshot().SecurityReleases, tc.security) {
+			t.Errorf("%s: reading the check changed what is stored: %q", name, m.Cache.Snapshot().SecurityReleases)
+		}
+	}
+}
+
+// A security release with no tarball for this platform is not one the
+// router can install, as the check itself says.
+func TestCachedSecurityNeedsAReleaseToInstall(t *testing.T) {
+	t.Parallel()
+	m := &Manager{Current: "0.3.0", Cache: NewCache(t.TempDir())}
+	m.Cache.Update(func(s *Snapshot) {
+		*s = Snapshot{
+			LastCheck: time.Now(), Channel: Stable, Latest: "0.4.0", Available: false,
+			SecurityReleases: []string{"v0.4.0"},
+		}
+	})
+	if got := m.Cached(); got.Available || got.Security {
+		t.Errorf("cached = %+v, want nothing to install", got)
 	}
 }

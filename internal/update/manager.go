@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -159,6 +160,15 @@ func (m *Manager) Cached() Snapshot {
 	s.Current = m.Current
 	if !Newer(m.Current, s.Latest) {
 		s.Available, s.Security, s.SecurityReleases = false, false, nil
+		return s
+	}
+	// A security release installed by hand fixes nothing more, whatever
+	// came out after it.
+	if len(s.SecurityReleases) > 0 {
+		s.SecurityReleases = slices.DeleteFunc(slices.Clone(s.SecurityReleases), func(tag string) bool {
+			return !Newer(m.Current, tag)
+		})
+		s.Security = s.Available && len(s.SecurityReleases) > 0
 	}
 	return s
 }
