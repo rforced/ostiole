@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"ostiole/internal/fetch"
 	"ostiole/internal/model"
 )
 
@@ -949,4 +950,23 @@ func TestViewsRaceWithSwitches(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+// The real registries are reached over the internet's public addresses
+// only; a test's server in their place is read as a list inside the network.
+func TestRegistriesAreReachedOnThePublicInternet(t *testing.T) {
+	t.Parallel()
+	c := NewCountries(t.TempDir(), testFetcher())
+	if c.reach() != fetch.Internet {
+		t.Error("the registries' own hosts are reached from anywhere")
+	}
+	c.URL = func(string) string { return "" }
+	if c.reach() != fetch.Named {
+		t.Error("a test's server is not read as named")
+	}
+	for _, r := range registries {
+		if !strings.HasPrefix(r.url, "https://") {
+			t.Errorf("%s is asked over %s", r.name, r.url)
+		}
+	}
 }

@@ -498,7 +498,7 @@ func (c *Countries) download(ctx context.Context, name string, reg *registry) (s
 func (c *Countries) get(ctx context.Context, url string) (*http.Response, error) {
 	var resp *http.Response
 	err := retry.Do(ctx, c.f.RetryWait, retry.Transient, func() error {
-		r, err := c.f.Getter.Get(ctx, url, version.Agent, fetch.Named)
+		r, err := c.f.Getter.Get(ctx, url, version.Agent, c.reach())
 		if err != nil {
 			return err
 		}
@@ -510,6 +510,15 @@ func (c *Countries) get(ctx context.Context, url string) (*http.Response, error)
 		return nil
 	})
 	return resp, err
+}
+
+// reach is where a registry's file may be asked for: the internet's public
+// addresses, unless a test has put its own server in the registry's place.
+func (c *Countries) reach() fetch.Reach {
+	if c.URL != nil {
+		return fetch.Named
+	}
+	return fetch.Internet
 }
 
 // countedReader counts what it reads.
