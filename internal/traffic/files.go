@@ -47,6 +47,8 @@ type records[T any] struct {
 	start int
 	n     int
 	seq   uint64
+	// cleared is the number of the newest line let go by a reset.
+	cleared uint64
 }
 
 // push adds a line. The ring doubles towards recordsKept as lines come,
@@ -78,6 +80,13 @@ func (r *records[T]) reset() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.buf, r.start, r.n = nil, 0, 0
+	r.cleared = r.seq
+}
+
+func (r *records[T]) clearedSeq() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cleared
 }
 
 func (r *records[T]) after(seq uint64, out []record[T]) (int, bool) {
@@ -156,26 +165,26 @@ func (c *Counter) FileLogs() []logfile.Log {
 		{
 			Name: LinksFile, Version: FileVersion, MaxDays: MinuteDays,
 			On:     func(*model.Config) bool { return true },
-			Newest: c.linkRecs.newest, Size: recordsSize,
+			Newest: c.linkRecs.newest, Cleared: c.linkRecs.clearedSeq, Size: recordsSize,
 			Lines: minutes(&c.linkRecs),
 		},
 		{
 			Name: DevicesFile, Version: FileVersion, MaxDays: MinuteDays,
 			On:     func(cfg *model.Config) bool { return cfg.Traffic.Devices },
-			Newest: c.deviceRecs.newest, Size: recordsSize,
+			Newest: c.deviceRecs.newest, Cleared: c.deviceRecs.clearedSeq, Size: recordsSize,
 			Lines: minutes(&c.deviceRecs),
 		},
 		{
 			Name: DestinationsFile, Version: FileVersion,
 			On:     func(cfg *model.Config) bool { return cfg.Traffic.DestinationsOn() },
-			Newest: c.destRecs.newest, Size: recordsSize,
+			Newest: c.destRecs.newest, Cleared: c.destRecs.clearedSeq, Size: recordsSize,
 			Lines: logfile.Lines(c.destRecs.after, recordSeq[HourLine], recordTime[HourLine],
 				func() func([]byte, *record[HourLine]) []byte { return appendJSON[HourLine] }),
 		},
 		{
 			Name: SeenFile, Version: SeenFileVersion,
 			On:     func(cfg *model.Config) bool { return cfg.Traffic.DestinationsOn() },
-			Newest: c.seenRecs.newest, Size: recordsSize,
+			Newest: c.seenRecs.newest, Cleared: c.seenRecs.clearedSeq, Size: recordsSize,
 			Lines: logfile.Lines(c.seenRecs.after, recordSeq[SeenLine], recordTime[SeenLine],
 				func() func([]byte, *record[SeenLine]) []byte { return appendJSON[SeenLine] }),
 		},

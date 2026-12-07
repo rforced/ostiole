@@ -32,6 +32,7 @@ type ring struct {
 	mu      sync.Mutex
 	entries []entry
 	seq     uint64
+	cleared uint64
 	size    int
 }
 
@@ -68,12 +69,27 @@ func (r *ring) clear() {
 	r.entries = nil
 }
 
+// reset lets go of every entry on purpose, as a ring cleared outside the
+// writer does.
+func (r *ring) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.entries, r.cleared = nil, r.seq
+}
+
+func (r *ring) droppedSeq() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cleared
+}
+
 func (r *ring) desc(name string, on *bool) Log {
 	return Log{
 		Name: name, Version: 1,
-		On:     func(*model.Config) bool { return on == nil || *on },
-		Newest: r.Newest,
-		Size:   func() int { return r.size },
+		On:      func(*model.Config) bool { return on == nil || *on },
+		Newest:  r.Newest,
+		Cleared: r.droppedSeq,
+		Size:    func() int { return r.size },
 		Lines: Lines(r.After, func(e *entry) uint64 { return e.Seq }, func(e *entry) time.Time { return e.Time },
 			func() func([]byte, *entry) []byte {
 				return func(buf []byte, e *entry) []byte {
@@ -577,5 +593,64 @@ func TestSaysToRepairAReadOnlyDirectory(t *testing.T) {
 	}
 	if err := sealed("x", syscall.EACCES); err.Error() != syscall.EACCES.Error() {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// Entries a log let go on purpose, in a Clear or a switch-off the writer has
+// not seen yet, are neither counted lost nor left unwritten, and what comes
+// after is written.
+func TestEntriesLetGoOnPurposeAreNeitherLostNorUnwritten(t *testing.T) {
+	t.Parallel()
+	g := newRig(t, 100)
+	g.r.add(g.clock.t, "a")
+	g.w.writeDue(true)
+	for _, w := range []string{"b", "c", "d"} {
+		g.r.add(g.clock.t, w)
+	}
+	g.r.reset()
+	if st := g.w.Status().Logs[0]; st.Unwritten != 0 {
+		t.Errorf("unwritten = %d after the reset", st.Unwritten)
+	}
+	g.w.writeDue(true)
+	if st := g.w.Status().Logs[0]; st.Lost != 0 || st.Unwritten != 0 {
+		t.Errorf("lost = %d, unwritten = %d", st.Lost, st.Unwritten)
+	}
+	g.r.add(g.clock.t, "e")
+	g.w.writeDue(true)
+	got := memberLines(t, filepath.Join(g.w.Dir, "test", "2026-09-27"+suffix))
+	if !slices.EqualFunc(got, [][]string{{"a"}, {"e"}}, slices.Equal) {
+		t.Errorf("members = %v", got)
+	}
+	if st := g.w.Status().Logs[0]; st.Lost != 0 {
+		t.Errorf("lost = %d", st.Lost)
+	}
+}
+
+// Entries let go while the files were off are not waiting when they go on.
+func TestEntriesLetGoWhileTheFilesWereOffAreNotWaiting(t *testing.T) {
+	t.Parallel()
+	g := newRig(t, 100)
+	g.cfg.System.Logging.Files.Enabled = false
+	g.w.follow()
+	for _, w := range []string{"a", "b", "c"} {
+		g.r.add(g.clock.t, w)
+	}
+	g.r.reset()
+	g.cfg.System.Logging.Files.Enabled = true
+	g.w.follow()
+	if st := g.w.Status().Logs[0]; st.Unwritten != 0 {
+		t.Errorf("unwritten = %d", st.Unwritten)
+	}
+	g.r.add(g.clock.t, "d")
+	if st := g.w.Status().Logs[0]; st.Unwritten != 1 {
+		t.Errorf("unwritten = %d, want the one line since", st.Unwritten)
+	}
+	g.w.writeDue(true)
+	got := memberLines(t, filepath.Join(g.w.Dir, "test", "2026-09-27"+suffix))
+	if !slices.EqualFunc(got, [][]string{{"d"}}, slices.Equal) {
+		t.Errorf("members = %v", got)
+	}
+	if st := g.w.Status().Logs[0]; st.Lost != 0 {
+		t.Errorf("lost = %d", st.Lost)
 	}
 }

@@ -46,6 +46,10 @@ type Log struct {
 	// Newest is the number of the newest entry the log took, zero before
 	// the first. Numbers only grow.
 	Newest func() uint64
+	// Cleared, when set, is the number of the newest entry the log let go on
+	// purpose, in a Clear or a switch-off outside this writer's own Clear.
+	// Up to it entries are neither written nor lost.
+	Cleared func() uint64
 	// Size is the most entries the log holds in memory.
 	Size func() int
 	// Lines hands emit the entries after seq, oldest first, at most limit
@@ -326,6 +330,7 @@ func (w *Writer) write(l *log, files model.LogFiles, now time.Time, all bool) bo
 	if !l.on {
 		return false
 	}
+	l.skipCleared()
 	newest := l.Newest()
 	if newest <= l.written.Load() {
 		l.pending = time.Time{}
@@ -379,6 +384,17 @@ func (w *Writer) write(l *log, files model.LogFiles, now time.Time, all bool) bo
 		l.pending = time.Time{}
 	}
 	return wrote
+}
+
+// skipCleared moves past the entries the log let go on purpose. The caller
+// holds l.mu.
+func (l *log) skipCleared() {
+	if l.Cleared == nil {
+		return
+	}
+	if c := l.Cleared(); c > l.written.Load() {
+		l.written.Store(c)
+	}
 }
 
 // lose counts what the log let go of before it was written, and moves
@@ -678,8 +694,12 @@ func (w *Writer) Status() Status {
 		if len(list) > 0 {
 			oldest = list[0].path
 		}
-		if newest := l.Newest(); newest > l.written.Load() {
-			ls.Unwritten = newest - l.written.Load()
+		written := l.written.Load()
+		if l.Cleared != nil {
+			written = max(written, l.Cleared())
+		}
+		if newest := l.Newest(); newest > written {
+			ls.Unwritten = newest - written
 		}
 		w.mu.Lock()
 		if l.oldest.path != oldest {

@@ -477,3 +477,30 @@ func TestEachClearEmptiesOnlyItsOwnRing(t *testing.T) {
 		})
 	}
 }
+
+// A ring emptied outside the writer's own Clear, as a Clear of another log or a
+// switch-off does, leaves nothing the writer counts as unwritten.
+func TestAResetRingLeavesNothingUnwritten(t *testing.T) {
+	t.Parallel()
+	r, w := filesOff(t)
+	unwritten := func() map[string]uint64 {
+		out := map[string]uint64{}
+		for _, l := range w.Status().Logs {
+			out[l.Name] = l.Unwritten
+		}
+		return out
+	}
+	before := unwritten()
+	for _, name := range []string{LinksFile, DevicesFile, DestinationsFile, SeenFile} {
+		if before[name] == 0 {
+			t.Fatalf("%s has nothing waiting to begin with: %v", name, before)
+		}
+	}
+	r.c.ClearLinks()
+	r.c.Clear()
+	for name, n := range unwritten() {
+		if n != 0 {
+			t.Errorf("%s has %d unwritten after its ring was reset", name, n)
+		}
+	}
+}
