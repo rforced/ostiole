@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -115,6 +116,7 @@ func (m *maxMindServer) serve(db []byte) {
 
 func (m *maxMindServer) fetcher() *Fetcher {
 	f := testFetcher()
+	f.Log = slog.New(slog.DiscardHandler)
 	f.MaxMindURL = m.URL + "/app/geoip_download?edition_id=GeoLite2-Country-CSV"
 	return f
 }

@@ -152,36 +152,50 @@ func (f *Fetcher) countryDB(ctx context.Context, key, dir string) ([]byte, bool,
 
 // countryZip is the kept copy of the database, with when MaxMind last
 // answered, which is its mtime, taken before the copy is read so that a zip
-// replaced since is seen as moved. With ask, it first brings the copy up to
-// date as an alias refresh does, and a failure from the last minute is
-// returned rather than asked again. Without, it only reads the copy. One
-// call at a time with maxMind, so two never both download.
-func (f *Fetcher) countryZip(ctx context.Context, key, dir string, ask bool) ([]byte, time.Time, error) {
+// replaced since is seen as moved, and whether this call downloaded it. With
+// ask, it first brings the copy up to date as an alias refresh does, and a
+// failure from the last minute is returned rather than asked again. Without,
+// it only reads the copy. One call at a time with maxMind, so two never both
+// download.
+func (f *Fetcher) countryZip(ctx context.Context, key, dir string, ask bool) (db []byte, mtime time.Time, fresh bool, err error) {
 	m := &f.maxMindState
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if ask {
 		if m.err != nil && m.key == key && time.Since(m.at) < maxMindRetry {
-			return nil, time.Time{}, m.err
+			return nil, time.Time{}, false, m.err
 		}
-		_, _, err := f.countryDB(ctx, key, dir)
+		_, kept, err := f.countryDB(ctx, key, dir)
 		if ctx.Err() == nil {
 			m.key, m.err, m.at = key, err, time.Now()
 		}
 		if err != nil {
-			return nil, time.Time{}, err
+			return nil, time.Time{}, false, err
 		}
+		fresh = !kept
 	}
 	path := filepath.Join(dir, maxMindFile)
 	st, err := os.Stat(path)
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, time.Time{}, false, err
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, time.Time{}, false, err
 	}
-	return raw, st.ModTime(), nil
+	return raw, st.ModTime(), fresh, nil
+}
+
+// dropCountryZip deletes the kept copy if it is still the one last
+// modified at at, so a zip put there since is not lost.
+func (f *Fetcher) dropCountryZip(dir string, at time.Time) {
+	m := &f.maxMindState
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	path := filepath.Join(dir, maxMindFile)
+	if st, err := os.Stat(path); err == nil && st.ModTime().Equal(at) {
+		_ = os.Remove(path)
+	}
 }
 
 // maxMindError says what MaxMind's refusal means.

@@ -521,18 +521,23 @@ func (c *Countries) passMaxMind(ctx context.Context, cfg *model.Config, key stri
 		c.publish()
 		return
 	}
-	db, mtime, err := c.f.countryZip(ctx, key, c.dir, ask)
+	db, mtime, fresh, err := c.f.countryZip(ctx, key, c.dir, ask)
 	if err != nil {
-		if ctx.Err() == nil {
-			c.mm.fails++
-			c.mm.retryAt = time.Now().Add(min(time.Hour<<min(c.mm.fails-1, 10), 24*time.Hour))
-			c.askErr = err.Error()
-			c.log().Warn("could not fetch MaxMind's country database for the country table", "err", err)
+		if ctx.Err() != nil {
+			c.publish()
+			return
 		}
-		c.publish()
-		return
-	}
-	if ask {
+		c.askFailed(err)
+		// A refresh that failed leaves the copy kept, which serves meanwhile.
+		if !ask || statErr != nil || st.ModTime().Equal(c.mm.mtime) {
+			c.publish()
+			return
+		}
+		if db, mtime, fresh, err = c.f.countryZip(ctx, key, c.dir, false); err != nil {
+			c.publish()
+			return
+		}
+	} else if ask {
 		c.askErr, c.mm.fails, c.mm.retryAt = "", 0, time.Time{}
 	}
 	c.mm.mtime = mtime
@@ -547,17 +552,48 @@ func (c *Countries) passMaxMind(ctx context.Context, cfg *model.Config, key stri
 		return
 	}
 	c.mm.sum = sum
-	c.builds++
-	b := newBuilder(c.maxMindCap)
-	if err := countryRanges(db, b); err != nil {
-		c.buildErr = fmt.Sprintf("MaxMind's table: %v", err)
+	t, err := c.buildMaxMind(db, mtime)
+	var over *overCap
+	if err != nil && !fresh && !errors.As(err, &over) && ctx.Err() == nil && !time.Now().Before(c.mm.retryAt) {
+		// A kept copy that does not read may be damaged here, and is
+		// downloaded again once, as the aliases do.
+		c.f.dropCountryZip(c.dir, mtime)
+		db, mtime, _, err2 := c.f.countryZip(ctx, key, c.dir, true)
+		if err2 != nil {
+			c.askFailed(err2)
+		} else {
+			c.askErr, c.mm.fails, c.mm.retryAt = "", 0, time.Time{}
+			c.mm.mtime, c.mm.sum = mtime, sha256.Sum256(db)
+			t, err = c.buildMaxMind(db, mtime)
+		}
+	}
+	if err != nil {
+		c.buildErr = err.Error()
 		c.log().Warn("could not build the country table from MaxMind's database", "err", err)
 		c.publish()
 		return
 	}
 	c.buildErr = ""
-	c.table.Store(b.finish(sourceMaxMind, mtime))
+	c.table.Store(t)
 	c.publish()
+}
+
+// askFailed notes a failed look at MaxMind, which is not asked again for an
+// hour, doubling to a day.
+func (c *Countries) askFailed(err error) {
+	c.mm.fails++
+	c.mm.retryAt = time.Now().Add(min(time.Hour<<min(c.mm.fails-1, 10), 24*time.Hour))
+	c.askErr = err.Error()
+	c.log().Warn("could not fetch MaxMind's country database for the country table", "err", err)
+}
+
+func (c *Countries) buildMaxMind(db []byte, mtime time.Time) (*countryTable, error) {
+	c.builds++
+	b := newBuilder(c.maxMindCap)
+	if err := countryRanges(db, b); err != nil {
+		return nil, fmt.Errorf("MaxMind's table: %w", err)
+	}
+	return b.finish(sourceMaxMind, mtime), nil
 }
 
 // overCap is a table that would pass its cap.

@@ -189,11 +189,12 @@ func TestAZipThatDoesNotBuildIsTriedOnce(t *testing.T) {
 		setZipTime(t, dir, mtime)
 	}
 	now := time.Now()
-	install(zipOf(t, map[string]string{"README.txt": "nothing here"}), now.Add(-time.Hour))
+	m.serve(zipOf(t, map[string]string{"README.txt": "nothing here"}))
+	setZipTime(t, dir, now.Add(-31*24*time.Hour))
 	c.pass(ctx, cfg)
 	c.pass(ctx, cfg)
-	if c.builds != 2 {
-		t.Errorf("builds = %d, want the broken zip tried once", c.builds)
+	if c.builds != 2 || m.downloads.Load() != 2 {
+		t.Errorf("builds %d, downloads %d, want the broken zip fetched and tried once", c.builds, m.downloads.Load())
 	}
 	if st := c.Status(); !strings.Contains(st.LastError, "MaxMind's table: the MaxMind download has no file ending") || st.Ranges != 5 {
 		t.Errorf("status = %+v", st)
@@ -408,4 +409,72 @@ func TestTheAskErrorGoesWhenNoAskIsNeeded(t *testing.T) {
 	if st := c.Status(); st.LastError != "MaxMind refused the licence key" || asked.Load() != 1 {
 		t.Errorf("a zip past its month: %+v, asked %d times", st, asked.Load())
 	}
+}
+
+// A kept zip past its month serves while MaxMind cannot be reached, and its
+// failed refresh is not asked again at every pass.
+func TestAKeptZipServesWhileMaxMindIsDown(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, maxMindFile), geoLite(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setZipTime(t, dir, time.Now().Add(-31*24*time.Hour))
+	var asked atomic.Int32
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked.Add(1)
+		http.Error(w, "no", http.StatusUnauthorized)
+	}))
+	defer down.Close()
+	f := testFetcher()
+	f.MaxMindURL = down.URL + "/app/geoip_download?edition_id=GeoLite2-Country-CSV"
+	c := NewCountries(dir, f)
+	cfg := countriesOn(testLicence)
+	c.pass(ctx, cfg)
+	lookups(t, c, maxMindLookups)
+	c.pass(ctx, cfg)
+	c.pass(ctx, cfg)
+	if st := c.Status(); st.LastError != "MaxMind refused the licence key" || st.Ranges != 5 || asked.Load() != 1 || c.builds != 1 {
+		t.Errorf("status = %+v, asked %d times, built %d", st, asked.Load(), c.builds)
+	}
+}
+
+// A kept zip that does not read is downloaded again once, as the aliases do.
+// One MaxMind sends that does not read is tried once and not downloaded again.
+func TestADamagedKeptZipIsDownloadedAgain(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := newMaxMind(t, geoLite(t))
+	dir := t.TempDir()
+	c := NewCountries(dir, m.fetcher())
+	cfg := countriesOn(testLicence)
+	c.pass(ctx, cfg)
+	if m.downloads.Load() != 1 {
+		t.Fatalf("downloads = %d", m.downloads.Load())
+	}
+
+	damage := func(ago time.Duration) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, maxMindFile), []byte("not a zip"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		setZipTime(t, dir, time.Now().Add(-ago))
+	}
+	damage(time.Hour)
+	c.pass(ctx, cfg)
+	if st := c.Status(); st.LastError != "" || st.Ranges != 5 || m.downloads.Load() != 2 {
+		t.Errorf("a damaged copy: %+v, downloads %d", st, m.downloads.Load())
+	}
+	lookups(t, c, maxMindLookups)
+
+	m.serve(zipOf(t, map[string]string{"README.txt": "nothing here"}))
+	damage(2 * time.Hour)
+	for range 3 {
+		c.pass(ctx, cfg)
+	}
+	if st := c.Status(); !strings.Contains(st.LastError, "MaxMind's table: the MaxMind download has no file ending") || st.Ranges != 5 || m.downloads.Load() != 3 {
+		t.Errorf("a broken download: %+v, downloads %d", st, m.downloads.Load())
+	}
+	lookups(t, c, maxMindLookups)
 }
