@@ -206,8 +206,8 @@ func (a *api) trafficClear(w http.ResponseWriter, r *http.Request) error {
 	if a.traffic == nil {
 		return &unavailable{errNoTraffic}
 	}
-	err := errors.Join(a.clearLog(traffic.DevicesFile, a.traffic.Clear),
-		a.clearLog(traffic.DestinationsFile, func() {}),
+	err := errors.Join(a.clearLog(traffic.DevicesFile, a.traffic.ClearDevices),
+		a.clearLog(traffic.DestinationsFile, a.traffic.ClearRows),
 		a.clearLog(traffic.SeenFile, a.traffic.ClearSeen))
 	a.noteCleared(r, traffic.DevicesFile)
 	a.noteCleared(r, traffic.DestinationsFile)
@@ -225,7 +225,7 @@ func (a *api) destinationsClear(w http.ResponseWriter, r *http.Request) error {
 		return &unavailable{fmt.Errorf("the %s is not kept by this daemon", logFileNames[traffic.DestinationsFile])}
 	}
 	err := errors.Join(a.clearLog(traffic.SeenFile, a.traffic.ClearSeen),
-		a.clearLog(traffic.DestinationsFile, a.traffic.ClearDestinations))
+		a.clearLog(traffic.DestinationsFile, a.traffic.ClearRows))
 	a.noteCleared(r, traffic.DestinationsFile)
 	if err != nil {
 		return errFilesStay(err)

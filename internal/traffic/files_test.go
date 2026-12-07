@@ -438,3 +438,42 @@ func TestSwitchingDevicesOffForgetsTheirLinesWaitingForTheFiles(t *testing.T) {
 		t.Errorf("first contacts: %d lines waiting, %d pairs held", got, pairs)
 	}
 }
+
+// Each Clear empties the lines waiting for its own log's files and no other's,
+// so a caller with files empties each ring while holding that log's lock.
+func TestEachClearEmptiesOnlyItsOwnRing(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		clear func(*Counter)
+		gone  [3]bool // devices, destinations, first contacts
+	}{
+		{"ClearDevices", (*Counter).ClearDevices, [3]bool{true, false, false}},
+		{"ClearRows", (*Counter).ClearRows, [3]bool{false, true, false}},
+		{"ClearSeen", (*Counter).ClearSeen, [3]bool{false, false, true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, _ := filesOff(t)
+			held := func() [3]bool {
+				return [3]bool{len(lines(&r.c.deviceRecs)) == 0, len(lines(&r.c.destRecs)) == 0, len(lines(&r.c.seenRecs)) == 0}
+			}
+			pairs := r.c.contacts.n
+			rows, _, _ := r.c.Destinations(24*time.Hour, "")
+			tc.clear(r.c)
+			if got := held(); got != tc.gone {
+				t.Errorf("emptied rings (devices, destinations, first contacts) = %v, want %v", got, tc.gone)
+			}
+			if got, want := r.c.contacts.n == 0, tc.gone[2]; got != want || (!want && r.c.contacts.n != pairs) {
+				t.Errorf("pairs held = %d, were %d", r.c.contacts.n, pairs)
+			}
+			after, _, _ := r.c.Destinations(24*time.Hour, "")
+			if (len(after) == 0) != tc.gone[1] || (!tc.gone[1] && len(after) != len(rows)) {
+				t.Errorf("rows = %d, were %d", len(after), len(rows))
+			}
+			if got := len(r.c.DeviceReports(Window24h)) == 0; got != tc.gone[0] {
+				t.Errorf("devices cleared = %v, want %v", got, tc.gone[0])
+			}
+		})
+	}
+}

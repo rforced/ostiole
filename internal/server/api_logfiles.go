@@ -108,8 +108,8 @@ func (a *api) clearables() []clearable {
 	}
 	if a.traffic != nil {
 		add(traffic.LinksFile, a.traffic.ClearLinks)
-		add(traffic.DevicesFile, a.traffic.Clear)
-		add(traffic.DestinationsFile, a.traffic.ClearDestinations)
+		add(traffic.DevicesFile, a.traffic.ClearDevices)
+		add(traffic.DestinationsFile, a.traffic.ClearRows)
 		add(traffic.SeenFile, a.traffic.ClearSeen)
 	}
 	if a.gatewayHistory != nil {

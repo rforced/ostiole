@@ -235,17 +235,34 @@ func (d *device) report() DeviceReport {
 	return r
 }
 
-// Clear forgets every device and what it moved, and every destination.
-// Counting carries on from where each connection stands.
+// Clear forgets every device and what it moved, every destination and which
+// of them each device has reached. Counting carries on from where each
+// connection stands. A caller with files clears each log through its own
+// Clear instead, so that each ring is emptied under its log's lock.
 func (c *Counter) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.counting {
 		return
 	}
+	c.forgetDevices()
+	c.forgetDestinations()
+}
+
+// ClearDevices forgets every device and what it moved, and leaves the
+// destinations. Counting carries on from where each connection stands.
+func (c *Counter) ClearDevices() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.counting {
+		c.forgetDevices()
+	}
+}
+
+// forgetDevices drops every device and its waiting minutes. The caller holds c.mu.
+func (c *Counter) forgetDevices() {
 	c.devices, c.pending = map[string]*device{}, map[string]*delta{}
 	c.deviceRecs.reset()
-	c.forgetDestinations()
 	c.since = c.now()
 }
 
@@ -270,14 +287,26 @@ func (c *Counter) ClearDestinations() {
 	c.forgetDestinations()
 }
 
-// forgetDestinations drops every destination row. A connection still open
-// counts once in the row it moves into next, as in a new hour. The caller
-// holds c.mu.
+// ClearRows forgets every destination and leaves the record of which of
+// them each device has reached, and the devices.
+func (c *Counter) ClearRows() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.forgetRows()
+}
+
+// forgetDestinations drops every destination row and the record of first
+// contacts.
 func (c *Counter) forgetDestinations() {
+	c.forgetRows()
+	c.forgetSeen()
+}
+
+// forgetRows drops every destination row. A connection still open counts
+// once in the row it moves into next, as in a new hour. The caller holds c.mu.
+func (c *Counter) forgetRows() {
 	c.open, c.closed = nil, nil
 	c.destRecs.reset()
-	c.contacts.reset()
-	c.seenRecs.reset()
 	for _, s := range c.flows {
 		s.hour = [2]int64{}
 	}

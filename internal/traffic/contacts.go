@@ -299,6 +299,12 @@ func (c *Counter) contact(dev, dest string, now time.Time) {
 func (c *Counter) ClearSeen() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.forgetSeen()
+}
+
+// forgetSeen drops the record and the lines waiting for the files. The
+// caller holds c.mu.
+func (c *Counter) forgetSeen() {
 	c.contacts.reset()
 	c.seenRecs.reset()
 }
