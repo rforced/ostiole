@@ -139,6 +139,15 @@ describe('DevicesTab', () => {
     expect(w.text()).not.toContain('Destinations switch off with it.')
   })
 
+  // Countries cannot be ticked while recording is off, so none may stay in the draft.
+  it('takes the countries switch off with the destinations', async () => {
+    const { w, config } = await open({
+      draft: { devices: true, destinations: { enabled: true, countries: true } },
+    })
+    await w.get<HTMLInputElement>('#devices-enabled').setValue(false)
+    expect(draftOf(config).traffic).toBeUndefined()
+  })
+
   it('is locked for a viewer', async () => {
     const { w } = await open({ role: 'viewer' })
     expect(w.get<HTMLInputElement>('#devices-enabled').attributes('disabled')).toBeDefined()

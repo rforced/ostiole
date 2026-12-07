@@ -52,6 +52,7 @@ const counting = computed({
       if (t.destinations?.enabled) {
         const d = { ...t.destinations }
         delete d.enabled
+        delete d.countries
         if (Object.keys(d).length) t.destinations = d
         else delete t.destinations
       }

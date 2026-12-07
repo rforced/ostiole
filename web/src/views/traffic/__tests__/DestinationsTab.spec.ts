@@ -516,6 +516,17 @@ describe('DestinationsTab', () => {
       expect(config.dirty).toBe(false)
     })
 
+    // The box is locked while recording is off, so none may be left ticked.
+    it('removes the switch from the draft when recording goes off', async () => {
+      const { w, config } = await open({ traffic: { devices: true }, enabled: false })
+      await w.get('#destinations-enabled').setValue(true)
+      await w.get('#destinations-countries').setValue(true)
+      expect(draftOf(config).traffic?.destinations).toEqual({ enabled: true, countries: true })
+      await w.get('#destinations-enabled').setValue(false)
+      expect(draftOf(config).traffic).toEqual({ devices: true })
+      expect(config.dirty).toBe(false)
+    })
+
     it('leaves the switch disabled while recording is off', async () => {
       const { w } = await open({ traffic: { devices: true }, enabled: false })
       expect(w.get('#destinations-countries').attributes('disabled')).toBeDefined()

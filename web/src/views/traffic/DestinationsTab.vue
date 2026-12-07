@@ -68,7 +68,10 @@ const enabled = computed({
   set: (on) => {
     const d = { ...destinations.value }
     if (on) d.enabled = true
-    else delete d.enabled
+    else {
+      delete d.enabled
+      delete d.countries
+    }
     setDestinations(d)
   },
 })
