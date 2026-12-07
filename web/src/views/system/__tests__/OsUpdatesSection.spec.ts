@@ -263,6 +263,23 @@ describe('OsUpdatesSection', () => {
     expect(installButton(w).attributes('disabled')).toBeDefined()
   })
 
+  // dnf takes an arch or a version in an entry, so the page reads them as dnf does.
+  it('marks a package the list names with its arch or version', async () => {
+    draftWith('manual', ['openssl.x86_64', 'vim-9.1*'])
+    const w = await mountWith({
+      ...waiting,
+      pending: {
+        security: 1,
+        packages: waiting.pending.packages?.map((p) => ({ ...p, arch: 'x86_64' })) ?? null,
+      },
+    })
+    const badges = waitingCard(w)
+      .findAll('tbody tr')
+      .map((r) => r.findAll('.badge').map((b) => b.text()))
+    expect(badges).toEqual([['security', 'never upgrade'], ['never upgrade']])
+    expect(installButton(w).attributes('disabled')).toBeDefined()
+  })
+
   it('does nothing when the confirmation is refused', async () => {
     vi.spyOn(useConfirmStore(), 'ask').mockResolvedValue(false)
     const w = await mountWith(waiting)

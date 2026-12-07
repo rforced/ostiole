@@ -12,7 +12,7 @@ import { api } from '@/lib/api'
 import { errorMessage, useAsync } from '@/lib/async'
 import { formatWhen } from '@/lib/format'
 import { parseList } from '@/lib/lists'
-import { excluded } from '@/lib/packages'
+import { held } from '@/lib/packages'
 import type { Package, SysupdateStatus } from '@/lib/types.gen'
 import { adminOnly, useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
@@ -65,7 +65,7 @@ const waiting = computed(() => {
 })
 const shown = computed(() => (showAll.value ? waiting.value : waiting.value.slice(0, SHOWN)))
 /** Whether a package is on Never upgrade: listed, but left alone by Install. */
-const neverUpgrade = (p: Package) => excluded(p.name, settings.value.exclude)
+const neverUpgrade = (p: Package) => held(p, settings.value.exclude)
 /** What Install installs: the Waiting list less what is never upgraded. */
 const installable = computed(() => waiting.value.filter((p) => !neverUpgrade(p)))
 
@@ -254,7 +254,7 @@ async function reboot() {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="p in shown" :key="p.name">
+          <tr v-for="p in shown" :key="p.arch ? `${p.name}.${p.arch}` : p.name">
             <td data-label="">
               <span class="inline-flex items-center gap-1.5">
                 <span class="font-mono">{{ p.name }}</span>
