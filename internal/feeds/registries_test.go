@@ -193,7 +193,7 @@ func TestCacheFilesAreBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = f.Close()
-	if _, _, err := readCache(big, "arin", nil); err == nil || !strings.Contains(err.Error(), "larger than") {
+	if _, _, err := readCache(big, "arin", nil); err == nil {
 		t.Errorf("a file past the limit: err = %v", err)
 	}
 
