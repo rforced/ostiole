@@ -46,6 +46,9 @@ const (
 	// maxMindUnzipped bounds each file in the archive; the address tables
 	// were about 21 MB each in 2026-10.
 	maxMindUnzipped = 128 << 20
+	// maxMindLocations bounds the rows of the locations table, which holds
+	// each country and continent once: about 260.
+	maxMindLocations = 10_000
 )
 
 // aliasesUseMaxMind reports whether cfg reads a country list from MaxMind.
@@ -254,7 +257,11 @@ func countryFiles(db []byte) (map[string]*zip.File, error) {
 // countryCodes maps each geoname id to its lower-case country code.
 func countryCodes(zf *zip.File) (map[string]string, error) {
 	codes := map[string]string{}
+	rows := 0
 	err := eachRow(zf, []string{"geoname_id", "country_iso_code"}, func(row []string) error {
+		if rows++; rows > maxMindLocations {
+			return fmt.Errorf("more than %d rows", maxMindLocations)
+		}
 		if row[1] != "" {
 			codes[row[0]] = strings.ToLower(row[1])
 		}

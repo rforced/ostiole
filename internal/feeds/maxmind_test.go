@@ -3,9 +3,13 @@ package feeds
 import (
 	"archive/zip"
 	"bytes"
+	"compress/flate"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
+	"hash/crc32"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -299,5 +303,71 @@ func TestAFailureIsNotRepeatedByEachAlias(t *testing.T) {
 	cfg := maxMindConfig(testLicence, "us")
 	if _, _, _, err := f.fetch(context.Background(), cfg, cfg.Aliases[0], t.TempDir()); err != nil {
 		t.Errorf("the corrected key: %v", err)
+	}
+}
+
+// An entry that decompresses past the size its header gives is an error, not
+// a table cut short: the archive reader refuses it.
+func TestEachRowRefusesAnEntryLargerThanItsHeaderSays(t *testing.T) {
+	t.Parallel()
+	body := "a,b\n" + strings.Repeat("1,2\n", 1000)
+	var packed bytes.Buffer
+	fw, err := flate.NewWriter(&packed, flate.DefaultCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write([]byte(body)); err != nil {
+		t.Fatal(err)
+	}
+	if err := fw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.CreateRaw(&zip.FileHeader{
+		Name: "x.csv", Method: zip.Deflate, CRC32: crc32.ChecksumIEEE([]byte(body)),
+		CompressedSize64: uint64(packed.Len()), UncompressedSize64: uint64(len(body) - 100),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(packed.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eachRow(zr.File[0], []string{"a", "b"}, func([]string) error { return nil }); !errors.Is(err, zip.ErrFormat) {
+		t.Errorf("err = %v, want the archive's format error", err)
+	}
+}
+
+// The locations table holds a few hundred rows; one with many more is
+// refused rather than held in memory.
+func TestALocationsTableOverItsBoundIsRefused(t *testing.T) {
+	t.Parallel()
+	locations := func(rows int) []byte {
+		files := geoLiteFiles()
+		var b strings.Builder
+		b.WriteString(files["GeoLite2-Country-Locations-en.csv"])
+		for i := 3; i < rows; i++ {
+			fmt.Fprintf(&b, "%d,en,EU,Europe,,,0\n", 7000000+i)
+		}
+		files["GeoLite2-Country-Locations-en.csv"] = b.String()
+		return zipOf(t, files)
+	}
+	if err := countryRanges(locations(maxMindLocations), newBuilder(1<<20)); err != nil {
+		t.Errorf("a table at the bound: %v", err)
+	}
+	err := countryRanges(locations(maxMindLocations+1), newBuilder(1<<20))
+	if err == nil || !strings.Contains(err.Error(), "more than 10000 rows") {
+		t.Errorf("a table over the bound: err = %v", err)
+	}
+	if _, err := countriesIn(locations(maxMindLocations+1), map[string]bool{"us": true}); err == nil {
+		t.Error("the aliases read a locations table over the bound")
 	}
 }
