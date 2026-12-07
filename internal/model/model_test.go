@@ -408,19 +408,19 @@ func TestHostOverrideNames(t *testing.T) {
 		names []string
 		isLoc bool
 	}{
-		{"local domain", HostOverride{Hostname: "server"}, "jd",
-			"server.jd", []string{"server.jd", "server"}, true},
-		{"local domain with aliases", HostOverride{Hostname: "server", Aliases: []string{"plex", "git"}}, "jd",
-			"server.jd", []string{"server.jd", "server", "plex.jd", "plex", "git.jd", "git"}, true},
-		{"no local domain", HostOverride{Hostname: "server", Aliases: []string{"plex"}}, "",
-			"server", []string{"server", "plex"}, true},
-		{"own domain", HostOverride{Hostname: "potato", Domain: "test", Aliases: []string{"chips"}}, "jd",
+		{"local domain", HostOverride{Hostname: "server"}, "lan",
+			"server.lan", []string{"server.lan", "server"}, true},
+		{"local domain with aliases", HostOverride{Hostname: "server", Aliases: []string{"media", "wiki"}}, "lan",
+			"server.lan", []string{"server.lan", "server", "media.lan", "media", "wiki.lan", "wiki"}, true},
+		{"no local domain", HostOverride{Hostname: "server", Aliases: []string{"media"}}, "",
+			"server", []string{"server", "media"}, true},
+		{"own domain", HostOverride{Hostname: "potato", Domain: "test", Aliases: []string{"chips"}}, "lan",
 			"potato.test", []string{"potato.test", "chips.test"}, false},
 		{"own domain, no local one", HostOverride{Hostname: "potato", Domain: "test"}, "",
 			"potato.test", []string{"potato.test"}, false},
 		// Written out, but the same domain, so it answers bare as well.
-		{"own domain equals local", HostOverride{Hostname: "server", Domain: "JD.", Aliases: []string{"plex"}}, "jd",
-			"server.jd", []string{"server.jd", "server", "plex.jd", "plex"}, true},
+		{"own domain equals local", HostOverride{Hostname: "server", Domain: "LAN.", Aliases: []string{"media"}}, "lan",
+			"server.lan", []string{"server.lan", "server", "media.lan", "media"}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -495,17 +495,17 @@ func TestValidateOverridesBesideStaticLeases(t *testing.T) {
 		want     string // the path of the issue; empty for none
 	}{
 		{"the lease's name elsewhere", "lan",
-			HostOverride{Hostname: "watch", IP: "192.168.1.1"},
-			StaticLease{IP: "192.168.1.20", Hostname: "Watch"}, "services.dns.hostOverrides[0].hostname"},
+			HostOverride{Hostname: "video", IP: "192.168.1.1"},
+			StaticLease{IP: "192.168.1.20", Hostname: "Video"}, "services.dns.hostOverrides[0].hostname"},
 		{"an alias", "lan",
-			HostOverride{Hostname: "proxy", IP: "192.168.1.1", Aliases: []string{"watch"}},
-			StaticLease{IP: "192.168.1.20", Hostname: "watch"}, "services.dns.hostOverrides[0].aliases[0]"},
+			HostOverride{Hostname: "proxy", IP: "192.168.1.1", Aliases: []string{"video"}},
+			StaticLease{IP: "192.168.1.20", Hostname: "video"}, "services.dns.hostOverrides[0].aliases[0]"},
 		{"the local domain written out", "lan",
-			HostOverride{Hostname: "watch", Domain: "LAN.", IP: "192.168.1.1"},
-			StaticLease{IP: "192.168.1.20", Hostname: "watch"}, "services.dns.hostOverrides[0].hostname"},
+			HostOverride{Hostname: "video", Domain: "LAN.", IP: "192.168.1.1"},
+			StaticLease{IP: "192.168.1.20", Hostname: "video"}, "services.dns.hostOverrides[0].hostname"},
 		{"no local domain", "",
-			HostOverride{Hostname: "watch", IP: "192.168.1.1"},
-			StaticLease{IP: "192.168.1.20", Hostname: "watch"}, "services.dns.hostOverrides[0].hostname"},
+			HostOverride{Hostname: "video", IP: "192.168.1.1"},
+			StaticLease{IP: "192.168.1.20", Hostname: "video"}, "services.dns.hostOverrides[0].hostname"},
 		{"a lease named in full", "lan",
 			HostOverride{Hostname: "tv", Domain: "example", IP: "192.168.1.1"},
 			StaticLease{IP: "192.168.1.20", Hostname: "tv.example"}, "services.dns.hostOverrides[0].hostname"},
@@ -523,8 +523,8 @@ func TestValidateOverridesBesideStaticLeases(t *testing.T) {
 			HostOverride{Hostname: "nas", IP: "2001:db8::5"},
 			StaticLease{IPv6: "::21", Hostname: "nas"}, ""},
 		{"another domain", "lan",
-			HostOverride{Hostname: "watch", Domain: "example", IP: "192.168.1.1"},
-			StaticLease{IP: "192.168.1.20", Hostname: "watch"}, ""},
+			HostOverride{Hostname: "video", Domain: "example", IP: "192.168.1.1"},
+			StaticLease{IP: "192.168.1.20", Hostname: "video"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

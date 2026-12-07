@@ -10,12 +10,12 @@ import (
 	"ostiole/internal/services"
 )
 
-// The router of the watch.jd diagnosis: a site the proxy serves on the
+// The router of the video.lan diagnosis: a site the proxy serves on the
 // LAN, an override, a static lease, and devices that sent names.
 func namesConfig() *model.Config {
 	cfg := model.Starter(model.StarterOptions{Hostname: "fw", LAN: "eth1", LANAddress: "10.0.0.1/24", WAN: "eth0", Services: true})
 	cfg.System.Management.WebPort = 8443
-	cfg.Services.DNS.Domain = "jd"
+	cfg.Services.DNS.Domain = "lan"
 	cfg.Services.DNS.HostOverrides = []model.HostOverride{{Hostname: "printer", IP: "10.0.0.30"}}
 	cfg.Services.DHCP.Servers[0].DNSRegistration = true
 	for i := range cfg.Interfaces {
@@ -31,7 +31,7 @@ func namesConfig() *model.Config {
 		Access: []model.ProxyAccess{{ID: "lan", Enabled: true, Zone: "lan", Action: model.ActionAccept,
 			Ports: []string{model.ProxyPortHTTP, model.ProxyPortHTTPS}}},
 		Pools: []model.ProxyPool{{ID: "media", Upstreams: []model.ProxyUpstream{{Address: "10.0.0.11:8096"}}}},
-		Sites: []model.ProxySite{{ID: "watch", Enabled: true, Pool: "media", Hosts: []string{"watch.jd"}}},
+		Sites: []model.ProxySite{{ID: "video", Enabled: true, Pool: "media", Hosts: []string{"video.lan"}}},
 	}
 	return cfg
 }
@@ -44,7 +44,7 @@ func TestDNSNames(t *testing.T) {
 	}
 	expires := time.Unix(1790471918, 0).UTC()
 	file := []services.Lease{
-		{MAC: "02:00:5e:00:53:85", IP: "10.0.0.185", Hostname: "Watch", Family: 4, Expires: expires},
+		{MAC: "02:00:5e:00:53:85", IP: "10.0.0.185", Hostname: "Video", Family: 4, Expires: expires},
 		{MAC: "aa:bb:cc:00:00:11", IP: "10.0.0.11", Hostname: "server", Family: 4},
 		{MAC: "aa:bb:cc:00:00:30", IP: "10.0.0.30", Hostname: "printer", Family: 4},
 		{MAC: "aa:bb:cc:00:00:31", IP: "10.0.0.31", Hostname: "printer", Family: 4},
@@ -67,25 +67,25 @@ func TestDNSNames(t *testing.T) {
 		got = append(got, row{r.Name, r.Source, held})
 	}
 	want := []row{
-		{"server.jd", "static", ""},
-		{"watch.jd", "proxy", ""},
-		// The site answers watch.jd with the router's address, so the
+		{"server.lan", "static", ""},
+		{"video.lan", "proxy", ""},
+		// The site answers video.lan with the router's address, so the
 		// device keeps its address and loses the name.
-		{"Watch.jd", "device", "proxy:watch"},
+		{"Video.lan", "device", "proxy:video"},
 		// The override answers printer with the device's own address.
-		{"printer.jd", "device", ""},
-		{"printer.jd", "device", "override:printer.jd"},
-		{"phone.jd", "device", ""},
+		{"printer.lan", "device", ""},
+		{"printer.lan", "device", "override:printer.lan"},
+		{"phone.lan", "device", ""},
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("rows =\n%v\nwant\n%v", got, want)
 	}
 	proxy := rows[1]
-	if !slices.Equal(proxy.Addresses, []string{"10.0.0.1", "2001:db8:1::1"}) || proxy.Bare != "watch" ||
+	if !slices.Equal(proxy.Addresses, []string{"10.0.0.1", "2001:db8:1::1"}) || proxy.Bare != "video" ||
 		!slices.Equal(proxy.Interfaces, []string{"eth1"}) {
 		t.Errorf("proxy row = %+v", proxy)
 	}
-	if rows[2].Bare != "Watch" || !rows[2].Expires.Equal(expires) || rows[2].MAC != "02:00:5e:00:53:85" {
+	if rows[2].Bare != "Video" || !rows[2].Expires.Equal(expires) || rows[2].MAC != "02:00:5e:00:53:85" {
 		t.Errorf("device row = %+v", rows[2])
 	}
 
