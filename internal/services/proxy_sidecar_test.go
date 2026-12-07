@@ -454,6 +454,9 @@ func TestProxyReadsJSONBodiesAsJSON(t *testing.T) {
 		// Both flatten to json.a.b, where Coraza 3.7 kept only the last.
 		{"/collision", "application/json", `{"a":{"b":"<script>alert(1)</script>"},"a.b":"x"}`, http.StatusForbidden},
 		{"/broken", "application/json", `{"name": `, http.StatusForbidden},
+		// gjson 1.21 stops reading at a bare NaN, so the attack after it is
+		// never seen: only the parse failure refuses it.
+		{"/nan", "application/json", `{"a":NaN,"b":"<script>alert(1)</script>"}`, http.StatusForbidden},
 		// A no-break space before the type: still read as JSON, as the form
 		// reader would, so the attack is found under its name.
 		{"/nbsp", "\u00a0application/json", `{"name":"<script>alert(1)</script>"}`, http.StatusForbidden},
@@ -486,7 +489,8 @@ func TestProxyReadsJSONBodiesAsJSON(t *testing.T) {
 		_, nbsp := event("/nbsp")()
 		_, broken := event("/broken")()
 		_, deep := event("/deep")()
-		return xss && nbsp && broken && deep
+		_, nan := event("/nan")()
+		return xss && nbsp && broken && deep && nan
 	})
 	for _, path := range []string{"/xss", "/nbsp"} {
 		if ev, _ := event(path)(); !slices.ContainsFunc(ev.Rules, func(h wafevent.Hit) bool {
@@ -495,7 +499,7 @@ func TestProxyReadsJSONBodiesAsJSON(t *testing.T) {
 			t.Errorf("%s: the attack in a value was caught as %+v", path, ev.Rules)
 		}
 	}
-	for _, path := range []string{"/broken", "/deep"} {
+	for _, path := range []string{"/broken", "/deep", "/nan"} {
 		if ev, _ := event(path)(); ev.Status != http.StatusForbidden || !slices.ContainsFunc(ev.Rules, func(h wafevent.Hit) bool {
 			return h.Message == "Failed to parse request body"
 		}) {
