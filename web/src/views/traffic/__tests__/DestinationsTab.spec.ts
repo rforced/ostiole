@@ -647,6 +647,18 @@ describe('DestinationsTab', () => {
       expect(w.findAll('thead th')).toHaveLength(7)
     })
 
+    it('spans the empty row over the Country column too', async () => {
+      const { w } = await open({
+        traffic: { devices: true, destinations: { enabled: true, countries: true } },
+        page: { geo: GEO, entries: [] },
+      })
+      const span = () => Number(w.get('tbody td[colspan]').attributes('colspan'))
+      expect(span()).toBe(w.findAll('thead th').length)
+      await w.get('select[aria-label="Device"]').setValue('a8:bb:cc:00:00:05')
+      await flushPromises()
+      expect(span()).toBe(w.findAll('thead th').length)
+    })
+
     it('sorts by the country header', async () => {
       const { w } = await withCountries()
       const header = must(w.findAll('thead th button').find((b) => b.text() === 'Country'))
