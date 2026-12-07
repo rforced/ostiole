@@ -101,10 +101,15 @@ func (b MemoryBudget) Ceiling(c *Config, bytesPerEntry int64, most int) int {
 // AliasEntriesCeiling and at least MinAliasEntryCeiling. With Total
 // unknown it is AliasEntriesCeiling.
 func (b MemoryBudget) AliasEntryCeiling(c *Config) int {
+	return b.aliasEntryCeiling(c, b.LogsFullBytes(c))
+}
+
+// aliasEntryCeiling is AliasEntryCeiling with the memory the logs take given.
+func (b MemoryBudget) aliasEntryCeiling(c *Config, full int64) int {
 	if b.Total <= 0 {
 		return AliasEntriesCeiling
 	}
-	fit := int(max(b.Logs(c)-b.LogsFullBytes(c), 0) / AliasEntryBytes)
+	fit := int(max(b.Logs(c)-full, 0) / AliasEntryBytes)
 	return min(AliasEntriesCeiling, max(fit, MinAliasEntryCeiling))
 }
 
@@ -225,10 +230,18 @@ func (b MemoryBudget) Sized(c *Config) *Config {
 // LogsFullBytes is what the logs that are on cost full at the sizes this machine
 // keeps, with the record of first contacts and the country table.
 func (b MemoryBudget) LogsFullBytes(c *Config) int64 {
-	total := c.CountryTableBytes()
+	total := b.logsBytes(c) + c.CountryTableBytes()
 	if c.Traffic.DestinationsOn() {
-		total += ContactBytes * int64(c.Traffic.Destinations.Contacts())
+		rows := min(c.Traffic.Destinations.Size(), b.Ceiling(c, DestinationBytes, MaxDestinationEntries))
+		total += ContactBytes * int64(min(rows, MaxContacts))
 	}
+	return total
+}
+
+// logsBytes is what the logs that are on cost full, the record and the
+// table not counted.
+func (b MemoryBudget) logsBytes(c *Config) int64 {
+	var total int64
 	for _, l := range c.memoryLogs() {
 		if l.on {
 			total += int64(min(l.size, b.Ceiling(c, l.bytes, l.most))) * l.bytes
@@ -240,14 +253,17 @@ func (b MemoryBudget) LogsFullBytes(c *Config) int64 {
 // Check refuses the logs that are on where this router's memory cannot
 // hold them at their largest: each above its ceiling, and all of them
 // together above Logs, on every log set above its default or on the
-// firewall log's when none is. With Total unknown it refuses nothing.
+// firewall log's when none is. An alias limit is held to what the logs
+// alone leave, so that switching on the record of first contacts or the
+// country table refuses nothing set before: the limit in force is lowered
+// to what is left. With Total unknown it refuses nothing.
 func (b MemoryBudget) Check(c *Config) []Issue {
 	if b.Total <= 0 {
 		return nil
 	}
 	v := &validator{}
 	if n := c.System.MaxAliasEntries; n > 0 {
-		if most := b.AliasEntryCeiling(c); n > most {
+		if most := b.aliasEntryCeiling(c, b.logsBytes(c)); n > most {
 			v.add("system.maxAliasEntries", "this router allows up to %d", most)
 		}
 	}

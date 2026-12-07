@@ -217,6 +217,64 @@ func TestLogsFullBytesCountsTheRecordOfFirstContacts(t *testing.T) {
 	}
 }
 
+// The contacts are counted at the entries this machine keeps, not the ones asked for.
+func TestLogsFullBytesCountsTheContactsAtTheClampedEntries(t *testing.T) {
+	t.Parallel()
+	c := countriesConfig()
+	b := MemoryBudget{Total: 560_000_000}
+	ceiling := b.Ceiling(c, DestinationBytes, MaxDestinationEntries)
+	if ceiling >= MaxContacts-1000 {
+		t.Fatalf("the fixture's ceiling %d does not clamp", ceiling)
+	}
+	c.Traffic.Destinations.Entries = ceiling + 50_000
+	off := c.Traffic.Destinations
+	off.Enabled = false
+	c2 := *c
+	c2.Traffic.Destinations = off
+	rows := int64(ceiling) * DestinationBytes
+	if got, want := b.LogsFullBytes(c)-b.LogsFullBytes(&c2), rows+int64(ceiling)*ContactBytes; got != want {
+		t.Errorf("destinations cost %d, want %d: the rows and the contacts at %d entries", got, want, ceiling)
+	}
+}
+
+// Switching on the country table, or the record of first contacts beside the
+// rows, never refuses an alias limit set before, whatever they take of the memory.
+func TestCheckKeepsAnAliasLimitWhenTheRecordOrTheTableIsSwitchedOn(t *testing.T) {
+	t.Parallel()
+	b := MemoryBudget{Total: oneGB}
+	c := countriesConfig()
+	checked := b.aliasEntryCeiling(c, b.logsBytes(c))
+	if checked >= AliasEntriesCeiling {
+		t.Fatalf("the fixture's alias ceiling is %d", checked)
+	}
+	c.System.MaxAliasEntries = checked
+	rowsOnly := b.AliasEntryCeiling(c)
+	if rowsOnly >= checked {
+		t.Fatalf("the record left the ceiling at %d, checked at %d", rowsOnly, checked)
+	}
+	refused := func() bool {
+		return slices.ContainsFunc(b.Check(c), func(i Issue) bool { return i.Path == "system.maxAliasEntries" })
+	}
+	if refused() {
+		t.Error("an alias limit at the ceiling the logs leave was refused")
+	}
+	c.Traffic.Destinations.Countries = true
+	c.System.MaxMindLicenceKey = "abcdefghijklmnop"
+	if lowered := b.AliasEntryCeiling(c); lowered >= rowsOnly {
+		t.Fatalf("the table left the ceiling at %d, was %d", lowered, rowsOnly)
+	}
+	if refused() {
+		t.Error("switching on the country table refused the alias limit")
+	}
+	if got := b.AliasEntries(c); got >= checked {
+		t.Errorf("the limit in force is %d, want it lowered to what is left", got)
+	}
+	c.System.MaxAliasEntries = checked + 1
+	if !refused() {
+		t.Error("a limit above what the logs leave was not refused")
+	}
+}
+
 func TestCheckIgnoresTheCountryTable(t *testing.T) {
 	t.Parallel()
 	b := MemoryBudget{Total: oneGB}
