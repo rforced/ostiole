@@ -87,7 +87,8 @@ func (k *contacts) touch(dev, dest string, now, cut int64) (p *contact, prev int
 		k.raise(p)
 		return p, prev, false
 	}
-	return k.add(dev, dest, now, now), 0, true
+	p = k.add(dev, dest, now, now)
+	return p, 0, p != nil
 }
 
 // restore takes a pair from the files at now: its first contact the earliest
@@ -131,8 +132,12 @@ func (k *contacts) ordered(t int64) int64 {
 }
 
 // add makes room for a pair, evicting from the device holding the most,
-// and puts the pair at the back of both lists.
+// and puts the pair at the back of both lists. With no room at all it
+// keeps nothing and gives nil.
 func (k *contacts) add(dev, dest string, first, last int64) *contact {
+	if k.size <= 0 {
+		return nil
+	}
 	for k.n > 0 && k.n >= k.size {
 		k.remove(k.byCount[k.most].head)
 	}
@@ -180,6 +185,7 @@ func (k *contacts) expire(cut int64) {
 
 // limit evicts down to size pairs.
 func (k *contacts) limit(size int) {
+	size = max(size, 0)
 	k.size = size
 	for k.n > size && k.n > 0 {
 		k.remove(k.byCount[k.most].head)
@@ -279,6 +285,9 @@ func (k *contacts) reset() { *k = contacts{size: k.size} }
 func (c *Counter) contact(dev, dest string, now time.Time) {
 	t := now.Unix()
 	p, prev, fresh := c.contacts.touch(dev, dest, t, now.Add(-c.destKeep).Unix())
+	if p == nil {
+		return
+	}
 	if fresh || prev/86400 != t/86400 {
 		at := now.UTC()
 		c.seenRecs.push(at, SeenLine{Time: at, Device: dev, Destination: dest, First: time.Unix(p.first, 0).UTC()})

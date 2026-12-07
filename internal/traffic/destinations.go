@@ -173,7 +173,7 @@ func (c *Counter) Destinations(span time.Duration, device string) ([]Destination
 	rows := make([]Destination, 0, len(sum))
 	for k, r := range sum {
 		d := Destination{DestinationRow: *r}
-		if p := c.contacts.get(k.device, k.dest); p != nil {
+		if p := c.contacts.get(k.device, k.dest); p != nil && p.last >= cut {
 			d.FirstSeen = time.Unix(max(p.first, cut), 0).UTC()
 			d.New = now.Sub(d.FirstSeen) < NewFor
 		}

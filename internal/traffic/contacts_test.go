@@ -177,6 +177,30 @@ func TestAWeekOfHourlyContactsLeavesTheListsTheLengthOfThePairs(t *testing.T) {
 	}
 }
 
+// With no room the record keeps nothing, and a contact says nothing.
+func TestARecordWithNoRoomHoldsNothing(t *testing.T) {
+	t.Parallel()
+	k := &contacts{}
+	if p, _, fresh := k.touch("a", "1", 1000, 0); p != nil || fresh || k.n != 0 {
+		t.Errorf("touch with no size: %v, %v, %d held", p, fresh, k.n)
+	}
+	k.restore("a", "1", 900, 1000, 0, 1000)
+	k.verify(t)
+	if k.n != 0 {
+		t.Errorf("restore with no size: %d held", k.n)
+	}
+	k.limit(2)
+	touches(t, k, new(int64), "a/1", "a/2", "a/3")
+	k.limit(-1)
+	k.verify(t)
+	if k.n != 0 || k.size != 0 {
+		t.Errorf("after a bound of -1: %d held, size %d", k.n, k.size)
+	}
+	if p, _, _ := k.touch("a", "1", 1000, 0); p != nil || k.n != 0 {
+		t.Errorf("touch after it: %v, %d held", p, k.n)
+	}
+}
+
 func TestLoweringTheBoundEvictsDownToIt(t *testing.T) {
 	t.Parallel()
 	k := &contacts{size: 10}
@@ -584,4 +608,21 @@ func TestRestoreSeenCountsFromWhenTheRestoreBegan(t *testing.T) {
 	}
 	r.c.EndRestore(started)
 	r.c.contacts.verify(t)
+}
+
+// A pair that crossed the memory days since the last sweep is not reported
+// with a first contact: it is about to be forgotten.
+func TestAPairPastTheMemoryDaysIsNotReported(t *testing.T) {
+	t.Parallel()
+	r := destRouter(t)
+	r.step(5*time.Second, tcp(1, "10.0.0.5", "198.51.100.7", 443, 100, 1000))
+	seen := r.now
+	r.now = seen.Add(r.cfg.System.Logging.MemoryKeep() - time.Second)
+	if d := seenRow(t, r); d.FirstSeen.IsZero() {
+		t.Fatalf("a second before the horizon: %+v", d)
+	}
+	r.now = seen.Add(r.cfg.System.Logging.MemoryKeep() + time.Second)
+	if d := seenRow(t, r); !d.FirstSeen.IsZero() || d.New {
+		t.Errorf("a second after: %+v", d)
+	}
 }
