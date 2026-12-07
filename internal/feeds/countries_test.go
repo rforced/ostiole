@@ -970,3 +970,14 @@ func TestRegistriesAreReachedOnThePublicInternet(t *testing.T) {
 		}
 	}
 }
+
+// A table made with no fetcher builds its own rather than failing.
+func TestCountriesWithNoFetcher(t *testing.T) {
+	t.Parallel()
+	c := NewCountries(t.TempDir(), nil)
+	c.pass(context.Background(), config())
+	if c.Status().Ranges != 0 || c.f == nil {
+		t.Errorf("status = %+v", c.Status())
+	}
+	c.log().Debug("a log with no fetcher of its own")
+}

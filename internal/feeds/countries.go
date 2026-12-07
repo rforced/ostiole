@@ -115,6 +115,9 @@ type maxMindTried struct {
 // NewCountries returns a table kept in dir, fetching through f, which is the
 // refresher's own so that both go through one MaxMind download.
 func NewCountries(dir string, f *Fetcher) *Countries {
+	if f == nil {
+		f = NewFetcher(nil)
+	}
 	c := &Countries{
 		dir:         dir,
 		f:           f,
