@@ -2,7 +2,7 @@
 #   place, keeping peak map buckets and slice capacity in txPool after an
 #   argument-heavy request. Drop and rebuild past 256 keys (PR #1751
 #   adapted to PR #1834's ordered map layout).
-#   Upstream: PR #1751 (2026-10-12) on top of PR #1834, open at 4cc95a3.
+#   Upstream: PR #1751 (2026-10-12) on top of PR #1834, open at c0f644f.
 diff --git a/internal/collections/map.go b/internal/collections/map.go
 index 7c8fca9..3b1dec7 100644
 --- a/internal/collections/map.go

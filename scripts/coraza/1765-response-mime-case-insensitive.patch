@@ -3,7 +3,7 @@
 #   matched SecResponseBodyMimeType case-sensitively, so responses with
 #   Text/HTML or trailing spaces skipped phase 4 inspection. Keep the
 #   first trimmed Content-Type and compare with strings.EqualFold.
-#   Upstream: PR #1765 (2026-10-15), open at 4cc95a3.
+#   Upstream: PR #1765 (2026-10-15), open at c0f644f.
 diff --git a/internal/corazawaf/transaction.go b/internal/corazawaf/transaction.go
 index a01a3cc..5067719 100644
 --- a/internal/corazawaf/transaction.go

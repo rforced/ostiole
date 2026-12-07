@@ -2,7 +2,7 @@
 #   up keys without lowercasing, so ARGS_NAMES:Key with uppercase letters
 #   silently never matched. Lowercase the key when the collection is
 #   case-insensitive, matching Map.FindString.
-#   Upstream: PR #1757 (2026-10-14), open at 4cc95a3.
+#   Upstream: PR #1757 (2026-10-14), open at c0f644f.
 diff --git a/internal/collections/named.go b/internal/collections/named.go
 index 6d6c922..0a155a3 100644
 --- a/internal/collections/named.go

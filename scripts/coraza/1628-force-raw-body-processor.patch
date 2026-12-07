@@ -4,7 +4,7 @@
 #   body into REQUEST_BODY and also parsing it into garbage ARGS_POST /
 #   ARGS_POST_NAMES, which amplified CRS memory and CPU by ~10-100x.
 #   Default to RAW so REQUEST_BODY is populated without bogus form args.
-#   Upstream: issues #1628 and #1856, open at 4cc95a3.
+#   Upstream: issues #1628 and #1856, open at c0f644f.
 diff --git a/internal/corazawaf/transaction.go b/internal/corazawaf/transaction.go
 index 962ced5..dfd7d72 100644
 --- a/internal/corazawaf/transaction.go

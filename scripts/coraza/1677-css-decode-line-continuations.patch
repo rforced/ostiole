@@ -2,7 +2,7 @@
 #   after a backslash, leaving CR, CRLF and FF as literal characters so
 #   payloads like aler\<CRLF>t(1) slipped past CRS 941xxx XSS rules.
 #   Fold CR, CRLF and FF as CSS newlines and consume CRLF after hex escapes.
-#   Upstream: PR #1677 (2026-08-02), approved and open at 4cc95a3.
+#   Upstream: PR #1677 (2026-08-02), approved and open at c0f644f.
 diff --git a/internal/transformations/css_decode.go b/internal/transformations/css_decode.go
 index be984af..dd2beeb 100644
 --- a/internal/transformations/css_decode.go
