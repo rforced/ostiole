@@ -191,10 +191,14 @@ func (s Schedule) Next(t time.Time) (time.Time, bool) {
 			return next, true
 		}
 		// Skip a whole day when the date cannot match, rather than
-		// stepping through 1440 minutes of it.
+		// stepping through 1440 minutes of it. A midnight that does not
+		// exist (clocks forward at 00:00) resolves to the hour before,
+		// which gets nowhere, so that day is stepped through instead.
 		if !s.month.has(int(next.Month())) || !s.dayMatches(next) {
-			next = time.Date(next.Year(), next.Month(), next.Day(), 0, 0, 0, 0, next.Location()).AddDate(0, 0, 1)
-			continue
+			if day := time.Date(next.Year(), next.Month(), next.Day()+1, 0, 0, 0, 0, next.Location()); day.After(next) {
+				next = day
+				continue
+			}
 		}
 		next = next.Add(time.Minute)
 	}

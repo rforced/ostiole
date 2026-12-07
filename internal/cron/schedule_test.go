@@ -157,3 +157,46 @@ func TestLongestWaitBetweenRuns(t *testing.T) {
 		t.Errorf("a schedule that never runs waits %v", got)
 	}
 }
+
+// Cuba's clocks go forward at midnight, so 00:00 on 8 March 2026 does not
+// exist. Looking for the next run from the day before once never returned,
+// and the Monday after it has its 00:30 all the same.
+func TestNextAfterAMidnightThatDoesNotExist(t *testing.T) {
+	t.Parallel()
+	loc, err := time.LoadLocation("America/Havana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		schedule string
+		from     time.Time
+		want     time.Time
+	}{
+		{"30 0 * * 1", time.Date(2026, 3, 7, 12, 0, 0, 0, loc), time.Date(2026, 3, 9, 0, 30, 0, 0, loc)},
+		// The first hour of the day that has one.
+		{"15 1 * * 0", time.Date(2026, 3, 7, 23, 30, 0, 0, loc), time.Date(2026, 3, 8, 1, 15, 0, 0, loc)},
+		{"0 0 * * *", time.Date(2026, 3, 7, 12, 0, 0, 0, loc), time.Date(2026, 3, 9, 0, 0, 0, 0, loc)},
+	} {
+		s, err := Parse(tc.schedule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		type answer struct {
+			at time.Time
+			ok bool
+		}
+		got := make(chan answer, 1)
+		go func() {
+			at, ok := s.Next(tc.from)
+			got <- answer{at, ok}
+		}()
+		select {
+		case a := <-got:
+			if !a.ok || !a.at.Equal(tc.want) {
+				t.Errorf("%q from %v: next = %v, %v, want %v", tc.schedule, tc.from, a.at, a.ok, tc.want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%q from %v: never came back", tc.schedule, tc.from)
+		}
+	}
+}
