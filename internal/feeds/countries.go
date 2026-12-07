@@ -34,9 +34,8 @@ const (
 	// What a range costs in a table, which is what the caps count.
 	v4Bytes = 12
 	v6Bytes = 34
-	// rangeStep is how far a slice under construction grows at a time, so
-	// the doubling of append never carries it past its cap.
-	rangeStep = 16 << 10
+	// rangeStep is the room a slice under construction starts with.
+	rangeStep = 4 << 10
 )
 
 type v4Range struct {
@@ -477,6 +476,7 @@ func (c *Countries) download(ctx context.Context, name string, reg *registry) (s
 	}
 	at := time.Now().UTC().Truncate(time.Second)
 	c.builds++
+	fb.v4, fb.v6 = mergeV4(fb.v4), mergeV6(fb.v6)
 	t, err := c.buildRegistries(name, fb, at)
 	if err != nil {
 		return true, err
@@ -484,7 +484,7 @@ func (c *Countries) download(ctx context.Context, name string, reg *registry) (s
 	reg.mem = nil
 	if err := out.commit(at); err != nil {
 		c.log().Warn("could not keep a registry's address table; it serves from memory until a restart", "registry", name, "err", err)
-		reg.mem = fb
+		reg.mem = fb.shrink()
 	}
 	reg.held, reg.fetched, reg.err, reg.fails = true, at, "", 0
 	_ = os.Remove(c.triedPath(name))
@@ -661,7 +661,7 @@ func (b *builder) add4(r v4Range) error {
 	if err := b.room(v4Bytes); err != nil {
 		return err
 	}
-	b.v4 = append(stepped(b.v4), r)
+	b.v4 = append(grown(b.v4, b.most(v4Bytes, int64(len(b.v6))*v6Bytes)), r)
 	return nil
 }
 
@@ -675,7 +675,7 @@ func (b *builder) add6(r v6Range) error {
 	if err := b.room(v6Bytes); err != nil {
 		return err
 	}
-	b.v6 = append(stepped(b.v6), r)
+	b.v6 = append(grown(b.v6, b.most(v6Bytes, int64(len(b.v4))*v4Bytes)), r)
 	return nil
 }
 
@@ -711,19 +711,41 @@ func (b *builder) room(n int64) error {
 	return nil
 }
 
+// finish merges the ranges into a table that holds no room it does not use.
 func (b *builder) finish(source string, fetched time.Time) *countryTable {
-	return &countryTable{v4: mergeV4(b.v4), v6: mergeV6(b.v6), source: source, fetched: fetched}
+	b.v4, b.v6 = mergeV4(b.v4), mergeV6(b.v6)
+	return &countryTable{v4: exact(b.v4), v6: exact(b.v6), source: source, fetched: fetched}
 }
 
-// stepped has room for one more element, growing by a fixed step rather than
-// by doubling.
-func stepped[T any](s []T) []T {
+// shrink merges the ranges in place and returns the builder holding them in
+// slices of their own size.
+func (b *builder) shrink() *builder {
+	return &builder{v4: exact(mergeV4(b.v4)), v6: exact(mergeV6(b.v6)), limit: b.limit}
+}
+
+// most is how many ranges of size n the cap lets a slice hold beside other
+// bytes of the other family.
+func (b *builder) most(n, other int64) int {
+	return int(max(b.limit-other, 0) / n)
+}
+
+// exact is s in a slice with no room to spare.
+func exact[T any](s []T) []T {
+	out := make([]T, len(s))
+	copy(out, s)
+	return out
+}
+
+// grown has room for one more element, growing by half again at a time but
+// never past most, so a slice never reserves what the cap would refuse.
+func grown[T any](s []T, most int) []T {
 	if len(s) < cap(s) {
 		return s
 	}
-	n := make([]T, len(s), len(s)+rangeStep)
-	copy(n, s)
-	return n
+	n := max(min(max(cap(s)+cap(s)/2, rangeStep), most), len(s)+1)
+	out := make([]T, len(s), n)
+	copy(out, s)
+	return out
 }
 
 var maxAddr = [16]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}

@@ -259,12 +259,20 @@ func TestBuilderCap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if cap(b.v4) != rangeStep {
-		t.Errorf("cap = %d, want one step of %d", cap(b.v4), rangeStep)
+	if cap(b.v4) != 10 {
+		t.Errorf("cap = %d, want no more than the cap holds", cap(b.v4))
 	}
 	err := b.add4(v4r(1000, 1005, "us"))
 	if err == nil || !strings.Contains(err.Error(), strconv.Itoa(10*v4Bytes)) {
 		t.Errorf("a full builder of distinct ranges: err = %v, want one naming its size", err)
+	}
+
+	clamped := newBuilder(100)
+	if err := clamped.add6(v6r("2001:db8::", "2001:db8::1", "us")); err != nil {
+		t.Fatal(err)
+	}
+	if err := clamped.add4(v4r(1, 2, "us")); err != nil || cap(clamped.v4) != 5 {
+		t.Errorf("a family beside the other's bytes: cap %d, err %v, want the 5 that fit", cap(clamped.v4), err)
 	}
 
 	big := newBuilder(1 << 30)
@@ -276,8 +284,11 @@ func TestBuilderCap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if spare := cap(big.v4) - len(big.v4); spare >= rangeStep || cap(big.v4) != 4*rangeStep {
-		t.Errorf("v4 grew to %d for %d ranges, want steps of %d", cap(big.v4), len(big.v4), rangeStep)
+	if cap(big.v4) >= 2*len(big.v4) {
+		t.Errorf("v4 grew to %d for %d ranges, want less than twice", cap(big.v4), len(big.v4))
+	}
+	if tbl := big.finish("registries", time.Time{}); cap(tbl.v4) != len(tbl.v4) || cap(tbl.v6) != len(tbl.v6) {
+		t.Errorf("a table keeps room: v4 %d of %d, v6 %d of %d", len(tbl.v4), cap(tbl.v4), len(tbl.v6), cap(tbl.v6))
 	}
 
 	b = newBuilder(10 * v4Bytes)
@@ -860,6 +871,9 @@ func TestACacheThatCannotBeWritten(t *testing.T) {
 	cfg := countriesOn("")
 	c.pass(context.Background(), cfg)
 	lookups(t, c, fixtureLookups)
+	if mem := c.regs["arin"].mem; mem == nil || cap(mem.v4) != len(mem.v4) || cap(mem.v6) != len(mem.v6) || len(mem.v4) == 0 {
+		t.Errorf("what is held for a file that was not written: %+v", mem)
+	}
 	c.pass(context.Background(), cfg)
 	if s.total() != 5 {
 		t.Errorf("%d requests, want five", s.total())

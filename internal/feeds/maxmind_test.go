@@ -386,3 +386,35 @@ func TestAnIPv4MappedNetworkIsLeftOut(t *testing.T) {
 		t.Errorf("ranges: %d IPv4, %d IPv6, want the mapped one left out", len(b.v4), len(b.v6))
 	}
 }
+
+// The zip is read once and comes back with the mtime it has after the ask:
+// downloaded, kept, or touched because MaxMind's checksum had not moved.
+func TestCountryZipReturnsTheCopyWithItsMtime(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db := geoLite(t)
+	m := newMaxMind(t, db)
+	f := m.fetcher()
+	dir := t.TempDir()
+	path := filepath.Join(dir, maxMindFile)
+	check := func(step string, wantFresh bool, wantAge time.Duration) {
+		t.Helper()
+		got, mtime, fresh, err := f.countryZip(ctx, testLicence, dir, true)
+		if err != nil || !bytes.Equal(got, db) || fresh != wantFresh {
+			t.Fatalf("%s: %d bytes, fresh %v, err %v", step, len(got), fresh, err)
+		}
+		if st, err := os.Stat(path); err != nil || !st.ModTime().Equal(mtime) || time.Since(mtime).Round(time.Hour) != wantAge {
+			t.Errorf("%s: mtime %v, file %v, %v", step, mtime, st, err)
+		}
+	}
+	check("downloaded", true, 0)
+	check("kept", false, 0)
+	old := time.Now().Add(-3 * time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	check("unchanged", false, 0)
+	if m.downloads.Load() != 1 || m.sums.Load() != 2 {
+		t.Errorf("downloads %d, sums %d", m.downloads.Load(), m.sums.Load())
+	}
+}
