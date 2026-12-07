@@ -204,7 +204,11 @@ onMounted(() => {
   void read.run()
   void readDevices.run()
 })
-watch([win, device, country, fresh, sort.order], () => read.run())
+watch([win, device, country, fresh, sort.order], () => {
+  // With one device chosen its column is gone, and so is its order.
+  if (device.value && sort.order.value.by === 'device') sort.choose('total')
+  else void read.run()
+})
 // The country goes with its table: no filter, and no order, by what is not shown.
 watch(
   () => page.value?.geo.enabled,
@@ -252,7 +256,11 @@ const error = computed(
 )
 const geo = computed(() => page.value?.geo)
 const withCountry = computed(() => Boolean(geo.value?.enabled))
-const sortColumns = computed(() => [...COLUMNS, ...(withCountry.value ? [COUNTRY] : []), NEW])
+const sortColumns = computed(() => [
+  ...COLUMNS.filter(([key]) => !device.value || key !== 'device'),
+  ...(withCountry.value ? [COUNTRY] : []),
+  NEW,
+])
 /** The countries to choose from by name, and the chosen one if it has left them. */
 const countryOptions = computed(() => {
   const codes = new Set(page.value?.countryCodes ?? [])

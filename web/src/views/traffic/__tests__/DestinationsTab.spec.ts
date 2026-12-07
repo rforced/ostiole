@@ -406,6 +406,26 @@ describe('DestinationsTab', () => {
       expect(lastAsked()).toMatchObject({ sort: 'lastSeen', dir: 'asc' })
     })
 
+    // With one device chosen its column is gone, so is its place in the order.
+    it('leaves the Device order out once a device is chosen', async () => {
+      const { w } = await open()
+      const options = () =>
+        w
+          .get('select[aria-label="Sort"]')
+          .findAll('option')
+          .map((o) => o.element.value)
+      await header(w, 'Device').trigger('click')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ sort: 'device', dir: 'asc' })
+      expect(options()).toContain('device')
+      const reads = vi.mocked(api.traffic.destinations).mock.calls.length
+      await w.get('select[aria-label="Device"]').setValue('a8:bb:cc:00:00:05')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ device: 'a8:bb:cc:00:00:05', sort: 'total', dir: 'desc' })
+      expect(vi.mocked(api.traffic.destinations).mock.calls.length).toBe(reads + 1)
+      expect(options()).not.toContain('device')
+    })
+
     it('sends the choice of the select', async () => {
       const { w } = await open()
       await w.get('select[aria-label="Sort"]').setValue('connections')
