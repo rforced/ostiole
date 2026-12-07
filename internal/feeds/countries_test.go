@@ -868,3 +868,71 @@ func TestACacheThatCannotBeWritten(t *testing.T) {
 	c.pass(context.Background(), cfg)
 	lookups(t, c, fixtureLookups)
 }
+
+// A view is one table and the status of that table, and a later switch-off
+// leaves it as it was taken.
+func TestAViewIsOneTableAndItsStatus(t *testing.T) {
+	t.Parallel()
+	s := newRegistryServer(t)
+	c := newCountries(t.TempDir(), s)
+	cfg := countriesOn("")
+	c.pass(context.Background(), cfg)
+	v := c.View()
+	if v.Status != c.Status() || v.Status.Ranges != 10 || v.Lookup(netip.MustParseAddr("192.0.2.5")) != "us" {
+		t.Fatalf("view = %+v", v.Status)
+	}
+	off := countriesOn("")
+	off.Traffic.Devices = false
+	c.pass(context.Background(), off)
+	if v.Status.Ranges != 10 || v.Lookup(netip.MustParseAddr("192.0.2.5")) != "us" {
+		t.Errorf("a view taken before the switch-off changed: %+v", v.Status)
+	}
+	if now := c.View(); now.Status != (CountriesStatus{}) || now.Lookup(netip.MustParseAddr("192.0.2.5")) != "" {
+		t.Errorf("a view after it: %+v", now.Status)
+	}
+	var none *Countries
+	if v := none.View(); v.Status != (CountriesStatus{}) || v.Lookup(netip.MustParseAddr("192.0.2.5")) != "" {
+		t.Errorf("a nil table's view: %+v", v.Status)
+	}
+	var zero CountriesView
+	if zero.Lookup(netip.MustParseAddr("192.0.2.5")) != "" {
+		t.Error("a zero view answered")
+	}
+}
+
+// Readers racing switches on and off always get a table that matches its
+// status.
+func TestViewsRaceWithSwitches(t *testing.T) {
+	t.Parallel()
+	s := newRegistryServer(t)
+	c := newCountries(t.TempDir(), s)
+	on, off := countriesOn(""), config()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				v := c.View()
+				if got := v.Lookup(netip.MustParseAddr("192.0.2.5")); got != "" && v.Status.Ranges == 0 {
+					t.Errorf("an answer %q from a view with no ranges", got)
+					return
+				}
+				if v.Status.Ranges > 0 && v.Status.Source == "" {
+					t.Errorf("ranges without a source: %+v", v.Status)
+					return
+				}
+			}
+		})
+	}
+	for range 5 {
+		c.pass(context.Background(), on)
+		c.pass(context.Background(), off)
+	}
+	close(stop)
+	wg.Wait()
+}

@@ -84,7 +84,8 @@ type Countries struct {
 
 	table atomic.Pointer[countryTable]
 
-	// smu guards status alone, so reading it never waits for a download.
+	// smu guards status and the storing of table, so reading them never
+	// waits for a download.
 	smu    sync.Mutex
 	status CountriesStatus
 
@@ -143,7 +144,10 @@ func (c *Countries) Lookup(addr netip.Addr) string {
 	if c == nil {
 		return ""
 	}
-	t := c.table.Load()
+	return c.table.Load().lookup(addr)
+}
+
+func (t *countryTable) lookup(addr netip.Addr) string {
 	if t == nil {
 		return ""
 	}
@@ -187,18 +191,38 @@ func (c *Countries) Lookup(addr netip.Addr) string {
 	return string(cc[:])
 }
 
-// Status says what the table is built from and how old it is.
-func (c *Countries) Status() CountriesStatus {
+// CountriesView is one table and its status, read together.
+type CountriesView struct {
+	Status CountriesStatus
+	table  *countryTable
+}
+
+// Lookup is Countries.Lookup on the table the view was taken of.
+func (v CountriesView) Lookup(addr netip.Addr) string { return v.table.lookup(addr) }
+
+// View reads the table and its status in one step, so a reader never sees
+// one of them from before a switch-off and the other from after.
+func (c *Countries) View() CountriesView {
 	if c == nil {
-		return CountriesStatus{}
+		return CountriesView{}
 	}
 	c.smu.Lock()
-	st := c.status
+	v := CountriesView{Status: c.status, table: c.table.Load()}
 	c.smu.Unlock()
-	if t := c.table.Load(); t != nil {
-		st.Source, st.FetchedAt, st.Ranges = t.source, t.fetched, len(t.v4)+len(t.v6)
+	if t := v.table; t != nil {
+		v.Status.Source, v.Status.FetchedAt, v.Status.Ranges = t.source, t.fetched, len(t.v4)+len(t.v6)
 	}
-	return st
+	return v
+}
+
+// Status says what the table is built from and how old it is.
+func (c *Countries) Status() CountriesStatus { return c.View().Status }
+
+// setTable replaces the table. Under smu, as View reads it.
+func (c *Countries) setTable(t *countryTable) {
+	c.smu.Lock()
+	c.table.Store(t)
+	c.smu.Unlock()
 }
 
 // Wake asks Run for a pass now. Two Wakes before the pass ask for one.
@@ -259,7 +283,11 @@ func (c *Countries) pass(ctx context.Context, cfg *model.Config) {
 
 // off drops the table and what was kept for it.
 func (c *Countries) off() {
+	// The table and its status go together, before the disk is touched.
+	c.smu.Lock()
 	c.table.Store(nil)
+	c.status = CountriesStatus{}
+	c.smu.Unlock()
 	c.reset()
 	if entries, err := os.ReadDir(c.dir); err == nil {
 		for _, e := range entries {
@@ -269,9 +297,6 @@ func (c *Countries) off() {
 			}
 		}
 	}
-	c.smu.Lock()
-	c.status = CountriesStatus{}
-	c.smu.Unlock()
 }
 
 // load reads what the registries' files say of themselves, and the
@@ -349,7 +374,7 @@ func (c *Countries) rebuild() {
 		c.buildErr = err.Error()
 	default:
 		c.buildErr = ""
-		c.table.Store(t)
+		c.setTable(t)
 	}
 }
 
@@ -464,7 +489,7 @@ func (c *Countries) download(ctx context.Context, name string, reg *registry) (s
 	reg.held, reg.fetched, reg.err, reg.fails = true, at, "", 0
 	_ = os.Remove(c.triedPath(name))
 	c.buildErr = ""
-	c.table.Store(t)
+	c.setTable(t)
 	return true, nil
 }
 
@@ -546,7 +571,7 @@ func (c *Countries) passMaxMind(ctx context.Context, cfg *model.Config, key stri
 		if t := c.table.Load(); t != nil && t.source == sourceMaxMind && !t.fetched.Equal(mtime) {
 			moved := *t
 			moved.fetched = mtime
-			c.table.Store(&moved)
+			c.setTable(&moved)
 		}
 		c.publish()
 		return
@@ -574,7 +599,7 @@ func (c *Countries) passMaxMind(ctx context.Context, cfg *model.Config, key stri
 		return
 	}
 	c.buildErr = ""
-	c.table.Store(t)
+	c.setTable(t)
 	c.publish()
 }
 
