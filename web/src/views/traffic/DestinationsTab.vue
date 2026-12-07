@@ -85,8 +85,14 @@ function params(offset = 0) {
   return p
 }
 
+const rowKey = (r: DestinationRow) => `${r.device} ${r.destination} ${r.protocol} ${r.port}`
+
+/** Counts the reads, so a page asked before one is known to be stale. */
+let reads = 0
 const read = useAsync(async () => {
+  reads++
   const p = await api.traffic.destinations(params())
+  reads++
   page.value = p
   rows.value = p.entries ?? []
 })
@@ -94,9 +100,13 @@ const more = useAsync(async () => {
   if (!page.value?.more) return
   // Reading past the first page is reading history, so Live stops.
   live.value = false
+  const asked = reads
   const p = await api.traffic.destinations(params(page.value.next))
+  if (asked !== reads) return
   page.value = { ...page.value, more: p.more, next: p.next }
-  rows.value = [...rows.value, ...(p.entries ?? [])]
+  // A row that moved down since the last page is already held.
+  const held = new Set(rows.value.map(rowKey))
+  rows.value = [...rows.value, ...(p.entries ?? []).filter((r) => !held.has(rowKey(r)))]
 })
 const readDevices = useAsync(async () => {
   devices.value = (await api.traffic.devices('24h')).devices ?? []
@@ -218,7 +228,7 @@ const empty = computed(() => {
             </tr>
             <tr
               v-for="r in rows"
-              :key="`${r.device} ${r.destination} ${r.protocol} ${r.port}`"
+              :key="rowKey(r)"
               class="max-sm:before:order-4 max-sm:before:basis-full max-sm:before:content-['']"
             >
               <td class="max-w-72 max-sm:order-1 max-sm:max-w-none max-sm:basis-full">

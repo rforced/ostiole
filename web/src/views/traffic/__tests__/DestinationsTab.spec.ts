@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 import { SETTLE_MS } from '@/lib/log'
-import type { Traffic, TrafficDevices } from '@/lib/types.gen'
+import type { ServerTrafficDestinations, Traffic, TrafficDevices } from '@/lib/types.gen'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import { useConfirmStore } from '@/stores/confirm'
@@ -51,6 +51,10 @@ const rows = [
     lastSeen: '2026-09-27T12:00:00Z',
   },
 ]
+
+type Ask = { window?: string; offset?: number }
+
+const other = { ...rows[0]!, destination: 'other.example', address: '', port: 80 }
 
 async function open({
   traffic = { devices: true, destinations: { enabled: true } },
@@ -159,6 +163,84 @@ describe('DestinationsTab', () => {
       device: 'a8:bb:cc:00:00:05',
       q: 'example',
     })
+  })
+
+  // A page asked for before the filters changed belongs to the old list.
+  it('drops a page that was asked before the filters changed', async () => {
+    const { w } = await open()
+    const first: ServerTrafficDestinations = {
+      window: '24h',
+      enabled: true,
+      entries: rows,
+      more: true,
+      next: 2,
+      held: 40,
+    }
+    const fresh = {
+      ...first,
+      window: '7d',
+      entries: [other],
+      more: false,
+      next: undefined,
+    }
+    let land: (v: ServerTrafficDestinations) => void = () => {}
+    vi.mocked(api.traffic.destinations).mockReset()
+    vi.mocked(api.traffic.destinations).mockImplementation((p: Ask = {}) => {
+      if (p.offset) return new Promise((resolve) => (land = resolve))
+      return Promise.resolve(p.window === '7d' ? fresh : first)
+    })
+    await w.get('select[aria-label="Window"]').setValue('1h')
+    await flushPromises()
+    await must(w.findAll('button').find((b) => b.text() === 'Load more')).trigger('click')
+    expect(api.traffic.destinations).toHaveBeenLastCalledWith(
+      expect.objectContaining({ offset: 2 }),
+    )
+    await w.get('select[aria-label="Window"]').setValue('7d')
+    await flushPromises()
+    land({
+      ...first,
+      entries: [{ ...must(rows[1]), destination: 'stale.example' }],
+      more: false,
+    })
+    await flushPromises()
+    const body = w.findAll('tbody tr')
+    expect(body).toHaveLength(1)
+    expect(must(body[0]).text()).toContain('other.example')
+    expect(w.text()).not.toContain('stale.example')
+  })
+
+  // Rows move down between two pages: the one already held is not shown twice.
+  it('shows a row once when the next page repeats it', async () => {
+    const { w } = await open()
+    vi.mocked(api.traffic.destinations).mockReset()
+    vi.mocked(api.traffic.destinations).mockImplementation((p: Ask = {}) =>
+      Promise.resolve(
+        p.offset
+          ? {
+              window: '24h',
+              enabled: true,
+              entries: [rows[1]!, other],
+              more: false,
+              held: 40,
+            }
+          : {
+              window: '24h',
+              enabled: true,
+              entries: rows,
+              more: true,
+              next: 2,
+              held: 40,
+            },
+      ),
+    )
+    await w.get('select[aria-label="Window"]').setValue('1h')
+    await flushPromises()
+    await must(w.findAll('button').find((b) => b.text() === 'Load more')).trigger('click')
+    await flushPromises()
+    const body = w.findAll('tbody tr')
+    expect(body).toHaveLength(3)
+    expect(body.map((r) => r.text()).filter((t) => t.includes('This router'))).toHaveLength(1)
+    expect(w.text()).toContain('other.example')
   })
 
   it('shows no table while destinations are not recorded', async () => {
