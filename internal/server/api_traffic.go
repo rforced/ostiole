@@ -313,7 +313,13 @@ func (a *api) trafficDestinations(w http.ResponseWriter, r *http.Request) error 
 		if found[i].Destination != found[j].Destination {
 			return found[i].Destination < found[j].Destination
 		}
-		return found[i].Device < found[j].Device
+		if found[i].Device != found[j].Device {
+			return found[i].Device < found[j].Device
+		}
+		if found[i].Protocol != found[j].Protocol {
+			return found[i].Protocol < found[j].Protocol
+		}
+		return found[i].Port < found[j].Port
 	})
 	if offset < len(found) {
 		end := min(offset+limit, len(found))

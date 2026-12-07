@@ -2,12 +2,14 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +28,16 @@ import (
 // countingRouter is a counter over a router with one LAN device busy on
 // eth1 and eth0 on the internet, stepped by hand.
 func countingRouter(t *testing.T, adjust ...func(*model.Config)) (*traffic.Counter, func(time.Duration, uint64)) {
+	t.Helper()
+	return countingRouterFlows(t, func(bytes uint64) []netlink.Flow {
+		return []netlink.Flow{{ID: 1,
+			Forward: netlink.Tuple{Protocol: 6, SrcIP: net.ParseIP("10.0.0.5"), DstIP: net.ParseIP("198.51.100.7"), DstPort: 443, Bytes: bytes / 10},
+			Reverse: netlink.Tuple{Protocol: 6, SrcIP: net.ParseIP("198.51.100.7"), DstIP: net.ParseIP("10.0.0.5"), SrcPort: 443, Bytes: bytes}}}
+	}, adjust...)
+}
+
+// countingRouterFlows is countingRouter over the IPv4 flows flows makes for the bytes counted so far.
+func countingRouterFlows(t *testing.T, flows func(bytes uint64) []netlink.Flow, adjust ...func(*model.Config)) (*traffic.Counter, func(time.Duration, uint64)) {
 	t.Helper()
 	var mu sync.Mutex
 	now := time.Date(2026, 9, 27, 12, 0, 0, 0, time.UTC)
@@ -55,9 +67,9 @@ func countingRouter(t *testing.T, adjust ...func(*model.Config)) (*traffic.Count
 			bytes := bytes
 			mu.Unlock()
 			if fam == unix.AF_INET {
-				fn(netlink.Flow{ID: 1,
-					Forward: netlink.Tuple{Protocol: 6, SrcIP: net.ParseIP("10.0.0.5"), DstIP: net.ParseIP("198.51.100.7"), DstPort: 443, Bytes: bytes / 10},
-					Reverse: netlink.Tuple{Protocol: 6, SrcIP: net.ParseIP("198.51.100.7"), DstIP: net.ParseIP("10.0.0.5"), SrcPort: 443, Bytes: bytes}})
+				for _, f := range flows(bytes) {
+					fn(f)
+				}
 			}
 			return nil
 		},
@@ -270,5 +282,59 @@ func TestTrafficDestinations(t *testing.T) {
 	}
 	if resp, raw := do(t, srv, http.MethodGet, "/api/v1/traffic/destinations?window=5m", nil); resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("5m: %d %s", resp.StatusCode, raw)
+	}
+}
+
+// Rows with the same bytes, name and device read in one order on every
+// read and across pages, whatever order the counter hands them over in.
+func TestTrafficDestinationsTieBreak(t *testing.T) {
+	t.Parallel()
+	ports := []struct {
+		proto uint8
+		port  uint16
+	}{{6, 443}, {6, 80}, {17, 443}, {6, 8080}, {17, 53}, {6, 22}, {17, 80}, {6, 8443}}
+	c, step := countingRouterFlows(t, func(bytes uint64) []netlink.Flow {
+		out := make([]netlink.Flow, 0, len(ports))
+		for i, p := range ports {
+			out = append(out, netlink.Flow{ID: uint32(i + 1),
+				Forward: netlink.Tuple{Protocol: p.proto, SrcIP: net.ParseIP("10.0.0.5"), DstIP: net.ParseIP("198.51.100.7"), DstPort: p.port, Bytes: bytes / 10},
+				Reverse: netlink.Tuple{Protocol: p.proto, SrcIP: net.ParseIP("198.51.100.7"), DstIP: net.ParseIP("10.0.0.5"), SrcPort: p.port, Bytes: bytes}})
+		}
+		return out
+	}, func(cfg *model.Config) {
+		cfg.Traffic.Destinations = model.TrafficDestinations{Enabled: true}
+	})
+	step(0, 1000)
+	step(5*time.Second, 51000)
+	srv := newTestServerWith(t, func(d *Deps) { d.Traffic = c })
+
+	read := func(query string) []string {
+		t.Helper()
+		resp, raw := do(t, srv, http.MethodGet, "/api/v1/traffic/destinations"+query, nil)
+		var out trafficDestinations
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &out) != nil {
+			t.Fatalf("%s: %d %s", query, resp.StatusCode, raw)
+		}
+		rows := make([]string, 0, len(out.Entries))
+		for _, e := range out.Entries {
+			rows = append(rows, fmt.Sprintf("%s/%d", e.Protocol, e.Port))
+		}
+		return rows
+	}
+	want := []string{"tcp/22", "tcp/80", "tcp/443", "tcp/8080", "tcp/8443", "udp/53", "udp/80", "udp/443"}
+	if got := read(""); !slices.Equal(got, want) {
+		t.Fatalf("rows = %v, want %v", got, want)
+	}
+	for i := range 50 {
+		if got := read(""); !slices.Equal(got, want) {
+			t.Fatalf("read %d: rows = %v, want %v", i, got, want)
+		}
+	}
+	var paged []string
+	for offset := range len(want) {
+		paged = append(paged, read(fmt.Sprintf("?limit=1&offset=%d", offset))...)
+	}
+	if !slices.Equal(paged, want) {
+		t.Errorf("one row a page = %v, want %v", paged, want)
 	}
 }
