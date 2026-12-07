@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
 	"path/filepath"
@@ -223,5 +224,35 @@ func TestCachedSecurityNeedsAReleaseToInstall(t *testing.T) {
 	})
 	if got := m.Cached(); got.Available || got.Security {
 		t.Errorf("cached = %+v, want nothing to install", got)
+	}
+}
+
+// A check that fails on one channel does not leave the other channel's
+// release under the new channel's name; one that fails on the same channel
+// keeps the last good answer.
+func TestAFailedCheckKeepsOnlyItsOwnChannelsRelease(t *testing.T) {
+	t.Parallel()
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(down.Close)
+	m := &Manager{Current: "0.3.0", Client: &Client{Repo: DefaultRepo, BaseURL: down.URL, RetryWait: time.Millisecond}, Cache: NewCache(t.TempDir())}
+	m.Cache.Update(func(s *Snapshot) {
+		*s = Snapshot{
+			LastCheck: time.Now().Add(-time.Hour), Channel: Beta, Current: "0.3.0", Latest: "0.5.0-beta.1", Available: true,
+			Security: true, SecurityReleases: []string{"v0.5.0-beta.1"}, Release: &Release{Version: "0.5.0-beta.1"},
+		}
+	})
+	if _, err := m.Check(t.Context(), Beta); err == nil {
+		t.Fatal("the check did not fail")
+	}
+	if s := m.Cached(); s.Channel != Beta || s.CheckError == "" || s.Latest != "0.5.0-beta.1" || !s.Available || !s.Security || s.Release == nil {
+		t.Errorf("the same channel lost its last good answer: %+v", s)
+	}
+	if _, err := m.Check(t.Context(), Stable); err == nil {
+		t.Fatal("the check did not fail")
+	}
+	if s := m.Cached(); s.Channel != Stable || s.CheckError == "" || s.Latest != "" || s.Available || s.Security || len(s.SecurityReleases) != 0 || s.Release != nil {
+		t.Errorf("the beta release is under the stable channel: %+v", s)
 	}
 }

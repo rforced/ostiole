@@ -131,6 +131,10 @@ func (m *Manager) Check(ctx context.Context, ch Channel) (*Check, error) {
 		// The channel is recorded even here, so a failure is attributable
 		// to the channel it was asked about rather than to nothing.
 		m.Cache.Update(func(s *Snapshot) {
+			// What another channel found says nothing about this one.
+			if s.Channel != ch {
+				*s = Snapshot{}
+			}
 			s.LastCheck, s.CheckError, s.Channel = now, err.Error(), ch
 		})
 		return nil, err
