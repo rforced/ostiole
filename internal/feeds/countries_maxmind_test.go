@@ -2,10 +2,13 @@ package feeds
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -337,5 +340,72 @@ func TestPruneKeepsTheZipForTheCountryTable(t *testing.T) {
 				t.Errorf("kept = %v, want %v", got, c.keep)
 			}
 		})
+	}
+}
+
+// A corrected key is asked at once, not after the wait the refused one
+// earned; the refused one is not asked again meanwhile.
+func TestACorrectedKeyIsNotHeldToTheBackoff(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := newMaxMind(t, geoLite(t))
+	c := NewCountries(t.TempDir(), m.fetcher())
+	wrong := countriesOn("Wrong0123456789abcdef_mmk")
+	c.pass(ctx, wrong)
+	c.pass(ctx, wrong)
+	if m.requests.Load() != 1 {
+		t.Fatalf("a refused key was asked %d times", m.requests.Load())
+	}
+	c.pass(ctx, countriesOn(testLicence))
+	lookups(t, c, maxMindLookups)
+	if st := c.Status(); st.LastError != "" || st.Source != "maxmind" {
+		t.Errorf("status = %+v", st)
+	}
+}
+
+// The error of an ask that failed goes once a zip is there that needs no
+// ask, as when the aliases' refresh brings it after boot without a line. One
+// that still stands keeps its error and its wait.
+func TestTheAskErrorGoesWhenNoAskIsNeeded(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := newMaxMind(t, geoLite(t))
+	dir := t.TempDir()
+	f := m.fetcher()
+	good := f.MaxMindURL
+	f.MaxMindURL = "http://127.0.0.1:1/app/geoip_download?edition_id=GeoLite2-Country-CSV"
+	c := NewCountries(dir, f)
+	cfg := countriesOn(testLicence, model.Alias{Name: "countries", Type: model.AliasGeoIP, Entries: []string{"us"}})
+	r := &Refresher{Cache: NewCache(dir), Fetcher: f, Source: func() *model.Config { return cfg }, Log: discardLog(), Countries: c}
+	c.pass(ctx, cfg)
+	if st := c.Status(); !strings.HasPrefix(st.LastError, "MaxMind: ") || st.Ranges != 0 {
+		t.Fatalf("status = %+v", st)
+	}
+	f.MaxMindURL = good
+	f.maxMindState.mu.Lock()
+	f.maxMindState.err = nil
+	f.maxMindState.mu.Unlock()
+	if _, err := r.RefreshOne(ctx, "countries"); err != nil {
+		t.Fatal(err)
+	}
+	c.pass(ctx, cfg)
+	if st := c.Status(); st.LastError != "" || st.Ranges != 5 {
+		t.Errorf("after the alias brought the zip: %+v", st)
+	}
+
+	var asked atomic.Int32
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked.Add(1)
+		http.Error(w, "no", http.StatusUnauthorized)
+	}))
+	defer down.Close()
+	f.MaxMindURL = down.URL + "/app/geoip_download?edition_id=GeoLite2-Country-CSV"
+	plain := countriesOn(testLicence)
+	setZipTime(t, dir, time.Now().Add(-31*24*time.Hour))
+	for range 3 {
+		c.pass(ctx, plain)
+	}
+	if st := c.Status(); st.LastError != "MaxMind refused the licence key" || asked.Load() != 1 {
+		t.Errorf("a zip past its month: %+v, asked %d times", st, asked.Load())
 	}
 }

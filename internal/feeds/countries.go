@@ -105,6 +105,7 @@ type Countries struct {
 
 // maxMindTried is what the pass remembers of the zip it last read.
 type maxMindTried struct {
+	key     string
 	mtime   time.Time
 	sum     [sha256.Size]byte
 	fails   int
@@ -503,12 +504,19 @@ func (r *countedReader) Read(p []byte) (int, error) {
 // without one the zip is asked for when there is none, and every 30 days.
 func (c *Countries) passMaxMind(ctx context.Context, cfg *model.Config, key string) {
 	c.into(sourceMaxMind)
+	if c.mm.key != key {
+		// A corrected key is not held to the wait a refused one earned.
+		c.mm.key, c.mm.fails, c.mm.retryAt, c.askErr = key, 0, time.Time{}, ""
+	}
 	now := time.Now()
 	st, statErr := os.Stat(filepath.Join(c.dir, maxMindFile))
-	ask := statErr != nil || (!aliasesUseMaxMind(cfg) && now.Sub(st.ModTime()) >= registryPeriod)
-	if ask && now.Before(c.mm.retryAt) {
-		ask = false
+	wanted := statErr != nil || (!aliasesUseMaxMind(cfg) && now.Sub(st.ModTime()) >= registryPeriod)
+	if !wanted {
+		// Whatever stopped the last ask has been seen to: a kept zip that
+		// an alias refresh brought, or one that is not due.
+		c.askErr, c.mm.fails, c.mm.retryAt = "", 0, time.Time{}
 	}
+	ask := wanted && !now.Before(c.mm.retryAt)
 	if !ask && (statErr != nil || st.ModTime().Equal(c.mm.mtime)) {
 		c.publish()
 		return
