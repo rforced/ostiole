@@ -371,3 +371,18 @@ func TestALocationsTableOverItsBoundIsRefused(t *testing.T) {
 		t.Error("the aliases read a locations table over the bound")
 	}
 }
+
+// A network in IPv6 form that is really IPv4 could never be reached by a
+// lookup, which unmaps first: it is left out, and the rest of the zip builds.
+func TestAnIPv4MappedNetworkIsLeftOut(t *testing.T) {
+	t.Parallel()
+	files := geoLiteFiles()
+	files["GeoLite2-Country-Blocks-IPv6.csv"] += "::ffff:192.0.2.0/120,6252001,6252001,,0,0,\n"
+	b := newBuilder(1 << 20)
+	if err := countryRanges(zipOf(t, files), b); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.v6) != 2 || len(b.v4) != 3 {
+		t.Errorf("ranges: %d IPv4, %d IPv6, want the mapped one left out", len(b.v4), len(b.v6))
+	}
+}

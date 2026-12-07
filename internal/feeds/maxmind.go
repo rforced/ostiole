@@ -343,6 +343,10 @@ func countryRanges(db []byte, b *builder) error {
 			if err != nil {
 				return fmt.Errorf("%q is not a network", row[0])
 			}
+			if p.Addr().Is4In6() {
+				// Lookup unmaps an address first, so no query could reach it.
+				return nil
+			}
 			if p.Addr().Is4() {
 				from, to := prefix4(p)
 				return b.add4(v4Range{from: from, to: to, cc: cc})
