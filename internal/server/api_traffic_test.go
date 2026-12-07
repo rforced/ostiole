@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -571,8 +572,9 @@ type fakeCountries struct {
 	status feeds.CountriesStatus
 }
 
-func (f fakeCountries) Lookup(a netip.Addr) string    { return f.codes[a] }
-func (f fakeCountries) Status() feeds.CountriesStatus { return f.status }
+func (f fakeCountries) View() CountryView {
+	return CountryView{Lookup: func(a netip.Addr) string { return f.codes[a] }, Status: f.status}
+}
 
 // With countries on, each row says where its address is, the codes are
 // those of the rows the other filters leave, the filter and the sort key
@@ -781,5 +783,83 @@ func TestTheDestinationsRouteIsDocumentedWithItsParameters(t *testing.T) {
 		if !strings.Contains(doc, w) {
 			t.Errorf("the description does not mention %q: %s", w, doc)
 		}
+	}
+}
+
+// shiftingCountries is a table that is another every time it is viewed, as a
+// table rebuilt or switched off between two rows' lookups would be: the
+// number of the view is the country of every address in it and its range count.
+type shiftingCountries struct{ views atomic.Int32 }
+
+// countryOfView is the code every address has in the nth view.
+func countryOfView(n int32) string { return string([]rune{'a' + n, 'x'}) }
+
+func (f *shiftingCountries) View() CountryView {
+	n := f.views.Add(1)
+	code := countryOfView(n)
+	return CountryView{
+		Lookup: func(netip.Addr) string { return code },
+		Status: feeds.CountriesStatus{Source: "registries", Ranges: int(n)},
+	}
+}
+
+// A page is looked up against one table, the one its geo describes, however
+// the table changes while it is built.
+func TestTrafficDestinationsLooksEveryRowUpInOneView(t *testing.T) {
+	t.Parallel()
+	c := sortFixture(t, func(c *model.Config) { c.Traffic.Destinations.Countries = true })
+	table := &shiftingCountries{}
+	srv := newTestServerWith(t, func(d *Deps) { d.Traffic, d.Countries = c, table })
+	for i := range 3 {
+		resp, raw := do(t, srv, http.MethodGet, "/api/v1/traffic/destinations", nil)
+		var out trafficDestinations
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &out) != nil {
+			t.Fatalf("%d: %d %s", i, resp.StatusCode, raw)
+		}
+		if got := table.views.Load(); got != int32(i+1) {
+			t.Fatalf("%d requests viewed the table %d times", i+1, got)
+		}
+		code := countryOfView(int32(i + 1))
+		if len(out.Entries) != 4 || !out.Geo.Enabled || out.Geo.CountriesStatus == nil || out.Geo.Ranges != i+1 {
+			t.Fatalf("%d: geo %+v, %d rows", i, out.Geo, len(out.Entries))
+		}
+		for _, e := range out.Entries {
+			if e.Country != code {
+				t.Errorf("%d: port %d is in %q, want %q from the page's one view", i, e.Port, e.Country, code)
+			}
+		}
+		if !slices.Equal(out.CountryCodes, []string{code}) {
+			t.Errorf("%d: codes %v, want [%s]", i, out.CountryCodes, code)
+		}
+	}
+}
+
+// The rows a page says are recorded and the countries it says are on never
+// disagree: until the counter follows a configuration that switched
+// destinations on, there are no rows and no geo, whatever the table says.
+func TestTrafficDestinationsGeoFollowsTheRowsBeingOn(t *testing.T) {
+	t.Parallel()
+	var cfg *model.Config
+	c, step := countingRouter(t, func(c *model.Config) { cfg = c })
+	step(0, 1000)
+	step(5*time.Second, 2000)
+	table := &shiftingCountries{}
+	srv := newTestServerWith(t, func(d *Deps) { d.Traffic, d.Countries = c, table })
+	read := func() trafficDestinations {
+		t.Helper()
+		resp, raw := do(t, srv, http.MethodGet, "/api/v1/traffic/destinations?country=de", nil)
+		var out trafficDestinations
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &out) != nil {
+			t.Fatalf("%d %s", resp.StatusCode, raw)
+		}
+		return out
+	}
+	cfg.Traffic.Destinations = model.TrafficDestinations{Enabled: true, Countries: true}
+	if out := read(); out.Enabled || out.Geo.Enabled || out.Geo.CountriesStatus != nil || out.CountryCodes != nil || table.views.Load() != 0 {
+		t.Errorf("before the counter follows: enabled %v, geo %+v, %d views", out.Enabled, out.Geo, table.views.Load())
+	}
+	step(time.Minute, 3000)
+	if out := read(); !out.Enabled || !out.Geo.Enabled || table.views.Load() != 1 {
+		t.Errorf("after: enabled %v, geo %+v, %d views", out.Enabled, out.Geo, table.views.Load())
 	}
 }

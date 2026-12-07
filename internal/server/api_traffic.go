@@ -273,12 +273,27 @@ type destinationRow struct {
 	Country string `json:"country,omitempty"`
 }
 
-// Countries says which country an address is in.
+// Countries is the country table the destinations are looked up in.
 type Countries interface {
+	// View is the table as it is now, with its status read in the same step,
+	// so that a page is looked up against one table.
+	View() CountryView
+}
+
+// CountryView is one table, and what it is built from.
+type CountryView struct {
 	// Lookup is a lower-case ISO code, or "" when the address is not in the table.
-	Lookup(addr netip.Addr) string
-	// Status says what the table is built from and how old it is.
-	Status() feeds.CountriesStatus
+	Lookup func(addr netip.Addr) string
+	Status feeds.CountriesStatus
+}
+
+// FeedCountries is the country table the feeds package keeps, as Deps takes it.
+type FeedCountries struct{ *feeds.Countries }
+
+// View is the table and its status as they are now.
+func (f FeedCountries) View() CountryView {
+	v := f.Countries.View()
+	return CountryView{Lookup: v.Lookup, Status: v.Status}
 }
 
 // destinationGeo is the country table as the destinations page reads it:
@@ -496,7 +511,11 @@ func (a *api) trafficDestinations(w http.ResponseWriter, r *http.Request) error 
 	q := logsearch.Parse(v.Get("q"))
 	row := q.Row()
 	found := make([]destinationRow, 0, len(rows))
-	byCountry := a.countriesOn()
+	byCountry := out.Enabled && a.countriesOn()
+	var table CountryView
+	if byCountry {
+		table = a.countries.View()
+	}
 	codes := map[string]struct{}{}
 	for _, d := range rows {
 		dr := destinationRow{DestinationRow: d.DestinationRow, FirstSeen: d.FirstSeen, New: d.New, Service: serviceName(d.Protocol, d.Port)}
@@ -516,8 +535,8 @@ func (a *api) trafficDestinations(w http.ResponseWriter, r *http.Request) error 
 			continue
 		}
 		if byCountry {
-			if addr, err := netip.ParseAddr(d.Address); err == nil {
-				dr.Country = a.countries.Lookup(addr)
+			if addr, err := netip.ParseAddr(d.Address); err == nil && table.Lookup != nil {
+				dr.Country = table.Lookup(addr)
 			}
 			if dr.Country != "" {
 				codes[dr.Country] = struct{}{}
@@ -529,8 +548,7 @@ func (a *api) trafficDestinations(w http.ResponseWriter, r *http.Request) error 
 		found = append(found, dr)
 	}
 	if byCountry {
-		st := a.countries.Status()
-		out.Geo = destinationGeo{Enabled: true, CountriesStatus: &st}
+		out.Geo = destinationGeo{Enabled: true, CountriesStatus: &table.Status}
 		out.CountryCodes = slices.Sorted(maps.Keys(codes))
 	}
 	sortDestinations(found, order, dir)
