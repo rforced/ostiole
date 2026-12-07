@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"ostiole/internal/feeds"
 	"ostiole/internal/logsearch"
 	"ostiole/internal/model"
 	"ostiole/internal/traffic"
@@ -244,6 +246,39 @@ type destinationRow struct {
 	traffic.DestinationRow
 	DeviceName string `json:"deviceName,omitempty"`
 	Service    string `json:"service,omitempty"`
+	// Country is the lower-case ISO code of where the address is used;
+	// absent when unknown or while countries are off.
+	Country string `json:"country,omitempty"`
+}
+
+// Countries says which country an address is in.
+type Countries interface {
+	// Lookup is a lower-case ISO code, or "" when the address is not in the table.
+	Lookup(addr netip.Addr) string
+	// Status says what the table is built from and how old it is.
+	Status() feeds.CountriesStatus
+}
+
+// destinationGeo is the country table as the destinations page reads it:
+// nothing but Enabled while countries are off.
+type destinationGeo struct {
+	Enabled bool `json:"enabled"`
+	*feeds.CountriesStatus
+}
+
+// countriesOn reports whether destinations carry a country: the daemon has
+// a table and the configuration it runs asks for it.
+func (a *api) countriesOn() bool {
+	if a.countries == nil || a.traffic == nil || a.traffic.Source == nil {
+		return false
+	}
+	cfg := a.traffic.Source()
+	return cfg != nil && cfg.Traffic.CountriesOn()
+}
+
+// validCountry is a two-letter lower-case code.
+func validCountry(s string) bool {
+	return len(s) == 2 && s[0] >= 'a' && s[0] <= 'z' && s[1] >= 'a' && s[1] <= 'z'
 }
 
 // destinationOrder is a way to order the destinations table. compare puts
@@ -252,17 +287,25 @@ type destinationOrder struct {
 	key     string
 	first   string
 	compare func(a, b *destinationRow) int
+	// empty, when set, says a row has no value for the key; those rows
+	// go last whichever way it runs.
+	empty func(r *destinationRow) bool
 }
 
 var destinationOrders = []destinationOrder{
-	{"total", "desc", func(a, b *destinationRow) int { return cmp.Compare(b.Down+b.Up, a.Down+a.Up) }},
-	{"destination", "asc", compareDestinationNames},
-	{"device", "asc", func(a, b *destinationRow) int { return foldCompare(deviceSortName(a), deviceSortName(b)) }},
-	{"service", "asc", compareServices},
-	{"down", "desc", func(a, b *destinationRow) int { return cmp.Compare(b.Down, a.Down) }},
-	{"up", "desc", func(a, b *destinationRow) int { return cmp.Compare(b.Up, a.Up) }},
-	{"connections", "desc", func(a, b *destinationRow) int { return cmp.Compare(b.Connections, a.Connections) }},
-	{"lastSeen", "desc", func(a, b *destinationRow) int { return b.LastSeen.Compare(a.LastSeen) }},
+	{key: "total", first: "desc", compare: func(a, b *destinationRow) int { return cmp.Compare(b.Down+b.Up, a.Down+a.Up) }},
+	{key: "destination", first: "asc", compare: compareDestinationNames},
+	{key: "device", first: "asc", compare: func(a, b *destinationRow) int { return foldCompare(deviceSortName(a), deviceSortName(b)) }},
+	{key: "service", first: "asc", compare: compareServices},
+	{key: "down", first: "desc", compare: func(a, b *destinationRow) int { return cmp.Compare(b.Down, a.Down) }},
+	{key: "up", first: "desc", compare: func(a, b *destinationRow) int { return cmp.Compare(b.Up, a.Up) }},
+	{key: "connections", first: "desc", compare: func(a, b *destinationRow) int { return cmp.Compare(b.Connections, a.Connections) }},
+	{key: "lastSeen", first: "desc", compare: func(a, b *destinationRow) int { return b.LastSeen.Compare(a.LastSeen) }},
+	{
+		key: "country", first: "asc",
+		compare: func(a, b *destinationRow) int { return strings.Compare(a.Country, b.Country) },
+		empty:   func(r *destinationRow) bool { return r.Country == "" },
+	},
 }
 
 // parseDestinationOrder is the key and direction a request asks for, the
@@ -297,6 +340,11 @@ func sortDestinations(rows []destinationRow, o destinationOrder, dir string) {
 	}
 	sort.Slice(rows, func(i, j int) bool {
 		a, b := &rows[i], &rows[j]
+		if o.empty != nil {
+			if x, y := o.empty(a), o.empty(b); x != y {
+				return y
+			}
+		}
 		if c := sign * o.compare(a, b); c != 0 {
 			return c < 0
 		}
@@ -356,6 +404,10 @@ type trafficDestinations struct {
 	Dir     string           `json:"dir"`
 	Enabled bool             `json:"enabled"`
 	Entries []destinationRow `json:"entries"`
+	// CountryCodes are the countries among the rows before the country
+	// filter; absent while countries are off.
+	CountryCodes []string       `json:"countryCodes,omitempty"`
+	Geo          destinationGeo `json:"geo"`
 	// Next is the offset of the page after, when More says there is one.
 	Next   int        `json:"next,omitempty"`
 	More   bool       `json:"more"`
@@ -391,6 +443,10 @@ func (a *api) trafficDestinations(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
+	country := v.Get("country")
+	if country != "" && !validCountry(country) {
+		return &badRequest{fmt.Errorf("country %q must be two lower-case letters", country)}
+	}
 	rows, held, oldest := a.traffic.Destinations(span, v.Get("device"))
 	out := trafficDestinations{Window: window, Sort: order.key, Dir: dir, Enabled: a.traffic.DestinationsOn(), Entries: []destinationRow{}, Held: held}
 	if !oldest.IsZero() {
@@ -400,6 +456,8 @@ func (a *api) trafficDestinations(w http.ResponseWriter, r *http.Request) error 
 	q := logsearch.Parse(v.Get("q"))
 	row := q.Row()
 	found := make([]destinationRow, 0, len(rows))
+	byCountry := a.countriesOn()
+	codes := map[string]struct{}{}
 	for _, d := range rows {
 		dr := destinationRow{DestinationRow: d, Service: serviceName(d.Protocol, d.Port)}
 		dr.DeviceName = deviceTrafficName(n, traffic.DeviceReport{
@@ -414,7 +472,23 @@ func (a *api) trafficDestinations(w http.ResponseWriter, r *http.Request) error 
 				continue
 			}
 		}
+		if byCountry {
+			if addr, err := netip.ParseAddr(d.Address); err == nil {
+				dr.Country = a.countries.Lookup(addr)
+			}
+			if dr.Country != "" {
+				codes[dr.Country] = struct{}{}
+			}
+			if country != "" && dr.Country != country {
+				continue
+			}
+		}
 		found = append(found, dr)
+	}
+	if byCountry {
+		st := a.countries.Status()
+		out.Geo = destinationGeo{Enabled: true, CountriesStatus: &st}
+		out.CountryCodes = slices.Sorted(maps.Keys(codes))
 	}
 	sortDestinations(found, order, dir)
 	if offset < len(found) {

@@ -1704,6 +1704,8 @@ export interface ServerTrafficDestinations {
   dir: string
   enabled: boolean
   entries: DestinationRow[] | null
+  countryCodes?: string[]
+  geo: DestinationGeo
   next?: number
   more: boolean
   held: number
@@ -1722,6 +1724,15 @@ export interface DestinationRow {
   lastSeen: string
   deviceName?: string
   service?: string
+  country?: string
+}
+
+export interface DestinationGeo {
+  enabled: boolean
+  source?: string
+  fetchedAt?: string
+  ranges?: number
+  lastError?: string
 }
 
 export interface TrafficClearReply {

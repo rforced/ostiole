@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -18,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"ostiole/internal/auth"
+	"ostiole/internal/feeds"
 	"ostiole/internal/logfile"
 	"ostiole/internal/model"
 	"ostiole/internal/netlink"
@@ -348,7 +351,7 @@ func TestTrafficDestinationsTieBreak(t *testing.T) {
 //	9999  10.0.0.8   203.0.113.10       320  40    4            oldest
 //
 // Ports 443 and 53 are named services, 8080 and 9999 are not.
-func sortFixture(t *testing.T) *traffic.Counter {
+func sortFixture(t *testing.T, adjust ...func(*model.Config)) *traffic.Counter {
 	t.Helper()
 	type row struct {
 		device string
@@ -379,9 +382,9 @@ func sortFixture(t *testing.T) *traffic.Counter {
 			}
 		}
 		return out
-	}, func(cfg *model.Config) {
+	}, append([]func(*model.Config){func(cfg *model.Config) {
 		cfg.Traffic.Destinations = model.TrafficDestinations{Enabled: true}
-	})
+	}}, adjust...)...)
 	step(0, 0)
 	c.Names().Answered(netip.MustParseAddr("10.0.0.5"), "beta.example.com", []netip.Addr{netip.MustParseAddr("198.51.100.7")}, time.Now())
 	c.Names().Answered(netip.MustParseAddr("10.0.0.7"), "Alpha.example.com", []netip.Addr{netip.MustParseAddr("198.51.100.8")}, time.Now())
@@ -465,7 +468,7 @@ func TestTrafficDestinationsSort(t *testing.T) {
 	}
 
 	for query, mention := range map[string]string{
-		"?sort=speed":           "total, destination, device, service, down, up, connections or lastSeen",
+		"?sort=speed":           "total, destination, device, service, down, up, connections, lastSeen or country",
 		"?sort=Total":           "total, destination",
 		"?dir=up":               "asc or desc",
 		"?sort=down&dir=newest": "asc or desc",
@@ -551,4 +554,107 @@ func TestDestinationOrders(t *testing.T) {
 	if got, want := order("service", "desc", services...), []int{0, 2, 3, 5, 1, 4, 6}; !slices.Equal(got, want) {
 		t.Errorf("services descending = %v, want %v", got, want)
 	}
+}
+
+// fakeCountries is a country table of a few addresses.
+type fakeCountries struct {
+	codes  map[netip.Addr]string
+	status feeds.CountriesStatus
+}
+
+func (f fakeCountries) Lookup(a netip.Addr) string    { return f.codes[a] }
+func (f fakeCountries) Status() feeds.CountriesStatus { return f.status }
+
+// With countries on, each row says where its address is, the codes are
+// those of the rows the other filters leave, the filter and the sort key
+// work, and unknown countries sort last both ways. Off, nothing shows.
+func TestTrafficDestinationsCountry(t *testing.T) {
+	t.Parallel()
+	var cfg *model.Config
+	c := sortFixture(t, func(c *model.Config) {
+		cfg = c
+		c.Traffic.Destinations.Countries = true
+	})
+	table := fakeCountries{
+		codes: map[netip.Addr]string{
+			netip.MustParseAddr("198.51.100.7"): "de", // 443
+			netip.MustParseAddr("203.0.113.9"):  "us", // 53
+			netip.MustParseAddr("198.51.100.8"): "de", // 8080
+		},
+		status: feeds.CountriesStatus{Source: "registries", FetchedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), Ranges: 3},
+	}
+	srv := newTestServerWith(t, func(d *Deps) { d.Traffic, d.Countries = c, table })
+	bare := newTestServerWith(t, func(d *Deps) { d.Traffic = c })
+
+	get := func(srv *httptest.Server, query string) (trafficDestinations, string) {
+		t.Helper()
+		resp, raw := do(t, srv, http.MethodGet, "/api/v1/traffic/destinations"+query, nil)
+		var out trafficDestinations
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &out) != nil {
+			t.Fatalf("%s: %d %s", query, resp.StatusCode, raw)
+		}
+		return out, string(raw)
+	}
+	ports := func(out trafficDestinations) []uint16 {
+		var p []uint16
+		for _, e := range out.Entries {
+			p = append(p, e.Port)
+		}
+		return p
+	}
+	check := func(srv *httptest.Server, query string, wantPorts []uint16, wantCodes []string) {
+		t.Helper()
+		got, raw := get(srv, query)
+		if !slices.Equal(ports(got), wantPorts) || !slices.Equal(got.CountryCodes, wantCodes) {
+			t.Errorf("%s: ports %v, codes %v; want %v, %v (%s)", query, ports(got), got.CountryCodes, wantPorts, wantCodes, raw)
+		}
+	}
+
+	got, _ := get(srv, "")
+	byPort := map[uint16]string{}
+	for _, e := range got.Entries {
+		byPort[e.Port] = e.Country
+	}
+	if want := map[uint16]string{443: "de", 53: "us", 8080: "de", 9999: ""}; !maps.Equal(byPort, want) {
+		t.Errorf("countries = %v, want %v", byPort, want)
+	}
+	if !got.Geo.Enabled || got.Geo.CountriesStatus == nil || got.Geo.Source != "registries" || got.Geo.Ranges != 3 || !got.Geo.FetchedAt.Equal(table.status.FetchedAt) {
+		t.Errorf("geo = %+v", got.Geo)
+	}
+
+	all := []uint16{443, 8080, 9999, 53}
+	check(srv, "", all, []string{"de", "us"})
+	check(srv, "?country=de", []uint16{443, 8080}, []string{"de", "us"})
+	check(srv, "?country=us", []uint16{53}, []string{"de", "us"})
+	check(srv, "?country=fr", nil, []string{"de", "us"})
+	check(srv, "?country=de&q=https", []uint16{443}, []string{"de"})
+	check(srv, "?country=us&q=https", nil, []string{"de"})
+	check(srv, "?country=de&device=10.0.0.6", nil, []string{"us"})
+	check(srv, "?sort=country", []uint16{443, 8080, 53, 9999}, []string{"de", "us"})
+	check(srv, "?sort=country&dir=desc", []uint16{53, 443, 8080, 9999}, []string{"de", "us"})
+	check(srv, "?sort=country&country=de", []uint16{443, 8080}, []string{"de", "us"})
+	if got, _ := get(srv, "?sort=country"); got.Sort != "country" || got.Dir != "asc" {
+		t.Errorf("sort = %s %s", got.Sort, got.Dir)
+	}
+	for _, query := range []string{"?country=DE", "?country=deu", "?country=1"} {
+		if resp, raw := do(t, srv, http.MethodGet, "/api/v1/traffic/destinations"+query, nil); resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: %d %s", query, resp.StatusCode, raw)
+		}
+	}
+
+	off := func(label string, srv *httptest.Server) {
+		t.Helper()
+		for _, query := range []string{"", "?country=de", "?sort=country"} {
+			got, raw := get(srv, query)
+			if !slices.Equal(ports(got), all) || len(got.CountryCodes) != 0 || got.Geo.Enabled || got.Geo.CountriesStatus != nil {
+				t.Errorf("%s %s: ports %v, codes %v, geo %+v", label, query, ports(got), got.CountryCodes, got.Geo)
+			}
+			if !strings.Contains(raw, `"geo":{"enabled":false}`) || strings.Contains(raw, `"country":`) || strings.Contains(raw, `"countryCodes"`) {
+				t.Errorf("%s %s: %s", label, query, raw)
+			}
+		}
+	}
+	off("no table", bare)
+	cfg.Traffic.Destinations.Countries = false
+	off("switched off", srv)
 }

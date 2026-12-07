@@ -14,6 +14,7 @@ import type { SortColumn } from '@/components/sortTypes'
 import ToggleRow from '@/components/ToggleRow.vue'
 import { api } from '@/lib/api'
 import { useAsync } from '@/lib/async'
+import { COUNTRIES } from '@/lib/countries'
 import { formatBytes, formatCount, formatWhen } from '@/lib/format'
 import { SETTLE_MS, heldLine, keptLine } from '@/lib/log'
 import { byNumber, byText, byTime, useSort } from '@/lib/sort'
@@ -42,6 +43,9 @@ const COLUMNS: SortColumn[] = [
   ['connections', 'Connections'],
   ['lastSeen', 'Last seen'],
 ]
+const COUNTRY: SortColumn = ['country', 'Country']
+const COUNTRY_NAMES = new Map(COUNTRIES.map((c) => [c.code, c.name]))
+const countryName = (code: string) => COUNTRY_NAMES.get(code)
 
 const auth = useAuthStore()
 const config = useConfigStore()
@@ -72,6 +76,16 @@ const recording = (c: Config | null) =>
   Boolean(c?.traffic?.devices && c.traffic.destinations?.enabled)
 /** On in the draft, not yet in what the router runs. */
 const unapplied = computed(() => recording(config.draft) && !recording(config.saved))
+/** Absent from the draft while off. */
+const countries = computed({
+  get: () => Boolean(destinations.value.countries),
+  set: (on) => {
+    const d = { ...destinations.value }
+    if (on) d.countries = true
+    else delete d.countries
+    setDestinations(d)
+  },
+})
 /** Written to files as well, as the draft has it. */
 const filesOn = computed(() => Boolean(config.draft?.system?.logging?.files?.enabled))
 /** Entries, beside the switch. */
@@ -86,6 +100,7 @@ const retention = computed({
 
 const win = ref('24h')
 const device = ref('')
+const country = ref('')
 const query = ref('')
 const live = ref(true)
 /** The last first page. */
@@ -104,6 +119,7 @@ const sort = useSort<DestinationRow>(
     service: byText(() => ''),
     connections: byNumber(() => 0),
     lastSeen: byTime(() => null),
+    country: byText(() => ''),
   },
   { by: 'total' },
 )
@@ -114,6 +130,7 @@ function params(offset = 0) {
     sort?: string
     dir?: string
     device?: string
+    country?: string
     q?: string
     offset?: number
   } = { window: win.value }
@@ -121,6 +138,7 @@ function params(offset = 0) {
   if (by) p.sort = by
   if (dir) p.dir = dir
   if (device.value) p.device = device.value
+  if (country.value) p.country = country.value
   if (query.value.trim()) p.q = query.value.trim()
   if (offset) p.offset = offset
   return p
@@ -161,14 +179,26 @@ onMounted(() => {
   void read.run()
   void readDevices.run()
 })
-watch([win, device, sort.order], () => read.run())
+watch([win, device, country, sort.order], () => read.run())
+// The country goes with its table: no filter, and no order, by what is not shown.
+watch(
+  () => page.value?.geo.enabled,
+  (on, was) => {
+    if (!was || on) return
+    country.value = ''
+    if (sort.order.value.by === 'country') sort.choose('total')
+  },
+)
 let settle = 0
 watch(query, () => {
   window.clearTimeout(settle)
   settle = window.setTimeout(() => void read.run(), SETTLE_MS)
 })
 watch(
-  () => config.saved?.traffic?.destinations?.enabled,
+  [
+    () => config.saved?.traffic?.destinations?.enabled,
+    () => config.saved?.traffic?.destinations?.countries,
+  ],
   () => read.run(),
 )
 
@@ -193,8 +223,27 @@ const error = computed(
     stream.error.value ||
     readDevices.error.value,
 )
-/** Five columns always, and Device unless one is chosen. */
-const columnCount = computed(() => 5 + (device.value ? 0 : 1))
+const geo = computed(() => page.value?.geo)
+const withCountry = computed(() => Boolean(geo.value?.enabled))
+const sortColumns = computed(() => (withCountry.value ? [...COLUMNS, COUNTRY] : COLUMNS))
+/** The countries to choose from by name, and the chosen one if it has left them. */
+const countryOptions = computed(() => {
+  const codes = new Set(page.value?.countryCodes ?? [])
+  if (country.value) codes.add(country.value)
+  return [...codes]
+    .map((code) => ({ code, name: countryName(code) ?? code.toUpperCase() }))
+    .sort((a, b) => a.name.localeCompare(b.name))
+})
+/** What the Recording card says of the country table. */
+const geoLine = computed(() => {
+  const g = geo.value
+  if (!g?.enabled) return countries.value && enabled.value ? 'Apply the draft to download it.' : ''
+  const from = g.source === 'maxmind' ? 'MaxMind' : 'the regional registries'
+  if (!g.fetchedAt) return `Not downloaded from ${from} yet.`
+  return `From ${from}: ${formatCount(g.ranges ?? 0)} ranges, fetched ${formatWhen(g.fetchedAt)}.`
+})
+/** Five columns always, Device unless one is chosen, and Country while the table is on. */
+const columnCount = computed(() => 5 + (device.value ? 0 : 1) + (withCountry.value ? 1 : 0))
 const empty = computed(() => {
   if (!page.value) return 'Reading…'
   if (query.value.trim()) return `Nothing matches "${query.value.trim()}".`
@@ -222,6 +271,15 @@ const empty = computed(() => {
         />
       </template>
       <p v-if="unapplied" class="text-ink-muted">Apply the draft to start it.</p>
+      <ToggleRow
+        id="destinations-countries"
+        v-model="countries"
+        label="Countries"
+        hint="Downloads the address tables of the five regional internet registries once a month, about 46 MB, or MaxMind's with a licence key under System › General."
+        :disabled="auth.readOnly || !enabled"
+      />
+      <p v-if="geoLine" class="text-ink-muted">{{ geoLine }}</p>
+      <ErrorLine v-if="geo?.lastError">{{ geo.lastError }}</ErrorLine>
       <template v-if="!devicesOn" #off>Needs counting under Traffic › Usage › Devices.</template>
     </LogRetention>
 
@@ -231,7 +289,7 @@ const empty = computed(() => {
           {{ page ? heldLine(page.held, page.oldest) : '' }}
         </template>
         <template #actions>
-          <SortSelect :sort="sort" :columns="COLUMNS" />
+          <SortSelect :sort="sort" :columns="sortColumns" />
           <LiveButton v-model="live" :failing="Boolean(error)" />
           <ClearLogButton
             name="destinations"
@@ -250,6 +308,15 @@ const empty = computed(() => {
             <option value="">All devices</option>
             <option v-for="d in devices" :key="d.id" :value="d.id">{{ deviceLabel(d) }}</option>
           </select>
+          <select
+            v-if="withCountry"
+            v-model="country"
+            class="input w-48 max-sm:w-full"
+            aria-label="Country"
+          >
+            <option value="">All countries</option>
+            <option v-for="c in countryOptions" :key="c.code" :value="c.code">{{ c.name }}</option>
+          </select>
           <SearchBox v-model="query" placeholder="name, address, service, or device" />
           <ErrorLine v-if="error">{{ error }}</ErrorLine>
         </div>
@@ -260,6 +327,7 @@ const empty = computed(() => {
               <SortHeader by="destination" :sort="sort">Destination</SortHeader>
               <SortHeader v-if="!device" by="device" :sort="sort">Device</SortHeader>
               <SortHeader by="service" :sort="sort">Service</SortHeader>
+              <SortHeader v-if="withCountry" by="country" :sort="sort">Country</SortHeader>
               <SortHeader :columns="TRAFFIC" :sort="sort" class="num" />
               <SortHeader by="connections" :sort="sort" class="num">Connections</SortHeader>
               <SortHeader by="lastSeen" :sort="sort">Last seen</SortHeader>
@@ -287,6 +355,12 @@ const empty = computed(() => {
                 {{ r.device === 'router' ? 'This router' : r.deviceName || r.device }}
               </td>
               <td class="max-sm:order-3 max-sm:text-ink-muted">{{ serviceLabel(r) }}</td>
+              <td v-if="withCountry" class="max-sm:order-3 max-sm:text-ink-muted">
+                <template v-if="r.country">
+                  <span class="font-mono text-xs text-ink-muted uppercase">{{ r.country }}</span>
+                  {{ countryName(r.country) }}
+                </template>
+              </td>
               <td class="num max-sm:order-5">
                 {{ formatBytes(r.down + r.up) }}
                 <div class="text-xs text-ink-muted max-sm:inline max-sm:ml-1">

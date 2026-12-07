@@ -165,6 +165,8 @@ type Deps struct {
 	ReadBackSkipped bool
 	// Traffic counts what crosses the router; nil answers 503.
 	Traffic *traffic.Counter
+	// Countries says which country a destination is in; nil shows none.
+	Countries Countries
 	// Modems reads a cable modem's status pages; nil reads them for real.
 	Modems *modem.Cache
 	// Dial is how the DNS over TLS upstreams are probed; nil dials for real.
@@ -263,6 +265,7 @@ func build(d Deps) (http.Handler, *api) {
 		logFiles:        d.LogFiles,
 		readBackSkipped: d.ReadBackSkipped,
 		traffic:         d.Traffic,
+		countries:       d.Countries,
 		gateways:        d.Gateways,
 		shaping:         d.Shaping,
 		tables:          d.Tables,

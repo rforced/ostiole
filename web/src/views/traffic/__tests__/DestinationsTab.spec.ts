@@ -68,7 +68,13 @@ async function open({
   traffic = { devices: true, destinations: { enabled: true } },
   enabled = true,
   role = 'admin',
-}: { traffic?: Traffic | null; enabled?: boolean; role?: string } = {}) {
+  page = {},
+}: {
+  traffic?: Traffic | null
+  enabled?: boolean
+  role?: string
+  page?: Partial<ServerTrafficDestinations>
+} = {}) {
   useAuthStore().user = sessionOf({ username: role, role })
   const config = useConfigStore()
   config.replaceDraft(
@@ -91,6 +97,8 @@ async function open({
     more: false,
     held: 40,
     oldest: '2026-09-27T09:00:00Z',
+    geo: { enabled: false },
+    ...page,
   })
   vi.mocked(api.traffic.devices).mockResolvedValue(
     fixture<TrafficDevices>({ devices: [{ id: 'a8:bb:cc:00:00:05', name: 'laptop' }] }),
@@ -184,6 +192,7 @@ describe('DestinationsTab', () => {
       window: '24h',
       sort: 'total',
       dir: 'desc',
+      geo: { enabled: false },
       enabled: true,
       entries: rows,
       more: true,
@@ -234,6 +243,7 @@ describe('DestinationsTab', () => {
               window: '24h',
               sort: 'total',
               dir: 'desc',
+              geo: { enabled: false },
               enabled: true,
               entries: [rows[1]!, other],
               more: false,
@@ -243,6 +253,7 @@ describe('DestinationsTab', () => {
               window: '24h',
               sort: 'total',
               dir: 'desc',
+              geo: { enabled: false },
               enabled: true,
               entries: rows,
               more: true,
@@ -328,6 +339,7 @@ describe('DestinationsTab', () => {
         window: '24h',
         sort: 'total',
         dir: 'desc',
+        geo: { enabled: false },
         enabled: true,
         entries: rows,
         more: true,
@@ -347,6 +359,7 @@ describe('DestinationsTab', () => {
         window: '24h',
         sort: 'total',
         dir: 'desc',
+        geo: { enabled: false },
         enabled: true,
         entries: rows,
         more: true,
@@ -376,6 +389,7 @@ describe('DestinationsTab', () => {
         window: '24h',
         sort: 'total',
         dir: 'desc',
+        geo: { enabled: false },
         enabled: true,
         entries: [],
         more: false,
@@ -388,6 +402,143 @@ describe('DestinationsTab', () => {
       await w.get('select[aria-label="Device"]').setValue('a8:bb:cc:00:00:05')
       await flushPromises()
       expect(span()).toBe(w.findAll('thead th').length)
+    })
+  })
+
+  describe('countries', () => {
+    const GEO = {
+      enabled: true,
+      source: 'registries',
+      fetchedAt: '2026-12-01T00:00:00Z',
+      ranges: 213383,
+    }
+    const located = [
+      { ...must(rows[0]), country: 'de' },
+      { ...must(rows[1]), country: 'zz' },
+    ]
+    const lastAsked = () => vi.mocked(api.traffic.destinations).mock.lastCall?.[0]
+    const withCountries = () =>
+      open({
+        traffic: { devices: true, destinations: { enabled: true, countries: true } },
+        page: { geo: GEO, entries: located, countryCodes: ['us', 'de'] },
+      })
+
+    // Off, the draft carries no key, so an untouched save stays untouched.
+    it('writes the switch to the draft and removes it again', async () => {
+      const { w, config } = await open()
+      const box = w.get('#destinations-countries')
+      expect(box.attributes('disabled')).toBeUndefined()
+      await box.setValue(true)
+      expect(draftOf(config).traffic?.destinations).toEqual({ enabled: true, countries: true })
+      await w.get('#destinations-entries').setValue('50000')
+      expect(draftOf(config).traffic?.destinations).toEqual({
+        enabled: true,
+        countries: true,
+        entries: 50000,
+      })
+      await w.get('#destinations-entries').setValue('')
+      await box.setValue(false)
+      expect(draftOf(config).traffic?.destinations).toEqual({ enabled: true })
+      expect(config.dirty).toBe(false)
+    })
+
+    it('leaves the switch disabled while recording is off', async () => {
+      const { w } = await open({ traffic: { devices: true }, enabled: false })
+      expect(w.get('#destinations-countries').attributes('disabled')).toBeDefined()
+    })
+
+    it('shows the country only while the table is on', async () => {
+      const off = await open()
+      expect(off.w.find('select[aria-label="Country"]').exists()).toBe(false)
+      expect(off.w.findAll('thead th')).toHaveLength(6)
+      expect(
+        off.w
+          .find('select[aria-label="Sort"]')
+          .findAll('option')
+          .map((o) => o.element.value),
+      ).not.toContain('country')
+
+      const { w } = await withCountries()
+      expect(w.find('select[aria-label="Country"]').exists()).toBe(true)
+      expect(w.findAll('thead th')).toHaveLength(7)
+      expect(
+        w
+          .get('select[aria-label="Sort"]')
+          .findAll('option')
+          .map((o) => o.element.value),
+      ).toContain('country')
+      const cells = w.findAll('tbody tr').map((r) => r.text())
+      expect(cells[0]).toContain('Germany')
+      expect(cells[1]).toContain('zz')
+    })
+
+    it('offers the countries by name and sends the choice', async () => {
+      const { w } = await withCountries()
+      const select = w.get('select[aria-label="Country"]')
+      expect(select.findAll('option').map((o) => o.element.value)).toEqual(['', 'de', 'us'])
+      expect(lastAsked()).not.toHaveProperty('country')
+      await select.setValue('de')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ country: 'de', sort: 'total', dir: 'desc' })
+      // The chosen one stays in the list when the rows no longer name it.
+      vi.mocked(api.traffic.destinations).mockResolvedValue({
+        window: '24h',
+        sort: 'total',
+        dir: 'desc',
+        enabled: true,
+        entries: [],
+        more: false,
+        held: 0,
+        geo: GEO,
+        countryCodes: ['us'],
+      })
+      await w.get('select[aria-label="Window"]').setValue('1h')
+      await flushPromises()
+      expect(
+        w
+          .get('select[aria-label="Country"]')
+          .findAll('option')
+          .map((o) => o.element.value),
+      ).toEqual(['', 'de', 'us'])
+    })
+
+    it('sorts by the country header', async () => {
+      const { w } = await withCountries()
+      const header = must(w.findAll('thead th button').find((b) => b.text() === 'Country'))
+      await header.trigger('click')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ sort: 'country', dir: 'asc' })
+    })
+
+    it('drops the country choice and order when the table goes off', async () => {
+      const { w } = await withCountries()
+      await w.get('select[aria-label="Country"]').setValue('de')
+      await w.get('select[aria-label="Sort"]').setValue('country')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ country: 'de', sort: 'country' })
+      vi.mocked(api.traffic.destinations).mockResolvedValue({
+        window: '24h',
+        sort: 'total',
+        dir: 'desc',
+        enabled: true,
+        entries: [],
+        more: false,
+        held: 0,
+        geo: { enabled: false },
+      })
+      await w.get('select[aria-label="Window"]').setValue('1h')
+      await flushPromises()
+      expect(w.find('select[aria-label="Country"]').exists()).toBe(false)
+      expect(lastAsked()).not.toHaveProperty('country')
+      expect(lastAsked()).toMatchObject({ sort: 'total', dir: 'desc' })
+    })
+
+    it('shows the error of the last fetch', async () => {
+      const { w } = await open({
+        traffic: { devices: true, destinations: { enabled: true, countries: true } },
+        page: { geo: { enabled: true, source: 'registries', lastError: 'refused by a registry' } },
+      })
+      expect(w.text()).toContain('refused by a registry')
     })
   })
 

@@ -171,6 +171,8 @@ type api struct {
 	readBackSkipped bool
 	// traffic counts what crosses the router; nil answers 503.
 	traffic *traffic.Counter
+	// countries says which country a destination is in; nil shows none.
+	countries Countries
 	// memTotal is the router's memory in bytes; nil asks sysstat.
 	memTotal func() uint64
 	// devices caches the lease-to-name mapping the query log puts on its

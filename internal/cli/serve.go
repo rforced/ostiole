@@ -309,6 +309,7 @@ at your own.`,
 				Renewer:    renewer,
 				DDNS:       dyn,
 				Feeds:      refresher,
+				Countries:  countries,
 				Blocklists: blocklists,
 				Crons:      crons,
 				// /proc and statfs need no privileges, so the dashboard
