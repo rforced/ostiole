@@ -114,7 +114,12 @@ const system = [
   },
 ]
 
-async function mountPage(path = '/firewall/rules', extraStubs = {}, cfg = config) {
+async function mountPage(
+  path = '/firewall/rules',
+  extraStubs = {},
+  cfg = config,
+  openGroups = true,
+) {
   vi.mocked(api.config.get).mockResolvedValue({
     config: configOf(structuredClone(cfg)),
     revision: 'r1',
@@ -131,8 +136,15 @@ async function mountPage(path = '/firewall/rules', extraStubs = {}, cfg = config
   })
   await vi.waitFor(() => expect(api.systemRules).toHaveBeenCalled())
   await flushPromises()
+  if (openGroups) {
+    for (const button of summaries(wrapper)) {
+      if (button.attributes('aria-expanded') === 'false') await button.trigger('click')
+    }
+  }
   return wrapper
 }
+
+const summaries = (wrapper: VueWrapper) => wrapper.findAll('tr[data-system-summary] button')
 
 // The body rows: the transition group is stubbed, so there is no tbody to ask.
 const rowsText = (wrapper: VueWrapper) =>
@@ -146,6 +158,7 @@ describe('RulesPage system rules', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
+    localStorage.clear()
     vi.mocked(api.counters).mockResolvedValue({
       'input/anti-lockout:lan': { packets: 7, bytes: 700 },
       'input/block-bogons': { packets: 2, bytes: 200 },
@@ -158,9 +171,11 @@ describe('RulesPage system rules', () => {
   it('shows the zone rows around the operator rules, in evaluation order', async () => {
     const wrapper = await mountPage()
     const rows = rowsText(wrapper)
-    expect(rows[0]).toContain('Replies and related traffic')
-    expect(rows[1]).toContain('Anti-lockout')
-    expect(rows[2]).toContain('Web UI')
+    expect(rows[0]).toContain('2 system rules before yours')
+    expect(rows[1]).toContain('Replies and related traffic')
+    expect(rows[2]).toContain('Anti-lockout')
+    expect(rows[3]).toContain('Web UI')
+    expect(rows[4]).toContain('1 system rule after yours')
     expect(rows.at(-1)).toContain('Everything else')
     // The wan-only row stays off the lan tab.
     expect(rows.join('\n')).not.toContain('bogon')
@@ -353,8 +368,8 @@ describe('RulesPage system rules', () => {
     answer(system)
     await flushPromises()
     const rows = rowsText(wrapper)
-    expect(rows[0]).toContain('Replies and related traffic')
-    expect(rows[2]).toContain('Web UI')
+    expect(rows[0]).toContain('2 system rules before yours')
+    expect(rows[1]).toContain('Web UI')
   })
 
   it('shows the zone rules alone when the system rules cannot be read', async () => {
@@ -387,6 +402,72 @@ describe('RulesPage system rules', () => {
     // One read for the two edits, and it was given the draft, not the saved state.
     expect(api.systemRules).toHaveBeenLastCalledWith(store.draft)
     wrapper.unmount()
+  })
+
+  it('folds each group into one row with its rule count, actions and packets', async () => {
+    vi.mocked(api.systemRules).mockResolvedValue([
+      ...system,
+      {
+        chain: 'input',
+        zones: ['wan'],
+        action: 'accept',
+        protocol: 'udp',
+        source: 'any',
+        destination: 'this router : 51820',
+        description: 'WireGuard peers dialling in',
+        keys: ['input/service:wireguard'],
+        setting: 'wireguard',
+      },
+    ])
+    vi.mocked(api.counters).mockResolvedValue({
+      'input/block-bogons': { packets: 2, bytes: 200 },
+      'forward/block-bogons': { packets: 3, bytes: 300 },
+      'input/service:wireguard': { packets: 1_200, bytes: 0 },
+    })
+    const wrapper = await mountPage('/firewall/rules#wan', {}, config, false)
+    await vi.waitFor(() => expect(api.counters).toHaveBeenCalled())
+    await nextTick()
+    expect(systemRows(wrapper)).toHaveLength(0)
+    const [before, after] = wrapper.findAll('tr[data-system-summary]')
+    const beforeButton = must(before).get('button')
+    expect(beforeButton.attributes('aria-expanded')).toBe('false')
+    // Words a screen reader or a search can tell apart.
+    expect(beforeButton.element.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      '3 system rules before yours accept 2 drop 1',
+    )
+    expect(must(before).find('td.num').text()).toBe(formatCount(1_205))
+    expect(must(after).text()).toContain('1 system rule after yours')
+    // None of the group's counters has a reading, so it shows no total
+    // rather than zero.
+    expect(must(after).find('td.num').text()).toBe('')
+  })
+
+  it('reads a choice it cannot use as folded', async () => {
+    localStorage.setItem('ostiole.rules.systemOpen', '{"before": "yes"')
+    const wrapper = await mountPage('/firewall/rules', {}, config, false)
+    expect(summaries(wrapper).map((b) => b.attributes('aria-expanded'))).toEqual(['false', 'false'])
+    expect(systemRows(wrapper)).toHaveLength(0)
+  })
+
+  it('opens one group at a time and keeps what is open for the next visit', async () => {
+    const wrapper = await mountPage('/firewall/rules', {}, config, false)
+    await must(summaries(wrapper)[0]).trigger('click')
+    expect(must(summaries(wrapper)[0]).attributes('aria-expanded')).toBe('true')
+    expect(rowsText(wrapper).join('\n')).toContain('Anti-lockout')
+    expect(rowsText(wrapper).join('\n')).not.toContain('Everything else')
+    wrapper.unmount()
+
+    // Another visit, on another zone, finds the same group open.
+    const again = await mountPage('/firewall/rules#wan', {}, config, false)
+    expect(rowsText(again).join('\n')).toContain('bogon')
+    expect(rowsText(again).join('\n')).not.toContain('Everything else')
+    await must(summaries(again)[0]).trigger('click')
+    expect(systemRows(again)).toHaveLength(0)
+    again.unmount()
+
+    // Folding it again is kept too.
+    const third = await mountPage('/firewall/rules', {}, config, false)
+    expect(systemRows(third)).toHaveLength(0)
   })
 
   // A destination zone is where the rule sends traffic, so it reads in the

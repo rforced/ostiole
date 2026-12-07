@@ -1,5 +1,12 @@
 import { expect, test } from './fixtures'
-import { applyAndConfirm, confirmDialog, login, reconfigure, shot } from './helpers'
+import {
+  applyAndConfirm,
+  confirmDialog,
+  login,
+  reconfigure,
+  shot,
+  showSystemRules,
+} from './helpers'
 
 test.describe.configure({ mode: 'serial' })
 
@@ -120,6 +127,7 @@ test('publish a site through a pool and apply it', async ({ page }) => {
 
   // The Rules page shows them among the zone's own and sends an edit here.
   await page.goto('/firewall/rules#wan')
+  await showSystemRules(page)
   const row = page.getByRole('row').filter({ hasText: 'Reverse proxy access: Admins' })
   await expect(row).toContainText('@admins')
   await expect(row).toContainText('this router : 8443')

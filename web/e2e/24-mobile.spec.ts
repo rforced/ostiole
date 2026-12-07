@@ -5,7 +5,7 @@ import type { Locator, Page } from '@playwright/test'
 import type { Config } from '../src/lib/types.gen'
 
 import { expect, test } from './fixtures'
-import { login, PASSWORD, reconfigure, sidebar } from './helpers'
+import { login, PASSWORD, reconfigure, showSystemRules, sidebar } from './helpers'
 
 // The phone layout, on a router filled with made-up rows (fill below).
 test.describe.configure({ mode: 'serial' })
@@ -296,6 +296,11 @@ test('no page or tab scrolls sideways at 360px', async ({ page }) => {
       expect.soft(await overflow(page), `${path} tab ${i + 1}`).toBeLessThanOrEqual(1)
     }
   }
+  // The system rules start folded, so their rows are measured open too.
+  await page.goto('/firewall/rules')
+  await showSystemRules(page)
+  await settle(page)
+  expect.soft(await overflow(page), '/firewall/rules open').toBeLessThanOrEqual(1)
 })
 
 test('the drawer opens, takes you to a page, and closes', async ({ page }) => {

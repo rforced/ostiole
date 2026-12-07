@@ -1,7 +1,7 @@
 import type { Page } from '@playwright/test'
 
 import { expect, test } from './fixtures'
-import { applyAndConfirm, login, savedConfig, shot, sidebar } from './helpers'
+import { applyAndConfirm, login, savedConfig, shot, showSystemRules, sidebar } from './helpers'
 
 test.describe.configure({ mode: 'serial' })
 
@@ -57,7 +57,14 @@ test('add an alias, a rule using it, and a port forward, then apply', async ({ p
 
   // The rules Ostiole adds on its own sit around these, in the order the
   // kernel meets them, and link to their setting instead of being editable.
+  // They start folded, one row for each group.
+  const replies = page.getByRole('row').filter({ hasText: 'Replies and related traffic' })
   const everything = page.getByRole('row').filter({ hasText: 'Everything else' })
+  await expect(page.getByRole('button', { name: /system rules? before yours/ })).toBeVisible()
+  await expect(replies).toHaveCount(0)
+  await expect(everything).toHaveCount(0)
+  await showSystemRules(page)
+  await expect(replies).toBeVisible()
   await expect(everything).toBeVisible()
   await expect(everything.getByRole('checkbox')).toHaveCount(0)
   const order = await page.getByRole('row').allTextContents()

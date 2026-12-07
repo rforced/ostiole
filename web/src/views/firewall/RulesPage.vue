@@ -19,6 +19,7 @@ import type { Counters, Endpoint, Rule, SystemRule } from '@/lib/types.gen'
 import { useConfigStore } from '@/stores/config'
 import RuleDialog from '@/views/firewall/RuleDialog.vue'
 import SystemRuleRow from '@/views/firewall/SystemRuleRow.vue'
+import SystemRulesSummary from '@/views/firewall/SystemRulesSummary.vue'
 
 /** Where each system rule is controlled from, by the setting the server names. */
 const SETTINGS: Record<string, string> = {
@@ -89,6 +90,41 @@ function inZone(row: SystemRule) {
 const before = computed(() => system.value.filter((s) => !s.after && inZone(s)))
 const after = computed(() => system.value.filter((s) => s.after && inZone(s)))
 
+/**
+ * Each group of system rules starts folded into its summary row. What is
+ * open is kept per browser, the same for every zone.
+ */
+const OPEN_KEY = 'ostiole.rules.systemOpen'
+type Group = 'before' | 'after'
+
+function loadOpen(): Record<Group, boolean> {
+  let raw: unknown = null
+  try {
+    raw = JSON.parse(localStorage.getItem(OPEN_KEY) ?? 'null')
+  } catch {
+    /* unreadable, so folded */
+  }
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Partial<Record<Group, unknown>>
+  return { before: r.before === true, after: r.after === true }
+}
+
+const groupsOpen = ref(loadOpen())
+const shownBefore = computed(() => (groupsOpen.value.before ? before.value : []))
+const shownAfter = computed(() => (groupsOpen.value.after ? after.value : []))
+
+function toggleGroup(group: Group) {
+  groupsOpen.value = { ...groupsOpen.value, [group]: !groupsOpen.value[group] }
+  try {
+    if (groupsOpen.value.before || groupsOpen.value.after) {
+      localStorage.setItem(OPEN_KEY, JSON.stringify(groupsOpen.value))
+    } else {
+      localStorage.removeItem(OPEN_KEY)
+    }
+  } catch {
+    /* storage full or blocked */
+  }
+}
+
 /** A system rule may count under more than one kernel rule; they are summed. */
 function sum(keys: string[] | undefined) {
   let total = 0
@@ -104,6 +140,7 @@ function sum(keys: string[] | undefined) {
 const packets = (row: SystemRule) => sum(row.keys)
 /** What a rule's sampled log kept, under the same keys its log rule counts by. */
 const logged = (row: SystemRule) => sum(row.logKeys)
+const total = (rows: SystemRule[]) => sum([...new Set(rows.flatMap((r) => r.keys ?? []))])
 
 /**
  * What an operator rule's sampled log kept, when fewer than it counted: the
@@ -257,8 +294,17 @@ onMounted(() => {
           </tr>
         </tbody>
         <TransitionGroup v-else tag="tbody" :css="false" :move-class="moveClass">
+          <SystemRulesSummary
+            v-if="before.length"
+            key="summary:before"
+            place="before"
+            :rules="before"
+            :open="groupsOpen.before"
+            :packets="total(before)"
+            @toggle="toggleGroup('before')"
+          />
           <SystemRuleRow
-            v-for="s in before"
+            v-for="s in shownBefore"
             :key="`system:${s.chain}:${s.keys?.join() ?? ''}:${s.description}`"
             :rule="s"
             :packets="packets(s)"
@@ -352,8 +398,17 @@ onMounted(() => {
               />
             </td>
           </tr>
+          <SystemRulesSummary
+            v-if="after.length"
+            key="summary:after"
+            place="after"
+            :rules="after"
+            :open="groupsOpen.after"
+            :packets="total(after)"
+            @toggle="toggleGroup('after')"
+          />
           <SystemRuleRow
-            v-for="s in after"
+            v-for="s in shownAfter"
             :key="`system:${s.chain}:${s.keys?.join() ?? ''}:${s.description}`"
             :rule="s"
             :packets="packets(s)"

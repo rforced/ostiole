@@ -1,5 +1,5 @@
 import { expect, test } from './fixtures'
-import { applyAndConfirm, login, savedConfig, shot } from './helpers'
+import { applyAndConfirm, login, savedConfig, shot, showSystemRules } from './helpers'
 
 test.describe.configure({ mode: 'serial' })
 
@@ -55,6 +55,7 @@ test('the rules page links the log rule to the setting that made it', async ({ p
 
   await page.goto('/firewall/rules')
   await page.getByRole('group', { name: 'Zone' }).getByRole('button', { name: 'lan' }).click()
+  await showSystemRules(page)
   const row = page.getByRole('row').filter({ hasText: 'DNS query logger' })
   await expect(row).toBeVisible()
   await expect(row.getByRole('link', { name: 'Edit' })).toHaveAttribute(

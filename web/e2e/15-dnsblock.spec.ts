@@ -1,7 +1,7 @@
 import { createServer, type Server } from 'node:http'
 
 import { expect, test } from './fixtures'
-import { applyAndConfirm, login, reconfigure, shot } from './helpers'
+import { applyAndConfirm, login, reconfigure, shot, showSystemRules } from './helpers'
 
 test.describe.configure({ mode: 'serial' })
 
@@ -208,6 +208,7 @@ test('a destination exception lets one address through the DoH block', async ({ 
   )
 
   await page.goto('/firewall/rules#lan')
+  await showSystemRules(page)
   const dohRow = page.getByRole('row').filter({ hasText: 'DNS over HTTPS servers' })
   await expect(dohRow).toContainText('@doh_servers not @work_site')
   const dotRow = page.getByRole('row').filter({ hasText: 'DNS over TLS' })

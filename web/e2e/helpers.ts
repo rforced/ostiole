@@ -48,6 +48,18 @@ export async function sidebar(page: Page, ...pages: string[]) {
   }
 }
 
+/**
+ * Opens the folded groups of system rules on Firewall › Rules. The page
+ * keeps what is open per browser, so a group already open stays open.
+ */
+export async function showSystemRules(page: Page) {
+  const summary = page.getByRole('button', { name: /system rules? (before|after) yours/ })
+  await expect(summary.first()).toBeVisible()
+  for (const button of await summary.all()) {
+    if ((await button.getAttribute('aria-expanded')) === 'false') await button.click()
+  }
+}
+
 /** Applies the draft from the apply bar and confirms it. */
 export async function applyAndConfirm(page: Page) {
   await page.getByRole('button', { name: /Apply with \d+s confirmation/ }).click()
