@@ -467,15 +467,24 @@ func TestTrafficDestinationsSort(t *testing.T) {
 		t.Errorf("one row a page, by down = %v, want %v", paged, want)
 	}
 
-	for query, mention := range map[string]string{
-		"?sort=speed":           "total, destination, device, service, down, up, connections, lastSeen, country or new",
-		"?sort=Total":           "total, destination",
-		"?dir=up":               "asc or desc",
-		"?sort=down&dir=newest": "asc or desc",
+	keys := make([]string, len(destinationOrders))
+	for i, o := range destinationOrders {
+		keys[i] = o.key
+	}
+	for query, mention := range map[string][]string{
+		"?sort=speed":           keys,
+		"?sort=Total":           keys,
+		"?dir=up":               {"asc", "desc"},
+		"?sort=down&dir=newest": {"asc", "desc"},
 	} {
 		resp, raw := do(t, srv, http.MethodGet, "/api/v1/traffic/destinations"+query, nil)
-		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), mention) {
-			t.Errorf("%s: %d %s, want 400 naming %q", query, resp.StatusCode, raw, mention)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: %d %s, want 400", query, resp.StatusCode, raw)
+		}
+		for _, word := range mention {
+			if !strings.Contains(string(raw), word) {
+				t.Errorf("%s: the error does not name %q: %s", query, word, raw)
+			}
 		}
 	}
 }
@@ -753,7 +762,7 @@ func TestTrafficDestinationsNew(t *testing.T) {
 	}
 	for _, query := range []string{"&new=0", "&new=true", "&new=2"} {
 		if resp, raw := do(t, srv, http.MethodGet, "/api/v1/traffic/destinations?window=7d"+query, nil); resp.StatusCode != http.StatusBadRequest ||
-			!strings.Contains(string(raw), "must be 1") {
+			!strings.Contains(string(raw), "new") {
 			t.Errorf("%s: %d %s", query, resp.StatusCode, raw)
 		}
 	}

@@ -2,10 +2,12 @@ package traffic
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"math"
 	"net/netip"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -502,5 +504,64 @@ func TestAResetRingLeavesNothingUnwritten(t *testing.T) {
 		if n != 0 {
 			t.Errorf("%s has %d unwritten after its ring was reset", name, n)
 		}
+	}
+}
+
+// Clears of each log, the counter's writes and the writer's own reads all
+// run at once without a data race or a broken record, and what is counted
+// after the last Clear is written.
+func TestClearsRaceWithTheCounterAndTheWriter(t *testing.T) {
+	t.Parallel()
+	r, w := filesOff(t)
+	clock := func() time.Time {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.now
+	}
+	r.c.Now, w.Now = clock, clock
+	r.cfg.System.Logging.Files = model.LogFiles{Enabled: true}
+	clearAll := func() {
+		_ = w.Clear(DevicesFile, r.c.ClearDevices)
+		_ = w.Clear(DestinationsFile, r.c.ClearRows)
+		_ = w.Clear(SeenFile, r.c.ClearSeen)
+		_ = w.Clear(LinksFile, r.c.ClearLinks)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	wg.Go(func() { w.Run(ctx) })
+	for range 2 {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				clearAll()
+				_ = w.Status()
+			}
+		})
+	}
+	for i := range 200 {
+		src := fmt.Sprintf("10.0.0.%d", 5+i%3)
+		r.step(30*time.Minute, tcp(uint32(i+1), src, "198.51.100.7", 443, 100, 1000), tcp(uint32(i+1000), src, "203.0.113.9", 22, 10, 10))
+	}
+	stop()
+	wg.Wait()
+	r.c.mu.Lock()
+	r.c.contacts.verify(t)
+	r.c.mu.Unlock()
+
+	clearAll()
+	for i := range 3 {
+		r.step(time.Hour, tcp(uint32(5000+i), "10.0.0.5", "198.51.100.7", 443, 100, 1000))
+	}
+	ctx, stop = context.WithCancel(t.Context())
+	stop()
+	w.Run(ctx)
+	var hours, firsts int
+	if _, err := logfile.Stream(w.Dir, DestinationsFile, FileVersion, math.MaxInt, time.Time{}, ParseHour, func(HourLine) { hours++ }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := logfile.Stream(w.Dir, SeenFile, SeenFileVersion, math.MaxInt, time.Time{}, ParseSeen, func(SeenLine) { firsts++ }); err != nil {
+		t.Fatal(err)
+	}
+	if hours == 0 || firsts == 0 {
+		t.Errorf("after the last Clear the files hold %d hours and %d first contacts", hours, firsts)
 	}
 }
