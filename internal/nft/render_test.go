@@ -321,7 +321,7 @@ func TestDHCPv6ClientRule(t *testing.T) {
 // rest of what it needs comes from the zone its interface is in.
 func TestTailscaleRuleFollowsThePort(t *testing.T) {
 	t.Parallel()
-	const rule = `iifname "eth0" udp dport 41641 counter accept comment "service:tailscale:wan"`
+	const rule = `udp dport 41641 fib daddr type local counter accept comment "service:tailscale"`
 
 	cfg := loadConfig(t, "testdata/tailscale.json")
 	got, err := Render(cfg)

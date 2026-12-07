@@ -481,8 +481,6 @@ func (r *renderer) serviceRules() {
 			})
 		}
 	}
-	r.wireguardRules()
-	r.tailscaleRules()
 	r.upnpRules()
 	r.discoveryRules()
 	r.acmeRules()
@@ -645,9 +643,28 @@ func (r *renderer) discoveryRules() {
 	}
 }
 
-// wireguardRules open the listening ports of tunnels on external zones,
-// where peers dial in from. A tunnel nobody can reach is not a tunnel.
-func (r *renderer) wireguardRules() {
+// dialIns open the ports tunnels are dialled on, on every external zone,
+// where peers dial in from. They sit at the tail of the zone's chain, as
+// the proxy's access list does, so a drop the operator writes above them
+// narrows who may dial. The zone chains serve forward too, and fib keeps
+// these accepts to traffic for this router.
+func (r *renderer) dialIns(z model.Zone) {
+	if !r.takesDialIns(z) {
+		return
+	}
+	if ports := r.wireguardPorts(); len(ports) > 0 {
+		r.dialIn(z.Name, "service:wireguard", ports, "WireGuard peers dialling in", "wireguard")
+	}
+	r.tailscaleRules(z.Name)
+}
+
+func (r *renderer) takesDialIns(z model.Zone) bool {
+	return z.External && len(r.cfg.ZoneInterfaces(z.Name)) > 0
+}
+
+// wireguardPorts lists the ports enabled tunnels listen on. A tunnel
+// nobody can reach is not a tunnel.
+func (r *renderer) wireguardPorts() []string {
 	var ports []string
 	seen := map[uint16]bool{}
 	for _, in := range r.cfg.Interfaces {
@@ -657,39 +674,27 @@ func (r *renderer) wireguardRules() {
 		seen[in.WireGuard.ListenPort] = true
 		ports = append(ports, fmt.Sprint(in.WireGuard.ListenPort))
 	}
-	if len(ports) == 0 {
-		return
-	}
-	for zone, zoneIfs := range r.byZone(r.externalInterfaces()) {
-		comment := zoned("service:wireguard", zone)
-		r.line(fmt.Sprintf(`iifname %s udp dport %s counter accept comment %q`,
-			ifnameSet(zoneIfs), setOrSingle(ports), comment))
-		r.sysFor(zoneIfs, SystemRule{
-			Chain: "input", Action: "accept", Protocol: string(model.ProtocolUDP),
-			Source: "any", Destination: firewallDest(ports),
-			Description: "WireGuard peers dialling in", Keys: []string{"input/" + comment}, Setting: "wireguard",
-		})
-	}
+	return ports
 }
 
-// tailscaleRules open the port peers dial directly on the external zones.
-// Without it the node still works through a relay, slowly.
-func (r *renderer) tailscaleRules() {
+// tailscaleRules open the port peers dial directly. Without it the node
+// still works through a relay, slowly.
+func (r *renderer) tailscaleRules(zone string) {
 	in, ok := r.cfg.TailscaleInterface()
 	if !ok || !in.Enabled || in.Tailscale.Port == 0 {
 		return
 	}
-	port := fmt.Sprint(in.Tailscale.Port)
-	for zone, zoneIfs := range r.byZone(r.externalInterfaces()) {
-		comment := zoned("service:tailscale", zone)
-		r.line(fmt.Sprintf(`iifname %s udp dport %s counter accept comment %q`,
-			ifnameSet(zoneIfs), port, comment))
-		r.sysFor(zoneIfs, SystemRule{
-			Chain: "input", Action: "accept", Protocol: string(model.ProtocolUDP),
-			Source: "any", Destination: firewallDest([]string{port}),
-			Description: "Tailscale peers dialling in", Keys: []string{"input/" + comment}, Setting: "tailscale",
-		})
-	}
+	r.dialIn(zone, "service:tailscale", []string{fmt.Sprint(in.Tailscale.Port)}, "Tailscale peers dialling in", "tailscale")
+}
+
+func (r *renderer) dialIn(zone, comment string, ports []string, description, setting string) {
+	chain := "zone_" + zone
+	r.line(fmt.Sprintf(`udp dport %s fib daddr type local counter accept comment %q`, setOrSingle(ports), comment))
+	r.sys(SystemRule{
+		Chain: chain, After: true, Zones: []string{zone}, Action: "accept", Protocol: string(model.ProtocolUDP),
+		Source: "any", Destination: firewallDest(ports),
+		Description: description, Keys: []string{chain + "/" + comment}, Setting: setting,
+	})
 }
 
 // TailscaleEnabled reports whether the configuration wants tailscaled.
@@ -1227,6 +1232,7 @@ func (r *renderer) zoneChains() {
 				r.rule(rule)
 			}
 			r.proxyAccess(z)
+			r.dialIns(z)
 			r.forwardAccepts(z)
 			// Everything nothing allowed arrives here, which is what a port
 			// scan looks like from the router's side.

@@ -164,21 +164,43 @@ func (r *renderer) protectZone(zone string) {
 	}
 	logs := r.zoneNamedLogsDrops(zone)
 	if p.PortScan != nil {
-		// A plain set lookup, so the sampled log can repeat the match in a
-		// rule of its own and the drop below it is untouched.
+		// A held source still reaches WireGuard, as anti-lockout's ports
+		// stay out of the hold: a scan with a forged source must not take
+		// the tunnel from the address it forged. nft has no "not both", so
+		// three drops leave only UDP to a listen port on this router.
+		var dialIns []string
+		if z, ok := r.cfg.Zone(zone); ok && r.takesDialIns(*z) {
+			dialIns = r.wireguardPorts()
+		}
 		for _, fam := range families {
-			match := fmt.Sprintf("%s @%s", r.sourceKey(zone, fam.n), scanHoldSet(zone, fam.n))
-			if logs {
-				r.line(systemLogLine(match, "", "protect-scanner"))
+			held := fmt.Sprintf("%s @%s", r.sourceKey(zone, fam.n), scanHoldSet(zone, fam.n))
+			matches := []string{held}
+			if len(dialIns) > 0 {
+				matches = []string{
+					held + " meta l4proto != udp",
+					held + " udp dport != " + setOrSingle(dialIns),
+					held + " fib daddr type != local",
+				}
 			}
-			r.line(fmt.Sprintf(`%s counter drop comment "protect:scanner"`, match))
+			// A plain set lookup, so the sampled log can repeat the match
+			// in a rule of its own and the drop below it is untouched.
+			for _, match := range matches {
+				if logs {
+					r.line(systemLogLine(match, "", "protect-scanner"))
+				}
+				r.line(fmt.Sprintf(`%s counter drop comment "protect:scanner"`, match))
+			}
+		}
+		description := "Drop a source that was scanning, for " + p.PortScan.HoldOr()
+		if len(dialIns) > 0 {
+			description += ", except to WireGuard"
 		}
 		r.sys(SystemRule{
 			Chain: "zone_" + zone, Zones: []string{zone}, Action: "drop",
 			Protocol:    string(model.ProtocolAny),
 			Source:      fmt.Sprintf("a source refused more than %s", p.PortScan.Limit()),
 			Destination: "any",
-			Description: "Drop a source that was scanning, for " + p.PortScan.HoldOr(),
+			Description: description,
 			Log:         logs,
 			Keys:        []string{"zone_" + zone + "/protect:scanner"}, Setting: "protection",
 			LogKeys: logKeys(logs, "zone_"+zone+"/log:protect-scanner"),

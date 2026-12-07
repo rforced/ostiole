@@ -63,7 +63,6 @@ table inet ostiole {
 		iifname "eth1" udp dport 547 counter accept comment "service:dhcpv6:lan"
 		iifname { "eth1", "eth1.20", "wg0" } meta l4proto { tcp, udp } th dport 53 fib daddr type local counter accept comment "service:dns:lan"
 		iifname "eth2" meta l4proto { tcp, udp } th dport 53 fib daddr type local counter accept comment "service:dns:dmz"
-		iifname "eth0" udp dport 51820 counter accept comment "service:wireguard:wan"
 		iifname vmap { "eth0" : jump zone_wan, "eth1" : jump zone_lan, "eth1.20" : jump zone_lan, "wg0" : jump zone_lan, "eth2" : jump zone_dmz }
 		limit rate 10/second counter log prefix "ostiole:c:input:drop: " group 1 comment "log:default-drop"
 		counter comment "default-drop"
@@ -85,6 +84,7 @@ table inet ostiole {
 	chain zone_wan {
 		meta l4proto { icmp, ipv6-icmp } counter accept comment "id:ping"
 		udp sport 123 udp dport 123 counter accept comment "id:udp-sport"
+		udp dport 51820 fib daddr type local counter accept comment "service:wireguard"
 		ct status dnat fib daddr type != local counter accept comment "port-forwards"
 		counter comment "zone-unmatched"
 	}
