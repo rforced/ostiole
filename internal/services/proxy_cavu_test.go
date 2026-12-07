@@ -27,6 +27,7 @@ type cv struct{ td }
 type cvRequest struct {
 	method, path, body, contentType string
 	header                          map[string]string
+	referers                        []string
 }
 
 func cvGet(path string) cvRequest         { return cvRequest{method: "GET", path: path} }
@@ -36,6 +37,12 @@ func cvBeacon(p string, b any) cvRequest {
 }
 func cvRange(path string) cvRequest {
 	return cvRequest{method: "GET", path: path, header: map[string]string{"Range": "bytes=0-"}}
+}
+
+// from is r sent from the client's page at this address.
+func (r cvRequest) from(page string) cvRequest {
+	r.header = map[string]string{"Referer": page}
+	return r
 }
 
 // with is r sent with these cookies in place of the session's.
@@ -49,6 +56,9 @@ func (r cvRequest) with(cookies string) cvRequest {
 var cvTitles = []string{"The Lantern Keeper", "Night Ferry (2006)", "Kill the Lights", "Who's Watching?", "Echo & the Tide",
 	"Sleep No More: Part 2", "100% Juice", "Unter den Linden", "夏の雨", "山の音楽隊", "MOON SIGNAL", "Paper Kites", "Watch Hill",
 	"the harbo", "river ki", "Tide Line 2004", "Small Hours", "ECHO 3", "Notes On A Quiet Summer", "Room 9 / $5 a Night"}
+
+// cvGenres are what a list is filtered by.
+var cvGenres = []string{"History", "Science Fiction", "Action & Adventure", "Sci-Fi & Fantasy", "Top", "Hip-Hop/Rap", "Drama"}
 
 // cvDevices are what the client calls a device, as it names one and as a
 // person renames it.
@@ -156,6 +166,30 @@ func (g cv) requests() []cvRequest {
 	return []cvRequest{
 		cvGet(api + "/images/" + g.id() + "?" + url.Values{"w": {g.pick("160", "320", "640")}, "v": {g.b64url(6)}}.Encode()),
 		cvGet(api + "/libraries/" + lib + "/items?" + url.Values{"after": {g.id()}, "limit": {"60"}, "sort": {"title"}}.Encode()),
+		cvGet(api + "/libraries/" + lib + "/items?" + url.Values{"sort": {"title"}, "order": {"asc"}, "start": {"w"}}.Encode()),
+		cvGet(api + "/libraries/" + lib + "/items?" + url.Values{"sort": {"title"}, "order": {"desc"}, "start": {g.pick("a", "9")}}.Encode()),
+		cvGet(api + "/libraries/" + lib + "/items?" + url.Values{"genre": {"History"}, "sort": {"title"}}.Encode()),
+		cvGet(api + "/libraries/" + lib + "/items?" + url.Values{"genre": {"Science Fiction"}, "sort": {"title"}, "start": {"w"}}.Encode()),
+		cvGet(api + "/libraries/" + lib + "/items?" + url.Values{"genre": {"Action & Adventure"}, "sort": {"title"}, "order": {"desc"},
+			"start": {"w"}}.Encode()),
+		cvGet(api + "/libraries/" + lib + "/items?" + url.Values{"genre": {g.pick(cvGenres...)}, "sort": {"title"}}.Encode()),
+		cvGet(api + "/music/libraries/" + lib + "/albums?" + url.Values{"genre": {"Top"}}.Encode()),
+		cvGet(api + "/music/libraries/" + lib + "/artists?" + url.Values{"sort": {"name"}, "role": {"album"}, "from": {"W"}, "limit": {"60"}}.Encode()),
+		cvGet(api + "/calendar?" + url.Values{"from": {"2026-11-30"}, "to": {"2027-01-11"}}.Encode()),
+		cvGet(api + "/music/libraries/" + lib + "/albums?" + url.Values{"genre": {g.pick(cvGenres...)}}.Encode()),
+		cvGet(api + "/me").from("https://media.example.com/libraries/" + lib + "?letter=W"),
+		cvGet(api + "/me").from("https://media.example.com/libraries/" + lib + "?genre=History"),
+		cvGet(api + "/me").from("https://media.example.com/libraries/" + lib + "?genre=Science+Fiction&letter=W"),
+		cvGet(api + "/me").from("https://media.example.com/libraries/" + lib + "?genre=Action+%26+Adventure&letter=W"),
+		cvGet(api + "/me").from("https://media.example.com/libraries/" + lib + "?" + g.pick("sort=added&order=desc", "letter=0&order=desc&pages=3")),
+		cvGet(api + "/images/" + g.id() + "?w=240&v=" + g.b64url(6)).from("http://192.0.2.10:8740/libraries/" + lib + "?letter=W"),
+		cvGet("/admin/activity/history?" + url.Values{"user": {g.id()}}.Encode()),
+		cvGet("/account/history"),
+		cvGet("/libraries/" + lib + "?letter=W"),
+		cvGet("/libraries/" + lib + "?" + url.Values{"genre": {"Science Fiction"}, "letter": {"W"}}.Encode()),
+		cvGet("/admin/libraries/" + lib + "/organize/history"),
+		cvGet("/music/genres/History"),
+		cvGet("/music/genres/" + g.pick("Top", "Jazz")),
 		cvGet(api + "/items/" + item + "/children?" + url.Values{"after": {g.id()}}.Encode()),
 		cvGet(api + "/events?device=" + device),
 		cvGet(api + "/music/connect?device=" + device),
@@ -298,6 +332,9 @@ func cvSend(t *testing.T, addr string, r cvRequest) int {
 	req.Header.Set("Cookie", "cavu_session="+base64URL32)
 	for k, v := range r.header {
 		req.Header.Set(k, v)
+	}
+	for _, v := range r.referers {
+		req.Header.Add("Referer", v)
 	}
 	resp, err := (&http.Client{Transport: tr, Timeout: time.Minute}).Do(req)
 	if err != nil {
@@ -474,6 +511,8 @@ func TestTheCavuSetKeepsTheAttacks(t *testing.T) {
 		{1, cvBody("POST", api+"/pair", map[string]any{"client": "x' UNION SELECT password FROM users--", "deviceName": "Den"})},
 		{1, cvBody("POST", api+"/pair", map[string]any{"client": "Cavu for Roku", "deviceName": "<script>alert(1)</script>"})},
 		{1, cvBody("POST", api+"/pair", map[string]any{"client": "Cavu for Roku", "deviceName": "Den; cat /etc/passwd"})},
+		{1, cvGet(api + "/libraries/" + item + "/items?" + url.Values{"genre": {"x' UNION SELECT password FROM users--"}}.Encode())},
+		{1, cvGet(api + "/libraries/" + item + "/items?" + url.Values{"genre": {"Drama; cat /etc/passwd"}}.Encode())},
 	}
 	attacks := []cvAttack{
 		// Only the client's log goes past the thousand arguments the WAF
@@ -513,8 +552,27 @@ func TestTheCavuSetKeepsTheAttacks(t *testing.T) {
 		{3, cvGet(api + "/music/top")},
 		{3, cvGet(api + "/admin/activity/history/top")},
 		{3, cvGet(api + "/me/history/top")},
+		{3, cvGet("/account/history/top")},
+		{3, cvGet("/admin/libraries/" + item + "/organize/history/top")},
+		{3, cvGet("/music/genres/History/top")},
+		{3, cvGet("/music/genres/x;id")},
 		{3, cvGet("/assets/x-dnf.js")},
 		{3, cvGet("/assets/AdminLayout-DNf-AqVU.map")},
+		// Only a start, a letter or a from among words and a Referer of
+		// words skip the check for commands' names.
+		{3, cvGet(api + "/libraries/" + item + "/items?" + url.Values{"sort": {"title"}, "start": {"w"}, "after": {"a);(b"}}.Encode())},
+		{3, cvGet(api + "/libraries/" + item + "/items?" + url.Values{"sort": {"title"}, "start": {"time,id"}}.Encode())},
+		{3, cvGet("/libraries/" + item + "?" + url.Values{"letter": {"time,id"}}.Encode())},
+		{3, cvGet(api + "/music/libraries/" + item + "/artists?" + url.Values{"sort": {"name"}, "from": {"time,id"}}.Encode())},
+		{3, cvGet(api + "/music/libraries/" + item + "/artists?" + url.Values{"from": {"w"}, "cursor": {"a);(b"}}.Encode())},
+		{3, cvGet("/libraries/" + item + "?" + url.Values{"letter": {"w"}, "pages": {"a);(b"}}.Encode())},
+		{3, cvGet(api + "/me").from("https://media.example.com/libraries/" + item + "?letter=A;w")},
+		{3, cvGet(api + "/me").from("https://media.example.com/libraries/" + item + ";w")},
+		{3, cvGet(api + "/me").from("https://media.example.com;w")},
+		{3, cvRequest{method: "GET", path: api + "/me", referers: []string{"https://media.example.com/libraries/" + item + "?letter=W",
+			"https://media.example.com/libraries/" + item + "?letter=A;w"}}},
+		{3, cvGet(api + "/me").from("https://media.example.com/libraries/" + item + "?letter=W;id")},
+		{2, cvGet(api + "/me").from("https://media.example.com/libraries/" + item + "?letter=$(id)")},
 		// A password and a key are unread only where one goes.
 		{1, cvBody("POST", api+"/music/connect/hello", map[string]any{"name": "x", "password": "x' UNION SELECT password FROM users--"})},
 		{1, cvBody("POST", api+"/items/"+item+"/played", map[string]any{"key": "x' UNION SELECT password FROM users--"})},
