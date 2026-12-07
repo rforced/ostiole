@@ -276,6 +276,18 @@ describe('DestinationsTab', () => {
     expect(w.text()).toContain('other.example')
   })
 
+  // The line of a failed Load more goes once a read of the list succeeds.
+  it('clears the error of a failed page when the list is read again', async () => {
+    const { w } = await open({ page: { more: true, next: 2 } })
+    vi.mocked(api.traffic.destinations).mockRejectedValueOnce(new Error('page refused'))
+    await must(w.findAll('button').find((b) => b.text() === 'Load more')).trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('page refused')
+    await w.get('select[aria-label="Window"]').setValue('1h')
+    await flushPromises()
+    expect(w.text()).not.toContain('page refused')
+  })
+
   // A Live read in flight when Load more is asked must not undo it, whichever
   // lands first.
   describe('a Live read racing Load more', () => {

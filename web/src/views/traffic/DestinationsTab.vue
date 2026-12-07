@@ -162,6 +162,7 @@ let pagedAt = 0
 let shown = ''
 const read = useAsync(async () => {
   const at = ++seq
+  more.error.value = ''
   const filters = JSON.stringify(params())
   const p = await api.traffic.destinations(params())
   if (filters === shown && pagedAt > at) return
