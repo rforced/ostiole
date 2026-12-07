@@ -1700,6 +1700,8 @@ export interface TrafficDevice {
 
 export interface ServerTrafficDestinations {
   window: string
+  sort: string
+  dir: string
   enabled: boolean
   entries: DestinationRow[] | null
   next?: number

@@ -73,6 +73,19 @@ test('destinations go on beside the devices', async ({ page }) => {
   await expect(destinations).toContainText('No destinations.')
   await page.screenshot({ path: shot('B2-traffic-destinations'), fullPage: true })
 
+  // A header asks the server for the order.
+  const sorted = page.waitForRequest((r) => {
+    const q = new URL(r.url()).searchParams
+    return (
+      r.method() === 'GET' &&
+      new URL(r.url()).pathname === '/api/v1/traffic/destinations' &&
+      q.get('sort') === 'lastSeen' &&
+      q.get('dir') === 'desc'
+    )
+  })
+  await destinations.getByRole('button', { name: 'Last seen' }).click()
+  await sorted
+
   // Clear takes the destinations alone.
   await destinations.getByRole('button', { name: 'Clear', exact: true }).click()
   await expect(page.getByRole('dialog')).toContainText('Clear the destinations?')

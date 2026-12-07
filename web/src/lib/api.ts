@@ -693,7 +693,7 @@ export const api = {
     devices: (window: string) => get<TrafficDevices>(`/traffic/devices?window=${window}`),
     device: (id: string, window: string) =>
       get<TrafficDevice>(`/traffic/devices/${encodeURIComponent(id)}?window=${window}`),
-    /** A page of destinations: {window, device, q, offset, limit}. */
+    /** A page of destinations: {window, device, q, sort, dir, offset, limit}. */
     destinations: (params: Query = {}) =>
       get<ServerTrafficDestinations>(withQuery('/traffic/destinations', params)),
     /** Forgets every device and what it moved, and every destination. */

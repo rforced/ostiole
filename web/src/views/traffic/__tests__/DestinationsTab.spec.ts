@@ -22,6 +22,11 @@ vi.mock('@/lib/api', () => ({
 
 class FakeSource {
   static CLOSED = 2
+  static last: FakeSource | null = null
+  onmessage: ((m: { data: string }) => void) | null = null
+  constructor() {
+    FakeSource.last = this
+  }
   close() {}
 }
 
@@ -54,6 +59,9 @@ const rows = [
 
 type Ask = { window?: string; offset?: number }
 
+/** The order the page opens in. */
+const busiest = { sort: 'total', dir: 'desc' }
+
 const other = { ...rows[0]!, destination: 'other.example', address: '', port: 80 }
 
 async function open({
@@ -76,6 +84,8 @@ async function open({
   config.markSaved()
   vi.mocked(api.traffic.destinations).mockResolvedValue({
     window: '24h',
+    sort: 'total',
+    dir: 'desc',
     enabled,
     entries: enabled ? rows : [],
     more: false,
@@ -144,12 +154,13 @@ describe('DestinationsTab', () => {
   // The window, the device and the words are asked of the router.
   it('asks the router for the window, the device and a search', async () => {
     const { w } = await open()
-    expect(api.traffic.destinations).toHaveBeenLastCalledWith({ window: '24h' })
+    expect(api.traffic.destinations).toHaveBeenLastCalledWith({ window: '24h', ...busiest })
     await w.get('select[aria-label="Window"]').setValue('7d')
     await w.get('select[aria-label="Device"]').setValue('a8:bb:cc:00:00:05')
     await flushPromises()
     expect(api.traffic.destinations).toHaveBeenLastCalledWith({
       window: '7d',
+      ...busiest,
       device: 'a8:bb:cc:00:00:05',
     })
     // With one device chosen, its column goes.
@@ -160,6 +171,7 @@ describe('DestinationsTab', () => {
     await flushPromises()
     expect(api.traffic.destinations).toHaveBeenLastCalledWith({
       window: '7d',
+      ...busiest,
       device: 'a8:bb:cc:00:00:05',
       q: 'example',
     })
@@ -170,6 +182,8 @@ describe('DestinationsTab', () => {
     const { w } = await open()
     const first: ServerTrafficDestinations = {
       window: '24h',
+      sort: 'total',
+      dir: 'desc',
       enabled: true,
       entries: rows,
       more: true,
@@ -218,6 +232,8 @@ describe('DestinationsTab', () => {
         p.offset
           ? {
               window: '24h',
+              sort: 'total',
+              dir: 'desc',
               enabled: true,
               entries: [rows[1]!, other],
               more: false,
@@ -225,6 +241,8 @@ describe('DestinationsTab', () => {
             }
           : {
               window: '24h',
+              sort: 'total',
+              dir: 'desc',
               enabled: true,
               entries: rows,
               more: true,
@@ -241,6 +259,136 @@ describe('DestinationsTab', () => {
     expect(body).toHaveLength(3)
     expect(body.map((r) => r.text()).filter((t) => t.includes('This router'))).toHaveLength(1)
     expect(w.text()).toContain('other.example')
+  })
+
+  describe('sorting', () => {
+    type Wrapper = Awaited<ReturnType<typeof open>>['w']
+    const header = (w: Wrapper, label: string) =>
+      must(w.findAll('thead th button').find((b) => b.text().includes(label)))
+    const lastAsked = () => vi.mocked(api.traffic.destinations).mock.lastCall?.[0]
+
+    it('opens busiest first', async () => {
+      await open()
+      expect(lastAsked()).toMatchObject(busiest)
+    })
+
+    // One header over Total, Down and Up: a click moves to the next figure,
+    // and Total is the way back.
+    it('moves the Traffic header through down, up and total', async () => {
+      const { w } = await open()
+      await header(w, 'Total').trigger('click')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ sort: 'down', dir: 'desc' })
+      await header(w, 'Down').trigger('click')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ sort: 'up', dir: 'desc' })
+      await header(w, 'Up').trigger('click')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject(busiest)
+    })
+
+    it('asks for a column in its own direction, then the other', async () => {
+      const { w } = await open()
+      await header(w, 'Destination').trigger('click')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ sort: 'destination', dir: 'asc' })
+      await header(w, 'Destination').trigger('click')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ sort: 'destination', dir: 'desc' })
+      await header(w, 'Last seen').trigger('click')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ sort: 'lastSeen', dir: 'desc' })
+      await header(w, 'Last seen').trigger('click')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ sort: 'lastSeen', dir: 'asc' })
+    })
+
+    it('sends the choice of the select', async () => {
+      const { w } = await open()
+      await w.get('select[aria-label="Sort"]').setValue('connections')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ sort: 'connections', dir: 'desc' })
+      await w.get('select[aria-label="Sort"]').setValue('service')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ sort: 'service', dir: 'asc' })
+    })
+
+    it('keeps the order for a Live read and for the next page', async () => {
+      const { w } = await open()
+      await header(w, 'Connections').trigger('click')
+      await flushPromises()
+      const reads = vi.mocked(api.traffic.destinations).mock.calls.length
+      FakeSource.last?.onmessage?.({ data: JSON.stringify({ kind: 'devices' }) })
+      await flushPromises()
+      expect(vi.mocked(api.traffic.destinations).mock.calls.length).toBeGreaterThan(reads)
+      expect(lastAsked()).toMatchObject({ sort: 'connections', dir: 'desc' })
+      expect(lastAsked()).not.toHaveProperty('offset')
+
+      vi.mocked(api.traffic.destinations).mockResolvedValue({
+        window: '24h',
+        sort: 'total',
+        dir: 'desc',
+        enabled: true,
+        entries: rows,
+        more: true,
+        next: 2,
+        held: 40,
+      })
+      await header(w, 'Destination').trigger('click')
+      await flushPromises()
+      await must(w.findAll('button').find((b) => b.text() === 'Load more')).trigger('click')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ sort: 'destination', dir: 'asc', offset: 2 })
+    })
+
+    it('drops a page asked for before the order changed', async () => {
+      const { w } = await open()
+      const first: ServerTrafficDestinations = {
+        window: '24h',
+        sort: 'total',
+        dir: 'desc',
+        enabled: true,
+        entries: rows,
+        more: true,
+        next: 2,
+        held: 40,
+      }
+      let land: (v: ServerTrafficDestinations) => void = () => {}
+      vi.mocked(api.traffic.destinations).mockReset()
+      vi.mocked(api.traffic.destinations).mockImplementation((p: Ask = {}) => {
+        if (p.offset) return new Promise((resolve) => (land = resolve))
+        return Promise.resolve({ ...first, entries: [other] })
+      })
+      await w.get('select[aria-label="Window"]').setValue('1h')
+      await flushPromises()
+      await must(w.findAll('button').find((b) => b.text() === 'Load more')).trigger('click')
+      await header(w, 'Destination').trigger('click')
+      await flushPromises()
+      land({ ...first, entries: [{ ...must(rows[1]), destination: 'stale.example' }], more: false })
+      await flushPromises()
+      expect(w.text()).not.toContain('stale.example')
+    })
+
+    // The empty row spans what is shown, a Device column or not.
+    it('spans the empty row over the columns shown', async () => {
+      const { w } = await open()
+      vi.mocked(api.traffic.destinations).mockResolvedValue({
+        window: '24h',
+        sort: 'total',
+        dir: 'desc',
+        enabled: true,
+        entries: [],
+        more: false,
+        held: 0,
+      })
+      await w.get('select[aria-label="Window"]').setValue('1h')
+      await flushPromises()
+      const span = () => Number(w.get('tbody td[colspan]').attributes('colspan'))
+      expect(span()).toBe(w.findAll('thead th').length)
+      await w.get('select[aria-label="Device"]').setValue('a8:bb:cc:00:00:05')
+      await flushPromises()
+      expect(span()).toBe(w.findAll('thead th').length)
+    })
   })
 
   it('shows no table while destinations are not recorded', async () => {

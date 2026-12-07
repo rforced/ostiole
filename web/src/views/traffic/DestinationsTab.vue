@@ -8,11 +8,15 @@ import LoadMore from '@/components/LoadMore.vue'
 import LogRetention from '@/components/LogRetention.vue'
 import SearchBox from '@/components/SearchBox.vue'
 import SectionCard from '@/components/SectionCard.vue'
+import SortHeader from '@/components/SortHeader.vue'
+import SortSelect from '@/components/SortSelect.vue'
+import type { SortColumn } from '@/components/sortTypes'
 import ToggleRow from '@/components/ToggleRow.vue'
 import { api } from '@/lib/api'
 import { useAsync } from '@/lib/async'
 import { formatBytes, formatCount, formatWhen } from '@/lib/format'
 import { SETTLE_MS, heldLine, keptLine } from '@/lib/log'
+import { byNumber, byText, byTime, useSort } from '@/lib/sort'
 import { DESTINATION_WINDOWS, deviceLabel, serviceLabel, useTrafficStream } from '@/lib/traffic'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
@@ -23,6 +27,21 @@ import type {
   ServerTrafficDestinations,
   TrafficDevice,
 } from '@/lib/types.gen'
+
+// The server sorts; the columns only say which way each runs first.
+const TRAFFIC: SortColumn[] = [
+  ['total', 'Total'],
+  ['down', 'Down'],
+  ['up', 'Up'],
+]
+const COLUMNS: SortColumn[] = [
+  ...TRAFFIC,
+  ['destination', 'Destination'],
+  ['device', 'Device'],
+  ['service', 'Service'],
+  ['connections', 'Connections'],
+  ['lastSeen', 'Last seen'],
+]
 
 const auth = useAuthStore()
 const config = useConfigStore()
@@ -74,11 +93,33 @@ const page = ref<ServerTrafficDestinations | null>(null)
 const rows = ref<DestinationRow[]>([])
 /** The devices the filter offers. */
 const devices = ref<TrafficDevice[]>([])
+const sort = useSort<DestinationRow>(
+  () => [],
+  {
+    total: byNumber(() => 0),
+    down: byNumber(() => 0),
+    up: byNumber(() => 0),
+    destination: byText(() => ''),
+    device: byText(() => ''),
+    service: byText(() => ''),
+    connections: byNumber(() => 0),
+    lastSeen: byTime(() => null),
+  },
+  { by: 'total' },
+)
 
 function params(offset = 0) {
-  const p: { window: string; device?: string; q?: string; offset?: number } = {
-    window: win.value,
-  }
+  const p: {
+    window: string
+    sort?: string
+    dir?: string
+    device?: string
+    q?: string
+    offset?: number
+  } = { window: win.value }
+  const { by, dir } = sort.order.value
+  if (by) p.sort = by
+  if (dir) p.dir = dir
   if (device.value) p.device = device.value
   if (query.value.trim()) p.q = query.value.trim()
   if (offset) p.offset = offset
@@ -120,7 +161,7 @@ onMounted(() => {
   void read.run()
   void readDevices.run()
 })
-watch([win, device], () => read.run())
+watch([win, device, sort.order], () => read.run())
 let settle = 0
 watch(query, () => {
   window.clearTimeout(settle)
@@ -152,6 +193,8 @@ const error = computed(
     stream.error.value ||
     readDevices.error.value,
 )
+/** Five columns always, and Device unless one is chosen. */
+const columnCount = computed(() => 5 + (device.value ? 0 : 1))
 const empty = computed(() => {
   if (!page.value) return 'Reading…'
   if (query.value.trim()) return `Nothing matches "${query.value.trim()}".`
@@ -188,6 +231,7 @@ const empty = computed(() => {
           {{ page ? heldLine(page.held, page.oldest) : '' }}
         </template>
         <template #actions>
+          <SortSelect :sort="sort" :columns="COLUMNS" />
           <LiveButton v-model="live" :failing="Boolean(error)" />
           <ClearLogButton
             name="destinations"
@@ -213,18 +257,17 @@ const empty = computed(() => {
         <table class="table table-flow">
           <thead>
             <tr>
-              <th>Destination</th>
-              <th v-if="!device">Device</th>
-              <th>Service</th>
-              <th class="num">Down</th>
-              <th class="num">Up</th>
-              <th class="num">Connections</th>
-              <th>Last seen</th>
+              <SortHeader by="destination" :sort="sort">Destination</SortHeader>
+              <SortHeader v-if="!device" by="device" :sort="sort">Device</SortHeader>
+              <SortHeader by="service" :sort="sort">Service</SortHeader>
+              <SortHeader :columns="TRAFFIC" :sort="sort" class="num" />
+              <SortHeader by="connections" :sort="sort" class="num">Connections</SortHeader>
+              <SortHeader by="lastSeen" :sort="sort">Last seen</SortHeader>
             </tr>
           </thead>
           <tbody>
             <tr v-if="!rows.length">
-              <td :colspan="device ? 6 : 7" class="text-ink-muted">{{ empty }}</td>
+              <td :colspan="columnCount" class="text-ink-muted">{{ empty }}</td>
             </tr>
             <tr
               v-for="r in rows"
@@ -244,16 +287,16 @@ const empty = computed(() => {
                 {{ r.device === 'router' ? 'This router' : r.deviceName || r.device }}
               </td>
               <td class="max-sm:order-3 max-sm:text-ink-muted">{{ serviceLabel(r) }}</td>
-              <td class="num max-sm:order-5 max-sm:before:mr-1 max-sm:before:content-['↓']">
-                {{ formatBytes(r.down) }}
+              <td class="num max-sm:order-5">
+                {{ formatBytes(r.down + r.up) }}
+                <div class="text-xs text-ink-muted max-sm:inline max-sm:ml-1">
+                  ↓ {{ formatBytes(r.down) }} ↑ {{ formatBytes(r.up) }}
+                </div>
               </td>
-              <td class="num max-sm:order-6 max-sm:before:mr-1 max-sm:before:content-['↑']">
-                {{ formatBytes(r.up) }}
-              </td>
-              <td class="num max-sm:order-7">
+              <td class="num max-sm:order-6">
                 {{ formatCount(r.connections) }}
               </td>
-              <td class="when max-sm:order-8">
+              <td class="when max-sm:order-7">
                 {{ formatWhen(r.lastSeen) }}
               </td>
             </tr>

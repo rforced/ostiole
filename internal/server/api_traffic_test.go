@@ -338,3 +338,217 @@ func TestTrafficDestinationsTieBreak(t *testing.T) {
 		t.Errorf("one row a page = %v, want %v", paged, want)
 	}
 }
+
+// sortFixture is four rows that differ in every column, told apart by port:
+//
+//	port  device     destination        up   down  connections  last seen
+//	443   aa:bb:..05 beta.example.com   50   500   1            newest
+//	53    10.0.0.6   203.0.113.9        240  80    2
+//	8080  10.0.0.7   Alpha.example.com  90   360   3
+//	9999  10.0.0.8   203.0.113.10       320  40    4            oldest
+//
+// Ports 443 and 53 are named services, 8080 and 9999 are not.
+func sortFixture(t *testing.T) *traffic.Counter {
+	t.Helper()
+	type row struct {
+		device string
+		dst    string
+		proto  uint8
+		port   uint16
+		flows  uint32
+		stop   uint64
+		up     uint64
+		down   uint64
+	}
+	rows := []row{
+		{"10.0.0.5", "198.51.100.7", 6, 443, 1, 5, 10, 100},
+		{"10.0.0.6", "203.0.113.9", 17, 53, 2, 4, 30, 10},
+		{"10.0.0.7", "198.51.100.8", 6, 8080, 3, 3, 10, 40},
+		{"10.0.0.8", "203.0.113.10", 17, 9999, 4, 2, 40, 5},
+	}
+	c, step := countingRouterFlows(t, func(phase uint64) []netlink.Flow {
+		var out []netlink.Flow
+		id := uint32(0)
+		for _, r := range rows {
+			n := min(phase, r.stop)
+			for i := range r.flows {
+				id++
+				out = append(out, netlink.Flow{ID: id,
+					Forward: netlink.Tuple{Protocol: r.proto, SrcIP: net.ParseIP(r.device), DstIP: net.ParseIP(r.dst), SrcPort: 40000 + uint16(i), DstPort: r.port, Bytes: n * r.up},
+					Reverse: netlink.Tuple{Protocol: r.proto, SrcIP: net.ParseIP(r.dst), DstIP: net.ParseIP(r.device), SrcPort: r.port, DstPort: 40000 + uint16(i), Bytes: n * r.down}})
+			}
+		}
+		return out
+	}, func(cfg *model.Config) {
+		cfg.Traffic.Destinations = model.TrafficDestinations{Enabled: true}
+	})
+	step(0, 0)
+	c.Names().Answered(netip.MustParseAddr("10.0.0.5"), "beta.example.com", []netip.Addr{netip.MustParseAddr("198.51.100.7")}, time.Now())
+	c.Names().Answered(netip.MustParseAddr("10.0.0.7"), "Alpha.example.com", []netip.Addr{netip.MustParseAddr("198.51.100.8")}, time.Now())
+	for phase := uint64(1); phase <= 5; phase++ {
+		step(5*time.Second, phase)
+	}
+	return c
+}
+
+// Each key orders the rows its own way first and the other way second, the
+// order is the same on every page, and the key and direction come back.
+func TestTrafficDestinationsSort(t *testing.T) {
+	t.Parallel()
+	srv := newTestServerWith(t, func(d *Deps) { d.Traffic = sortFixture(t) })
+	read := func(query string) trafficDestinations {
+		t.Helper()
+		resp, raw := do(t, srv, http.MethodGet, "/api/v1/traffic/destinations"+query, nil)
+		var out trafficDestinations
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &out) != nil {
+			t.Fatalf("%s: %d %s", query, resp.StatusCode, raw)
+		}
+		return out
+	}
+	ports := func(out trafficDestinations) []uint16 {
+		var p []uint16
+		for _, e := range out.Entries {
+			p = append(p, e.Port)
+		}
+		return p
+	}
+	for _, tc := range []struct {
+		key, first string
+		asc, desc  []uint16
+	}{
+		{"total", "desc", []uint16{53, 9999, 8080, 443}, []uint16{443, 8080, 9999, 53}},
+		{"down", "desc", []uint16{9999, 53, 8080, 443}, []uint16{443, 8080, 53, 9999}},
+		{"up", "desc", []uint16{443, 8080, 53, 9999}, []uint16{9999, 53, 8080, 443}},
+		{"connections", "desc", []uint16{443, 53, 8080, 9999}, []uint16{9999, 8080, 53, 443}},
+		{"lastSeen", "desc", []uint16{9999, 8080, 53, 443}, []uint16{443, 53, 8080, 9999}},
+		{"destination", "asc", []uint16{8080, 443, 53, 9999}, []uint16{9999, 53, 443, 8080}},
+		{"device", "asc", []uint16{53, 8080, 9999, 443}, []uint16{443, 9999, 8080, 53}},
+		{"service", "asc", []uint16{53, 443, 8080, 9999}, []uint16{9999, 8080, 443, 53}},
+	} {
+		first, second := tc.desc, tc.asc
+		if tc.first == "asc" {
+			first, second = tc.asc, tc.desc
+		}
+		other := map[string]string{"asc": "desc", "desc": "asc"}[tc.first]
+		for _, c := range []struct {
+			query, dir string
+			want       []uint16
+		}{
+			{"?sort=" + tc.key, tc.first, first},
+			{"?sort=" + tc.key + "&dir=" + tc.first, tc.first, first},
+			{"?sort=" + tc.key + "&dir=" + other, other, second},
+		} {
+			got := read(c.query)
+			if got.Sort != tc.key || got.Dir != c.dir || !slices.Equal(ports(got), c.want) {
+				t.Errorf("%s: sort %s %s, ports %v; want %s %s, %v", c.query, got.Sort, got.Dir, ports(got), tc.key, c.dir, c.want)
+			}
+		}
+	}
+
+	if got, want := read(""), read("?sort=total&dir=desc"); got.Sort != "total" || got.Dir != "desc" || !slices.Equal(ports(got), ports(want)) {
+		t.Errorf("no parameters: %s %s %v, want total desc %v", got.Sort, got.Dir, ports(got), ports(want))
+	}
+	if got := read("?dir=asc"); got.Sort != "total" || got.Dir != "asc" || !slices.Equal(ports(got), []uint16{53, 9999, 8080, 443}) {
+		t.Errorf("dir alone: %s %s %v", got.Sort, got.Dir, ports(got))
+	}
+
+	var paged []uint16
+	for offset := range 4 {
+		page := read(fmt.Sprintf("?sort=down&limit=1&offset=%d", offset))
+		if page.Sort != "down" || (offset < 3) != page.More || (page.More && page.Next != offset+1) {
+			t.Errorf("page %d = %+v", offset, page)
+		}
+		paged = append(paged, ports(page)...)
+	}
+	if want := []uint16{443, 8080, 53, 9999}; !slices.Equal(paged, want) {
+		t.Errorf("one row a page, by down = %v, want %v", paged, want)
+	}
+
+	for query, mention := range map[string]string{
+		"?sort=speed":           "total, destination, device, service, down, up, connections or lastSeen",
+		"?sort=Total":           "total, destination",
+		"?dir=up":               "asc or desc",
+		"?sort=down&dir=newest": "asc or desc",
+	} {
+		resp, raw := do(t, srv, http.MethodGet, "/api/v1/traffic/destinations"+query, nil)
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), mention) {
+			t.Errorf("%s: %d %s, want 400 naming %q", query, resp.StatusCode, raw, mention)
+		}
+	}
+}
+
+// The columns a request cannot set up cheaply: device names in any case and
+// the router's own row, names before addresses, addresses in numeric order,
+// and the ports without a service name.
+func TestDestinationOrders(t *testing.T) {
+	t.Parallel()
+	row := func(device, deviceName, destination, protocol string, port uint16) destinationRow {
+		return destinationRow{
+			DestinationRow: traffic.DestinationRow{Device: device, Destination: destination, Protocol: protocol, Port: port},
+			DeviceName:     deviceName,
+			Service:        serviceName(protocol, port),
+		}
+	}
+	order := func(key, dir string, rows ...destinationRow) []int {
+		t.Helper()
+		o, dir, err := parseDestinationOrder(key, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tagged := slices.Clone(rows)
+		for i := range tagged {
+			tagged[i].Connections = i
+		}
+		sortDestinations(tagged, o, dir)
+		var got []int
+		for _, r := range tagged {
+			got = append(got, r.Connections)
+		}
+		return got
+	}
+
+	devices := []destinationRow{
+		row("aa:bb:cc:00:00:01", "kitchen", "x", "tcp", 1),
+		row("router", "", "x", "tcp", 1),
+		row("aa:bb:cc:00:00:02", "Attic", "x", "tcp", 1),
+		row("10.0.0.9", "", "x", "tcp", 1),
+		row("aa:bb:cc:00:00:03", "", "x", "tcp", 1),
+	}
+	if got, want := order("device", "", devices...), []int{3, 4, 2, 0, 1}; !slices.Equal(got, want) {
+		t.Errorf("devices = %v, want %v", got, want)
+	}
+	if got, want := order("device", "desc", devices...), []int{1, 0, 2, 4, 3}; !slices.Equal(got, want) {
+		t.Errorf("devices descending = %v, want %v", got, want)
+	}
+
+	dests := []destinationRow{
+		row("d", "", "2001:db8::1", "tcp", 1),
+		row("d", "", "Zulu.example.com", "tcp", 1),
+		row("d", "", "192.0.2.10", "tcp", 1),
+		row("d", "", "alpha.example.com", "tcp", 1),
+		row("d", "", "192.0.2.9", "tcp", 1),
+		row("d", "", "Bravo.example.com", "tcp", 1),
+	}
+	if got, want := order("destination", "", dests...), []int{3, 5, 1, 4, 2, 0}; !slices.Equal(got, want) {
+		t.Errorf("destinations = %v, want %v", got, want)
+	}
+	if got, want := order("destination", "desc", dests...), []int{0, 2, 4, 1, 5, 3}; !slices.Equal(got, want) {
+		t.Errorf("destinations descending = %v, want %v", got, want)
+	}
+
+	services := []destinationRow{
+		row("d", "", "x", "udp", 8080),
+		row("d", "", "x", "tcp", 443),
+		row("d", "", "x", "tcp", 8080),
+		row("d", "", "x", "icmp", 0),
+		row("d", "", "x", "udp", 53),
+		row("d", "", "x", "tcp", 22),
+		row("d", "", "x", "tcp", 53),
+	}
+	if got, want := order("service", "", services...), []int{6, 4, 1, 5, 3, 2, 0}; !slices.Equal(got, want) {
+		t.Errorf("services = %v, want %v", got, want)
+	}
+	if got, want := order("service", "desc", services...), []int{0, 2, 3, 5, 1, 4, 6}; !slices.Equal(got, want) {
+		t.Errorf("services descending = %v, want %v", got, want)
+	}
+}

@@ -246,8 +246,114 @@ type destinationRow struct {
 	Service    string `json:"service,omitempty"`
 }
 
+// destinationOrder is a way to order the destinations table. compare puts
+// two rows in the key's own first direction; the other reverses it.
+type destinationOrder struct {
+	key     string
+	first   string
+	compare func(a, b *destinationRow) int
+}
+
+var destinationOrders = []destinationOrder{
+	{"total", "desc", func(a, b *destinationRow) int { return cmp.Compare(b.Down+b.Up, a.Down+a.Up) }},
+	{"destination", "asc", compareDestinationNames},
+	{"device", "asc", func(a, b *destinationRow) int { return foldCompare(deviceSortName(a), deviceSortName(b)) }},
+	{"service", "asc", compareServices},
+	{"down", "desc", func(a, b *destinationRow) int { return cmp.Compare(b.Down, a.Down) }},
+	{"up", "desc", func(a, b *destinationRow) int { return cmp.Compare(b.Up, a.Up) }},
+	{"connections", "desc", func(a, b *destinationRow) int { return cmp.Compare(b.Connections, a.Connections) }},
+	{"lastSeen", "desc", func(a, b *destinationRow) int { return b.LastSeen.Compare(a.LastSeen) }},
+}
+
+// parseDestinationOrder is the key and direction a request asks for, the
+// key's own first direction when it names none.
+func parseDestinationOrder(key, dir string) (destinationOrder, string, error) {
+	key = cmp.Or(key, "total")
+	i := slices.IndexFunc(destinationOrders, func(o destinationOrder) bool { return o.key == key })
+	if i < 0 {
+		keys := make([]string, len(destinationOrders))
+		for i, o := range destinationOrders {
+			keys[i] = o.key
+		}
+		return destinationOrder{}, "", &badRequest{fmt.Errorf("sort %q must be %s or %s", key, strings.Join(keys[:len(keys)-1], ", "), keys[len(keys)-1])}
+	}
+	o := destinationOrders[i]
+	switch dir {
+	case "":
+		dir = o.first
+	case "asc", "desc":
+	default:
+		return destinationOrder{}, "", &badRequest{fmt.Errorf("dir %q must be asc or desc", dir)}
+	}
+	return o, dir, nil
+}
+
+// sortDestinations orders rows by o in dir, equal rows by the most traffic
+// first, then by what names them, which makes the order total.
+func sortDestinations(rows []destinationRow, o destinationOrder, dir string) {
+	sign := 1
+	if dir != o.first {
+		sign = -1
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := &rows[i], &rows[j]
+		if c := sign * o.compare(a, b); c != 0 {
+			return c < 0
+		}
+		return cmp.Or(
+			cmp.Compare(b.Down+b.Up, a.Down+a.Up),
+			strings.Compare(a.Destination, b.Destination),
+			strings.Compare(a.Device, b.Device),
+			strings.Compare(a.Protocol, b.Protocol),
+			cmp.Compare(a.Port, b.Port),
+		) < 0
+	})
+}
+
+func foldCompare(a, b string) int { return strings.Compare(strings.ToLower(a), strings.ToLower(b)) }
+
+// compareDestinationNames puts names A to Z before addresses in numeric order.
+func compareDestinationNames(a, b *destinationRow) int {
+	x, xerr := netip.ParseAddr(a.Destination)
+	y, yerr := netip.ParseAddr(b.Destination)
+	switch {
+	case xerr != nil && yerr != nil:
+		return foldCompare(a.Destination, b.Destination)
+	case xerr != nil:
+		return -1
+	case yerr != nil:
+		return 1
+	}
+	return x.Compare(y)
+}
+
+// deviceSortName is what the page calls the device.
+func deviceSortName(r *destinationRow) string {
+	switch {
+	case r.DeviceName != "":
+		return r.DeviceName
+	case r.Device == traffic.RouterID:
+		return "This router"
+	}
+	return r.Device
+}
+
+// compareServices puts named services A to Z before the ports without a
+// name, which go by number, then protocol.
+func compareServices(a, b *destinationRow) int {
+	if (a.Service == "") != (b.Service == "") {
+		if a.Service == "" {
+			return 1
+		}
+		return -1
+	}
+	return cmp.Or(foldCompare(a.Service, b.Service), cmp.Compare(a.Port, b.Port), strings.Compare(a.Protocol, b.Protocol))
+}
+
 type trafficDestinations struct {
 	Window  string           `json:"window"`
+	Sort    string           `json:"sort"`
+	Dir     string           `json:"dir"`
 	Enabled bool             `json:"enabled"`
 	Entries []destinationRow `json:"entries"`
 	// Next is the offset of the page after, when More says there is one.
@@ -258,7 +364,8 @@ type trafficDestinations struct {
 }
 
 // trafficDestinations is what each device moved with each destination
-// over a window, the most first, searched with q and paged with offset.
+// over a window, the most first unless sort and dir say otherwise,
+// searched with q and paged with offset.
 func (a *api) trafficDestinations(w http.ResponseWriter, r *http.Request) error {
 	if a.traffic == nil {
 		return &unavailable{errNoTraffic}
@@ -280,8 +387,12 @@ func (a *api) trafficDestinations(w http.ResponseWriter, r *http.Request) error 
 	if err != nil || limit < 1 || limit > maxLogPageRows {
 		return &badRequest{fmt.Errorf("limit must be 1-%d", maxLogPageRows)}
 	}
+	order, dir, err := parseDestinationOrder(v.Get("sort"), v.Get("dir"))
+	if err != nil {
+		return err
+	}
 	rows, held, oldest := a.traffic.Destinations(span, v.Get("device"))
-	out := trafficDestinations{Window: window, Enabled: a.traffic.DestinationsOn(), Entries: []destinationRow{}, Held: held}
+	out := trafficDestinations{Window: window, Sort: order.key, Dir: dir, Enabled: a.traffic.DestinationsOn(), Entries: []destinationRow{}, Held: held}
 	if !oldest.IsZero() {
 		out.Oldest = &oldest
 	}
@@ -305,22 +416,7 @@ func (a *api) trafficDestinations(w http.ResponseWriter, r *http.Request) error 
 		}
 		found = append(found, dr)
 	}
-	sort.Slice(found, func(i, j int) bool {
-		a, b := found[i].Down+found[i].Up, found[j].Down+found[j].Up
-		if a != b {
-			return a > b
-		}
-		if found[i].Destination != found[j].Destination {
-			return found[i].Destination < found[j].Destination
-		}
-		if found[i].Device != found[j].Device {
-			return found[i].Device < found[j].Device
-		}
-		if found[i].Protocol != found[j].Protocol {
-			return found[i].Protocol < found[j].Protocol
-		}
-		return found[i].Port < found[j].Port
-	})
+	sortDestinations(found, order, dir)
 	if offset < len(found) {
 		end := min(offset+limit, len(found))
 		out.Entries = found[offset:end]
