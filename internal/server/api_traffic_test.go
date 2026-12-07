@@ -758,3 +758,19 @@ func TestTrafficDestinationsNew(t *testing.T) {
 		}
 	}
 }
+
+// The destinations route's description names every key the table can be
+// ordered by, and the parameters that narrow it.
+func TestTheDestinationsRouteIsDocumentedWithItsParameters(t *testing.T) {
+	t.Parallel()
+	doc := routeDocs["GET /api/v1/traffic/destinations"].summary
+	words := []string{"sort", "dir", "new=1", "country", "q", "offset"}
+	for _, o := range destinationOrders {
+		words = append(words, o.key)
+	}
+	for _, w := range words {
+		if !strings.Contains(doc, w) {
+			t.Errorf("the description does not mention %q: %s", w, doc)
+		}
+	}
+}
