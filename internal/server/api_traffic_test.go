@@ -468,7 +468,7 @@ func TestTrafficDestinationsSort(t *testing.T) {
 	}
 
 	for query, mention := range map[string]string{
-		"?sort=speed":           "total, destination, device, service, down, up, connections, lastSeen or country",
+		"?sort=speed":           "total, destination, device, service, down, up, connections, lastSeen, country or new",
 		"?sort=Total":           "total, destination",
 		"?dir=up":               "asc or desc",
 		"?sort=down&dir=newest": "asc or desc",
@@ -657,4 +657,104 @@ func TestTrafficDestinationsCountry(t *testing.T) {
 	off("no table", bare)
 	cfg.Traffic.Destinations.Countries = false
 	off("switched off", srv)
+}
+
+// newFixture is four rows, told apart by port, that each device reached for
+// the first time at a different moment: 443 a day and a half before the rest,
+// then 53, 8080 and 9999 five seconds apart.
+func newFixture(t *testing.T) *traffic.Counter {
+	t.Helper()
+	rows := []struct {
+		device, dst string
+		port        uint16
+		start       uint64
+	}{
+		{"10.0.0.5", "198.51.100.7", 443, 1},
+		{"10.0.0.6", "198.51.100.8", 53, 2},
+		{"10.0.0.7", "198.51.100.9", 8080, 3},
+		{"10.0.0.8", "198.51.100.10", 9999, 4},
+	}
+	c, step := countingRouterFlows(t, func(phase uint64) []netlink.Flow {
+		var out []netlink.Flow
+		for i, r := range rows {
+			if phase < r.start {
+				continue
+			}
+			out = append(out, netlink.Flow{ID: uint32(i + 1),
+				Forward: netlink.Tuple{Protocol: 6, SrcIP: net.ParseIP(r.device), DstIP: net.ParseIP(r.dst), SrcPort: 40000, DstPort: r.port, Bytes: 100},
+				Reverse: netlink.Tuple{Protocol: 6, SrcIP: net.ParseIP(r.dst), DstIP: net.ParseIP(r.device), SrcPort: r.port, DstPort: 40000, Bytes: 1000}})
+		}
+		return out
+	}, func(cfg *model.Config) {
+		cfg.Traffic.Destinations = model.TrafficDestinations{Enabled: true}
+	})
+	step(0, 0)
+	step(5*time.Second, 1)
+	step(30*time.Hour, 2)
+	step(5*time.Second, 3)
+	step(5*time.Second, 4)
+	return c
+}
+
+// A row is new while its device's first contact with the destination is
+// less than a day old; new rows sort by that contact, the others last both
+// ways, and the filter keeps the new ones.
+func TestTrafficDestinationsNew(t *testing.T) {
+	t.Parallel()
+	srv := newTestServerWith(t, func(d *Deps) { d.Traffic = newFixture(t) })
+	read := func(query string) trafficDestinations {
+		t.Helper()
+		resp, raw := do(t, srv, http.MethodGet, "/api/v1/traffic/destinations?window=7d"+query, nil)
+		var out trafficDestinations
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &out) != nil {
+			t.Fatalf("%s: %d %s", query, resp.StatusCode, raw)
+		}
+		return out
+	}
+	ports := func(out trafficDestinations) []uint16 {
+		var p []uint16
+		for _, e := range out.Entries {
+			p = append(p, e.Port)
+		}
+		return p
+	}
+	for query, want := range map[string][]uint16{
+		"&sort=new":                          {9999, 8080, 53, 443},
+		"&sort=new&dir=desc":                 {9999, 8080, 53, 443},
+		"&sort=new&dir=asc":                  {53, 8080, 9999, 443},
+		"&new=1&sort=new":                    {9999, 8080, 53},
+		"&new=1&sort=new&dir=asc":            {53, 8080, 9999},
+		"&new=1&sort=new&limit=1":            {9999},
+		"&new=1&sort=new&offset=2":           {53},
+		"&new=1&q=8080":                      {8080},
+		"&new=1&device=aa:bb:cc:00:00:05":    nil,
+		"&sort=new&device=aa:bb:cc:00:00:05": {443},
+		"&sort=new&limit=1&offset=3":         {443},
+	} {
+		if got := ports(read(query)); !slices.Equal(got, want) {
+			t.Errorf("%s: ports %v, want %v", query, got, want)
+		}
+	}
+
+	got := read("&sort=new")
+	if got.Sort != "new" || got.Dir != "desc" {
+		t.Errorf("sort = %s %s", got.Sort, got.Dir)
+	}
+	times := map[uint16]time.Time{}
+	for _, e := range got.Entries {
+		times[e.Port] = e.FirstSeen
+		if e.FirstSeen.IsZero() || e.New != (e.Port != 443) {
+			t.Errorf("port %d: new %v, first seen %v", e.Port, e.New, e.FirstSeen)
+		}
+	}
+	if !times[9999].After(times[8080]) || !times[8080].After(times[53]) || !times[53].After(times[443]) ||
+		times[53].Sub(times[443]) < 29*time.Hour {
+		t.Errorf("first contacts = %v", times)
+	}
+	for _, query := range []string{"&new=0", "&new=true", "&new=2"} {
+		if resp, raw := do(t, srv, http.MethodGet, "/api/v1/traffic/destinations?window=7d"+query, nil); resp.StatusCode != http.StatusBadRequest ||
+			!strings.Contains(string(raw), "must be 1") {
+			t.Errorf("%s: %d %s", query, resp.StatusCode, raw)
+		}
+	}
 }

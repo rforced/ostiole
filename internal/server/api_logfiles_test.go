@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"ostiole/internal/audit"
 	"ostiole/internal/auth"
 	"ostiole/internal/dhcplog"
 	"ostiole/internal/discoverylog"
@@ -153,7 +154,7 @@ func TestEveryLogInFilesHasAName(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{fwlog.FileName, dnslog.FileName, waflog.FileName, requestlog.FileName, dhcplog.FileName,
 		wirelesslog.FileName, discoverylog.FileName, peerlog.WireGuard.Name, peerlog.Tailscale.Name, smart.HistoryFileName,
-		traffic.LinksFile, traffic.DevicesFile, traffic.DestinationsFile} {
+		traffic.LinksFile, traffic.DevicesFile, traffic.DestinationsFile, traffic.SeenFile} {
 		if logFileNames[name] == "" {
 			t.Errorf("no name for %s", name)
 		}
@@ -240,6 +241,16 @@ func keepEveryLog(t *testing.T, d *Deps, dir string) map[string]func() int {
 			_, n, _ := c.Destinations(time.Hour, "")
 			return n
 		},
+		traffic.SeenFile: func() int {
+			rows, _, _ := c.Destinations(time.Hour, "")
+			n := 0
+			for _, r := range rows {
+				if !r.FirstSeen.IsZero() {
+					n++
+				}
+			}
+			return n
+		},
 		traffic.LinksFile: func() int {
 			n := 0
 			for _, l := range c.LinkReports(traffic.Window24h) {
@@ -309,6 +320,7 @@ func TestEveryPageClearsItsOwnLog(t *testing.T) {
 	srv := withTokens(t, func(d *Deps) { logs = keepEveryLog(t, d, dir) })
 	refused := adminOnly(t, srv)
 	names := slices.Sorted(maps.Keys(clearPaths))
+	destinationsCleared := false
 	for i, name := range names {
 		path := clearPaths[name]
 		refused(http.MethodDelete, path)
@@ -320,6 +332,14 @@ func TestEveryPageClearsItsOwnLog(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
 			t.Errorf("the %s's files outlived its Clear", name)
+		}
+		// The tab of the destinations clears the record of first contacts too.
+		destinationsCleared = destinationsCleared || name == traffic.DestinationsFile
+		if cleared := logs[traffic.SeenFile]() == 0; cleared != destinationsCleared {
+			t.Errorf("after clearing the %s the first contacts' record is cleared: %v", name, cleared)
+		}
+		if _, err := os.Stat(filepath.Join(dir, traffic.SeenFile)); (err != nil) != destinationsCleared {
+			t.Errorf("after clearing the %s the first contacts' files are gone: %v", name, err != nil)
 		}
 		for _, other := range append(names[i+1:], traffic.DevicesFile) {
 			if logs[other]() == 0 {
@@ -417,5 +437,66 @@ func TestClearsAreLoggedAtEveryLevel(t *testing.T) {
 	if !strings.Contains(got, `msg="cleared a log" log=firewall user=admin address=127.0.0.1`) ||
 		!strings.Contains(got, `msg="cleared every log" user=admin`) {
 		t.Errorf("at the error level the log holds:\n%s", got)
+	}
+}
+
+// The destinations' Clear takes the record of first contacts and its files
+// with the rows, leaves the devices, and is written once; the whole traffic
+// Clear takes all of it. Nothing to clear without a counter.
+func TestClearingTheDestinationsTakesTheFirstContactsToo(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	log := audit.Open(t.TempDir())
+	var logs map[string]func() int
+	srv := withTokens(t, func(d *Deps) {
+		logs = keepEveryLog(t, d, dir)
+		d.Audit = log
+	})
+	cleared := func() []string {
+		t.Helper()
+		events, err := log.Events()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, e := range events {
+			if e.Action == audit.LogClear {
+				out = append(out, e.Target)
+			}
+		}
+		return out
+	}
+	exists := func(name string) bool {
+		_, err := os.Stat(filepath.Join(dir, name))
+		return err == nil
+	}
+
+	if resp, raw := do(t, srv, http.MethodDelete, "/api/v1/traffic/destinations", nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("clear: %d %s", resp.StatusCode, raw)
+	}
+	if got := cleared(); !slices.Equal(got, []string{"list of destinations"}) {
+		t.Errorf("the Clear was written as %v, want it once", got)
+	}
+	if logs[traffic.DestinationsFile]() != 0 || logs[traffic.SeenFile]() != 0 || exists(traffic.DestinationsFile) || exists(traffic.SeenFile) {
+		t.Errorf("the rows hold %d, the record %d", logs[traffic.DestinationsFile](), logs[traffic.SeenFile]())
+	}
+	if logs[traffic.DevicesFile]() == 0 || !exists(traffic.DevicesFile) || !exists(traffic.LinksFile) {
+		t.Error("the devices' or the links' were cleared with the destinations")
+	}
+
+	if resp, raw := do(t, srv, http.MethodDelete, "/api/v1/traffic", nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("clear traffic: %d %s", resp.StatusCode, raw)
+	}
+	if got := cleared(); !slices.Equal(got, []string{"list of destinations", "traffic per device", "list of destinations"}) {
+		t.Errorf("the Clears were written as %v", got)
+	}
+	if logs[traffic.DevicesFile]() != 0 || exists(traffic.DevicesFile) || exists(traffic.SeenFile) {
+		t.Error("the traffic Clear left the devices or the first contacts")
+	}
+
+	bare := newTestServerWith(t, func(*Deps) {})
+	resp, raw := do(t, bare, http.MethodDelete, "/api/v1/traffic/destinations", nil)
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(raw), "the list of destinations is not kept") {
+		t.Errorf("without a counter: %d %s", resp.StatusCode, raw)
 	}
 }

@@ -223,9 +223,12 @@ func (b MemoryBudget) Sized(c *Config) *Config {
 }
 
 // LogsFullBytes is what the logs that are on cost full at the sizes this machine
-// keeps, with the country table.
+// keeps, with the record of first contacts and the country table.
 func (b MemoryBudget) LogsFullBytes(c *Config) int64 {
 	total := c.CountryTableBytes()
+	if c.Traffic.DestinationsOn() {
+		total += ContactBytes * int64(c.Traffic.Destinations.Contacts())
+	}
 	for _, l := range c.memoryLogs() {
 		if l.on {
 			total += int64(min(l.size, b.Ceiling(c, l.bytes, l.most))) * l.bytes

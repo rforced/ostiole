@@ -27,7 +27,7 @@ func (a *api) registerTraffic(mux *router) {
 	mux.HandleFunc("GET /api/v1/traffic/stream", a.readNoEngine(a.trafficStream))
 	mux.HandleFunc("GET /api/v1/traffic/destinations", a.readNoEngine(a.trafficDestinations))
 	mux.HandleFunc("DELETE /api/v1/traffic", a.admin(a.trafficClear))
-	mux.HandleFunc("DELETE /api/v1/traffic/destinations", a.admin(a.clearOne(traffic.DestinationsFile)))
+	mux.HandleFunc("DELETE /api/v1/traffic/destinations", a.admin(a.destinationsClear))
 	mux.HandleFunc("DELETE /api/v1/traffic/interfaces", a.admin(a.clearOne(traffic.LinksFile)))
 }
 
@@ -207,13 +207,30 @@ func (a *api) trafficClear(w http.ResponseWriter, r *http.Request) error {
 		return &unavailable{errNoTraffic}
 	}
 	err := errors.Join(a.clearLog(traffic.DevicesFile, a.traffic.Clear),
-		a.clearLog(traffic.DestinationsFile, func() {}))
+		a.clearLog(traffic.DestinationsFile, func() {}),
+		a.clearLog(traffic.SeenFile, a.traffic.ClearSeen))
 	a.noteCleared(r, traffic.DevicesFile)
 	a.noteCleared(r, traffic.DestinationsFile)
 	if err != nil {
 		return errFilesStay(err)
 	}
 	writeJSON(w, http.StatusOK, trafficClearReply{Cleared: true, At: time.Now()})
+	return nil
+}
+
+// destinationsClear forgets every destination and which of them each
+// device has reached, files included. The devices stay.
+func (a *api) destinationsClear(w http.ResponseWriter, r *http.Request) error {
+	if a.traffic == nil {
+		return &unavailable{fmt.Errorf("the %s is not kept by this daemon", logFileNames[traffic.DestinationsFile])}
+	}
+	err := errors.Join(a.clearLog(traffic.SeenFile, a.traffic.ClearSeen),
+		a.clearLog(traffic.DestinationsFile, a.traffic.ClearDestinations))
+	a.noteCleared(r, traffic.DestinationsFile)
+	if err != nil {
+		return errFilesStay(err)
+	}
+	writeJSON(w, http.StatusOK, clearedReply{Cleared: true})
 	return nil
 }
 
@@ -246,6 +263,11 @@ type destinationRow struct {
 	traffic.DestinationRow
 	DeviceName string `json:"deviceName,omitempty"`
 	Service    string `json:"service,omitempty"`
+	// FirstSeen is when the device first reached the destination, at the
+	// oldest the memory days back, and New whether that was within a day.
+	// Both are absent for a pair the record does not hold.
+	FirstSeen time.Time `json:"firstSeen,omitzero"`
+	New       bool      `json:"new,omitempty"`
 	// Country is the lower-case ISO code of where the address is used;
 	// absent when unknown or while countries are off.
 	Country string `json:"country,omitempty"`
@@ -305,6 +327,16 @@ var destinationOrders = []destinationOrder{
 		key: "country", first: "asc",
 		compare: func(a, b *destinationRow) int { return strings.Compare(a.Country, b.Country) },
 		empty:   func(r *destinationRow) bool { return r.Country == "" },
+	},
+	{
+		key: "new", first: "desc",
+		compare: func(a, b *destinationRow) int {
+			if !a.New || !b.New {
+				return 0
+			}
+			return b.FirstSeen.Compare(a.FirstSeen)
+		},
+		empty: func(r *destinationRow) bool { return !r.New },
 	},
 }
 
@@ -447,6 +479,14 @@ func (a *api) trafficDestinations(w http.ResponseWriter, r *http.Request) error 
 	if country != "" && !validCountry(country) {
 		return &badRequest{fmt.Errorf("country %q must be two lower-case letters", country)}
 	}
+	newOnly := false
+	switch v.Get("new") {
+	case "":
+	case "1":
+		newOnly = true
+	default:
+		return &badRequest{fmt.Errorf("new %q must be 1", v.Get("new"))}
+	}
 	rows, held, oldest := a.traffic.Destinations(span, v.Get("device"))
 	out := trafficDestinations{Window: window, Sort: order.key, Dir: dir, Enabled: a.traffic.DestinationsOn(), Entries: []destinationRow{}, Held: held}
 	if !oldest.IsZero() {
@@ -459,7 +499,7 @@ func (a *api) trafficDestinations(w http.ResponseWriter, r *http.Request) error 
 	byCountry := a.countriesOn()
 	codes := map[string]struct{}{}
 	for _, d := range rows {
-		dr := destinationRow{DestinationRow: d, Service: serviceName(d.Protocol, d.Port)}
+		dr := destinationRow{DestinationRow: d.DestinationRow, FirstSeen: d.FirstSeen, New: d.New, Service: serviceName(d.Protocol, d.Port)}
 		dr.DeviceName = deviceTrafficName(n, traffic.DeviceReport{
 			ID: d.Device, MAC: macOf(d.Device), Router: d.Device == traffic.RouterID, Addresses: []string{d.Device},
 		})
@@ -471,6 +511,9 @@ func (a *api) trafficDestinations(w http.ResponseWriter, r *http.Request) error 
 			if !row.Match() {
 				continue
 			}
+		}
+		if newOnly && !dr.New {
+			continue
 		}
 		if byCountry {
 			if addr, err := netip.ParseAddr(d.Address); err == nil {

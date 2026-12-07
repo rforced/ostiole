@@ -70,6 +70,7 @@ export const FILE_LOG_NAMES: Record<string, string> = {
   links: 'Traffic per interface',
   devices: 'Traffic per device',
   destinations: 'Destinations',
+  'destinations-seen': 'Destinations seen',
   gateways: 'Gateway history',
   'gateway-events': 'Gateway events',
 }

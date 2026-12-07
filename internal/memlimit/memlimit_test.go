@@ -36,6 +36,20 @@ func TestDeriveCountsTheLogsWithHeadroomAndTheIndex(t *testing.T) {
 	}
 }
 
+func TestDeriveCountsTheRecordOfFirstContacts(t *testing.T) {
+	cfg := &model.Config{}
+	cfg.System.Management.FirewallLog.Entries = 2_000_000
+	cfg.Traffic.Devices = true
+	off := Derive(cfg, model.MemoryBudget{})
+	cfg.Traffic.Destinations.Enabled = true
+	rows := int64(model.DefaultDestinationEntries) * model.DestinationBytes
+	pairs := int64(model.DefaultDestinationEntries) * model.ContactBytes
+	want := int64(float64(rows+pairs) * headroom)
+	if got := Derive(cfg, model.MemoryBudget{}) - off; got < want-1 || got > want+1 {
+		t.Fatalf("Derive rises by %d, want %d", got, want)
+	}
+}
+
 func TestDeriveCountsTheCountryTable(t *testing.T) {
 	cfg := &model.Config{}
 	cfg.System.Management.FirewallLog.Entries = 2_000_000

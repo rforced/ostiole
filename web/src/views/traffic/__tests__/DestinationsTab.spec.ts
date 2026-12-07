@@ -450,7 +450,7 @@ describe('DestinationsTab', () => {
     it('shows the country only while the table is on', async () => {
       const off = await open()
       expect(off.w.find('select[aria-label="Country"]').exists()).toBe(false)
-      expect(off.w.findAll('thead th')).toHaveLength(6)
+      expect(off.w.findAll('thead th')).toHaveLength(7)
       expect(
         off.w
           .find('select[aria-label="Sort"]')
@@ -460,7 +460,7 @@ describe('DestinationsTab', () => {
 
       const { w } = await withCountries()
       expect(w.find('select[aria-label="Country"]').exists()).toBe(true)
-      expect(w.findAll('thead th')).toHaveLength(7)
+      expect(w.findAll('thead th')).toHaveLength(8)
       expect(
         w
           .get('select[aria-label="Sort"]')
@@ -539,6 +539,52 @@ describe('DestinationsTab', () => {
         page: { geo: { enabled: true, source: 'registries', lastError: 'refused by a registry' } },
       })
       expect(w.text()).toContain('refused by a registry')
+    })
+  })
+
+  describe('new destinations', () => {
+    const lastAsked = () => vi.mocked(api.traffic.destinations).mock.lastCall?.[0]
+    const flagged = [
+      { ...must(rows[0]), new: true, firstSeen: '2026-12-06T10:00:00Z' },
+      must(rows[1]),
+    ]
+
+    it('flags only the rows that are new, with the first contact', async () => {
+      const { w } = await open({ page: { entries: flagged } })
+      const body = w.findAll('tbody tr')
+      const badge = must(body[0]).find('.badge')
+      expect(badge.exists()).toBe(true)
+      expect(badge.attributes('title')).toBeTruthy()
+      expect(must(body[1]).find('.badge').exists()).toBe(false)
+    })
+
+    it('sends the choice to show only the new ones', async () => {
+      const { w } = await open()
+      expect(lastAsked()).not.toHaveProperty('new')
+      const show = w.get('select[aria-label="Show"]')
+      expect(show.findAll('option').map((o) => o.element.value)).toEqual(['', '1'])
+      await show.setValue('1')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ new: '1', sort: 'total', dir: 'desc' })
+      await show.setValue('')
+      await flushPromises()
+      expect(lastAsked()).not.toHaveProperty('new')
+    })
+
+    it('sorts by the New header and the select, newest first', async () => {
+      const { w } = await open()
+      const header = () => must(w.findAll('thead th button').find((b) => b.text() === 'New'))
+      await header().trigger('click')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ sort: 'new', dir: 'desc' })
+      await header().trigger('click')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ sort: 'new', dir: 'asc' })
+      await w.get('select[aria-label="Sort"]').setValue('total')
+      await flushPromises()
+      await w.get('select[aria-label="Sort"]').setValue('new')
+      await flushPromises()
+      expect(lastAsked()).toMatchObject({ sort: 'new', dir: 'desc' })
     })
   })
 

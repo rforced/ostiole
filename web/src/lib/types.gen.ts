@@ -1724,6 +1724,8 @@ export interface DestinationRow {
   lastSeen: string
   deviceName?: string
   service?: string
+  firstSeen?: string
+  new?: boolean
   country?: string
 }
 

@@ -28,6 +28,10 @@ const (
 	DefaultDestinationEntries = 100_000
 	MaxDestinationEntries     = 10_000_000
 	DestinationBytes          = 200
+	// MaxContacts is the most pairs of device and destination the record of
+	// first contacts keeps, and ContactBytes what a pair costs.
+	MaxContacts  = 200_000
+	ContactBytes = 150
 	// What the country table is counted at: two tables at their cap, since
 	// a rebuild holds the old one beside the new.
 	CountryRegistryBytes = 16_000_000
@@ -37,6 +41,9 @@ const (
 // DestinationsOn reports whether destinations are recorded: switched on, with the
 // devices counted that they belong to.
 func (t Traffic) DestinationsOn() bool { return t.Devices && t.Destinations.Enabled }
+
+// Contacts is the most pairs the record of first contacts keeps: the rows' bound, at most MaxContacts.
+func (d TrafficDestinations) Contacts() int { return min(d.Size(), MaxContacts) }
 
 // CountriesOn reports whether destinations carry a country: destinations
 // recorded, with the switch on.

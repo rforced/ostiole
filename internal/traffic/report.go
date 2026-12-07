@@ -262,7 +262,8 @@ func (c *Counter) ClearLinks() {
 	c.linkRecs.reset()
 }
 
-// ClearDestinations forgets every destination and leaves the devices.
+// ClearDestinations forgets every destination and which of them each device
+// has reached, and leaves the devices.
 func (c *Counter) ClearDestinations() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -275,6 +276,8 @@ func (c *Counter) ClearDestinations() {
 func (c *Counter) forgetDestinations() {
 	c.open, c.closed = nil, nil
 	c.destRecs.reset()
+	c.contacts.reset()
+	c.seenRecs.reset()
 	for _, s := range c.flows {
 		s.hour = [2]int64{}
 	}

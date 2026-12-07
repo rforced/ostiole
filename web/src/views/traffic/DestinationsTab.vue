@@ -44,6 +44,7 @@ const COLUMNS: SortColumn[] = [
   ['lastSeen', 'Last seen'],
 ]
 const COUNTRY: SortColumn = ['country', 'Country']
+const NEW: SortColumn = ['new', 'New']
 const COUNTRY_NAMES = new Map(COUNTRIES.map((c) => [c.code, c.name]))
 const countryName = (code: string) => COUNTRY_NAMES.get(code)
 
@@ -101,6 +102,8 @@ const retention = computed({
 const win = ref('24h')
 const device = ref('')
 const country = ref('')
+/** '1' for the destinations a device met for the first time lately. */
+const fresh = ref('')
 const query = ref('')
 const live = ref(true)
 /** The last first page. */
@@ -120,6 +123,7 @@ const sort = useSort<DestinationRow>(
     connections: byNumber(() => 0),
     lastSeen: byTime(() => null),
     country: byText(() => ''),
+    new: byTime(() => null),
   },
   { by: 'total' },
 )
@@ -131,6 +135,7 @@ function params(offset = 0) {
     dir?: string
     device?: string
     country?: string
+    new?: string
     q?: string
     offset?: number
   } = { window: win.value }
@@ -139,6 +144,7 @@ function params(offset = 0) {
   if (dir) p.dir = dir
   if (device.value) p.device = device.value
   if (country.value) p.country = country.value
+  if (fresh.value) p.new = fresh.value
   if (query.value.trim()) p.q = query.value.trim()
   if (offset) p.offset = offset
   return p
@@ -179,7 +185,7 @@ onMounted(() => {
   void read.run()
   void readDevices.run()
 })
-watch([win, device, country, sort.order], () => read.run())
+watch([win, device, country, fresh, sort.order], () => read.run())
 // The country goes with its table: no filter, and no order, by what is not shown.
 watch(
   () => page.value?.geo.enabled,
@@ -225,7 +231,7 @@ const error = computed(
 )
 const geo = computed(() => page.value?.geo)
 const withCountry = computed(() => Boolean(geo.value?.enabled))
-const sortColumns = computed(() => (withCountry.value ? [...COLUMNS, COUNTRY] : COLUMNS))
+const sortColumns = computed(() => [...COLUMNS, ...(withCountry.value ? [COUNTRY] : []), NEW])
 /** The countries to choose from by name, and the chosen one if it has left them. */
 const countryOptions = computed(() => {
   const codes = new Set(page.value?.countryCodes ?? [])
@@ -242,11 +248,12 @@ const geoLine = computed(() => {
   if (!g.fetchedAt) return `Not downloaded from ${from} yet.`
   return `From ${from}: ${formatCount(g.ranges ?? 0)} ranges, fetched ${formatWhen(g.fetchedAt)}.`
 })
-/** Five columns always, Device unless one is chosen, and Country while the table is on. */
-const columnCount = computed(() => 5 + (device.value ? 0 : 1) + (withCountry.value ? 1 : 0))
+/** Six columns always, Device unless one is chosen, and Country while the table is on. */
+const columnCount = computed(() => 6 + (device.value ? 0 : 1) + (withCountry.value ? 1 : 0))
 const empty = computed(() => {
   if (!page.value) return 'Reading…'
   if (query.value.trim()) return `Nothing matches "${query.value.trim()}".`
+  if (fresh.value) return 'No new destinations.'
   return 'No destinations.'
 })
 </script>
@@ -317,6 +324,10 @@ const empty = computed(() => {
             <option value="">All countries</option>
             <option v-for="c in countryOptions" :key="c.code" :value="c.code">{{ c.name }}</option>
           </select>
+          <select v-model="fresh" class="input w-48 max-sm:w-full" aria-label="Show">
+            <option value="">All destinations</option>
+            <option value="1">New destinations</option>
+          </select>
           <SearchBox v-model="query" placeholder="name, address, service, or device" />
           <ErrorLine v-if="error">{{ error }}</ErrorLine>
         </div>
@@ -328,6 +339,7 @@ const empty = computed(() => {
               <SortHeader v-if="!device" by="device" :sort="sort">Device</SortHeader>
               <SortHeader by="service" :sort="sort">Service</SortHeader>
               <SortHeader v-if="withCountry" by="country" :sort="sort">Country</SortHeader>
+              <SortHeader by="new" :sort="sort">New</SortHeader>
               <SortHeader :columns="TRAFFIC" :sort="sort" class="num" />
               <SortHeader by="connections" :sort="sort" class="num">Connections</SortHeader>
               <SortHeader by="lastSeen" :sort="sort">Last seen</SortHeader>
@@ -360,6 +372,15 @@ const empty = computed(() => {
                   <span class="font-mono text-xs text-ink-muted uppercase">{{ r.country }}</span>
                   {{ countryName(r.country) }}
                 </template>
+              </td>
+              <td class="max-sm:order-3">
+                <span
+                  v-if="r.new"
+                  class="badge"
+                  :title="r.firstSeen ? `First contact ${formatWhen(r.firstSeen)}` : undefined"
+                >
+                  New
+                </span>
               </td>
               <td class="num max-sm:order-5">
                 {{ formatBytes(r.down + r.up) }}

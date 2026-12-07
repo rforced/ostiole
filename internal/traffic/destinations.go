@@ -63,6 +63,9 @@ func (c *Counter) toDest(s *flowState, end int, device string, from, to netip.Ad
 		if s != nil {
 			s.hour[end] = hour
 		}
+		if end == 0 {
+			c.contact(key.device, key.dest, now)
+		}
 	}
 	row.up += up
 	row.down += down
@@ -97,6 +100,7 @@ func (c *Counter) rollHour(hour int64, now time.Time) {
 	}
 	c.openHour = hour
 	cut := now.Add(-c.destKeep).Unix()
+	c.contacts.expire(cut)
 	drop := 0
 	for drop < len(c.closed) && (len(c.closed)-drop+len(c.open) > c.destSize || c.closed[drop].hour+3600 <= cut) {
 		drop++
@@ -120,10 +124,19 @@ type DestinationRow struct {
 	LastSeen    time.Time `json:"lastSeen"`
 }
 
+// Destination is a row with when its device first reached the destination,
+// never taken as older than the memory days, and whether that was within
+// NewFor. Both are absent for a pair the record does not hold.
+type Destination struct {
+	DestinationRow
+	FirstSeen time.Time `json:"firstSeen,omitzero"`
+	New       bool      `json:"new,omitempty"`
+}
+
 // Destinations is what each device moved with each destination over the
 // last span, one row for each, and how many hourly rows are held and from
 // when. device narrows it to one.
-func (c *Counter) Destinations(span time.Duration, device string) ([]DestinationRow, int, time.Time) {
+func (c *Counter) Destinations(span time.Duration, device string) ([]Destination, int, time.Time) {
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -156,9 +169,15 @@ func (c *Counter) Destinations(span time.Duration, device string) ([]Destination
 	for _, r := range c.open {
 		add(r)
 	}
-	rows := make([]DestinationRow, 0, len(sum))
-	for _, r := range sum {
-		rows = append(rows, *r)
+	cut := now.Add(-c.destKeep).Unix()
+	rows := make([]Destination, 0, len(sum))
+	for k, r := range sum {
+		d := Destination{DestinationRow: *r}
+		if p := c.contacts.get(k.device, k.dest); p != nil {
+			d.FirstSeen = time.Unix(max(p.first, cut), 0).UTC()
+			d.New = now.Sub(d.FirstSeen) < NewFor
+		}
+		rows = append(rows, d)
 	}
 	var oldest time.Time
 	if len(c.closed) > 0 {

@@ -18,9 +18,9 @@ func destRouter(t *testing.T) *router {
 	return r
 }
 
-func rowsOf(r *router, span time.Duration, device string) map[string]DestinationRow {
+func rowsOf(r *router, span time.Duration, device string) map[string]Destination {
 	rows, _, _ := r.c.Destinations(span, device)
-	out := map[string]DestinationRow{}
+	out := map[string]Destination{}
 	for _, d := range rows {
 		out[d.Device+" "+d.Destination] = d
 	}

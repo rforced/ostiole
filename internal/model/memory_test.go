@@ -187,6 +187,36 @@ func TestLogsFullBytesCountsTheCountryTable(t *testing.T) {
 	}
 }
 
+func TestLogsFullBytesCountsTheRecordOfFirstContacts(t *testing.T) {
+	t.Parallel()
+	b := MemoryBudget{}
+	c := countriesConfig()
+	c.Traffic.Destinations.Enabled = false
+	off := b.LogsFullBytes(c)
+	c.Traffic.Destinations.Enabled = true
+	for _, tc := range []struct{ entries, pairs int }{
+		{0, DefaultDestinationEntries},
+		{500, 500},
+		{MaxContacts, MaxContacts},
+		{MaxContacts + 1, MaxContacts},
+		{MaxDestinationEntries, MaxContacts},
+	} {
+		c.Traffic.Destinations.Entries = tc.entries
+		if got := c.Traffic.Destinations.Contacts(); got != tc.pairs {
+			t.Errorf("entries %d keep %d pairs, want %d", tc.entries, got, tc.pairs)
+		}
+		want := off + int64(c.Traffic.Destinations.Size())*DestinationBytes + int64(tc.pairs)*ContactBytes
+		if got := b.LogsFullBytes(c); got != want {
+			t.Errorf("entries %d: %d, want %d", tc.entries, got, want)
+		}
+	}
+	c.Traffic.Destinations.Entries = 0
+	c.Traffic.Devices = false
+	if got := b.LogsFullBytes(c); got != off {
+		t.Errorf("without the devices counted: %d, want %d", got, off)
+	}
+}
+
 func TestCheckIgnoresTheCountryTable(t *testing.T) {
 	t.Parallel()
 	b := MemoryBudget{Total: oneGB}

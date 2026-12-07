@@ -145,8 +145,8 @@ func ParseHour(line []byte) (HourLine, time.Time, error) {
 
 // FileLogs describe what traffic keeps in files to the writer: the links
 // always, the devices while they are counted, and the destinations while
-// they are recorded. Each keeps the files' days, the minute lines at most
-// a month.
+// they are recorded, with their first contacts. Each keeps the files' days,
+// the minute lines at most a month.
 func (c *Counter) FileLogs() []logfile.Log {
 	minutes := func(r *records[MinuteLine]) func(uint64, int, func(uint64, time.Time, []byte)) bool {
 		return logfile.Lines(r.after, recordSeq[MinuteLine], recordTime[MinuteLine],
@@ -171,6 +171,13 @@ func (c *Counter) FileLogs() []logfile.Log {
 			Newest: c.destRecs.newest, Size: recordsSize,
 			Lines: logfile.Lines(c.destRecs.after, recordSeq[HourLine], recordTime[HourLine],
 				func() func([]byte, *record[HourLine]) []byte { return appendJSON[HourLine] }),
+		},
+		{
+			Name: SeenFile, Version: SeenFileVersion,
+			On:     func(cfg *model.Config) bool { return cfg.Traffic.DestinationsOn() },
+			Newest: c.seenRecs.newest, Size: recordsSize,
+			Lines: logfile.Lines(c.seenRecs.after, recordSeq[SeenLine], recordTime[SeenLine],
+				func() func([]byte, *record[SeenLine]) []byte { return appendJSON[SeenLine] }),
 		},
 	}
 }

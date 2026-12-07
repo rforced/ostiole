@@ -257,8 +257,8 @@ func filesOff(t *testing.T) (*router, *logfile.Writer) {
 	r.c.follow(r.now)
 	r.step(0)
 	r.counted(5)
-	if got := [3]int{len(lines(&r.c.linkRecs)), len(lines(&r.c.deviceRecs)), len(lines(&r.c.destRecs))}; slices.Contains(got[:], 0) {
-		t.Fatalf("lines waiting for the files: links %d, devices %d, destinations %d", got[0], got[1], got[2])
+	if got := [4]int{len(lines(&r.c.linkRecs)), len(lines(&r.c.deviceRecs)), len(lines(&r.c.destRecs)), len(lines(&r.c.seenRecs))}; slices.Contains(got[:], 0) {
+		t.Fatalf("lines waiting for the files: links %d, devices %d, destinations %d, first contacts %d", got[0], got[1], got[2], got[3])
 	}
 	return r, w
 }
@@ -278,10 +278,10 @@ func (r *router) counted(n int) {
 // fileLines is how many lines each log's files hold, and what a fresh
 // counter restores from them.
 type fileLines struct {
-	links, devices, hours int
-	linkBytes             uint64
-	device                bool
-	rows                  int
+	links, devices, hours, seen int
+	linkBytes                   uint64
+	device                      bool
+	rows, pairs                 int
 }
 
 // writeFiles switches the files on, has the writer write what the logs
@@ -318,7 +318,15 @@ func writeFiles(t *testing.T, r *router, w *logfile.Writer) fileLines {
 		}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := logfile.Stream(w.Dir, SeenFile, SeenFileVersion, math.MaxInt, time.Time{}, ParseSeen,
+		func(l SeenLine) {
+			got.seen++
+			fresh.c.RestoreSeen(l)
+		}); err != nil {
+		t.Fatal(err)
+	}
 	fresh.c.EndRestore(fresh.now)
+	got.pairs = fresh.c.contacts.n
 	for _, l := range fresh.c.LinkReports(Window24h) {
 		got.linkBytes += l.Totals.Down
 	}
@@ -333,14 +341,15 @@ func writeFiles(t *testing.T, r *router, w *logfile.Writer) fileLines {
 func TestAClearedLogIsNotWrittenWhenTheFilesGoOn(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name                         string
-		clear                        func(*Counter)
-		links, devices, destinations bool
+		name                               string
+		clear                              func(*Counter)
+		links, devices, destinations, seen bool
 	}{
-		{"nothing cleared", func(*Counter) {}, true, true, true},
-		{"Clear", (*Counter).Clear, true, false, false},
-		{"ClearDestinations", (*Counter).ClearDestinations, true, true, false},
-		{"ClearLinks", (*Counter).ClearLinks, false, true, true},
+		{"nothing cleared", func(*Counter) {}, true, true, true, true},
+		{"Clear", (*Counter).Clear, true, false, false, false},
+		{"ClearDestinations", (*Counter).ClearDestinations, true, true, false, false},
+		{"ClearSeen", (*Counter).ClearSeen, true, true, true, false},
+		{"ClearLinks", (*Counter).ClearLinks, false, true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -355,6 +364,9 @@ func TestAClearedLogIsNotWrittenWhenTheFilesGoOn(t *testing.T) {
 			}
 			if (got.hours > 0) != tc.destinations || (got.rows > 0) != tc.destinations {
 				t.Errorf("destination hours: %d lines, %d rows restored; want some: %v", got.hours, got.rows, tc.destinations)
+			}
+			if (got.seen > 0) != tc.seen || (got.pairs > 0) != tc.seen {
+				t.Errorf("first contacts: %d lines, %d pairs restored; want some: %v", got.seen, got.pairs, tc.seen)
 			}
 		})
 	}
@@ -372,6 +384,9 @@ func TestSwitchingDestinationsOffForgetsTheirLinesWaitingForTheFiles(t *testing.
 	r.c.follow(r.now)
 	if got := len(lines(&r.c.destRecs)); got != 0 {
 		t.Fatalf("lines waiting while off = %d, were %d", got, before)
+	}
+	if got, pairs := len(lines(&r.c.seenRecs)), r.c.contacts.n; got != 0 || pairs != 0 {
+		t.Fatalf("first contacts while off: %d lines waiting, %d pairs held", got, pairs)
 	}
 	r.cfg.Traffic.Destinations.Enabled = true
 	r.c.follow(r.now)
@@ -394,6 +409,19 @@ func TestSwitchingDestinationsOffForgetsTheirLinesWaitingForTheFiles(t *testing.
 			t.Errorf("an hour from before the switch-off was written: %v", h)
 		}
 	}
+	var seen []SeenLine
+	if _, err := logfile.Stream(w.Dir, SeenFile, SeenFileVersion, math.MaxInt, time.Time{}, ParseSeen,
+		func(l SeenLine) { seen = append(seen, l) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) == 0 {
+		t.Fatal("the contact after the switch-on was not written")
+	}
+	for _, l := range seen {
+		if l.Time.Before(time.Date(2026, 9, 27, 12, 0, 0, 0, time.UTC)) {
+			t.Errorf("a first contact from before the switch-off was written: %+v", l)
+		}
+	}
 }
 
 // Switching the devices off forgets their minutes and the destinations'
@@ -405,5 +433,8 @@ func TestSwitchingDevicesOffForgetsTheirLinesWaitingForTheFiles(t *testing.T) {
 	r.c.follow(r.now)
 	if d, h, l := len(lines(&r.c.deviceRecs)), len(lines(&r.c.destRecs)), len(lines(&r.c.linkRecs)); d != 0 || h != 0 || l == 0 {
 		t.Errorf("lines waiting: devices %d, destinations %d, links %d", d, h, l)
+	}
+	if got, pairs := len(lines(&r.c.seenRecs)), r.c.contacts.n; got != 0 || pairs != 0 {
+		t.Errorf("first contacts: %d lines waiting, %d pairs held", got, pairs)
 	}
 }

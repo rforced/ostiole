@@ -157,6 +157,7 @@ describe('LogsSection', () => {
           'Traffic per interface',
           'Traffic per device',
           'Destinations',
+          'Destinations seen',
           'Gateway history',
           'Gateway events',
           'Audit log',

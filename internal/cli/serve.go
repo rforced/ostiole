@@ -903,7 +903,7 @@ func readGateways(cfg *model.Config, h *gateway.History, files *logfile.Writer, 
 // configuration writes them, before counting starts, and hands its logs to
 // the writer: the minutes of the links, and of the devices while they are
 // counted, as a day of minutes and a month of hours, and the destinations'
-// hours as their entries and the memory days allow.
+// hours and first contacts as their entries and the memory days allow.
 func readTraffic(cfg *model.Config, counter *traffic.Counter, files *logfile.Writer, skip bool, log *slog.Logger) {
 	stats := map[string]logfile.ReadStats{}
 	logs := counter.FileLogs()
@@ -938,6 +938,13 @@ func readTraffic(cfg *model.Config, counter *traffic.Counter, files *logfile.Wri
 				log.Warn("could not read all of the destinations' files back", "err", err)
 			}
 			stats[traffic.DestinationsFile] = st
+			since = readSince(started, kept(traffic.SeenFile), cfg.System.Logging.MemoryKeep())
+			st, err = logfile.Stream(files.Dir, traffic.SeenFile, traffic.SeenFileVersion, math.MaxInt,
+				since, traffic.ParseSeen, counter.RestoreSeen)
+			if err != nil {
+				log.Warn("could not read all of the first contacts' files back", "err", err)
+			}
+			stats[traffic.SeenFile] = st
 		}
 		counter.EndRestore(started)
 		log.Info("read traffic back from its files", "took", time.Since(started))

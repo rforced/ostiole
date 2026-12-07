@@ -105,6 +105,11 @@ type Counter struct {
 	// and the devices, and closed hours of the destinations.
 	linkRecs, deviceRecs records[MinuteLine]
 	destRecs             records[HourLine]
+	seenRecs             records[SeenLine]
+
+	// contacts is which destination each device has reached, and since
+	// when, while destinations are recorded.
+	contacts contacts
 
 	subs map[chan Event]struct{}
 	// said is the failure logged for each thing that failed, so one that
@@ -303,10 +308,14 @@ func (c *Counter) follow(now time.Time) bool {
 	if dest {
 		c.destSize = cfg.Traffic.Destinations.Size()
 		c.destKeep = cfg.System.Logging.MemoryKeep()
+		c.contacts.limit(cfg.Traffic.Destinations.Contacts())
+		c.contacts.expire(now.Add(-c.destKeep).Unix())
 	}
 	if !dest {
 		c.open, c.closed = nil, nil
 		c.destRecs.reset()
+		c.contacts.reset()
+		c.seenRecs.reset()
 	}
 	c.destOn = dest
 	c.names.set(dest)
