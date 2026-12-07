@@ -104,6 +104,9 @@ func (r *Refresher) Tick(ctx context.Context, force bool) {
 	if cfg == nil {
 		return
 	}
+	if r.Fetcher != nil {
+		r.Cache.zipLock.Store(&r.Fetcher.maxMindState.mu)
+	}
 	r.Cache.Prune(cfg)
 	changed := false
 	for _, a := range Wanted(cfg) {

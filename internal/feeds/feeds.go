@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ostiole/internal/atomicfile"
@@ -137,6 +138,9 @@ type Cache struct {
 	// narrowed is For's last answer for an alias that lost sources since
 	// its fetch, keyed by the sources it kept.
 	narrowed map[string]narrowing
+	// zipLock is the fetcher's lock on MaxMind's zip, which Prune takes
+	// before it deletes the file.
+	zipLock atomic.Pointer[sync.Mutex]
 }
 
 type narrowing struct {
@@ -342,6 +346,11 @@ func (c *Cache) Prune(cfg *model.Config) {
 	}
 	needed := aliasesUseMaxMind(cfg) || (cfg.System.MaxMindLicenceKey != "" && cfg.Traffic.CountriesOn())
 	if !needed {
+		// A download or a read of the zip holds this lock.
+		if mu := c.zipLock.Load(); mu != nil {
+			mu.Lock()
+			defer mu.Unlock()
+		}
 		_ = os.Remove(filepath.Join(c.Dir, maxMindFile))
 	}
 }

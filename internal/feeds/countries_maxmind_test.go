@@ -478,3 +478,36 @@ func TestADamagedKeptZipIsDownloadedAgain(t *testing.T) {
 	}
 	lookups(t, c, maxMindLookups)
 }
+
+// Deleting the zip waits for a download or a read of it to finish.
+func TestPruneWaitsForTheZipLock(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	zip := filepath.Join(dir, maxMindFile)
+	if err := os.WriteFile(zip, []byte("zip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := testFetcher()
+	cfg := countriesOn("")
+	r := &Refresher{Cache: NewCache(dir), Fetcher: f, Source: func() *model.Config { return cfg }, Log: discardLog()}
+
+	f.maxMindState.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		r.Tick(context.Background(), false)
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("Prune did not wait for the lock")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if !exists(zip) {
+		t.Error("the zip was deleted under the lock")
+	}
+	f.maxMindState.mu.Unlock()
+	<-done
+	if exists(zip) {
+		t.Error("the zip was kept")
+	}
+}
