@@ -342,8 +342,11 @@ function save() {
           </FormField>
         </div>
         <p v-if="form.limited && limitAllowed" class="text-sm text-ink-muted">
-          Over the limit a packet falls through to the next rule, which on the last rule of a zone
-          is the drop at the end of it.
+          {{
+            form.limitPerSource
+              ? 'Over the limit a packet from that source is dropped.'
+              : 'Over the limit a packet falls through to the rules below, system rules included.'
+          }}
         </p>
       </fieldset>
 

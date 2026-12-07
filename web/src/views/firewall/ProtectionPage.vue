@@ -336,8 +336,8 @@ function rate(limit: RateLimit | undefined) {
       title="Rules with a limit"
       :count="limited.length"
       intro="A limit is set on the rule that admits the traffic, so this shows rather than edits.
-        Over the limit, a packet falls through to whatever comes next, which on the last rule of a
-        zone is the drop at the end of it."
+        Over a limit counted per source address a packet is dropped, and over one counted for
+        everybody together it falls through to the rules below, system rules included."
       flush
     >
       <table class="table">

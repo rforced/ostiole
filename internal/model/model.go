@@ -1476,9 +1476,10 @@ type Rule struct {
 	// what yields to what on a shaped line. It follows the connection, so
 	// the answers coming back are prioritised too.
 	Priority Tier `json:"priority,omitempty"`
-	// Limit holds what this rule admits to a rate. Over it, the packet
-	// falls through to whatever comes next — which on a zone's last rule
-	// is the drop at the end of it. It is only meaningful on an accept:
+	// Limit holds what this rule admits to a rate. Over a limit per source
+	// the packet is dropped. Over a shared one it falls through to the
+	// rules below, the system accepts at the zone's tail included, so it
+	// cannot cap a port one of those opens. It is only meaningful on an accept:
 	// there is no sense in rationing a refusal.
 	Limit *RateLimit `json:"limit,omitempty"`
 }
