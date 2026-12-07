@@ -221,3 +221,189 @@ func TestAMinuteOfErrorsIsWrittenAndReadBack(t *testing.T) {
 		t.Errorf("eth2 from a line without errors = %+v", reports)
 	}
 }
+
+// A ring forgets its lines and lets go of its array, and the numbers go on.
+func TestAResetRingKeepsItsNumbers(t *testing.T) {
+	t.Parallel()
+	var r records[MinuteLine]
+	at := time.Date(2026, 9, 27, 12, 0, 0, 0, time.UTC)
+	for range 300 {
+		r.push(at, MinuteLine{ID: "eth0"})
+	}
+	r.reset()
+	if r.buf != nil || r.n != 0 || r.newest() != 300 || len(lines(&r)) != 0 {
+		t.Fatalf("after the reset: buf %d, n %d, newest %d", len(r.buf), r.n, r.newest())
+	}
+	r.push(at, MinuteLine{ID: "eth1"})
+	buf := make([]record[MinuteLine], 4)
+	if n, more := r.after(300, buf); n != 1 || more || buf[0].seq != 301 || buf[0].v.ID != "eth1" {
+		t.Errorf("after the push: %d lines, %+v", n, buf[0])
+	}
+}
+
+// filesOff is a router that has counted five minutes of one device with
+// its files off, and the writer that will write them once they go on.
+func filesOff(t *testing.T) (*router, *logfile.Writer) {
+	t.Helper()
+	r := newRouter(t)
+	r.cfg.Traffic.Destinations = model.TrafficDestinations{Enabled: true}
+	r.now = time.Date(2026, 9, 27, 11, 58, 0, 0, time.UTC)
+	w := &logfile.Writer{Dir: t.TempDir(), Source: func() *model.Config { return r.cfg },
+		Log: slog.New(slog.DiscardHandler), Now: func() time.Time { return r.now },
+		Statfs: func(string) (uint64, uint64, error) { return 50, 100, nil }}
+	for _, l := range r.c.FileLogs() {
+		w.Add(l, logfile.ReadStats{})
+	}
+	r.c.follow(r.now)
+	r.step(0)
+	r.counted(5)
+	if got := [3]int{len(lines(&r.c.linkRecs)), len(lines(&r.c.deviceRecs)), len(lines(&r.c.destRecs))}; slices.Contains(got[:], 0) {
+		t.Fatalf("lines waiting for the files: links %d, devices %d, destinations %d", got[0], got[1], got[2])
+	}
+	return r, w
+}
+
+// counted moves one device's traffic for n more minutes, then lets the
+// last minute end.
+func (r *router) counted(n int) {
+	for i := range n {
+		r.mu.Lock()
+		r.links[1].RXBytes += 60000
+		r.mu.Unlock()
+		r.step(time.Minute, tcp(1, "10.0.0.5", "198.51.100.7", 443, uint64(i+1)*100, uint64(i+1)*1000))
+	}
+	r.c.Tick(r.now.Add(time.Minute))
+}
+
+// fileLines is how many lines each log's files hold, and what a fresh
+// counter restores from them.
+type fileLines struct {
+	links, devices, hours int
+	linkBytes             uint64
+	device                bool
+	rows                  int
+}
+
+// writeFiles switches the files on, has the writer write what the logs
+// hold, and reads the files back into a fresh counter.
+func writeFiles(t *testing.T, r *router, w *logfile.Writer) fileLines {
+	t.Helper()
+	r.cfg.System.Logging.Files = model.LogFiles{Enabled: true}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	w.Run(ctx)
+
+	fresh := newRouter(t)
+	fresh.cfg = r.cfg
+	fresh.now = r.now.Add(10 * time.Minute)
+	fresh.c.BeginRestore(fresh.now)
+	var got fileLines
+	for _, name := range []string{LinksFile, DevicesFile} {
+		if _, err := logfile.Stream(w.Dir, name, FileVersion, math.MaxInt, time.Time{}, ParseMinute,
+			func(m MinuteLine) {
+				if name == LinksFile {
+					got.links++
+				} else {
+					got.devices++
+				}
+				fresh.c.RestoreMinute(name, m, fresh.now)
+			}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := logfile.Stream(w.Dir, DestinationsFile, FileVersion, math.MaxInt, time.Time{}, ParseHour,
+		func(h HourLine) {
+			got.hours++
+			fresh.c.RestoreHour(h)
+		}); err != nil {
+		t.Fatal(err)
+	}
+	fresh.c.EndRestore(fresh.now)
+	for _, l := range fresh.c.LinkReports(Window24h) {
+		got.linkBytes += l.Totals.Down
+	}
+	_, got.device = fresh.c.DeviceReport("10.0.0.5", Window30d)
+	rows, _, _ := fresh.c.Destinations(24*time.Hour, "")
+	got.rows = len(rows)
+	return got
+}
+
+// What a clear forgot is not written when the files go on, and is not
+// restored; what it left is, and so is everything when nothing was cleared.
+func TestAClearedLogIsNotWrittenWhenTheFilesGoOn(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                         string
+		clear                        func(*Counter)
+		links, devices, destinations bool
+	}{
+		{"nothing cleared", func(*Counter) {}, true, true, true},
+		{"Clear", (*Counter).Clear, true, false, false},
+		{"ClearDestinations", (*Counter).ClearDestinations, true, true, false},
+		{"ClearLinks", (*Counter).ClearLinks, false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, w := filesOff(t)
+			tc.clear(r.c)
+			got := writeFiles(t, r, w)
+			if (got.links > 0) != tc.links || (got.linkBytes > 0) != tc.links {
+				t.Errorf("link minutes: %d lines, %d bytes restored; want some: %v", got.links, got.linkBytes, tc.links)
+			}
+			if (got.devices > 0) != tc.devices || got.device != tc.devices {
+				t.Errorf("device minutes: %d lines, restored %v; want some: %v", got.devices, got.device, tc.devices)
+			}
+			if (got.hours > 0) != tc.destinations || (got.rows > 0) != tc.destinations {
+				t.Errorf("destination hours: %d lines, %d rows restored; want some: %v", got.hours, got.rows, tc.destinations)
+			}
+		})
+	}
+}
+
+// With the files on, destinations switched off and on again write nothing
+// of what they held before the switch-off, and what they count after.
+func TestSwitchingDestinationsOffForgetsTheirLinesWaitingForTheFiles(t *testing.T) {
+	t.Parallel()
+	r, w := filesOff(t)
+	r.cfg.System.Logging.Files = model.LogFiles{Enabled: true}
+	before := len(lines(&r.c.destRecs))
+
+	r.cfg.Traffic.Destinations.Enabled = false
+	r.c.follow(r.now)
+	if got := len(lines(&r.c.destRecs)); got != 0 {
+		t.Fatalf("lines waiting while off = %d, were %d", got, before)
+	}
+	r.cfg.Traffic.Destinations.Enabled = true
+	r.c.follow(r.now)
+	r.step(time.Minute+10*time.Second, tcp(1, "10.0.0.5", "198.51.100.7", 443, 900, 9000))
+	r.step(time.Hour, tcp(1, "10.0.0.5", "198.51.100.7", 443, 1000, 10000))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	w.Run(ctx)
+	var hours []time.Time
+	if _, err := logfile.Stream(w.Dir, DestinationsFile, FileVersion, math.MaxInt, time.Time{}, ParseHour,
+		func(h HourLine) { hours = append(hours, h.Time) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(hours) == 0 {
+		t.Fatal("the hour counted after the switch-on was not written")
+	}
+	for _, h := range hours {
+		if h.Before(time.Date(2026, 9, 27, 12, 0, 0, 0, time.UTC)) {
+			t.Errorf("an hour from before the switch-off was written: %v", h)
+		}
+	}
+}
+
+// Switching the devices off forgets their minutes and the destinations'
+// hours waiting for the files, and leaves the links'.
+func TestSwitchingDevicesOffForgetsTheirLinesWaitingForTheFiles(t *testing.T) {
+	t.Parallel()
+	r, _ := filesOff(t)
+	r.cfg.Traffic.Devices = false
+	r.c.follow(r.now)
+	if d, h, l := len(lines(&r.c.deviceRecs)), len(lines(&r.c.destRecs)), len(lines(&r.c.linkRecs)); d != 0 || h != 0 || l == 0 {
+		t.Errorf("lines waiting: devices %d, destinations %d, links %d", d, h, l)
+	}
+}

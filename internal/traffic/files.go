@@ -72,6 +72,14 @@ func (r *records[T]) push(at time.Time, v T) {
 	r.start = (r.start + 1) % len(r.buf)
 }
 
+// reset forgets every line waiting and lets go of the array. The numbers
+// go on from where they were, as logfile.Log.Newest needs.
+func (r *records[T]) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.buf, r.start, r.n = nil, 0, 0
+}
+
 func (r *records[T]) after(seq uint64, out []record[T]) (int, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

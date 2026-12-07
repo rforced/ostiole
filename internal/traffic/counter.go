@@ -297,6 +297,7 @@ func (c *Counter) follow(now time.Time) bool {
 	case !on && c.counting:
 		c.counting = false
 		c.flows, c.ended, c.pending, c.devices, c.macs = nil, nil, nil, nil, nil
+		c.deviceRecs.reset()
 	}
 	dest := on && cfg.Traffic.DestinationsOn()
 	if dest {
@@ -305,6 +306,7 @@ func (c *Counter) follow(now time.Time) bool {
 	}
 	if !dest {
 		c.open, c.closed = nil, nil
+		c.destRecs.reset()
 	}
 	c.destOn = dest
 	c.names.set(dest)

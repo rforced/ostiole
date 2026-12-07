@@ -244,6 +244,7 @@ func (c *Counter) Clear() {
 		return
 	}
 	c.devices, c.pending = map[string]*device{}, map[string]*delta{}
+	c.deviceRecs.reset()
 	c.forgetDestinations()
 	c.since = c.now()
 }
@@ -258,6 +259,7 @@ func (c *Counter) ClearLinks() {
 		l.series = newSeries(now)
 		l.errs, l.errMinutes = nil, nil
 	}
+	c.linkRecs.reset()
 }
 
 // ClearDestinations forgets every destination and leaves the devices.
@@ -272,6 +274,7 @@ func (c *Counter) ClearDestinations() {
 // holds c.mu.
 func (c *Counter) forgetDestinations() {
 	c.open, c.closed = nil, nil
+	c.destRecs.reset()
 	for _, s := range c.flows {
 		s.hour = [2]int64{}
 	}
