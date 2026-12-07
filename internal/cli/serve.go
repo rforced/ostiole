@@ -347,7 +347,7 @@ at your own.`,
 			// Notices leave the router only once an admin turns them on;
 			// until then the notifier keeps and sends nothing.
 			notifier := &notify.Notifier{Config: eng.Effective, Log: log}
-			eng.WithNotifier(notifier)
+			eng.WithNotifier(wakeOnRevert{notifier, refresher.Wake})
 			deps.Notify = notifier
 			// The logs in memory go to files as well while System, General
 			// says so. The last write of the files, and of the crons'
@@ -897,6 +897,22 @@ func readGateways(cfg *model.Config, h *gateway.History, files *logfile.Writer, 
 	}
 	files.Add(logs[0], st)
 	readRing(cfg, h.Events, logs[1], gateway.EventSettings, files, skip, log)
+}
+
+// wakeOnRevert has the refresher look at the configuration again when an
+// apply nobody confirmed is undone, as an apply or a revert asked for does:
+// where the lists and the country table come from may have changed back.
+type wakeOnRevert struct {
+	engine.Notifier
+	wake func()
+}
+
+// Notify passes the notice on, and wakes the refresher for a reverted apply.
+func (w wakeOnRevert) Notify(ev notify.Event) {
+	w.Notifier.Notify(ev)
+	if ev.Kind == notify.KindApplyReverted {
+		w.wake()
+	}
 }
 
 // readTraffic rebuilds what traffic counted from its files while the

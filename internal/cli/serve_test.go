@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"ostiole/internal/notify"
 )
 
 // A second daemon on the same configuration is refused, and says which
@@ -103,5 +105,25 @@ func TestStopWaitsForTheLastWrites(t *testing.T) {
 	started := time.Now()
 	if waitFor(&stuck, 30*time.Millisecond, log) || time.Since(started) > 5*time.Second {
 		t.Error("waited past the limit")
+	}
+}
+
+type noticeCounter struct{ got []string }
+
+func (n *noticeCounter) Notify(ev notify.Event) { n.got = append(n.got, ev.Kind) }
+
+// An apply that is undone because nobody confirmed it wakes the refresher,
+// as one that was reverted by hand does; other notices only pass.
+func TestAnUnconfirmedApplyUndoneWakesTheRefresher(t *testing.T) {
+	t.Parallel()
+	next, woken := &noticeCounter{}, 0
+	n := wakeOnRevert{next, func() { woken++ }}
+	n.Notify(notify.Event{Kind: notify.KindApplyReverted})
+	n.Notify(notify.Event{Kind: "something-else"})
+	if woken != 1 {
+		t.Errorf("woken %d times, want once", woken)
+	}
+	if want := []string{notify.KindApplyReverted, "something-else"}; len(next.got) != 2 || next.got[0] != want[0] || next.got[1] != want[1] {
+		t.Errorf("passed on %v, want %v", next.got, want)
 	}
 }
