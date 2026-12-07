@@ -24,6 +24,7 @@ class FakeSource {
   static CLOSED = 2
   static last: FakeSource | null = null
   onmessage: ((m: { data: string }) => void) | null = null
+  onopen: (() => void) | null = null
   constructor() {
     FakeSource.last = this
   }
@@ -286,6 +287,23 @@ describe('DestinationsTab', () => {
     await w.get('select[aria-label="Window"]').setValue('1h')
     await flushPromises()
     expect(w.text()).not.toContain('page refused')
+  })
+
+  // A reconnect reads the first page again, which Live does and history must not.
+  it('reads again on a reconnect only while Live is on', async () => {
+    const { w } = await open({ page: { more: true, next: 2 } })
+    const reads = () => vi.mocked(api.traffic.destinations).mock.calls.length
+    FakeSource.last?.onopen?.()
+    const before = reads()
+    FakeSource.last?.onopen?.()
+    await flushPromises()
+    expect(reads()).toBe(before + 1)
+    await must(w.findAll('button').find((b) => b.text() === 'Load more')).trigger('click')
+    await flushPromises()
+    const paged = reads()
+    FakeSource.last?.onopen?.()
+    await flushPromises()
+    expect(reads()).toBe(paged)
   })
 
   // A Live read in flight when Load more is asked must not undo it, whichever

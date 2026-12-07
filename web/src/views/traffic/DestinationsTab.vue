@@ -233,7 +233,9 @@ const stream = useTrafficStream({
   devices: () => {
     if (live.value) void read.run()
   },
-  reopened: () => void read.run(),
+  reopened: () => {
+    if (live.value) void read.run()
+  },
 })
 watch(live, (on) => {
   if (on) void read.run()
