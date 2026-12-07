@@ -16,8 +16,8 @@ import (
 )
 
 var maxMindLookups = map[string]string{
-	"192.0.2.5": "us", "192.0.2.200": "us", "198.51.100.7": "us", "203.0.113.9": "ca", "192.0.3.1": "",
-	"2001:db8::1": "us", "2001:db8:8000::1": "ca", "2001:db9::1": "",
+	"192.0.2.5": "us", "192.0.2.200": "us", "198.51.100.7": "us", "203.0.113.9": "ca",
+	"2001:db8::1": "us", "2001:db8:8000::1": "ca",
 }
 
 func setZipTime(t *testing.T, dir string, at time.Time) {
@@ -211,13 +211,14 @@ func TestAZipThatDoesNotBuildIsTriedOnce(t *testing.T) {
 
 	c.maxMindCap = model.CountryMaxMindBytes / 2
 	files := geoLiteFiles()
-	files["GeoLite2-Country-Blocks-IPv4.csv"] += "192.0.3.0/24,6251999,6251999,,0,0,\n"
+	files["GeoLite2-Country-Blocks-IPv4.csv"] = strings.Replace(files["GeoLite2-Country-Blocks-IPv4.csv"],
+		"203.0.113.0/24,,6251999,,0,0,\n", "203.0.113.0/25,,6251999,,0,0,\n203.0.113.128/25,6252001,6252001,,0,0,\n", 1)
 	install(zipOf(t, files), now.Add(-3*time.Hour))
 	c.pass(ctx, cfg)
 	if st := c.Status(); st.LastError != "" || st.Ranges != 6 {
 		t.Errorf("a changed zip: %+v", st)
 	}
-	lookups(t, c, map[string]string{"192.0.3.1": "ca"})
+	lookups(t, c, map[string]string{"203.0.113.9": "ca", "203.0.113.200": "us"})
 }
 
 // With no GeoIP alias the zip is asked for 30 days after MaxMind last

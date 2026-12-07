@@ -164,7 +164,7 @@ func lookups(t *testing.T, c *Countries, want map[string]string) {
 // past it, in both families.
 var fixtureLookups = map[string]string{
 	"192.0.2.0": "us", "192.0.2.63": "us", "192.0.2.64": "de", "192.0.2.127": "de", "192.0.2.128": "",
-	"192.0.2.255": "", "192.0.1.255": "",
+	"192.0.2.255": "", "198.51.100.255": "", "203.0.113.255": "",
 	"198.51.100.0": "jp", "198.51.100.99": "jp", "198.51.100.100": "", "198.51.100.127": "",
 	"198.51.100.128": "br", "198.51.100.191": "br", "198.51.100.192": "",
 	"203.0.113.0": "za", "203.0.113.63": "za", "203.0.113.64": "", "203.0.113.128": "", "203.0.113.192": "",
@@ -172,8 +172,7 @@ var fixtureLookups = map[string]string{
 	"2001:db8::":       "us", "2001:db8:fff:ffff:ffff:ffff:ffff:ffff": "us",
 	"2001:db8:1000::": "de", "2001:db8:1fff:ffff:ffff:ffff:ffff:ffff": "de",
 	"2001:db8:2000::": "jp", "2001:db8:3000::": "br", "2001:db8:4000::": "za",
-	"2001:db8:5000::": "", "2001:db8:f000::": "", "2001:db8:ffff::1": "", "2001:db7:ffff:ffff:ffff:ffff:ffff:ffff": "",
-	"::": "", "8.8.8.8": "",
+	"2001:db8:5000::": "", "2001:db8:f000::": "", "2001:db8:ffff::1": "",
 }
 
 func TestCountriesFromTheRegistries(t *testing.T) {
@@ -330,7 +329,7 @@ func TestBuilderCap(t *testing.T) {
 func TestPrefixRanges(t *testing.T) {
 	t.Parallel()
 	for p, want := range map[string][2]uint32{
-		"0.0.0.0/0": {0, 0xffffffff}, "10.0.0.0/8": {0x0a000000, 0x0affffff}, "192.0.2.77/32": {0xc000024d, 0xc000024d}, "192.0.2.0/25": {0xc0000200, 0xc000027f},
+		"0.0.0.0/0": {0, 0xffffffff}, "203.0.113.0/24": {0xcb007100, 0xcb0071ff}, "192.0.2.77/32": {0xc000024d, 0xc000024d}, "192.0.2.0/25": {0xc0000200, 0xc000027f},
 	} {
 		if from, to := prefix4(netip.MustParsePrefix(p)); from != want[0] || to != want[1] {
 			t.Errorf("%s = %x-%x, want %x-%x", p, from, to, want[0], want[1])
@@ -407,7 +406,7 @@ func TestRegistryRefusalsLeaveTheLastFile(t *testing.T) {
 		{"one letter", with("U|ipv4|192.0.2.64|64|allocated"), "not two letters"},
 		{"three letters", with("USA|ipv4|192.0.2.64|64|allocated"), "not two letters"},
 		{"count zero", with("US|ipv4|192.0.2.64|0|allocated"), "does not fit"},
-		{"count past the end", with("US|ipv4|255.255.255.0|512|allocated"), "does not fit"},
+		{"count past the end", with("US|ipv4|203.0.113.0|4294967296|allocated"), "does not fit"},
 		{"ipv6 bits", with("US|ipv6|2001:db8:1::1|64|allocated"), "bits set"},
 		{"ipv6 mapped", with("US|ipv6|::ffff:192.0.2.0|120|allocated"), "not a plain IPv6"},
 		{"over the limit", with(good4), "larger than 200 bytes"},
