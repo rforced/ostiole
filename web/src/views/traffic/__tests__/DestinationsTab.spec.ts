@@ -272,6 +272,64 @@ describe('DestinationsTab', () => {
     expect(w.text()).toContain('other.example')
   })
 
+  // A Live read in flight when Load more is asked must not undo it, whichever
+  // lands first.
+  describe('a Live read racing Load more', () => {
+    const first: ServerTrafficDestinations = {
+      window: '1h',
+      sort: 'total',
+      dir: 'desc',
+      enabled: true,
+      entries: rows,
+      more: true,
+      next: 2,
+      held: 40,
+      geo: { enabled: false },
+    }
+    const second = { ...first, entries: [other], more: false, next: undefined }
+
+    async function race(landFirst: 'read' | 'more') {
+      const { w } = await open()
+      const landed: Record<string, (v: ServerTrafficDestinations) => void> = {}
+      let hold = false
+      vi.mocked(api.traffic.destinations).mockReset()
+      vi.mocked(api.traffic.destinations).mockImplementation((p: Ask = {}) => {
+        const kind = p.offset ? 'more' : 'read'
+        if (!hold && kind === 'read') return Promise.resolve(first)
+        return new Promise((resolve) => (landed[kind] = resolve))
+      })
+      await w.get('select[aria-label="Window"]').setValue('1h')
+      await flushPromises()
+      hold = true
+      FakeSource.last?.onmessage?.({ data: JSON.stringify({ kind: 'devices' }) })
+      await must(w.findAll('button').find((b) => b.text() === 'Load more')).trigger('click')
+      landed[landFirst]?.(landFirst === 'read' ? first : second)
+      await flushPromises()
+      landed[landFirst === 'read' ? 'more' : 'read']?.(landFirst === 'read' ? second : first)
+      await flushPromises()
+      return w
+    }
+
+    it('keeps the page when the read lands first', async () => {
+      const w = await race('read')
+      expect(w.findAll('tbody tr')).toHaveLength(3)
+    })
+
+    it('keeps the page when the page lands first', async () => {
+      const w = await race('more')
+      expect(w.findAll('tbody tr')).toHaveLength(3)
+    })
+
+    it('leaves Live off', async () => {
+      const w = await race('read')
+      const reads = vi.mocked(api.traffic.destinations).mock.calls.length
+      FakeSource.last?.onmessage?.({ data: JSON.stringify({ kind: 'devices' }) })
+      await flushPromises()
+      expect(vi.mocked(api.traffic.destinations).mock.calls.length).toBe(reads)
+      expect(w.findAll('tbody tr')).toHaveLength(3)
+    })
+  })
+
   describe('sorting', () => {
     type Wrapper = Awaited<ReturnType<typeof open>>['w']
     const header = (w: Wrapper, label: string) =>

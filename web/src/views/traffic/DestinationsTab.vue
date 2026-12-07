@@ -152,12 +152,21 @@ function params(offset = 0) {
 
 const rowKey = (r: DestinationRow) => `${r.device} ${r.destination} ${r.protocol} ${r.port}`
 
-/** Counts the reads, so a page asked before one is known to be stale. */
-let reads = 0
+// Reads and pages are numbered in the order they were asked. A page is stale
+// once a first page asked after it has landed; a first page is stale once
+// Load more was asked after it, unless it is for other filters.
+let seq = 0
+let appliedAt = 0
+let pagedAt = 0
+/** The filters of the rows shown. */
+let shown = ''
 const read = useAsync(async () => {
-  reads++
+  const at = ++seq
+  const filters = JSON.stringify(params())
   const p = await api.traffic.destinations(params())
-  reads++
+  if (filters === shown && pagedAt > at) return
+  appliedAt = at
+  shown = filters
   page.value = p
   rows.value = p.entries ?? []
 })
@@ -165,9 +174,9 @@ const more = useAsync(async () => {
   if (!page.value?.more) return
   // Reading past the first page is reading history, so Live stops.
   live.value = false
-  const asked = reads
+  const at = (pagedAt = ++seq)
   const p = await api.traffic.destinations(params(page.value.next))
-  if (asked !== reads) return
+  if (appliedAt > at) return
   page.value = { ...page.value, more: p.more, next: p.next }
   // A row that moved down since the last page is already held.
   const held = new Set(rows.value.map(rowKey))
