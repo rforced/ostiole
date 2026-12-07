@@ -177,7 +177,13 @@ const more = useAsync(async () => {
   const at = (pagedAt = ++seq)
   const p = await api.traffic.destinations(params(page.value.next))
   if (appliedAt > at) return
-  page.value = { ...page.value, more: p.more, next: p.next }
+  page.value = {
+    ...page.value,
+    more: p.more,
+    next: p.next,
+    geo: p.geo,
+    countryCodes: p.countryCodes,
+  }
   // A row that moved down since the last page is already held.
   const held = new Set(rows.value.map(rowKey))
   rows.value = [...rows.value, ...(p.entries ?? []).filter((r) => !held.has(rowKey(r)))]

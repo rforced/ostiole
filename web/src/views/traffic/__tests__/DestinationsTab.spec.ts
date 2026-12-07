@@ -560,6 +560,28 @@ describe('DestinationsTab', () => {
       ).toEqual(['', 'de', 'us'])
     })
 
+    // Switched off while the reader pages through history: the next page says so.
+    it('drops the country column when a later page finds the table off', async () => {
+      const { w } = await open({
+        traffic: { devices: true, destinations: { enabled: true, countries: true } },
+        page: { geo: GEO, entries: located, countryCodes: ['de'], more: true, next: 2 },
+      })
+      vi.mocked(api.traffic.destinations).mockResolvedValue({
+        window: '24h',
+        sort: 'total',
+        dir: 'desc',
+        enabled: true,
+        entries: [other],
+        more: false,
+        held: 40,
+        geo: { enabled: false },
+      })
+      await must(w.findAll('button').find((b) => b.text() === 'Load more')).trigger('click')
+      await flushPromises()
+      expect(w.find('select[aria-label="Country"]').exists()).toBe(false)
+      expect(w.findAll('thead th')).toHaveLength(7)
+    })
+
     it('sorts by the country header', async () => {
       const { w } = await withCountries()
       const header = must(w.findAll('thead th button').find((b) => b.text() === 'Country'))
