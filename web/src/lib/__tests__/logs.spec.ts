@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { LOGS, fullBytes, logSettings, totalBytes } from '@/lib/logs'
+import { CONTACTS, COUNTRY_TABLE, LOGS, fullBytes, logSettings, totalBytes } from '@/lib/logs'
 import type { Config, DNSServer, Proxy } from '@/lib/types.gen'
 import { configOf, type DeepPartial } from '@/test/fixtures'
 
@@ -28,6 +28,30 @@ describe('logs', () => {
     expect(logSettings(configOf(cfg)).requests).toEqual({ on: true, entries: 4000 })
     expect(totalBytes(configOf(cfg))).toBe(
       LOGS.firewall.entries * 350 + LOGS.events.entries * 1536 + 4000 * 400,
+    )
+  })
+
+  // Destinations bring a record of first contacts and, with Countries, a table.
+  it('counts the first contacts and the country table with the destinations', () => {
+    const traffic = { devices: true, destinations: { enabled: true, entries: 1000 } }
+    const base = totalBytes(configOf({})) + 1000 * LOGS.destinations.bytes
+    expect(totalBytes(configOf({ traffic }))).toBe(base + 1000 * CONTACTS.bytes)
+    // The record keeps no more than its own bound, whatever the rows hold.
+    const big = { devices: true, destinations: { enabled: true, entries: 500000 } }
+    expect(totalBytes(configOf({ traffic: big }))).toBe(
+      totalBytes(configOf({})) + 500000 * LOGS.destinations.bytes + CONTACTS.max * CONTACTS.bytes,
+    )
+    const countries = { ...traffic, destinations: { ...traffic.destinations, countries: true } }
+    expect(totalBytes(configOf({ traffic: countries }))).toBe(
+      base + 1000 * CONTACTS.bytes + COUNTRY_TABLE.registries,
+    )
+    expect(
+      totalBytes(
+        configOf({ traffic: countries, system: { maxmindLicenceKey: 'Abc0123456789xyz' } }),
+      ),
+    ).toBe(base + 1000 * CONTACTS.bytes + COUNTRY_TABLE.maxmind)
+    expect(totalBytes(configOf({ traffic: { destinations: countries.destinations } }))).toBe(
+      totalBytes(configOf({})),
     )
   })
 

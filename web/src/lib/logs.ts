@@ -35,6 +35,14 @@ export const LOGS: Record<string, LogSpec> & Record<LogName, LogSpec> = {
   discovery: { entries: 10000, max: 1000000, bytes: 200 },
 }
 
+/**
+ * What the record of first contacts costs a pair, and the most it keeps,
+ * and what the country table is counted at: two tables at their cap, the
+ * registries' or MaxMind's.
+ */
+export const CONTACTS = { bytes: 150, max: 200000 }
+export const COUNTRY_TABLE = { registries: 16000000, maxmind: 64000000 }
+
 /** How many days an entry stays in memory, System › General: the default and the most. */
 export const DAYS = { default: 7, max: 365 }
 
@@ -155,12 +163,19 @@ export function fullBytes(log: string, entries?: number | ''): number {
 }
 
 /**
- * What every log that is on costs full.
+ * What every log that is on costs full, with the record of first contacts
+ * and the country table that destinations bring.
  */
 export function totalBytes(cfg?: Config | null): number {
   let sum = 0
-  for (const [log, s] of Object.entries(logSettings(cfg))) {
+  const settings = logSettings(cfg)
+  for (const [log, s] of Object.entries(settings)) {
     if (s.on) sum += fullBytes(log, s.entries)
+  }
+  if (settings.destinations.on) {
+    sum += CONTACTS.bytes * Math.min(settings.destinations.entries, CONTACTS.max)
+    if (cfg?.traffic?.destinations?.countries)
+      sum += cfg.system?.maxmindLicenceKey ? COUNTRY_TABLE.maxmind : COUNTRY_TABLE.registries
   }
   return sum
 }
