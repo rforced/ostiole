@@ -2,6 +2,7 @@ package traffic
 
 import (
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -463,5 +464,36 @@ func TestLoweringEntriesEvictsAtTheNextFollow(t *testing.T) {
 	r.c.contacts.verify(t)
 	if r.c.contacts.n != 2 {
 		t.Errorf("held %v after lowering to 2", r.c.contacts.held())
+	}
+}
+
+// A connection open while destinations go off and on again within the hour is
+// counted afresh: it is a first contact, and it is named by the DNS answers
+// of the new run, not the name it had before.
+func TestSwitchingDestinationsOffAndOnCountsOpenConnectionsAgain(t *testing.T) {
+	t.Parallel()
+	r := destRouter(t)
+	r.c.Names().Answered(netip.MustParseAddr("10.0.0.5"), "example.com", []netip.Addr{netip.MustParseAddr("198.51.100.7")}, r.now)
+	r.step(5*time.Second, tcp(1, "10.0.0.5", "198.51.100.7", 443, 100, 1000))
+	if d := rowsOf(r, time.Hour, "")["10.0.0.5 example.com"]; d.Connections != 1 {
+		t.Fatalf("before: %+v", d)
+	}
+
+	r.cfg.Traffic.Destinations.Enabled = false
+	r.c.follow(r.now)
+	for id, s := range r.c.flows {
+		if s.dest != [2]*destKey{} || s.hour != [2]int64{} {
+			t.Errorf("flow %d keeps %+v while destinations are off", id, s)
+		}
+	}
+	r.cfg.Traffic.Destinations.Enabled = true
+	r.c.follow(r.now)
+	r.step(10*time.Second, tcp(1, "10.0.0.5", "198.51.100.7", 443, 200, 2000))
+	d := seenRow(t, r)
+	if d.Connections != 1 || !d.New || !d.FirstSeen.Equal(r.now) || d.Up != 100 {
+		t.Errorf("after: %+v, now %v", d, r.now)
+	}
+	if got := lines(&r.c.seenRecs); len(got) != 1 {
+		t.Errorf("lines for the contact: %+v", got)
 	}
 }

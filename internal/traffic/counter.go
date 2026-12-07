@@ -316,6 +316,11 @@ func (c *Counter) follow(now time.Time) bool {
 		c.destRecs.reset()
 		c.contacts.reset()
 		c.seenRecs.reset()
+		if c.destOn {
+			for _, s := range c.flows {
+				s.dest, s.hour = [2]*destKey{}, [2]int64{}
+			}
+		}
 	}
 	c.destOn = dest
 	c.names.set(dest)
