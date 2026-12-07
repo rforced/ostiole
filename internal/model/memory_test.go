@@ -157,6 +157,51 @@ func TestLogsFullBytesCountsTheQueryLogReadBack(t *testing.T) {
 	}
 }
 
+func countriesConfig() *Config {
+	c := memoryStarter()
+	c.Traffic = Traffic{Devices: true, Destinations: TrafficDestinations{Enabled: true}}
+	return c
+}
+
+func TestLogsFullBytesCountsTheCountryTable(t *testing.T) {
+	t.Parallel()
+	c := countriesConfig()
+	b := MemoryBudget{Total: oneGB}
+	off := b.LogsFullBytes(c)
+	c.Traffic.Destinations.Countries = true
+	if got := b.LogsFullBytes(c); got != off+CountryRegistryBytes {
+		t.Errorf("registries: %d, want %d", got, off+CountryRegistryBytes)
+	}
+	c.System.MaxMindLicenceKey = "abcdefghijklmnop"
+	if got := b.LogsFullBytes(c); got != off+CountryMaxMindBytes {
+		t.Errorf("MaxMind: %d, want %d", got, off+CountryMaxMindBytes)
+	}
+	c.Traffic.Destinations.Countries = false
+	if got := b.LogsFullBytes(c); got != off {
+		t.Errorf("switch off: %d, want %d", got, off)
+	}
+	c.Traffic.Destinations.Countries = true
+	c.Traffic.Devices = false
+	if got := c.CountryTableBytes(); got != 0 {
+		t.Errorf("destinations not recorded: table %d", got)
+	}
+}
+
+func TestCheckIgnoresTheCountryTable(t *testing.T) {
+	t.Parallel()
+	b := MemoryBudget{Total: oneGB}
+	c := countriesConfig()
+	before := b.Check(c)
+	c.Traffic.Destinations.Countries = true
+	if got := b.Check(c); !slices.Equal(got, before) {
+		t.Errorf("issues = %v, want %v", got, before)
+	}
+	c.System.MaxMindLicenceKey = "abcdefghijklmnop"
+	if got := b.Check(c); !slices.Equal(got, before) {
+		t.Errorf("issues with a key = %v, want %v", got, before)
+	}
+}
+
 func TestSizesClampToTheCeilings(t *testing.T) {
 	t.Parallel()
 	c := memoryStarter()

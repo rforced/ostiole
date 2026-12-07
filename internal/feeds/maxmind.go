@@ -48,8 +48,8 @@ const (
 	maxMindUnzipped = 128 << 20
 )
 
-// usesMaxMind reports whether cfg reads a country list from MaxMind.
-func usesMaxMind(cfg *model.Config) bool {
+// aliasesUseMaxMind reports whether cfg reads a country list from MaxMind.
+func aliasesUseMaxMind(cfg *model.Config) bool {
 	if cfg.System.MaxMindLicenceKey == "" {
 		return false
 	}
@@ -150,6 +150,40 @@ func (f *Fetcher) countryDB(ctx context.Context, key, dir string) ([]byte, bool,
 	return db, false, nil
 }
 
+// countryZip is the kept copy of the database, with when MaxMind last
+// answered, which is its mtime, taken before the copy is read so that a zip
+// replaced since is seen as moved. With ask, it first brings the copy up to
+// date as an alias refresh does, and a failure from the last minute is
+// returned rather than asked again. Without, it only reads the copy. One
+// call at a time with maxMind, so two never both download.
+func (f *Fetcher) countryZip(ctx context.Context, key, dir string, ask bool) ([]byte, time.Time, error) {
+	m := &f.maxMindState
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ask {
+		if m.err != nil && m.key == key && time.Since(m.at) < maxMindRetry {
+			return nil, time.Time{}, m.err
+		}
+		_, _, err := f.countryDB(ctx, key, dir)
+		if ctx.Err() == nil {
+			m.key, m.err, m.at = key, err, time.Now()
+		}
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+	}
+	path := filepath.Join(dir, maxMindFile)
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return raw, st.ModTime(), nil
+}
+
 // maxMindError says what MaxMind's refusal means.
 func maxMindError(err error) error {
 	if status, ok := errors.AsType[retry.StatusError](err); ok && status == http.StatusUnauthorized {
@@ -173,41 +207,63 @@ func checksum(raw []byte) ([sha256.Size]byte, bool) {
 	return sum, true
 }
 
-// countriesIn reads the networks of each wanted country, by lower-case
-// code, out of the database. A network goes to the country it is used in,
-// or the one it is registered in where MaxMind does not place it. A code
-// MaxMind has no networks for is an empty list.
-func countriesIn(db []byte, want map[string]bool) (map[string][]string, error) {
+const (
+	locationsFile = "-Country-Locations-en.csv"
+	blocksV4File  = "-Country-Blocks-IPv4.csv"
+	blocksV6File  = "-Country-Blocks-IPv6.csv"
+)
+
+// countryFiles finds the three tables in the archive, by the end of their
+// names.
+func countryFiles(db []byte) (map[string]*zip.File, error) {
 	zr, err := zip.NewReader(bytes.NewReader(db), int64(len(db)))
 	if err != nil {
 		return nil, fmt.Errorf("the MaxMind download is not a zip archive: %w", err)
 	}
-	const locations, v4, v6 = "-Country-Locations-en.csv", "-Country-Blocks-IPv4.csv", "-Country-Blocks-IPv6.csv"
+	suffixes := []string{locationsFile, blocksV4File, blocksV6File}
 	files := map[string]*zip.File{}
 	for _, zf := range zr.File {
-		for _, suffix := range []string{locations, v4, v6} {
+		for _, suffix := range suffixes {
 			if strings.HasSuffix(zf.Name, suffix) {
 				files[suffix] = zf
 			}
 		}
 	}
-	for _, suffix := range []string{locations, v4, v6} {
+	for _, suffix := range suffixes {
 		if files[suffix] == nil {
 			return nil, fmt.Errorf("the MaxMind download has no file ending %s", suffix)
 		}
 	}
+	return files, nil
+}
+
+// countryCodes maps each geoname id to its lower-case country code.
+func countryCodes(zf *zip.File) (map[string]string, error) {
 	codes := map[string]string{}
-	err = eachRow(files[locations], []string{"geoname_id", "country_iso_code"}, func(row []string) error {
+	err := eachRow(zf, []string{"geoname_id", "country_iso_code"}, func(row []string) error {
 		if row[1] != "" {
 			codes[row[0]] = strings.ToLower(row[1])
 		}
 		return nil
 	})
+	return codes, err
+}
+
+// countriesIn reads the networks of each wanted country, by lower-case
+// code, out of the database. A network goes to the country it is used in,
+// or the one it is registered in where MaxMind does not place it. A code
+// MaxMind has no networks for is an empty list.
+func countriesIn(db []byte, want map[string]bool) (map[string][]string, error) {
+	files, err := countryFiles(db)
+	if err != nil {
+		return nil, err
+	}
+	codes, err := countryCodes(files[locationsFile])
 	if err != nil {
 		return nil, err
 	}
 	nets := map[string][]netip.Prefix{}
-	for _, suffix := range []string{v4, v6} {
+	for _, suffix := range []string{blocksV4File, blocksV6File} {
 		err := eachRow(files[suffix], []string{"network", "geoname_id", "registered_country_geoname_id"}, func(row []string) error {
 			code := codes[row[1]]
 			if code == "" {
@@ -238,6 +294,49 @@ func countriesIn(db []byte, want map[string]bool) (map[string][]string, error) {
 		out[code] = list
 	}
 	return out, nil
+}
+
+// countryRanges adds every network of the database to b, each to the
+// country it is used in, or else the one it is registered in. A network
+// with neither is left out.
+func countryRanges(db []byte, b *builder) error {
+	files, err := countryFiles(db)
+	if err != nil {
+		return err
+	}
+	codes, err := countryCodes(files[locationsFile])
+	if err != nil {
+		return err
+	}
+	for _, suffix := range []string{blocksV4File, blocksV6File} {
+		err := eachRow(files[suffix], []string{"network", "geoname_id", "registered_country_geoname_id"}, func(row []string) error {
+			code := codes[row[1]]
+			if code == "" {
+				code = codes[row[2]]
+			}
+			cc, ok := lowerCode(code)
+			if !ok {
+				return nil
+			}
+			p, err := netip.ParsePrefix(row[0])
+			if err != nil {
+				return fmt.Errorf("%q is not a network", row[0])
+			}
+			if p.Addr().Is4() {
+				from, to := prefix4(p)
+				return b.add4(v4Range{from: from, to: to, cc: cc})
+			}
+			from, to := prefix6(p)
+			return b.add6(v6Range{from: from, to: to, cc: cc})
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if len(b.v4) == 0 || len(b.v6) == 0 {
+		return errors.New("the MaxMind download holds no networks of one family")
+	}
+	return nil
 }
 
 // eachRow calls fn with the named columns of every row of a CSV file in

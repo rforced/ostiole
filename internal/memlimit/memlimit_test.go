@@ -36,6 +36,21 @@ func TestDeriveCountsTheLogsWithHeadroomAndTheIndex(t *testing.T) {
 	}
 }
 
+func TestDeriveCountsTheCountryTable(t *testing.T) {
+	cfg := &model.Config{}
+	cfg.System.Management.FirewallLog.Entries = 2_000_000
+	cfg.Traffic = model.Traffic{Devices: true, Destinations: model.TrafficDestinations{Enabled: true}}
+	off := Derive(cfg, model.MemoryBudget{})
+	cfg.Traffic.Destinations.Countries = true
+	if got, want := Derive(cfg, model.MemoryBudget{}), off+int64(float64(model.CountryRegistryBytes)*headroom); got != want {
+		t.Fatalf("Derive with the registries = %d, want %d", got, want)
+	}
+	cfg.System.MaxMindLicenceKey = "abcdefghijklmnop"
+	if got, want := Derive(cfg, model.MemoryBudget{}), off+int64(float64(model.CountryMaxMindBytes)*headroom); got != want {
+		t.Fatalf("Derive with MaxMind = %d, want %d", got, want)
+	}
+}
+
 func TestApplySetsOnceAndRaisesAboveTheLiveHeap(t *testing.T) {
 	var set []int64
 	live := int64(0)

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,7 +27,11 @@ const testLicence = "Test0123456789abcdefghij_mmk"
 // nowhere, so it counts where it is registered.
 func geoLite(t *testing.T) []byte {
 	t.Helper()
-	files := map[string]string{
+	return zipOf(t, geoLiteFiles())
+}
+
+func geoLiteFiles() map[string]string {
+	return map[string]string{
 		"GeoLite2-Country-Locations-en.csv": "geoname_id,locale_code,continent_code,continent_name,country_iso_code,country_name,is_in_european_union\n" +
 			"6252001,en,NA,\"North America\",US,\"United States\",0\n" +
 			"6251999,en,NA,\"North America\",CA,Canada,0\n" +
@@ -40,6 +45,12 @@ func geoLite(t *testing.T) []byte {
 			"2001:db8::/33,6252001,6252001,,0,0,\n" +
 			"2001:db8:8000::/33,6255148,6251999,,0,0,\n",
 	}
+}
+
+// zipOf is an archive of files, each under the folder MaxMind names its
+// download for.
+func zipOf(t *testing.T, files map[string]string) []byte {
+	t.Helper()
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	for name, body := range files {
@@ -59,6 +70,7 @@ func geoLite(t *testing.T) []byte {
 
 type maxMindServer struct {
 	*httptest.Server
+	mu        sync.Mutex
 	db        []byte
 	requests  atomic.Int32
 	sums      atomic.Int32
@@ -75,20 +87,30 @@ func newMaxMind(t *testing.T, db []byte) *maxMindServer {
 			http.Error(w, "Invalid license key", http.StatusUnauthorized)
 			return
 		}
-		sum := sha256.Sum256(m.db)
+		m.mu.Lock()
+		db := m.db
+		m.mu.Unlock()
+		sum := sha256.Sum256(db)
 		switch q.Get("suffix") {
 		case "zip.sha256":
 			m.sums.Add(1)
 			_, _ = w.Write([]byte(hex.EncodeToString(sum[:]) + "  GeoLite2-Country-CSV_20261020.zip\n"))
 		case "zip":
 			m.downloads.Add(1)
-			_, _ = w.Write(m.db)
+			_, _ = w.Write(db)
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	t.Cleanup(m.Close)
 	return m
+}
+
+// serve changes the archive the server answers with.
+func (m *maxMindServer) serve(db []byte) {
+	m.mu.Lock()
+	m.db = db
+	m.mu.Unlock()
 }
 
 func (m *maxMindServer) fetcher() *Fetcher {

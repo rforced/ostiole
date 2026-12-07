@@ -39,6 +39,10 @@ type Refresher struct {
 	// OnTick, when set, is called after every pass, so the crons page can
 	// say when the router last looked.
 	OnTick func()
+	// Countries is the country table, which this refresher only wakes: it
+	// runs in a loop of its own and no Tick fetches it. Nil in the CLI and
+	// the cron processes.
+	Countries *Countries
 
 	wakeOnce sync.Once
 	wake     chan struct{}
@@ -75,6 +79,7 @@ func (r *Refresher) Run(ctx context.Context) {
 // calls it, so an alias whose sources changed follows within seconds. Two
 // Wakes before the pass ask for one pass.
 func (r *Refresher) Wake() {
+	r.Countries.Wake()
 	select {
 	case r.woken() <- struct{}{}:
 	default:
@@ -94,6 +99,7 @@ func (r *Refresher) Inspect(ctx context.Context, url string, publicOnly bool) (P
 // Tick refreshes whatever is due. With force, everything is fetched
 // whether it is due or not, which is what the "refresh now" button does.
 func (r *Refresher) Tick(ctx context.Context, force bool) {
+	defer r.Countries.Wake()
 	cfg := r.config()
 	if cfg == nil {
 		return
@@ -122,6 +128,7 @@ func (r *Refresher) Tick(ctx context.Context, force bool) {
 // RefreshOne fetches a single alias now and reports how many entries it
 // ended up with.
 func (r *Refresher) RefreshOne(ctx context.Context, name string) (int, error) {
+	defer r.Countries.Wake()
 	cfg := r.config()
 	if cfg == nil {
 		return 0, fmt.Errorf("nothing is configured yet")

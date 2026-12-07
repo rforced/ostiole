@@ -806,7 +806,11 @@ export interface Traffic {
   destinations?: ModelTrafficDestinations
 }
 
-export type ModelTrafficDestinations = QueryLog
+export interface ModelTrafficDestinations {
+  enabled?: boolean
+  entries?: number
+  countries?: boolean
+}
 
 export interface ACME {
   accounts?: ACMEAccount[]

@@ -340,7 +340,8 @@ func (c *Cache) Prune(cfg *model.Config) {
 	for _, name := range gone {
 		c.Forget(name)
 	}
-	if !usesMaxMind(cfg) {
+	needed := aliasesUseMaxMind(cfg) || (cfg.System.MaxMindLicenceKey != "" && cfg.Traffic.CountriesOn())
+	if !needed {
 		_ = os.Remove(filepath.Join(c.Dir, maxMindFile))
 	}
 }

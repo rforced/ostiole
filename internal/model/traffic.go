@@ -17,6 +17,9 @@ type TrafficDestinations struct {
 	Enabled bool `json:"enabled,omitempty"`
 	// Entries is the most rows kept; zero keeps DefaultDestinationEntries.
 	Entries int `json:"entries,omitempty"`
+	// Countries shows the country of each destination. Off by default: it
+	// downloads the registries' address tables, or MaxMind's, once a month.
+	Countries bool `json:"countries,omitempty"`
 }
 
 // Destination defaults and bounds. A row costs DestinationBytes with its
@@ -25,11 +28,31 @@ const (
 	DefaultDestinationEntries = 100_000
 	MaxDestinationEntries     = 10_000_000
 	DestinationBytes          = 200
+	// What the country table is counted at: two tables at their cap, since
+	// a rebuild holds the old one beside the new.
+	CountryRegistryBytes = 16_000_000
+	CountryMaxMindBytes  = 64_000_000
 )
 
 // DestinationsOn reports whether destinations are recorded: switched on, with the
 // devices counted that they belong to.
 func (t Traffic) DestinationsOn() bool { return t.Devices && t.Destinations.Enabled }
+
+// CountriesOn reports whether destinations carry a country: destinations
+// recorded, with the switch on.
+func (t Traffic) CountriesOn() bool { return t.DestinationsOn() && t.Destinations.Countries }
+
+// CountryTableBytes is what the country table costs: nothing unless
+// CountriesOn, MaxMind's with a licence key, else the registries'.
+func (c *Config) CountryTableBytes() int64 {
+	switch {
+	case !c.Traffic.CountriesOn():
+		return 0
+	case c.System.MaxMindLicenceKey != "":
+		return CountryMaxMindBytes
+	}
+	return CountryRegistryBytes
+}
 
 // Size is how many rows are kept, filling in the default.
 func (d TrafficDestinations) Size() int {

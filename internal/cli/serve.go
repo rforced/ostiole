@@ -173,6 +173,10 @@ at your own.`,
 				Sets:    &nft.Exec{Bin: g.nftBin},
 				Log:     slog.Default(),
 			}
+			// The country table is fetched in a loop of its own, so a slow
+			// registry never holds up an alias.
+			countries := feeds.NewCountries(g.feedsDir(), refresher.Fetcher)
+			refresher.Countries = countries
 			// The DNS blocklists refresh on their own schedule and are
 			// installed straight into dnsmasq's include file, so a list that
 			// moved does not wait for the next apply.
@@ -386,6 +390,7 @@ at your own.`,
 			}, counter.Run)
 			go panics.Loop(ctx, log, "notifications", notifier.Run)
 			go panics.Loop(ctx, log, "alias refresher", refresher.Run)
+			go panics.Loop(ctx, log, "country table", func(ctx context.Context) { countries.Run(ctx, eng.Effective) })
 			go panics.Loop(ctx, log, "blocklist refresher", blocklists.Run)
 			stopping.Go(func() { panics.Loop(ctx, log, "crons", crons.Run) })
 			go panics.Loop(ctx, log, "dynamic DNS", dyn.Run)
