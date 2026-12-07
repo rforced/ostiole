@@ -2430,6 +2430,7 @@ export interface Package {
   to?: string
   repo?: string
   security?: boolean
+  arch?: string
 }
 
 export interface SystemUpdateApplyRequest {

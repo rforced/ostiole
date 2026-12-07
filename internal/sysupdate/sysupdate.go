@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,6 +46,9 @@ type Package struct {
 	Repo string `json:"repo,omitempty"`
 	// Security marks an upgrade the publisher flagged as a security fix.
 	Security bool `json:"security,omitempty"`
+	// Arch is the architecture dnf lists after the name, which its
+	// excludes may name too.
+	Arch string `json:"arch,omitempty"`
 }
 
 // Pending is everything a check found.
@@ -298,6 +302,48 @@ func excluded(name string, exclude []string) bool {
 		}
 	}
 	return false
+}
+
+// HeldSecurity names the waiting security packages the never-upgrade list
+// holds back, once each, in the order they are stored.
+func (p Pending) HeldSecurity(exclude []string) []string {
+	var out []string
+	for _, pkg := range p.Packages {
+		if pkg.Security && pkg.held(exclude) && !slices.Contains(out, pkg.Name) {
+			out = append(out, pkg.Name)
+		}
+	}
+	return out
+}
+
+// held reports whether the never-upgrade list holds this package back. dnf
+// matches an exclude against name, name.arch, name-version,
+// name-version-release and name-version-release.arch, so a package that
+// came with an arch is matched the same way. The other managers match the
+// name alone.
+func (p Package) held(exclude []string) bool {
+	if excluded(p.Name, exclude) {
+		return true
+	}
+	if p.Arch == "" {
+		return false
+	}
+	specs := []string{p.Name + "." + p.Arch}
+	evr := p.To
+	if i := strings.Index(evr, ":"); i >= 0 {
+		evr = evr[i+1:]
+	}
+	if evr != "" {
+		version, release, hasRelease := evr, "", false
+		if i := strings.LastIndex(evr, "-"); i >= 0 {
+			version, release, hasRelease = evr[:i], evr[i+1:], true
+		}
+		specs = append(specs, p.Name+"-"+version)
+		if hasRelease {
+			specs = append(specs, p.Name+"-"+version+"-"+release, p.Name+"-"+version+"-"+release+"."+p.Arch)
+		}
+	}
+	return slices.ContainsFunc(specs, func(spec string) bool { return excluded(spec, exclude) })
 }
 
 // keepWanted drops the excluded packages and, when security is asked

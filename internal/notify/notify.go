@@ -44,11 +44,12 @@ type Event struct {
 const (
 	// KindApplyReverted is an apply whose window ran out.
 	KindApplyReverted = "apply-reverted"
-	// KindUpdate is a release of Ostiole waiting to be installed.
+	// KindUpdate is a release of Ostiole waiting to be installed. One that
+	// fixes a security problem is a dashboard warning too.
 	KindUpdate = "update-available"
-	// KindOSUpdates is package updates this router will not install on
-	// its own, a failed install, or a reboot it is waiting for. The
-	// reboot is a dashboard warning too.
+	// KindOSUpdates is a failed package install, security fixes waiting, or
+	// a reboot the router is waiting for. The last two are dashboard
+	// warnings too.
 	KindOSUpdates = "os-updates"
 	// KindFeed is an address list or blocklist that stopped refreshing.
 	KindFeed = "feed-stale"

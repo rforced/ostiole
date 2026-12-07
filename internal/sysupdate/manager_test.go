@@ -2,6 +2,7 @@ package sysupdate
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
@@ -472,5 +473,59 @@ func TestWithoutSystemdCommandsRunDirectly(t *testing.T) {
 	}
 	if !run.ran("dnf -q --setopt=*.countme=0 --refresh check-update") {
 		t.Errorf("a router without systemd-run could not check at all:\n%s", run.transcript())
+	}
+}
+
+func TestPendingHeldSecurity(t *testing.T) {
+	t.Parallel()
+	p := Pending{Packages: []Package{
+		{Name: "openssl", Security: true},
+		{Name: "kernel", Security: true},
+		{Name: "kernel-core", Security: true},
+		{Name: "vim"},
+		{Name: "kernel-tools"},
+	}, Security: 3}
+	for name, tc := range map[string]struct {
+		exclude []string
+		want    []string
+	}{
+		"nothing held":                 {nil, nil},
+		"an empty list":                {[]string{}, nil},
+		"by name":                      {[]string{"openssl"}, []string{"openssl"}},
+		"by glob, in the stored order": {[]string{"kernel*"}, []string{"kernel", "kernel-core"}},
+		"not a security fix":           {[]string{"vim", "kernel-tools"}, nil},
+		"a name that is not waiting":   {[]string{"glibc"}, nil},
+	} {
+		if got := p.HeldSecurity(tc.exclude); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
+	}
+	if got := (Pending{}).HeldSecurity([]string{"*"}); len(got) != 0 {
+		t.Errorf("nothing waiting: %q", got)
+	}
+}
+
+// dnf matches an exclude against the whole package spec, not the name
+// alone, so what its check listed is matched the same way. The other
+// managers list no arch and match by name. The page matches them the same
+// way, from the same table (web/src/lib/__tests__/packages.spec.ts).
+func TestPendingHeldSecurityByDNFSpec(t *testing.T) {
+	t.Parallel()
+	var table struct {
+		Packages []Package `json:"packages"`
+		Cases    []struct {
+			Name    string   `json:"name"`
+			Exclude []string `json:"exclude"`
+			Held    []string `json:"held"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal([]byte(fixture(t, "held.json")), &table); err != nil {
+		t.Fatal(err)
+	}
+	p := Pending{Packages: table.Packages}
+	for _, tc := range table.Cases {
+		if got := p.HeldSecurity(tc.Exclude); !slices.Equal(got, tc.Held) {
+			t.Errorf("%s: %q, want %q", tc.Name, got, tc.Held)
+		}
 	}
 }

@@ -191,6 +191,10 @@ func TestDNFCheck(t *testing.T) {
 	if k := idx["kernel"]; k.From != "6.12.0-50.el10" || k.To != "6.12.0-55.el10" {
 		t.Errorf("kernel = %+v, want the installed version filled in", k)
 	}
+	// The arch is kept, for the excludes that name it, on a wrapped row too.
+	if idx["kernel"].Arch != "x86_64" || idx["tzdata"].Arch != "noarch" || idx["NetworkManager-libnm"].Arch != "x86_64" {
+		t.Errorf("arches = %q, %q, %q", idx["kernel"].Arch, idx["tzdata"].Arch, idx["NetworkManager-libnm"].Arch)
+	}
 	if _, ok := idx["grub2-tools"]; ok {
 		t.Error("obsoleted packages were parsed as upgrades")
 	}
@@ -492,17 +496,17 @@ func TestKernelRebootHint(t *testing.T) {
 	}
 }
 
-func TestStripArch(t *testing.T) {
+func TestSplitArch(t *testing.T) {
 	t.Parallel()
-	for in, want := range map[string]string{
-		"kernel.x86_64":        "kernel",
-		"tzdata.noarch":        "tzdata",
-		"python3.12.aarch64":   "python3.12",
-		"python3.12":           "python3.12",
-		"NetworkManager-libnm": "NetworkManager-libnm",
+	for in, want := range map[string][2]string{
+		"kernel.x86_64":        {"kernel", "x86_64"},
+		"tzdata.noarch":        {"tzdata", "noarch"},
+		"python3.12.aarch64":   {"python3.12", "aarch64"},
+		"python3.12":           {"python3.12", ""},
+		"NetworkManager-libnm": {"NetworkManager-libnm", ""},
 	} {
-		if got := stripArch(in); got != want {
-			t.Errorf("stripArch(%q) = %q, want %q", in, got, want)
+		if name, arch := splitArch(in); name != want[0] || arch != want[1] {
+			t.Errorf("splitArch(%q) = %q, %q, want %q, %q", in, name, arch, want[0], want[1])
 		}
 	}
 }

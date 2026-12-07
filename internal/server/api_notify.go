@@ -128,21 +128,28 @@ func (a *api) conditions(ctx context.Context, cfg *model.Config) ([]notify.Condi
 	}
 	units := a.readUnits(ctx, cfg)
 	out := warningConditions(a.warnings(ctx, cfg, st, a.serviceStates(ctx, cfg, units), summarizeLinks(cfg, links), units))
-	if a.updater != nil {
-		if s := a.updater.Cached(); s.Available && s.Latest != "" {
-			detail := "This router runs " + s.Current + "."
-			if s.Security {
-				detail += " It fixes a security problem."
-			}
-			out = append(out, notify.Condition{
-				Kind: notify.KindUpdate, Level: notify.LevelInfo, Once: true,
-				Title: "Ostiole " + s.Latest + " is available", Detail: detail,
-			})
-		}
+	if c, ok := a.releaseCondition(cfg, time.Now()); ok {
+		out = append(out, c)
 	}
 	out = append(out, a.packageConditions(cfg)...)
 	out = append(out, a.feedConditions(cfg)...)
 	return out, true
+}
+
+// releaseCondition is a release of Ostiole waiting to be installed. A
+// security release takes the dashboard warning's title, whatever the
+// mode, and its detail when there is a warning, so the notice says when
+// the release installs.
+func (a *api) releaseCondition(cfg *model.Config, now time.Time) (notify.Condition, bool) {
+	s, ok := a.ostioleCheck(cfg)
+	if !ok || !s.Available || s.Latest == "" {
+		return notify.Condition{}, false
+	}
+	detail := "This router runs " + s.Current + "."
+	if w, ok := releaseWarning(s, a.updater.Status(), cfg, now); ok {
+		detail = w.Detail
+	}
+	return notify.Condition{Kind: notify.KindUpdate, Level: notify.LevelInfo, Once: true, Title: updateTitle(s), Detail: detail}, true
 }
 
 // warningConditions are the dashboard's warnings a notice is sent for.
@@ -153,16 +160,15 @@ func warningConditions(ws []Warning) []notify.Condition {
 		if w.Level != "warn" || w.Kind == kindNotifyFailed {
 			continue
 		}
-		// The undo is over by the time it is reported; its end says nothing.
-		out = append(out, notify.Condition{Kind: w.Kind, Key: w.Key, Title: w.Title, Detail: w.Detail, Once: w.Kind == "apply-undone" || w.Key == "logs-skipped"})
+		// The end of an undo, a skipped log read or a release that is now running says nothing.
+		out = append(out, notify.Condition{Kind: w.Kind, Key: w.Key, Title: w.Title, Detail: w.Detail, Once: w.Kind == "apply-undone" || w.Key == "logs-skipped" || w.Kind == notify.KindUpdate})
 	}
 	return out
 }
 
-// packageConditions are the operating system's: updates waiting that this
-// router will not install on its own, and an install that failed. A
-// reboot is a dashboard warning. Disabled has none, because nothing
-// refreshes what the last check and install found.
+// packageConditions are the operating system's: an install that failed.
+// A reboot and security fixes waiting are dashboard warnings. Disabled has
+// none, because nothing refreshes what the last check and install found.
 func (a *api) packageConditions(cfg *model.Config) []notify.Condition {
 	mode := cfg.Updates.SystemMode()
 	if a.packages == nil || !a.packages.Available() || mode == model.UpdateDisabled {
@@ -172,12 +178,6 @@ func (a *api) packageConditions(cfg *model.Config) []notify.Condition {
 	var out []notify.Condition
 	if st.LastError != "" {
 		out = append(out, notify.Condition{Kind: notify.KindOSUpdates, Title: "Package updates did not install", Detail: st.LastError})
-	}
-	if n := st.Pending.Security; n > 0 && mode == model.UpdateManual {
-		out = append(out, notify.Condition{
-			Kind: notify.KindOSUpdates, Level: notify.LevelInfo, Title: "Security updates are waiting",
-			Detail: fmt.Sprintf("%d of %d waiting packages are security fixes. This router installs them by hand.", n, len(st.Pending.Packages)),
-		})
 	}
 	return out
 }

@@ -1,0 +1,26 @@
+{
+  "packages": [
+    { "name": "kernel", "arch": "x86_64", "to": "6.12.0-55.el10", "security": true },
+    { "name": "openssl-libs", "arch": "x86_64", "to": "1:3.2.2-12.el10", "security": true },
+    { "name": "openssl-libs", "arch": "i686", "to": "1:3.2.2-12.el10", "security": true },
+    { "name": "tzdata", "arch": "noarch", "to": "2026c-1.el10" },
+    { "name": "libfoo", "to": "6.12.0-55", "security": true }
+  ],
+  "cases": [
+    { "name": "name", "exclude": ["kernel"], "held": ["kernel"] },
+    { "name": "name glob", "exclude": ["kernel*"], "held": ["kernel"] },
+    { "name": "name and arch", "exclude": ["kernel.x86_64"], "held": ["kernel"] },
+    { "name": "another arch", "exclude": ["kernel.aarch64"], "held": [] },
+    { "name": "name and version", "exclude": ["kernel-6.12.0"], "held": ["kernel"] },
+    { "name": "name and version glob", "exclude": ["kernel-6.12*"], "held": ["kernel"] },
+    { "name": "another version", "exclude": ["kernel-6.13*"], "held": [] },
+    { "name": "name, version and release", "exclude": ["kernel-6.12.0-55.el10"], "held": ["kernel"] },
+    { "name": "the whole spec", "exclude": ["kernel-6.12.0-55.el10.x86_64"], "held": ["kernel"] },
+    { "name": "an epoch is not in the spec", "exclude": ["openssl-libs-3.2.2-12.el10"], "held": ["openssl-libs"] },
+    { "name": "once for two arches", "exclude": ["openssl-libs"], "held": ["openssl-libs"] },
+    { "name": "one of two arches", "exclude": ["openssl-libs.i686"], "held": ["openssl-libs"] },
+    { "name": "not a security fix", "exclude": ["tzdata.noarch", "tzdata-2026c*"], "held": [] },
+    { "name": "no arch, the name only", "exclude": ["libfoo.x86_64", "libfoo-6.12*"], "held": [] },
+    { "name": "no arch, by name", "exclude": ["libfoo"], "held": ["libfoo"] }
+  ]
+}

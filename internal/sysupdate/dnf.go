@@ -70,7 +70,7 @@ func (d dnf) checkUpdate(ctx context.Context, run Runner, global, extra []string
 // lone name is remembered until the rest of its row arrives.
 func parseDNFCheck(out []byte) []Package {
 	var pkgs []Package
-	pending := ""
+	pending, pendingArch := "", ""
 	for _, line := range lines(out) {
 		fields := strings.Fields(line)
 		switch {
@@ -81,15 +81,16 @@ func parseDNFCheck(out []byte) []Package {
 		case strings.EqualFold(fields[0], "Obsoleting"):
 			return pkgs
 		case strings.HasPrefix(line, " ") && pending != "" && len(fields) == 2:
-			pkgs = append(pkgs, Package{Name: pending, To: fields[0], Repo: fields[1]})
-			pending = ""
+			pkgs = append(pkgs, Package{Name: pending, Arch: pendingArch, To: fields[0], Repo: fields[1]})
+			pending, pendingArch = "", ""
 		case len(fields) == 1 && strings.Contains(fields[0], "."):
-			pending = stripArch(fields[0])
+			pending, pendingArch = splitArch(fields[0])
 		// A row is exactly three columns. Anything else is dnf talking
 		// about its metadata, not about a package.
 		case len(fields) == 3:
-			pending = ""
-			pkgs = append(pkgs, Package{Name: stripArch(fields[0]), To: fields[1], Repo: fields[2]})
+			pending, pendingArch = "", ""
+			name, arch := splitArch(fields[0])
+			pkgs = append(pkgs, Package{Name: name, Arch: arch, To: fields[1], Repo: fields[2]})
 		}
 	}
 	return pkgs
@@ -103,11 +104,11 @@ var rpmArches = map[string]bool{
 	"armv7hl": true, "s390x": true, "ppc64le": true, "src": true,
 }
 
-func stripArch(name string) string {
+func splitArch(name string) (string, string) {
 	if i := strings.LastIndex(name, "."); i > 0 && rpmArches[name[i+1:]] {
-		return name[:i]
+		return name[:i], name[i+1:]
 	}
-	return name
+	return name, ""
 }
 
 // maxQueryNames bounds the argument list of the version lookup. A router

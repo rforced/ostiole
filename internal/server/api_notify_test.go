@@ -14,6 +14,7 @@ import (
 
 	"ostiole/internal/auth"
 	"ostiole/internal/engine"
+	"ostiole/internal/install"
 	"ostiole/internal/model"
 	"ostiole/internal/nft/nfttest"
 	"ostiole/internal/notify"
@@ -182,35 +183,66 @@ func TestTheWatcherKeepsNothingWhileOff(t *testing.T) {
 	}
 }
 
-// Manual hears about the security fixes it will not install. Disabled
-// hears nothing, since no check refreshes what the last one found.
+// The packages' notice is the warning's now: manual hears of the fixes,
+// and a failed install is heard in every mode but disabled.
 func TestPackageNoticesFollowTheMode(t *testing.T) {
 	t.Parallel()
-	packages := sysupdate.New(sysupdate.Options{
-		PackageManager: "dnf", StateDir: t.TempDir(), Root: true, Direct: true, Log: slog.New(slog.DiscardHandler),
-	})
-	packages.State.Update(func(s *sysupdate.Snapshot) {
-		s.Pending = sysupdate.Pending{Packages: []sysupdate.Package{{Name: "openssl", Security: true}, {Name: "vim"}}, Security: 1}
-		s.RebootRequired, s.RebootReason = true, "kernel 6.12.1 is installed but 6.12.0 is running"
-		s.LastError = "dnf upgrade: exit status 1"
-	})
-	_, a := build(Deps{Packages: packages})
-	installs := []string{"Package updates did not install"}
-	for mode, want := range map[model.UpdateMode][]string{
-		model.UpdateAll:      installs,
-		model.UpdateSecurity: installs,
-		model.UpdateManual:   append(slices.Clone(installs), "Security updates are waiting"),
-		model.UpdateDisabled: nil,
-	} {
+	heard := func(packages *sysupdate.Manager, mode model.UpdateMode) []string {
+		_, a := build(Deps{Packages: packages})
 		cfg := starter()
 		cfg.Updates.System.Mode = mode
+		ws := a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{})
+		conds := append(warningConditions(ws), a.packageConditions(cfg)...)
 		var got []string
-		for _, c := range a.packageConditions(cfg) {
-			got = append(got, c.Title)
+		for _, c := range conds {
+			if c.Kind == notify.KindOSUpdates {
+				got = append(got, c.Title)
+			}
 		}
-		if !slices.Equal(got, want) {
-			t.Errorf("%s: %q, want %q", mode, got, want)
+		slices.Sort(got)
+		return got
+	}
+	failed := withWaiting(t, func(s *sysupdate.Snapshot) { s.LastError = "dnf upgrade: exit status 1" })
+	both := []string{"Package updates did not install", packagesTitle}
+	for mode, want := range map[model.UpdateMode][]string{
+		model.UpdateAll:      both,
+		model.UpdateSecurity: both,
+		model.UpdateManual:   both,
+		model.UpdateDisabled: nil,
+	} {
+		if got := heard(failed, mode); !slices.Equal(got, want) {
+			t.Errorf("failed, %s: %q, want %q", mode, got, want)
 		}
+	}
+	waiting := withWaiting(t, nil)
+	for mode, want := range map[model.UpdateMode][]string{
+		model.UpdateAll:      nil,
+		model.UpdateSecurity: nil,
+		model.UpdateManual:   {packagesTitle},
+		model.UpdateDisabled: nil,
+	} {
+		if got := heard(waiting, mode); !slices.Equal(got, want) {
+			t.Errorf("waiting, %s: %q, want %q", mode, got, want)
+		}
+	}
+	held := withWaiting(t, nil)
+	_, a := build(Deps{Packages: held})
+	cfg := starter()
+	cfg.Updates.System.Exclude = []string{"openssl"}
+	tracker := &notify.Tracker{}
+	var events []notify.Event
+	for range 3 {
+		events = append(events, observe(t, a, cfg, tracker)...)
+	}
+	if got := seen(events, notify.KindOSUpdates); !slices.Equal(got, []string{"warn " + packagesTitle}) {
+		t.Errorf("held: %q, want one warn notice", got)
+	}
+	cfg.Updates.System.Exclude = nil
+	for range 12 {
+		events = append(events, observe(t, a, cfg, tracker)...)
+	}
+	if got := seen(events, notify.KindOSUpdates); !slices.Equal(got, []string{"warn " + packagesTitle, "ok " + packagesTitle}) {
+		t.Errorf("after the hold is lifted: %q, want it resolved", got)
 	}
 }
 
