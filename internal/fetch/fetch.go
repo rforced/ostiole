@@ -5,7 +5,8 @@
 // redirect is followed here, hop by hop, so each is held to the same
 // rules and none goes back from https to http. And nothing is read from
 // this router's own addresses, loopback or link-local, where its own
-// services and a cloud's metadata answer.
+// services and a cloud's metadata answer. A client for a URL that is sent
+// a key follows no redirect at all.
 package fetch
 
 import (
@@ -45,6 +46,8 @@ var (
 	ErrPlainHTTP = errors.New("plain http reaches only this network; use https")
 )
 
+var errScheme = errors.New("not an http or https URL")
+
 // maxRedirects is where a chain stops, as Go's own client does.
 const maxRedirects = 10
 
@@ -71,6 +74,7 @@ const (
 type Getter struct {
 	allow   func(rule, netip.Addr) error
 	clients [rules]*http.Client
+	keyed   *http.Client
 }
 
 var std = newGetter(allowedHere, nil)
@@ -106,10 +110,42 @@ func newGetter(allow func(rule, netip.Addr) error, tlsConfig *tls.Config) *Gette
 		}).DialContext
 		g.clients[r] = &http.Client{
 			Transport:     t,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			CheckRedirect: noRedirect,
 		}
 	}
+	g.keyed = &http.Client{
+		Transport:     schemeTransport{https: g.clients[anywhere].Transport, http: g.clients[inside].Transport},
+		CheckRedirect: noRedirect,
+	}
 	return g
+}
+
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+// schemeTransport sends an https request through the transport of the
+// anywhere rule and an http one through that of the inside rule, each with
+// its own connections.
+type schemeTransport struct{ https, http http.RoundTripper }
+
+func (t schemeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	switch req.URL.Scheme {
+	case "https":
+		return t.https.RoundTrip(req)
+	case "http":
+		return t.http.RoundTrip(req)
+	}
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
+	return nil, errScheme
+}
+
+func (t schemeTransport) CloseIdleConnections() {
+	for _, rt := range []http.RoundTripper{t.https, t.http} {
+		if c, ok := rt.(interface{ CloseIdleConnections() }); ok {
+			c.CloseIdleConnections()
+		}
+	}
 }
 
 func (g *Getter) check(r rule, address string) error {
@@ -129,6 +165,33 @@ func (g *Getter) check(r rule, address string) error {
 // checks each address when it dials and follows no redirect and no proxy,
 // where Get follows a redirect hop by hop.
 func PublicClient() *http.Client { return std.clients[public] }
+
+// KeyedClient is for a URL an administrator names that is sent a key. It
+// connects as a configured list does: an https URL to any address but this
+// router's own, loopback and link-local, an http one to this network only.
+// It follows no redirect and uses no proxy, and refuses another scheme. A
+// nil Getter is the one with this router's own addresses.
+func (g *Getter) KeyedClient() *http.Client {
+	if g == nil {
+		g = std
+	}
+	return g.keyed
+}
+
+// AllowsKeyed says whether a URL of scheme may connect to the literal
+// address ip, by the rule KeyedClient dials under.
+func (g *Getter) AllowsKeyed(scheme string, ip netip.Addr) error {
+	if g == nil {
+		g = std
+	}
+	switch scheme {
+	case "https":
+		return g.allow(anywhere, ip)
+	case "http":
+		return g.allow(inside, ip)
+	}
+	return errScheme
+}
 
 // Get asks for raw and answers with the response its redirects end at;
 // the caller closes its body, and the context bounds reading it too. A

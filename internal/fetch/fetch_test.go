@@ -271,6 +271,216 @@ func TestInsideTakesTheLoopbackForTheNetwork(t *testing.T) {
 	}
 }
 
+// What a URL that is sent a key may connect to, by its scheme.
+func TestAllowsKeyed(t *testing.T) {
+	t.Parallel()
+	own := []netip.Addr{netip.MustParseAddr("198.51.100.7"), netip.MustParseAddr("2001:db8::7")}
+	g := newGetter(func(r rule, ip netip.Addr) error { return allowed(r, ip, own) }, nil)
+	type says struct{ https, http error }
+	never := says{ErrNotAllowed, ErrNotAllowed}
+	internet := says{nil, ErrPlainHTTP}
+	network := says{nil, nil}
+	for addr, want := range map[string]says{
+		"198.51.100.8":        internet,
+		"2001:db8::8":         internet,
+		"::ffff:198.51.100.8": internet,
+		"172.32.0.1":          internet,
+		"100.128.0.1":         internet,
+		"10.0.0.1":            network,
+		"172.16.0.1":          network,
+		"172.31.255.254":      network,
+		"192.168.1.1":         network,
+		"fc00::1":             network,
+		"fd7a:115c:a1e0::1":   network,
+		"100.64.0.1":          network,
+		"100.127.255.254":     network,
+		"127.0.0.1":           never,
+		"::1":                 never,
+		"169.254.169.254":     never,
+		"fe80::1":             never,
+		"0.0.0.0":             never,
+		"::":                  never,
+		"224.0.0.1":           never,
+		"ff02::1":             never,
+		"255.255.255.255":     never,
+		"198.51.100.7":        never,
+		"2001:db8::7":         never,
+		"::ffff:198.51.100.7": never,
+		"64:ff9b::7f00:1":     never,
+		"64:ff9b:1::7f00:1":   never,
+		"::ffff:0:7f00:1":     never,
+		"0.0.0.1":             never,
+	} {
+		ip := netip.MustParseAddr(addr)
+		got := says{g.AllowsKeyed("https", ip), g.AllowsKeyed("http", ip)}
+		if got != want {
+			t.Errorf("%s: %v, want %v", addr, got, want)
+		}
+	}
+	for _, scheme := range []string{"ftp", "ws", "file", "", "HTTPS"} {
+		if err := g.AllowsKeyed(scheme, netip.MustParseAddr("198.51.100.8")); !errors.Is(err, errScheme) {
+			t.Errorf("scheme %q: %v, want errScheme", scheme, err)
+		}
+	}
+	if err := (*Getter)(nil).AllowsKeyed("https", netip.MustParseAddr("127.0.0.1")); !errors.Is(err, ErrNotAllowed) {
+		t.Errorf("a nil Getter, loopback: %v, want ErrNotAllowed", err)
+	}
+}
+
+func TestKeyedClientIsOneClientWithoutRedirectsOrProxy(t *testing.T) {
+	t.Parallel()
+	c := (*Getter)(nil).KeyedClient()
+	if c == nil || c.CheckRedirect == nil {
+		t.Fatalf("client = %+v", c)
+	}
+	if err := c.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Errorf("CheckRedirect = %v", err)
+	}
+	if (*Getter)(nil).KeyedClient() != c {
+		t.Error("KeyedClient hands out a new client each time")
+	}
+	tr, ok := c.Transport.(schemeTransport)
+	if !ok {
+		t.Fatalf("transport = %T", c.Transport)
+	}
+	secure, plain := tr.https.(*http.Transport), tr.http.(*http.Transport)
+	if secure == nil || plain == nil || secure == plain {
+		t.Fatalf("transports = %v, %v, want two separate ones", tr.https, tr.http)
+	}
+	if secure.Proxy != nil || plain.Proxy != nil {
+		t.Error("a transport has a proxy")
+	}
+}
+
+// An https URL connects as the anywhere rule says and an http one as the
+// inside rule says; the loopback is neither.
+func TestKeyedClientConnectsByScheme(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	count := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("ok"))
+	})
+	plain := httptest.NewServer(count)
+	defer plain.Close()
+	secure := httptest.NewTLSServer(count)
+	defer secure.Close()
+
+	for _, c := range []struct {
+		name string
+		g    *Getter
+		url  string
+		want error
+	}{
+		{"https to this network", pretend(secure, true), secure.URL, nil},
+		{"http to this network", pretend(secure, true), plain.URL, nil},
+		{"http to this network, as a test's Inside", Inside(), plain.URL, nil},
+		{"https to the internet", pretend(secure, false), secure.URL, nil},
+		{"http to the internet", pretend(secure, false), plain.URL, ErrPlainHTTP},
+		{"https to the loopback", nil, secure.URL, ErrNotAllowed},
+		{"http to the loopback", nil, plain.URL, ErrNotAllowed},
+	} {
+		before := hits.Load()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, c.url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := c.g.KeyedClient().Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		switch {
+		case c.want == nil && (err != nil || resp.StatusCode != http.StatusOK || hits.Load() != before+1):
+			t.Errorf("%s: %v, want the answer", c.name, err)
+		case c.want != nil && !errors.Is(err, c.want):
+			t.Errorf("%s: %v, want %v", c.name, err, c.want)
+		case c.want != nil && hits.Load() != before:
+			t.Errorf("%s: the server was reached anyway", c.name)
+		}
+	}
+}
+
+// A redirect is handed back, not followed, so the key stays with the URL it
+// was sent to.
+func TestKeyedClientFollowsNoRedirect(t *testing.T) {
+	t.Parallel()
+	var elsewhere atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { elsewhere.Add(1) }))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer secret")
+	resp, err := Inside().KeyedClient().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTemporaryRedirect {
+		t.Errorf("status %d, want the redirect itself", resp.StatusCode)
+	}
+	if elsewhere.Load() != 0 {
+		t.Error("the redirect was followed")
+	}
+}
+
+func TestKeyedClientRefusesOtherSchemes(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{"ftp://192.0.2.1/x", "ws://192.0.2.1/x", "file:///etc/hostname"} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, raw, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := Inside().KeyedClient().Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(err, errScheme) {
+			t.Errorf("%s: %v, want errScheme", raw, err)
+		}
+	}
+}
+
+// Each new connection is checked as it is made, so a name that changes its
+// answer after the first is refused at the second.
+func TestKeyedClientChecksEveryNewConnection(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	defer srv.Close()
+	var dials atomic.Int32
+	g := newGetter(func(rule, netip.Addr) error {
+		if dials.Add(1) > 1 {
+			return ErrNotAllowed
+		}
+		return nil
+	}, nil)
+	var errs []error
+	for range 2 {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Close = true
+		resp, err := g.KeyedClient().Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		errs = append(errs, err)
+	}
+	if errs[0] != nil || !errors.Is(errs[1], ErrNotAllowed) {
+		t.Errorf("errors = %v, want none, then ErrNotAllowed", errs)
+	}
+	if hits.Load() != 1 {
+		t.Errorf("the server was reached %d times, want 1", hits.Load())
+	}
+}
+
 // The client an API key goes through refuses a redirect and an address that is
 // not public, so a changed answer cannot send the key to the router or the
 // network behind it.
