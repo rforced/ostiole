@@ -25,6 +25,8 @@ import (
 	"ostiole/internal/store"
 )
 
+const aiChatPath = "/v1/openai/chat/completions"
+
 const (
 	aiKeyGood    = "sk-example-key-123"
 	aiKeyOther   = "sk-example-key-456"
@@ -43,6 +45,10 @@ type fakeDeepInfra struct {
 	mu    sync.Mutex
 	hits  map[string]int
 	auths map[string][]string
+	// chat answers the chat call; with none it is 404. bodies are the chat
+	// requests it received.
+	chat   func(w http.ResponseWriter, r *http.Request, body []byte)
+	bodies [][]byte
 	// gate holds every /v1/me answer until it is closed; arrived hears each
 	// request that is being held.
 	gate    chan struct{}
@@ -58,6 +64,17 @@ func newFakeDeepInfra(t *testing.T) *fakeDeepInfra {
 		f.auths[r.URL.Path] = append(f.auths[r.URL.Path], r.Header.Get("Authorization"))
 		f.mu.Unlock()
 		switch r.URL.Path {
+		case aiChatPath:
+			body, _ := io.ReadAll(r.Body)
+			f.mu.Lock()
+			f.bodies = append(f.bodies, body)
+			chat := f.chat
+			f.mu.Unlock()
+			if chat == nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			chat(w, r, body)
 		case "/v1/me":
 			f.mu.Lock()
 			gate := f.gate

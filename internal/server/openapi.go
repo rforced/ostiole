@@ -303,6 +303,9 @@ var routeDocs = map[string]routeDoc{
 	"GET /api/v1/ai/models":          {summary: "The model catalog as last fetched, filtered to the models the assistant may use, with its time. Empty before any fetch; it never fetches.", role: auth.RoleAdmin},
 	"POST /api/v1/ai/models/refresh": {summary: "Fetch DeepInfra's model catalog now, which shows it this router's address. Needs a saved key: without one the answer is 409 with code no_key. Limited to 30 an hour per caller; over the limit is 429 with Retry-After.", role: auth.RoleAdmin},
 
+	"POST /api/v1/ai/preview": {summary: "The exact text an ask would send to the model: the fixed instructions, the draft's stand-ins and the scanned question, with its SHA-256. Nothing is sent. Over 1000 characters, or a question the scanner will not send, is 400 with its message. Limited to 30 a minute per caller.", role: auth.RoleOperator},
+	"POST /api/v1/ai/ask":     {summary: "Ask the model for new aliases, rules, port forwards or outbound NAT rules, given the draft in the body and a question of 1 to 1000 characters. The text is pseudonymised first. An optional previewHash that no longer matches what would be sent is 409 with the new preview and nothing is sent. The feature must be on with a key saved (409 otherwise). Answers 200 with status proposal (items, each with the server's risk flags), empty, invalid (issues) or failed (reason), or 502 with a code of auth, quota, upstream, timeout, model_unavailable or too_large. At most 6 a minute and 60 an hour per caller, one at a time; over the limit is 429 with Retry-After. It writes an audit event of the caller and the time only.", role: auth.RoleOperator},
+
 	"GET /metrics":             {summary: "Metrics in the Prometheus text format. A token limited to the metrics reads them and nothing else.", role: auth.RoleViewer},
 	"GET /api/v1/openapi.json": {summary: "This description.", public: true},
 }

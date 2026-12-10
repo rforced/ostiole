@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -27,6 +28,8 @@ type AIDeps struct {
 	Client *ai.Client
 	// Catalog is DeepInfra's model list.
 	Catalog *ai.Catalog
+	// Log receives the one line each ask writes; nil is the default logger.
+	Log *slog.Logger
 }
 
 func (a *api) registerAI(mux *router) {

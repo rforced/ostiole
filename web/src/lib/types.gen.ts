@@ -3253,3 +3253,73 @@ export interface AiModelsReply {
   models: AiModel[] | null
   fetchedAt?: string
 }
+
+export interface AiPreviewRequest {
+  question: string
+  config: DraftConfig | null
+}
+
+export interface AiPreviewReply {
+  text: string
+  hash: string
+  truncated: boolean
+  ambiguous: string[] | null
+  deviceOver: string[] | null
+  masked: AiMasked[] | null
+}
+
+export interface AiMasked {
+  word: string
+  standIn: string
+}
+
+export interface AiAskRequest {
+  question: string
+  config: DraftConfig | null
+  previewHash?: string
+}
+
+export interface AiAskReply {
+  status: AiAskStatus | ''
+  model: string
+  truncated: boolean
+  masked: AiMasked[] | null
+  explanation?: string
+  warnings?: string[]
+  items?: AiItem[]
+  issues?: Issue[]
+  reason?: string
+  usage?: AiUsage
+}
+
+export type AiAskStatus = 'proposal' | 'empty' | 'invalid' | 'failed'
+
+export interface AiItem {
+  kind: string
+  value: unknown
+  placeAfter?: string
+  flags: Flag[] | null
+  invented: string[] | null
+}
+
+export interface Flag {
+  code: string
+  text: string
+}
+
+export interface Issue {
+  path: string
+  message: string
+}
+
+export interface AiUsage {
+  in: number
+  out: number
+  costUsd?: number
+}
+
+export interface AiStaleReply {
+  error: string
+  code: string
+  preview: AiPreviewReply
+}
