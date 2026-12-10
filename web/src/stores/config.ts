@@ -712,6 +712,28 @@ export const useConfigStore = defineStore('config', () => {
     else list[idx] = clone(rule)
   }
 
+  /**
+   * Adds a rule after the named one in the flat list, or before the first
+   * rule of its zone for 'top'. A rule that is not there, or a zone with
+   * none, puts it at the end; an id already in the draft is replaced in
+   * place.
+   */
+  function insertRuleAfter(rule: Rule, after: string) {
+    const d = editable()
+    const list = d.rules ?? (d.rules = [])
+    const had = list.findIndex((r) => r.id === rule.id)
+    if (had !== -1) {
+      list[had] = clone(rule)
+      return
+    }
+    const at =
+      after === 'top'
+        ? list.findIndex((r) => r.zone === rule.zone)
+        : list.findIndex((r) => r.id === after) + 1 || -1
+    if (at === -1) list.push(clone(rule))
+    else list.splice(at, 0, clone(rule))
+  }
+
   function removeRule(id: string) {
     undoable(`Deleted rule ${id}.`, () => {
       editable().rules = rules.value.filter((r) => r.id !== id)
@@ -1971,6 +1993,7 @@ export const useConfigStore = defineStore('config', () => {
     removeZone,
     rulesForZone,
     upsertRule,
+    insertRuleAfter,
     removeRule,
     moveRule,
     upsertAlias,

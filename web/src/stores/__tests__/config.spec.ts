@@ -658,6 +658,85 @@ describe('config store interfaces', () => {
   })
 })
 
+describe('config store insertRuleAfter', () => {
+  beforeEach(() => setActivePinia(createPinia()))
+
+  const added = fixture<Rule>({ id: 'new', zone: 'lan' })
+  const ids = () => useConfigStore().rules.map((r) => r.id)
+
+  function open(rules: Part<Rule>) {
+    const config = useConfigStore()
+    config.replaceDraft(configOf({ ...draft(), rules }))
+    config.markSaved()
+    return config
+  }
+
+  it('goes right after the named rule and leaves the other zones where they were', () => {
+    const config = open([
+      { id: 'a', zone: 'lan' },
+      { id: 'd1', zone: 'dmz' },
+      { id: 'b', zone: 'lan' },
+      { id: 'd2', zone: 'dmz' },
+    ])
+    config.insertRuleAfter(added, 'a')
+    expect(ids()).toEqual(['a', 'new', 'd1', 'b', 'd2'])
+    expect(config.dirty).toBe(true)
+  })
+
+  it('goes before the first rule of its zone for top', () => {
+    const config = open([
+      { id: 'd1', zone: 'dmz' },
+      { id: 'a', zone: 'lan' },
+      { id: 'b', zone: 'lan' },
+    ])
+    config.insertRuleAfter(added, 'top')
+    expect(ids()).toEqual(['d1', 'new', 'a', 'b'])
+  })
+
+  it('goes at the end when its zone has no rule yet, for top', () => {
+    const config = open([{ id: 'd1', zone: 'dmz' }])
+    config.insertRuleAfter(added, 'top')
+    expect(ids()).toEqual(['d1', 'new'])
+  })
+
+  it('goes at the end when the rule it should follow has left the draft', () => {
+    const config = open([
+      { id: 'a', zone: 'lan' },
+      { id: 'd1', zone: 'dmz' },
+    ])
+    config.insertRuleAfter(added, 'gone')
+    expect(ids()).toEqual(['a', 'd1', 'new'])
+  })
+
+  it('goes after the last rule when that is the one named', () => {
+    const config = open([
+      { id: 'a', zone: 'lan' },
+      { id: 'b', zone: 'lan' },
+    ])
+    config.insertRuleAfter(added, 'b')
+    expect(ids()).toEqual(['a', 'b', 'new'])
+  })
+
+  it('keeps a copy, so editing what it was given does not reach the draft', () => {
+    const config = open([{ id: 'a', zone: 'lan' }])
+    const rule = fixture<Rule>({ id: 'new', zone: 'lan', description: 'first' })
+    config.insertRuleAfter(rule, 'a')
+    rule.description = 'changed'
+    expect(must(config.rules[1]).description).toBe('first')
+  })
+
+  it('replaces a rule that has the same id, where it is', () => {
+    const config = open([
+      { id: 'a', zone: 'lan' },
+      { id: 'new', zone: 'lan', description: 'old' },
+      { id: 'b', zone: 'lan' },
+    ])
+    config.insertRuleAfter(fixture<Rule>({ id: 'new', zone: 'lan', description: 'now' }), 'b')
+    expect(ids()).toEqual(['a', 'new', 'b'])
+    expect(must(config.rules[1]).description).toBe('now')
+  })
+})
+
 describe('config store host overrides', () => {
   beforeEach(() => setActivePinia(createPinia()))
 

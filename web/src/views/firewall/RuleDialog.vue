@@ -47,12 +47,17 @@ interface RuleForm {
 
 const props = defineProps({
   rule: { type: Object as PropType<Rule | null>, default: null },
+  prefill: { type: Object as PropType<Rule | null>, default: null },
+  /** Where a prefilled rule goes: 'top', a rule id to follow, or empty for the end. */
+  placeAfter: { type: String, default: '' },
   zone: { type: String, required: true },
 })
 const open = defineModel('open', { type: Boolean, default: false })
+const emit = defineEmits<{ saved: [rule: Rule] }>()
 
 const config = useConfigStore()
 const form = ref<RuleForm>(blank())
+const zoneName = computed(() => (!props.rule && props.prefill?.zone) || props.zone)
 
 function endpointForm(ep: Endpoint = {}, destZone = ''): EndpointForm {
   return {
@@ -102,14 +107,15 @@ function blank(): RuleForm {
 }
 
 watch(
-  () => [open.value, props.rule],
+  () => [open.value, props.rule, props.prefill],
   () => {
     if (!open.value) return
-    const r = props.rule
+    const r = props.rule ?? props.prefill
     form.value = r
       ? {
           ...blank(),
           ...r,
+          id: props.rule ? r.id : '',
           gateway: r.gateway ?? '',
           priority: r.priority ?? '',
           limited: Boolean(r.limit),
@@ -192,7 +198,10 @@ function save() {
     if (f.limitPerSource) out.limit.perSource = true
   }
   if (!out.description) delete out.description
-  config.upsertRule(out)
+  const after = props.rule || props.placeAfter === 'bottom' ? '' : props.placeAfter
+  if (after) config.insertRuleAfter(out, after)
+  else config.upsertRule(out)
+  emit('saved', out)
   open.value = false
 }
 </script>
@@ -200,8 +209,8 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="rule?.id ? `Rule ${rule.id}` : `Add rule in ${zone}`"
-    :description="`Traffic entering ${zone}, whether for this router or forwarded through it.`"
+    :title="rule?.id ? `Rule ${rule.id}` : `Add rule in ${zoneName}`"
+    :description="`Traffic entering ${zoneName}, whether for this router or forwarded through it.`"
   >
     <form id="rule-form" class="space-y-4" @submit.prevent="save">
       <FormField id="rule-desc" label="Description">

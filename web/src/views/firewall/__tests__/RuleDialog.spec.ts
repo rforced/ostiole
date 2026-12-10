@@ -253,3 +253,161 @@ describe('RuleDialog destination zone', () => {
     expect(config.rules[0]).not.toHaveProperty('destZone')
   })
 })
+
+describe('RuleDialog prefill', () => {
+  beforeEach(() => setActivePinia(createPinia()))
+
+  function openPrefill(prefill: Rule, rule: Rule | null = null) {
+    const config = useConfigStore()
+    const cfg: Config = {
+      ...draft(true),
+      gateways: [{ name: 'wan1', enabled: true, interface: 'eth0' }],
+      schedules: [{ name: 'workday', start: '08:00', end: '17:00' }],
+      aliases: [{ name: 'servers', type: 'hosts', entries: ['192.0.2.10'] }],
+      rules: rule ? [rule] : [],
+    }
+    config.saved = cfg
+    config.replaceDraft(cfg)
+    const wrapper = mount(RuleDialog, {
+      props: {
+        open: true,
+        rule: rule ? config.rules[0] : null,
+        prefill,
+        zone: 'lan',
+      },
+      global: { stubs: realFields },
+    })
+    return { wrapper, config }
+  }
+
+  it('adds exactly the value it was given, under a new id', async () => {
+    const value = saved({
+      id: 'from-model',
+      description: 'Web from the office',
+      protocol: 'tcp',
+      source: { addresses: ['192.0.2.0/24'], notAddresses: true },
+      destination: { alias: 'servers', ports: ['443', '8000-8100'] },
+      log: true,
+      schedule: 'workday',
+      gateway: 'wan1',
+      priority: 'high',
+      limit: { rate: 5, unit: 'hour', burst: 3, perSource: true },
+    })
+    const { wrapper, config } = openPrefill(value)
+    expect(wrapper.get<HTMLInputElement>('#rule-desc').element.value).toBe('Web from the office')
+    await wrapper.get('form').trigger('submit')
+    expect(config.rules).toHaveLength(1)
+    const added = must(config.rules[0])
+    expect(added.id).toMatch(/^r/)
+    expect(added.id).not.toBe('from-model')
+    expect({ ...added, id: '' }).toEqual({ ...value, id: '' })
+    expect(config.dirty).toBe(true)
+  })
+
+  it('adds a rule for another zone, with a zone and a port alias, as given', async () => {
+    const value = saved({
+      zone: 'wan',
+      action: 'drop',
+      protocol: 'udp',
+      destZone: 'lan',
+      source: { peer: 'laptop' },
+      destination: { portAlias: 'games', notPorts: true },
+      enabled: false,
+    })
+    const { wrapper, config } = openPrefill(value)
+    expect(wrapper.findComponent(stubs.AppDialog).props('title')).toBe('Add rule in wan')
+    await wrapper.get('form').trigger('submit')
+    expect({ ...must(config.rules[0]), id: '' }).toEqual({ ...value, id: '' })
+  })
+
+  it('changes nothing until it is saved, and again on Cancel', async () => {
+    const { wrapper, config } = openPrefill(saved())
+    await wrapper.get('.btn-secondary').trigger('click')
+    expect(config.rules).toEqual([])
+    expect(config.dirty).toBe(false)
+  })
+
+  it('loads a new prefill when it changes', async () => {
+    const { wrapper } = openPrefill(saved({ description: 'first' }))
+    await wrapper.setProps({ prefill: saved({ description: 'second' }) })
+    expect(wrapper.get<HTMLInputElement>('#rule-desc').element.value).toBe('second')
+  })
+
+  it('opens an existing rule as before when both are given', async () => {
+    const existing = saved({ description: 'kept' })
+    const { wrapper, config } = openPrefill(saved({ id: 'r9', description: 'offered' }), existing)
+    expect(wrapper.get<HTMLInputElement>('#rule-desc').element.value).toBe('kept')
+    await wrapper.get('form').trigger('submit')
+    expect(config.rules).toEqual([existing])
+    expect(config.dirty).toBe(false)
+  })
+})
+
+describe('RuleDialog place', () => {
+  beforeEach(() => setActivePinia(createPinia()))
+
+  const existing = [
+    saved({ id: 'a', zone: 'lan', description: 'a' }),
+    saved({ id: 'd', zone: 'wan', description: 'd' }),
+    saved({ id: 'b', zone: 'lan', description: 'b' }),
+  ]
+
+  function openAt(placeAfter: string, rule: Rule | null = null) {
+    const config = useConfigStore()
+    const cfg = { ...draft(false), rules: existing } as Config
+    config.saved = cfg
+    config.replaceDraft(cfg)
+    const wrapper = mount(RuleDialog, {
+      props: {
+        open: true,
+        rule: rule ? must(config.rules.find((r) => r.id === rule.id)) : null,
+        prefill: rule ? null : saved({ id: '', description: 'new' }),
+        placeAfter,
+        zone: 'lan',
+      },
+      global: { stubs: realFields },
+    })
+    return { wrapper, config }
+  }
+
+  const order = (config: ReturnType<typeof useConfigStore>) =>
+    config.rules.map((r) => r.description)
+
+  it('adds after the rule it was told to follow, or at the top of its zone', async () => {
+    let { wrapper, config } = openAt('a')
+    await wrapper.get('form').trigger('submit')
+    expect(order(config)).toEqual(['a', 'new', 'd', 'b'])
+
+    setActivePinia(createPinia())
+    ;({ wrapper, config } = openAt('top'))
+    await wrapper.get('form').trigger('submit')
+    expect(order(config)).toEqual(['new', 'a', 'd', 'b'])
+  })
+
+  it('adds at the end for nothing, for bottom and for a rule that is gone', async () => {
+    for (const place of ['', 'bottom', 'gone']) {
+      setActivePinia(createPinia())
+      const { wrapper, config } = openAt(place)
+      await wrapper.get('form').trigger('submit')
+      expect(order(config)).toEqual(['a', 'd', 'b', 'new'])
+    }
+  })
+
+  it('keeps an existing rule where it is, whatever place is given', async () => {
+    const { wrapper, config } = openAt('a', existing[2])
+    await wrapper.get('form').trigger('submit')
+    expect(order(config)).toEqual(['a', 'd', 'b'])
+    expect(config.dirty).toBe(false)
+  })
+
+  it('says what it saved', async () => {
+    const { wrapper } = openAt('a')
+    await wrapper.get('#rule-desc').setValue('typed')
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.emitted('saved')).toHaveLength(1)
+    expect(must(wrapper.emitted('saved')?.[0])[0]).toMatchObject({
+      description: 'typed',
+      zone: 'lan',
+    })
+  })
+})

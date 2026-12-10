@@ -245,3 +245,147 @@ describe('AliasDialog round trip', () => {
     expect(must(config.aliases[0]).refreshHours).toBe(12)
   })
 })
+
+describe('AliasDialog prefill', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.mocked(api.aliases.inspect).mockReset()
+  })
+
+  function openPrefill(prefill: Alias, existing: Alias[] = []) {
+    const config = useConfigStore()
+    config.saved = { ...emptyConfig(), aliases: existing }
+    config.replaceDraft(config.saved)
+    const wrapper = mount(AliasDialog, {
+      props: { open: true, alias: null, prefill },
+      global: { stubs },
+    })
+    return { wrapper, config }
+  }
+
+  it('adds exactly each kind of value it was given', async () => {
+    const values: Alias[] = [
+      {
+        name: 'office',
+        type: 'hosts',
+        description: 'Office',
+        entries: ['192.0.2.1', '192.0.2.0/24'],
+      },
+      { name: 'games', type: 'ports', entries: ['27015', '8000-8100'] },
+      {
+        name: 'dns',
+        type: 'asn',
+        entries: ['AS64496', 'AS64497'],
+        refreshHours: 12,
+      },
+      {
+        name: 'abroad',
+        type: 'geoip',
+        entries: ['DE', 'FR'],
+        refreshHours: 48,
+      },
+      {
+        name: 'lists',
+        type: 'hosts',
+        entries: ['https://lists.example.net/a.txt'],
+        refreshHours: 6,
+      },
+    ]
+    for (const value of values) {
+      setActivePinia(createPinia())
+      const { wrapper, config } = openPrefill(value)
+      await wrapper.get('form').trigger('submit')
+      expect(config.aliases).toEqual([value])
+      expect(config.dirty).toBe(true)
+    }
+  })
+
+  it('keeps a refresh period on an alias that fetches nothing, as given', async () => {
+    const value: Alias = {
+      name: 'office',
+      type: 'hosts',
+      entries: ['192.0.2.1'],
+      refreshHours: 6,
+    }
+    const { wrapper, config } = openPrefill(value)
+    expect(wrapper.find('#alias-refresh').exists()).toBe(false)
+    await wrapper.get('form').trigger('submit')
+    expect(config.aliases).toEqual([value])
+  })
+
+  // A URL the model chose is read only once the user has touched the entries.
+  it('reads no URL until the entries box is left', async () => {
+    vi.mocked(api.aliases.inspect).mockResolvedValue({
+      source: 'x',
+      entries: 4,
+    })
+    const { wrapper } = openPrefill({
+      name: 'lists',
+      type: 'hosts',
+      entries: ['https://lists.example.net/a.txt'],
+    })
+    await flushPromises()
+    expect(api.aliases.inspect).not.toHaveBeenCalled()
+    await wrapper.get('#alias-entries').trigger('blur')
+    expect(api.aliases.inspect).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses a name that is already taken', async () => {
+    const taken: Alias = {
+      name: 'office',
+      type: 'hosts',
+      entries: ['192.0.2.1'],
+    }
+    const { wrapper, config } = openPrefill({ ...taken, entries: ['192.0.2.2'] }, [taken])
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.get('[role=alert]').text()).toContain('Alias office already exists.')
+    expect(config.aliases).toEqual([taken])
+  })
+
+  it('changes nothing on Cancel', async () => {
+    const { wrapper, config } = openPrefill({
+      name: 'office',
+      type: 'hosts',
+      entries: ['192.0.2.1'],
+    })
+    await wrapper.get('.btn-secondary').trigger('click')
+    expect(config.aliases).toEqual([])
+    expect(config.dirty).toBe(false)
+  })
+
+  it('opens an existing alias as before when both are given', async () => {
+    vi.mocked(api.aliases.inspect).mockResolvedValue({
+      source: 'x',
+      entries: 1,
+    })
+    const existing: Alias = {
+      name: 'kept',
+      type: 'hosts',
+      entries: ['192.0.2.9'],
+    }
+    const config = useConfigStore()
+    config.saved = { ...emptyConfig(), aliases: [existing] }
+    config.replaceDraft(config.saved)
+    const wrapper = mount(AliasDialog, {
+      props: {
+        open: true,
+        alias: must(config.aliases[0]),
+        prefill: { name: 'offered', type: 'ports', entries: ['80'] },
+      },
+      global: { stubs },
+    })
+    expect(wrapper.get<HTMLInputElement>('#alias-name').element.value).toBe('kept')
+    await wrapper.get('form').trigger('submit')
+    expect(config.dirty).toBe(false)
+  })
+
+  it('says what it saved, under the name it was saved with', async () => {
+    const { wrapper } = openPrefill({ name: 'office', type: 'hosts', entries: ['192.0.2.1'] })
+    await wrapper.get('#alias-name').setValue('lab')
+    await wrapper.get('form').trigger('submit')
+    expect(must(wrapper.emitted('saved')?.[0])[0]).toMatchObject({
+      name: 'lab',
+      entries: ['192.0.2.1'],
+    })
+  })
+})

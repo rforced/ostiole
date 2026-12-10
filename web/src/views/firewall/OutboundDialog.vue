@@ -12,8 +12,10 @@ import { useConfigStore } from '@/stores/config'
 
 const props = defineProps({
   rule: { type: Object as PropType<OutboundRule | null>, default: null },
+  prefill: { type: Object as PropType<OutboundRule | null>, default: null },
 })
 const open = defineModel('open', { type: Boolean, default: false })
+const emit = defineEmits<{ saved: [rule: OutboundRule] }>()
 
 interface OutboundForm {
   id: string
@@ -44,14 +46,15 @@ function blank(): OutboundForm {
 }
 
 watch(
-  () => [open.value, props.rule],
+  () => [open.value, props.rule, props.prefill],
   () => {
     if (!open.value) return
-    const r = props.rule
+    const r = props.rule ?? props.prefill
     form.value = r
       ? {
           ...blank(),
           ...r,
+          id: props.rule ? r.id : '',
           source: joinList(r.source),
           destination: joinList(r.destination),
           address: r.address ?? '',
@@ -73,6 +76,7 @@ function save() {
   if (f.noNat) out.noNat = true
   else if (f.address.trim()) out.address = f.address.trim()
   config.upsertOutboundRule(out)
+  emit('saved', out)
   open.value = false
 }
 </script>

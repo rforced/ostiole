@@ -35,6 +35,7 @@ interface Inspected {
 
 const props = defineProps({
   alias: { type: Object as PropType<Alias | null>, default: null },
+  prefill: { type: Object as PropType<Alias | null>, default: null },
   /**
    * The feed statuses the page has already read, so the country picker
    * can say how much each country held without fetching anything itself.
@@ -42,6 +43,7 @@ const props = defineProps({
   feeds: { type: Array as PropType<FeedsStatus[]>, default: () => [] },
 })
 const open = defineModel('open', { type: Boolean, default: false })
+const emit = defineEmits<{ saved: [alias: Alias] }>()
 
 const config = useConfigStore()
 const auth = useAuthStore()
@@ -159,11 +161,11 @@ function addressCount(n: number) {
 }
 
 watch(
-  () => [open.value, props.alias],
+  () => [open.value, props.alias, props.prefill],
   () => {
     if (!open.value) return
     error.value = ''
-    const a = props.alias
+    const a = props.alias ?? props.prefill
     form.value = a
       ? {
           ...blank(),
@@ -175,7 +177,7 @@ watch(
           refreshHours: a.refreshHours ?? '',
         }
       : blank()
-    inspectAll()
+    if (props.alias) inspectAll()
   },
   { immediate: true },
 )
@@ -208,12 +210,14 @@ function save() {
       form.value.type === 'geoip' ? 'Choose at least one country.' : 'List at least one AS number.'
     return
   }
-  if (!entries.length && props.alias && props.alias.entries == null) entries = props.alias.entries
+  const was = props.alias ?? props.prefill
+  if (!entries.length && was && was.entries == null) entries = was.entries
   const out: Alias = { name, type: form.value.type, entries }
   if (form.value.description) out.description = form.value.description
   const hours = Number(form.value.refreshHours)
-  if (hours > 0 && (fetching.value || props.alias?.refreshHours)) out.refreshHours = hours
+  if (hours > 0 && (fetching.value || was?.refreshHours)) out.refreshHours = hours
   config.upsertAlias(out, previous)
+  emit('saved', out)
   open.value = false
 }
 </script>

@@ -13,8 +13,10 @@ import { useConfigStore } from '@/stores/config'
 
 const props = defineProps({
   forward: { type: Object as PropType<PortForward | null>, default: null },
+  prefill: { type: Object as PropType<PortForward | null>, default: null },
 })
 const open = defineModel('open', { type: Boolean, default: false })
+const emit = defineEmits<{ saved: [forward: PortForward] }>()
 
 interface ForwardForm {
   id: string
@@ -49,14 +51,15 @@ function blank(): ForwardForm {
 }
 
 watch(
-  () => [open.value, props.forward],
+  () => [open.value, props.forward, props.prefill],
   () => {
     if (!open.value) return
-    const f = props.forward
+    const f = props.forward ?? props.prefill
     form.value = f
       ? {
           ...blank(),
           ...f,
+          id: props.forward ? f.id : '',
           ports: (f.ports ?? []).join(', '),
           targetPort: f.targetPort ?? '',
           priority: f.priority ?? '',
@@ -81,6 +84,7 @@ function save() {
   if (f.reflection) out.reflection = true
   if (f.priority) out.priority = f.priority
   config.upsertPortForward(out)
+  emit('saved', out)
   open.value = false
 }
 </script>
