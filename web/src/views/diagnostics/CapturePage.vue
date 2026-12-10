@@ -55,7 +55,7 @@ const capture = useAsync(async () => {
 <template>
   <div class="space-y-5">
     <SectionCard
-      title="Packet capture"
+      title="Packet Capture"
       intro="Records the interface into a pcap file until whichever limit comes first."
     >
       <p v-if="auth.readOnly" class="text-ink-muted">Only an operator or an admin can capture.</p>

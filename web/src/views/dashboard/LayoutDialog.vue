@@ -50,7 +50,7 @@ const customized = computed(() => isCustomized(rows.value))
 <template>
   <AppDialog
     v-model:open="open"
-    title="Dashboard layout"
+    title="Dashboard Layout"
     description="Drag a card by its handle to move it, or switch it off. Only this browser keeps the layout."
     :read-only="false"
   >

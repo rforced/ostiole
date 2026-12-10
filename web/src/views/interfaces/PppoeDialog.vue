@@ -150,7 +150,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="iface ? `PPPoE ${iface.name}` : 'Add PPPoE session'"
+    :title="iface ? `PPPoE ${iface.name}` : 'Add PPPoE Session'"
     description="The address, the default route, and the DNS servers come from the other end."
   >
     <form id="pppoe-form" class="space-y-4" @submit.prevent="save">

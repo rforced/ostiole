@@ -189,7 +189,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="network ? `Network ${network.wireless.ssid}` : 'Add wireless network'"
+    :title="network ? `Network ${network.wireless.ssid}` : 'Add Wireless Network'"
     description="A network is an interface: put it on a bridge to join an existing segment, or in a zone of its own."
   >
     <form id="network-form" class="space-y-4" @submit.prevent="save">

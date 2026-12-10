@@ -69,7 +69,7 @@ test('order a certificate over dns-01', async ({ page }) => {
 
   // In the app, not page.goto: a full load would throw the draft away.
   await sidebar(page, 'System', 'Certificates')
-  await page.getByRole('tab', { name: 'ACME accounts' }).click()
+  await page.getByRole('tab', { name: 'ACME Accounts' }).click()
   await page.getByRole('button', { name: 'Add account' }).click()
   dialog = page.getByRole('dialog')
   await dialog.getByLabel('Name', { exact: true }).fill('staging')
@@ -118,7 +118,7 @@ test('order a certificate over dns-01', async ({ page }) => {
   await page.goto('/system/crons')
   await expect(
     page
-      .getByRole('region', { name: "Ostiole's cron jobs" })
+      .getByRole('region', { name: "Ostiole's Cron Jobs" })
       .getByRole('row')
       .filter({ hasText: 'Renew and issue certificates' }),
   ).toContainText(/\d+ \* \* \* \*/)
@@ -130,7 +130,7 @@ test('a token limited to a certificate reaches that and nothing else', async ({
 }) => {
   await login(page)
   await page.goto('/account')
-  const section = page.getByRole('region', { name: 'API tokens' })
+  const section = page.getByRole('region', { name: 'API Tokens' })
 
   await section.getByRole('button', { name: 'Add token' }).click()
   const dialog = page.getByRole('dialog')
@@ -173,7 +173,7 @@ test('delete the certificate, its account and its provider', async ({ page }) =>
     .click()
   await confirmDialog(page, { typed: 'router' })
 
-  await page.getByRole('tab', { name: 'ACME accounts' }).click()
+  await page.getByRole('tab', { name: 'ACME Accounts' }).click()
   await page
     .getByRole('row')
     .filter({ hasText: 'staging' })
@@ -181,7 +181,7 @@ test('delete the certificate, its account and its provider', async ({ page }) =>
     .click()
   await confirmDialog(page, { typed: 'staging' })
 
-  await sidebar(page, 'System', 'DNS providers')
+  await sidebar(page, 'System', 'DNS Providers')
   await page
     .getByRole('row')
     .filter({ hasText: 'local' })

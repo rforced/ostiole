@@ -162,7 +162,7 @@ test('keep a record at the provider that holds its domain', async ({ page }) => 
   await row.getByRole('button', { name: 'Delete' }).click()
   await expect(page.getByRole('dialog')).toContainText('The record at Cloudflare stays as it is.')
   await confirmDialog(page)
-  await sidebar(page, 'System', 'DNS providers')
+  await sidebar(page, 'System', 'DNS Providers')
   await page
     .getByRole('row')
     .filter({ hasText: 'example.com' })
@@ -181,7 +181,7 @@ test('the cron page lists the dynamic DNS updater', async ({ page }) => {
   await login(page)
   await page.goto('/system/crons')
   await expect(
-    page.getByRole('region', { name: "Ostiole's cron jobs" }).getByRole('row').filter({
+    page.getByRole('region', { name: "Ostiole's Cron Jobs" }).getByRole('row').filter({
       hasText: 'Check dynamic DNS records',
     }),
   ).toContainText('every 1h')

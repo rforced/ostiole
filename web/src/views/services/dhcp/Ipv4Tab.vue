@@ -126,7 +126,7 @@ function editLease(l: StaticLease) {
       </table>
     </SectionCard>
 
-    <SectionCard title="Static leases" :count="(dhcp.staticLeases ?? []).length" flush>
+    <SectionCard title="Static Leases" :count="(dhcp.staticLeases ?? []).length" flush>
       <template #actions>
         <SortSelect :sort="leaseSort" :columns="LEASE_COLUMNS" />
         <button v-if="!auth.readOnly" type="button" class="btn-secondary" @click="addLease">

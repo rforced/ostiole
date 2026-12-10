@@ -19,7 +19,7 @@ defineProps({
 </script>
 
 <template>
-  <SectionCard title="Busiest rules" flush :aria-busy="loaded ? undefined : 'true'">
+  <SectionCard title="Busiest Rules" flush :aria-busy="loaded ? undefined : 'true'">
     <table class="table">
       <thead>
         <tr>

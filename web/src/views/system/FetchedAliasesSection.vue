@@ -55,7 +55,7 @@ const entriesHint = computed(() => {
 </script>
 
 <template>
-  <SectionCard title="Fetched aliases" :locked="auth.readOnly">
+  <SectionCard title="Fetched Aliases" :locked="auth.readOnly">
     <div class="fields fields-card">
       <FormField
         id="fa-maxmind-key"

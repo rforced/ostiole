@@ -90,7 +90,7 @@ describe('TotpDialog', () => {
 
   it('says it replaces the app when one is there already', async () => {
     const wrapper = await open({ replacing: true })
-    expect(wrapper.get('h2').text()).toBe('Replace authenticator app')
+    expect(wrapper.get('h2').text()).toBe('Replace Authenticator App')
     expect(wrapper.text()).toContain('The current app stops working once you confirm.')
   })
 

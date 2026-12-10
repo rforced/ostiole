@@ -80,7 +80,7 @@ const empty = computed(() => {
     <LogRetention
       v-model="retention"
       log="wireless"
-      title="Wireless log"
+      title="Wireless Log"
       intro="Each client joining and leaving a network, and each wrong password."
     />
 

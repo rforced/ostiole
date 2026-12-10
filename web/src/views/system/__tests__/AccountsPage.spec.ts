@@ -44,7 +44,7 @@ describe('AccountsPage', () => {
 
   it('gives an admin the accounts and the audit log', async () => {
     const wrapper = await page('/system/accounts', 'admin')
-    expect(tabNames(wrapper)).toEqual(['Accounts', 'Audit log'])
+    expect(tabNames(wrapper)).toEqual(['Accounts', 'Audit Log'])
     expect(cards(wrapper)).toEqual([true, true])
     expect(wrapper.find('audit-log-section-stub').exists()).toBe(false)
   })

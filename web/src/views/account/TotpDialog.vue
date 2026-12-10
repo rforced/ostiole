@@ -109,7 +109,7 @@ async function copySecret() {
   <AppDialog
     v-model:open="open"
     :read-only="false"
-    :title="replacing ? 'Replace authenticator app' : 'Set up authenticator app'"
+    :title="replacing ? 'Replace Authenticator App' : 'Set Up Authenticator App'"
     :description="replacing ? 'The current app stops working once you confirm.' : ''"
   >
     <form id="totp-form" class="space-y-4" @submit.prevent="submit">

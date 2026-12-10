@@ -41,7 +41,7 @@ const labelOf = (kind: string) => kinds.value.find((k) => k.kind === kind)?.labe
 <template>
   <div class="space-y-5">
     <SectionCard
-      title="DNS providers"
+      title="DNS Providers"
       :count="config.dnsProviders.length"
       intro="Where certificates and dynamic DNS write their records. The credentials are in the configuration."
       flush

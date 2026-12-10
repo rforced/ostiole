@@ -6,7 +6,7 @@ test.describe.configure({ mode: 'serial' })
 test('switch the query log on, and see why it has nothing to show', async ({ page }) => {
   await login(page)
   await page.goto('/services/dns#queries')
-  await expect(page.getByRole('heading', { name: 'Query log' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Query Log' })).toBeVisible()
 
   // Off by default, and the bounds only appear once it is on.
   const keep = page.getByLabel('Query log enabled')

@@ -80,7 +80,7 @@ describe('DeviceDialog', () => {
     )
     expect(w.text()).toContain('2001:db8::5')
     expect(w.text()).toContain('5.0 MB down')
-    expect(w.text()).toContain('Top destinations')
+    expect(w.text()).toContain('Top Destinations')
     expect(w.text()).toContain('example.com')
     expect(w.text()).toContain('HTTPS')
   })
@@ -92,7 +92,7 @@ describe('DeviceDialog', () => {
     )
     const w = open()
     await flushPromises()
-    expect(w.text()).not.toContain('Top destinations')
+    expect(w.text()).not.toContain('Top Destinations')
     const event = (id: string, down: number): TrafficEvent => ({
       kind: 'devices',
       time: new Date((NOW + 5) * 1000).toISOString(),

@@ -43,7 +43,7 @@ describe('ConfigurationPage', () => {
 
   it('opens on the history', async () => {
     const wrapper = await page('/system/configuration', 'admin')
-    expect(tabNames(wrapper)).toEqual(['History', 'Backup', 'Remote backup', 'Unused'])
+    expect(tabNames(wrapper)).toEqual(['History', 'Backup', 'Remote Backup', 'Unused'])
     expect(wrapper.find('revisions-section-stub').exists()).toBe(true)
   })
 
@@ -55,7 +55,7 @@ describe('ConfigurationPage', () => {
   // A viewer can neither download nor restore, so the tab would be empty.
   it('has no backup tab for a viewer, and a link to it opens the history', async () => {
     const wrapper = await page('/system/configuration#backup', 'viewer')
-    expect(tabNames(wrapper)).toEqual(['History', 'Remote backup', 'Unused'])
+    expect(tabNames(wrapper)).toEqual(['History', 'Remote Backup', 'Unused'])
     expect(wrapper.find('backup-section-stub').exists()).toBe(false)
     expect(wrapper.find('revisions-section-stub').exists()).toBe(true)
   })

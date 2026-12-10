@@ -20,7 +20,7 @@ test('a fresh router asks for an admin account, then runs the wizard', async ({ 
   await page.getByRole('button', { name: 'Create account and sign in' }).click()
 
   await expect(page).toHaveURL(/\/wizard$/)
-  await expect(page.getByRole('heading', { name: 'Set up this router' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Set Up This Router' })).toBeVisible()
   await page.screenshot({ path: shot('02-wizard'), fullPage: true })
 
   await page.getByLabel('Hostname').fill('edge')
@@ -31,7 +31,7 @@ test('a fresh router asks for an admin account, then runs the wizard', async ({ 
   await page.getByRole('checkbox', { name: /Allow management from the WAN/ }).check()
   await page.getByRole('button', { name: 'Preview' }).click()
 
-  await expect(page.getByRole('heading', { name: 'What will be applied' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'What Will Be Applied' })).toBeVisible()
   await expect(page.getByText('192.168.50.1/24')).toBeVisible()
   // Management from the WAN is the wan zone's anti-lockout now, ticked and
   // unticked on the zone like any other, rather than rules of its own.

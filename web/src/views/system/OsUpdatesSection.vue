@@ -126,7 +126,7 @@ async function reboot() {
 <template>
   <div class="space-y-5">
     <SectionCard
-      title="Operating system updates"
+      title="Operating System Updates"
       intro="The Linux underneath Ostiole, updated through its own package manager."
     >
       <template v-if="!auth.readOnly && !disabled" #actions>

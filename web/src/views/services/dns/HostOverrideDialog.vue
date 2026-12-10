@@ -80,7 +80,7 @@ const taken = computed(() => {
 })
 
 const title = computed(() =>
-  props.override ? `Host ${overrideName(props.override, dns.value.domain)}` : 'Add host override',
+  props.override ? `Host ${overrideName(props.override, dns.value.domain)}` : 'Add Host Override',
 )
 
 function save() {

@@ -31,7 +31,7 @@ function edit(r: StaticRoute) {
 
 <template>
   <div class="space-y-5">
-    <SectionCard title="Static routes" :count="config.routes.length" flush>
+    <SectionCard title="Static Routes" :count="config.routes.length" flush>
       <template v-if="!auth.readOnly" #actions>
         <button type="button" class="btn-secondary" @click="add">
           <Plus class="size-4" aria-hidden="true" /> Add static route

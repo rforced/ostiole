@@ -115,7 +115,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="server ? `DHCP on ${server.interface}` : 'Add DHCP server'"
+    :title="server ? `DHCP on ${server.interface}` : 'Add DHCP Server'"
     description="One pool per interface. The interface needs a static IPv4 address."
   >
     <form id="dhcp-server-form" class="space-y-4" @submit.prevent="save">

@@ -139,7 +139,7 @@ function rate(limit: RateLimit | undefined) {
     </SectionCard>
 
     <SectionCard
-      title="Connection flood"
+      title="Connection Flood"
       intro="Holds each source to a number of new connections. Over it, the connections are dropped
         and the source keeps whatever it already has open. On a WAN with anti-lockout, new
         connections to the management ports count against this limit too."
@@ -197,7 +197,7 @@ function rate(limit: RateLimit | undefined) {
     </SectionCard>
 
     <SectionCard
-      title="Ping flood"
+      title="Ping Flood"
       intro="The same for echo requests, which open no connection and so are never counted as one.
         Replies to pings this router sent are not affected."
       :locked="auth.readOnly"
@@ -250,7 +250,7 @@ function rate(limit: RateLimit | undefined) {
     </SectionCard>
 
     <SectionCard
-      title="Port scan"
+      title="Port Scan"
       intro="A scan is a few packets to a great many closed ports, so it is counted where refused
         traffic ends up: past the last rule of the zone. A source whose TCP or UDP keeps arriving
         there is dropped outright for a while. Its connections already open carry on, and so does
@@ -313,7 +313,7 @@ function rate(limit: RateLimit | undefined) {
     </SectionCard>
 
     <SectionCard
-      title="IP options drop"
+      title="IP Options Drop"
       intro="Drops TCP that carries IPv4 options, IPv6 with a routing header and forwarded IPv6 with
         hop-by-hop options, on every interface whatever zones are chosen above. IGMP's Router Alert
         still passes."
@@ -333,7 +333,7 @@ function rate(limit: RateLimit | undefined) {
     </SectionCard>
 
     <SectionCard
-      title="Rules with a limit"
+      title="Rules with a Limit"
       :count="limited.length"
       intro="A limit is set on the rule that admits the traffic, so this shows rather than edits.
         Over a limit counted per source address a packet is dropped, and over one counted for
@@ -367,7 +367,7 @@ function rate(limit: RateLimit | undefined) {
       </table>
     </SectionCard>
 
-    <SectionCard title="Connection table" :locked="auth.readOnly">
+    <SectionCard title="Connection Table" :locked="auth.readOnly">
       <template #intro>
         Every connection through the router takes one entry, and the kernel drops packets once the
         table is full. Empty keeps the kernel's own limit, sized from installed memory. Raise it

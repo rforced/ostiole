@@ -22,12 +22,12 @@ export const CARDS = Object.freeze([
   { name: 'system', title: 'System' },
   { name: 'gateways', title: 'Gateways' },
   { name: 'traffic', title: 'Traffic' },
-  { name: 'rules', title: 'Busiest rules' },
-  { name: 'blocks', title: 'Recent blocks' },
+  { name: 'rules', title: 'Busiest Rules' },
+  { name: 'blocks', title: 'Recent Blocks' },
   { name: 'services', title: 'Services' },
-  { name: 'leases', title: 'Recent leases' },
+  { name: 'leases', title: 'Recent Leases' },
   { name: 'wireless', title: 'Wireless' },
-  { name: 'blocking', title: 'DNS blocking' },
+  { name: 'blocking', title: 'DNS Blocking' },
   { name: 'router', title: 'Router' },
 ])
 

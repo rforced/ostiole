@@ -49,7 +49,7 @@ async function submit() {
   <AppDialog
     v-model:open="open"
     :read-only="false"
-    title="Remove the authenticator app"
+    title="Remove the Authenticator App"
     description="Passkeys go with it. Sign-in asks for the password alone."
   >
     <form id="remove-app-form" class="space-y-4" @submit.prevent="submit">

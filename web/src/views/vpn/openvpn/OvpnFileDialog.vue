@@ -143,7 +143,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="blocksOnly ? 'Replace certificates from file' : 'Add OpenVPN tunnel from file'"
+    :title="blocksOnly ? 'Replace Certificates from File' : 'Add OpenVPN Tunnel from File'"
     description="An OpenVPN client file with its certificates inline, as a provider or a server hands it out."
   >
     <form id="ovpn-file-form" class="space-y-4" @submit.prevent="save">

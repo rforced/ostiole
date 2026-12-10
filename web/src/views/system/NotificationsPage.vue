@@ -297,7 +297,7 @@ const targetStates = computed(() =>
       <template v-if="auth.isOperator" #footer>{{ ADMIN_ONLY }}</template>
     </SectionCard>
 
-    <SectionCard title="What to send">
+    <SectionCard title="What to Send">
       <fieldset class="fields fields-card min-w-0" :disabled="locked">
         <div v-for="g in KINDS" :key="g.group" class="space-y-1.5">
           <p class="group-title">{{ g.group }}</p>

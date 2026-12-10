@@ -56,7 +56,7 @@ const empty = computed(() => {
     <LogRetention
       v-model="retention"
       log="discovery"
-      title="Discovery log"
+      title="Discovery Log"
       intro="Each packet the relay sees, sent on or dropped."
     />
 

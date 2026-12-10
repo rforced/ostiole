@@ -125,7 +125,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="cron ? `Cron job ${cron.description || cron.id}` : 'Add cron job'"
+    :title="cron ? `Cron Job ${cron.description || cron.id}` : 'Add Cron Job'"
     description="Runs on this router, as root, on the schedule you give."
   >
     <form id="cron-form" class="space-y-4" @submit.prevent="save">

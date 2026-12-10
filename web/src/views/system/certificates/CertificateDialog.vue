@@ -143,7 +143,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="certificate ? `Certificate ${certificate.id}` : 'Add certificate'"
+    :title="certificate ? `Certificate ${certificate.id}` : 'Add Certificate'"
   >
     <form id="certificate-form" class="space-y-4" @submit.prevent="save">
       <div class="fields">

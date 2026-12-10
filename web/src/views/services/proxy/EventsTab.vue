@@ -115,7 +115,7 @@ function halves(addr: string | undefined) {
 
 <template>
   <div class="space-y-5">
-    <LogRetention v-model="retention" log="events" title="WAF events" />
+    <LogRetention v-model="retention" log="events" title="WAF Events" />
 
     <SectionCard ref="card" title="Events" flush>
       <template #intro>

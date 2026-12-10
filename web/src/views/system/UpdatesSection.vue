@@ -156,7 +156,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <SectionCard title="Ostiole updates">
+  <SectionCard title="Ostiole Updates">
     <template v-if="!auth.readOnly" #actions>
       <RefreshButton
         :busy="checking.busy.value"

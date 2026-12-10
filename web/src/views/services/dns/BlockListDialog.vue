@@ -172,7 +172,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="list ? `List ${list.name}` : 'Add block list'"
+    :title="list ? `List ${list.name}` : 'Add Block List'"
     :description="
       ai
         ? 'The names come with each release of Ostiole and change only with an update.'

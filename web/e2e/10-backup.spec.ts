@@ -90,7 +90,7 @@ test('the remote backup settings become a system cron', async ({ page }) => {
   await login(page)
   const { hostname } = (await savedConfig(page.request)).system
   await page.goto('/system/configuration#remote')
-  const section = page.getByRole('region', { name: 'Remote backup' })
+  const section = page.getByRole('region', { name: 'Remote Backup' })
   await expect(section).toBeVisible()
 
   await section.getByLabel('Endpoint', { exact: true }).fill('https://s3.invalid')
@@ -105,16 +105,16 @@ test('the remote backup settings become a system cron', async ({ page }) => {
   await page.screenshot({ path: shot('82-remote-backup'), fullPage: true })
   await applyAndConfirm(page)
 
-  await sidebar(page, 'Cron jobs')
-  const system = page.getByRole('region', { name: "Ostiole's cron jobs" })
+  await sidebar(page, 'Cron Jobs')
+  const system = page.getByRole('region', { name: "Ostiole's Cron Jobs" })
   const row = system.getByRole('row').filter({ hasText: 'Remote backup' })
   await expect(row).toContainText('0 3 * * *')
 
   // Off again: the specs that follow are not about a bucket.
   await sidebar(page, 'System', 'Configuration')
-  await page.getByRole('tab', { name: 'Remote backup' }).click()
+  await page.getByRole('tab', { name: 'Remote Backup' }).click()
   await page
-    .getByRole('region', { name: 'Remote backup' })
+    .getByRole('region', { name: 'Remote Backup' })
     .getByLabel('Remote backup enabled')
     .uncheck()
   await applyAndConfirm(page)

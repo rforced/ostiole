@@ -45,7 +45,7 @@ function save() {
 </script>
 
 <template>
-  <AppDialog v-model:open="open" :title="lease ? `Static lease ${lease.mac}` : 'Add static lease'">
+  <AppDialog v-model:open="open" :title="lease ? `Static Lease ${lease.mac}` : 'Add Static Lease'">
     <form id="static-lease-form" class="space-y-4" @submit.prevent="save">
       <div class="fields">
         <FormField

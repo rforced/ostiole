@@ -251,7 +251,7 @@ test('the log says what it needs to read the kernel', async ({ page }) => {
 test('the log keeps its own settings', async ({ page }) => {
   await login(page)
   await page.goto('/firewall/log')
-  const card = page.getByRole('region', { name: 'Firewall log' })
+  const card = page.getByRole('region', { name: 'Firewall Log' })
   await expect(card).toContainText('50,000 is the default.')
   await expect(card).toContainText('All logs in memory:')
   await card.getByLabel('Entries').fill('60000')

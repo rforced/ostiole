@@ -33,7 +33,7 @@ test('add a device, apply, and wake it', async ({ page }) => {
 
 test('a cron job wakes a listed device', async ({ page }) => {
   await login(page)
-  await sidebar(page, 'System', 'Cron jobs')
+  await sidebar(page, 'System', 'Cron Jobs')
   await page.getByRole('button', { name: 'Add cron job' }).click()
   const dialog = page.getByRole('dialog')
   await dialog.getByLabel('Description').fill('Morning NAS')

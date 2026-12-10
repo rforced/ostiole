@@ -49,7 +49,7 @@ describe('EnforcementTab', () => {
     const { wrapper } = await tab()
     expect(wrapper.findAll('h2').map((h) => h.text())).toEqual([
       'Where',
-      'Keep clients here',
+      'Keep Clients Here',
       'Encrypted DNS',
     ])
     expect(boxes(wrapper)).toEqual([

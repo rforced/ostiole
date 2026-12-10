@@ -121,7 +121,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="line ? 'Access rule' : 'Add access rule'"
+    :title="line ? 'Access Rule' : 'Add Access Rule'"
     description="The first rule in a zone that matches a connection decides it."
   >
     <form id="proxy-access-form" class="space-y-4" @submit.prevent="save">

@@ -195,7 +195,7 @@ function back() {
 </script>
 
 <template>
-  <AuthCard title="Sign in">
+  <AuthCard title="Sign In">
     <template #subtitle>
       <span v-if="hostname" class="block truncate font-mono">{{ hostname }}</span>
       <!-- Held invisible while the server is asked, so the card does not move. -->

@@ -121,7 +121,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="pool ? `Pool ${pool.id}` : 'Add pool'"
+    :title="pool ? `Pool ${pool.id}` : 'Add Pool'"
     description="Where a site's requests go, and how they are shared out."
   >
     <form id="pool-form" class="space-y-4" @submit.prevent="save">

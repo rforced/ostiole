@@ -127,7 +127,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="server ? `IPv6 on ${server.interface}` : 'Add IPv6 advertisement'"
+    :title="server ? `IPv6 on ${server.interface}` : 'Add IPv6 Advertisement'"
     description="The prefix comes from the interface itself, so SLAAC or a delegated prefix keeps working."
   >
     <form id="v6-server-form" class="space-y-4" @submit.prevent="save">

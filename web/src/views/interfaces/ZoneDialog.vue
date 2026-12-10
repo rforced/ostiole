@@ -62,7 +62,7 @@ function save() {
 </script>
 
 <template>
-  <AppDialog v-model:open="open" :title="zone ? `Zone ${zone.name}` : 'Add zone'">
+  <AppDialog v-model:open="open" :title="zone ? `Zone ${zone.name}` : 'Add Zone'">
     <form id="zone-form" class="space-y-4" @submit.prevent="save">
       <div class="fields">
         <FormField

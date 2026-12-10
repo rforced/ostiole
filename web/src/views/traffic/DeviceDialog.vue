@@ -124,7 +124,7 @@ const windowLabel = computed(() => WINDOWS.find((w) => w.value === props.window)
         </dd>
       </dl>
       <div v-if="top?.length" class="space-y-2">
-        <h3 class="group-title">Top destinations</h3>
+        <h3 class="group-title">Top Destinations</h3>
         <table class="table table-flow">
           <thead>
             <tr>

@@ -121,7 +121,7 @@ test('change password and sign in with it', async ({ page }) => {
 test('mint an API token and use it to scrape metrics', async ({ page, request }) => {
   await login(page)
   await page.goto('/account')
-  const section = page.getByRole('region', { name: 'API tokens' })
+  const section = page.getByRole('region', { name: 'API Tokens' })
 
   await section.getByRole('button', { name: 'Add token' }).click()
   const dialog = page.getByRole('dialog')
@@ -280,7 +280,7 @@ test('choose how this router patches itself, and see why some of it is refused',
   await login(page)
   await page.goto('/system/updates')
 
-  const os = page.getByRole('region', { name: 'Operating system updates' })
+  const os = page.getByRole('region', { name: 'Operating System Updates' })
   await expect(os).toContainText('dnf')
   // The end-to-end server is not root, so the card says so rather than
   // pretending it could install anything.
@@ -298,7 +298,7 @@ test('choose how this router patches itself, and see why some of it is refused',
   // A glob is a legitimate entry, and has to survive validation on apply.
   await os.getByLabel('Never upgrade').fill('kernel*, dkms')
 
-  const ostiole = page.getByRole('region', { name: 'Ostiole updates' })
+  const ostiole = page.getByRole('region', { name: 'Ostiole Updates' })
   await ostiole.getByLabel('Manual').check()
   // A router that installs Ostiole by hand has no install to schedule;
   // it still asks what is waiting.
@@ -322,7 +322,7 @@ test('choose how this router patches itself, and see why some of it is refused',
   // All four update crons are on the page that says what the router does
   // by itself, and the one the manual mode turned off says so.
   await page.goto('/system/crons')
-  const system = page.getByRole('region', { name: "Ostiole's cron jobs" })
+  const system = page.getByRole('region', { name: "Ostiole's Cron Jobs" })
   const row = (text: string) => system.getByRole('row').filter({ hasText: text })
   await expect(row('Check for system updates')).toContainText('0 4 * * *')
   await expect(row('Install system updates')).toContainText('0 4 * * 0')
@@ -337,7 +337,7 @@ test('the host and its leftover rules are reported, and nothing changes without 
 }) => {
   await login(page)
   await page.goto('/system/host')
-  const router = page.getByRole('region', { name: 'This router' })
+  const router = page.getByRole('region', { name: 'This Router' })
   for (const fact of ['Distribution', 'Package manager', 'Kernel', 'Addresses']) {
     await expect(router.getByRole('term').filter({ hasText: fact })).toBeVisible()
   }
@@ -348,7 +348,7 @@ test('the host and its leftover rules are reported, and nothing changes without 
 
   // The stand-in nft reports an iptables nat table beside Ostiole's own.
   await sidebar(page, 'Diagnostics', 'Ruleset')
-  const leftovers = page.getByRole('region', { name: 'Leftover rules' })
+  const leftovers = page.getByRole('region', { name: 'Leftover Rules' })
   await expect(leftovers.getByRole('row').filter({ hasText: 'ip nat' })).toContainText(
     'POSTROUTING',
   )

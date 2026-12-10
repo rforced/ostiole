@@ -98,7 +98,7 @@ async function remove(p: Passkey) {
 </script>
 
 <template>
-  <SectionCard title="Multi-factor authentication" flush>
+  <SectionCard title="Multi-Factor Authentication" flush>
     <template v-if="intro" #intro>{{ intro }}</template>
     <template #actions>
       <StatusBadge v-if="state" :state="totp ? 'on' : 'off'" />

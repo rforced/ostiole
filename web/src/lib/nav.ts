@@ -178,7 +178,7 @@ export const NAV: NavItem[] = [
       {
         path: 'proxy',
         ownHeader: true,
-        label: 'Reverse proxy',
+        label: 'Reverse Proxy',
         view: () => import('@/views/services/ProxyPage.vue'),
         tabs: [
           { value: 'service', label: 'Settings' },
@@ -298,12 +298,12 @@ export const NAV: NavItem[] = [
         needsConfig: true,
         tabs: [
           { value: 'certificates', label: 'Certificates' },
-          { value: 'accounts', label: 'ACME accounts' },
+          { value: 'accounts', label: 'ACME Accounts' },
         ],
       },
       {
         path: 'dns-providers',
-        label: 'DNS providers',
+        label: 'DNS Providers',
         view: () => import('@/views/system/DnsProvidersPage.vue'),
         needsConfig: true,
       },
@@ -314,12 +314,12 @@ export const NAV: NavItem[] = [
         adminOnly: true,
         tabs: [
           { value: 'accounts', label: 'Accounts' },
-          { value: 'audit', label: 'Audit log' },
+          { value: 'audit', label: 'Audit Log' },
         ],
       },
       {
         path: 'host',
-        label: 'Operating system',
+        label: 'Operating System',
         view: () => import('@/views/system/HostPage.vue'),
       },
       {
@@ -336,7 +336,7 @@ export const NAV: NavItem[] = [
         tabs: [
           { value: 'history', label: 'History' },
           { value: 'backup', label: 'Backup' },
-          { value: 'remote', label: 'Remote backup' },
+          { value: 'remote', label: 'Remote Backup' },
           { value: 'unused', label: 'Unused' },
         ],
       },
@@ -346,7 +346,7 @@ export const NAV: NavItem[] = [
         view: () => import('@/views/system/NotificationsPage.vue'),
         needsConfig: true,
       },
-      { path: 'crons', label: 'Cron jobs', view: () => import('@/views/system/CronsPage.vue') },
+      { path: 'crons', label: 'Cron Jobs', view: () => import('@/views/system/CronsPage.vue') },
     ],
   },
   {
@@ -356,7 +356,7 @@ export const NAV: NavItem[] = [
     pages: [
       {
         path: 'ping',
-        label: 'Ping and traceroute',
+        label: 'Ping and Traceroute',
         view: () => import('@/views/diagnostics/PingPage.vue'),
       },
       {
@@ -376,7 +376,7 @@ export const NAV: NavItem[] = [
       },
       {
         path: 'capture',
-        label: 'Packet capture',
+        label: 'Packet Capture',
         view: () => import('@/views/diagnostics/CapturePage.vue'),
       },
       {

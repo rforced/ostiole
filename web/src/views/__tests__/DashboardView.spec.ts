@@ -115,13 +115,13 @@ describe('DashboardView', () => {
   // every other card was still grey.
   it('holds the usage meters until the overview is in', async () => {
     const w = await mountDashboard()
-    for (const title of ['Interfaces', 'System', 'Busiest rules', 'Services', 'Router']) {
+    for (const title of ['Interfaces', 'System', 'Busiest Rules', 'Services', 'Router']) {
       expect(card(w, title).attributes('aria-busy')).toBe('true')
       expect(card(w, title).text()).toContain('Reading…')
     }
     expect(card(w, 'System').text()).not.toContain('12%')
     expect(card(w, 'System').text()).not.toContain('0.10')
-    expect(card(w, 'Busiest rules').text()).not.toContain('0 packets')
+    expect(card(w, 'Busiest Rules').text()).not.toContain('0 packets')
     expect(card(w, 'Router').text()).not.toContain('0 rules')
 
     answer(overview)
@@ -132,9 +132,9 @@ describe('DashboardView', () => {
 
   it('holds room for the cards every router has on a first visit', async () => {
     const w = await mountDashboard()
-    expect(titles(w)).toEqual(['Interfaces', 'System', 'Busiest rules', 'Services', 'Router'])
+    expect(titles(w)).toEqual(['Interfaces', 'System', 'Busiest Rules', 'Services', 'Router'])
     expect(reading(w, 'Interfaces')).toHaveLength(3)
-    expect(reading(w, 'Busiest rules')).toHaveLength(3)
+    expect(reading(w, 'Busiest Rules')).toHaveLength(3)
   })
 
   it('holds room in the shape the dashboard had last time', async () => {
@@ -153,18 +153,18 @@ describe('DashboardView', () => {
       'Interfaces',
       'System',
       'Gateways',
-      'Busiest rules',
+      'Busiest Rules',
       'Services',
-      'Recent leases',
+      'Recent Leases',
       'Router',
     ])
     expect(w.findAll('[data-reading] > .rounded-lg')).toHaveLength(2)
     expect(reading(w, 'Interfaces')).toHaveLength(4)
     expect(reading(w, 'Gateways')).toHaveLength(2)
-    expect(reading(w, 'Busiest rules')).toHaveLength(1)
+    expect(reading(w, 'Busiest Rules')).toHaveLength(1)
     // No leases last time: one line, as tall as the one that says so.
-    expect(reading(w, 'Recent leases')).toHaveLength(1)
-    expect(must(reading(w, 'Recent leases')[0]).find('td').attributes('colspan')).toBe('3')
+    expect(reading(w, 'Recent Leases')).toHaveLength(1)
+    expect(must(reading(w, 'Recent Leases')[0]).find('td').attributes('colspan')).toBe('3')
   })
 
   it('fills the cards in where they stand, and remembers their shape', async () => {
@@ -182,7 +182,7 @@ describe('DashboardView', () => {
       'Interfaces',
       'System',
       'Gateways',
-      'Busiest rules',
+      'Busiest Rules',
       'Services',
       'Router',
     ])
@@ -191,7 +191,7 @@ describe('DashboardView', () => {
     }
     expect(card(w, 'Gateways').text()).toContain('wan')
     expect(card(w, 'Interfaces').text()).toContain('No interfaces.')
-    expect(card(w, 'Busiest rules').text()).toContain('9 packets')
+    expect(card(w, 'Busiest Rules').text()).toContain('9 packets')
     expect(card(w, 'Router').text()).toContain('3 rules in 2 zones')
     expect(JSON.parse(localStorage.getItem(SHAPE_KEY) ?? 'null')).toEqual({
       warnings: 0,
@@ -221,7 +221,7 @@ describe('DashboardView', () => {
     expect(card(w, 'Traffic').findAll('[data-reading]')).toHaveLength(2)
 
     const busy = () => w.findAll('section[aria-busy="true"]').map((s) => s.get('h2').text())
-    const all = ['Interfaces', 'System', 'Traffic', 'Busiest rules', 'Services', 'Router']
+    const all = ['Interfaces', 'System', 'Traffic', 'Busiest Rules', 'Services', 'Router']
     answer({
       ...overview,
       interfaces: [{ name: 'eth0', zone: 'wan', external: true, present: true, configured: true }],
@@ -288,10 +288,10 @@ describe('DashboardView', () => {
         hidden: ['gateways', 'rules'],
       })
       const w = await mountDashboard()
-      expect(titles(w)).toEqual(['Interfaces', 'Router', 'Recent leases', 'Services', 'System'])
+      expect(titles(w)).toEqual(['Interfaces', 'Router', 'Recent Leases', 'Services', 'System'])
       answer({ ...overview, dhcp: { enabled: true } })
       await flushPromises()
-      expect(titles(w)).toEqual(['Interfaces', 'Router', 'Recent leases', 'Services', 'System'])
+      expect(titles(w)).toEqual(['Interfaces', 'Router', 'Recent Leases', 'Services', 'System'])
     })
 
     it('reads no usage while the System card is hidden, and reads it once shown', async () => {
@@ -338,7 +338,7 @@ describe('DashboardView', () => {
         hidden: [],
       })
       await flushPromises()
-      expect(titles(w)).toEqual(['Interfaces', 'Router', 'System', 'Busiest rules', 'Services'])
+      expect(titles(w)).toEqual(['Interfaces', 'Router', 'System', 'Busiest Rules', 'Services'])
     })
   })
 })

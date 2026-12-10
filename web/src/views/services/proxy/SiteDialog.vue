@@ -146,7 +146,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="site ? `Site ${site.id}` : 'Add site'"
+    :title="site ? `Site ${site.id}` : 'Add Site'"
     description="A set of hostnames served over HTTPS from a pool of backends."
   >
     <form id="site-form" class="space-y-4" @submit.prevent="save">

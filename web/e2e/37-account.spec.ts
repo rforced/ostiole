@@ -33,7 +33,7 @@ test('the account menu opens the Account page', async ({ page }) => {
   await items.filter({ hasText: 'Account' }).click()
   await expect(page).toHaveURL(/\/account$/)
   await expect(page.getByRole('heading', { name: 'Account', level: 1 })).toBeVisible()
-  for (const name of ['Password', 'Multi-factor authentication', 'API tokens', 'Sessions']) {
+  for (const name of ['Password', 'Multi-Factor Authentication', 'API Tokens', 'Sessions']) {
     await expect(region(page, name)).toBeVisible()
   }
 })
@@ -55,7 +55,7 @@ test('a viewer makes its own viewer token, which goes with the account', async (
   const viewer = await context.newPage()
   await signIn(viewer, 'quillon')
   await viewer.goto('/account')
-  const tokens = region(viewer, 'API tokens')
+  const tokens = region(viewer, 'API Tokens')
   await expect(tokens).toContainText('No tokens.')
   await tokens.getByRole('button', { name: 'Add token' }).click()
   const dialog = viewer.getByRole('dialog')
@@ -90,7 +90,7 @@ test('a viewer makes its own viewer token, which goes with the account', async (
 
   // The admin sees every account's tokens, and makes none there.
   await page.goto('/system/accounts')
-  const all = region(page, 'API tokens')
+  const all = region(page, 'API Tokens')
   await expect(all).toContainText("Every account's tokens. New ones are made on the Account page.")
   await expect(all.getByRole('button', { name: 'Add token' })).toHaveCount(0)
   const owned = all.getByRole('row').filter({ hasText: 'lantern-feed' })
@@ -106,7 +106,7 @@ test('a viewer makes its own viewer token, which goes with the account', async (
   await confirmDialog(page, { typed: 'quillon' })
   await expect(accounts.getByRole('row').filter({ hasText: 'quillon' })).toHaveCount(0)
   await page.reload()
-  await expect(region(page, 'API tokens')).toContainText('No tokens.')
+  await expect(region(page, 'API Tokens')).toContainText('No tokens.')
   await expect(page.getByText('lantern-feed')).toHaveCount(0)
   await context.close()
 })

@@ -177,7 +177,7 @@ async function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="tunnel ? `Tunnel ${tunnel.name}` : 'Add WireGuard tunnel'"
+    :title="tunnel ? `Tunnel ${tunnel.name}` : 'Add WireGuard Tunnel'"
     description="Its zone decides which rules apply to what comes out of it."
   >
     <form id="tunnel-form" class="space-y-4" @submit.prevent="save">

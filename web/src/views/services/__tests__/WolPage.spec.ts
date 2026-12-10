@@ -119,7 +119,7 @@ describe('WolPage', () => {
     for (const label of ['Wake', 'Wake all', 'Add device', 'Edit'])
       expect(button(wrapper, label)).toBeUndefined()
     expect(button(row(wrapper, 'NAS'), 'View')).toBeTruthy()
-    expect(wrapper.text()).not.toContain('Wake a device')
+    expect(wrapper.text()).not.toContain('Wake a Device')
   })
 
   it('adds a device to the draft, written the way the server wants it', async () => {

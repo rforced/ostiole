@@ -68,8 +68,9 @@ function blank(): AggregateForm {
 }
 
 const isBond = computed(() => props.kind === 'bond')
+const kindTitle = computed(() => (isBond.value ? 'Bond' : 'Bridge'))
 const title = computed(() =>
-  props.iface ? `${isBond.value ? 'Bond' : 'Bridge'} ${props.iface.name}` : `Add ${props.kind}`,
+  props.iface ? `${kindTitle.value} ${props.iface.name}` : `Add ${kindTitle.value}`,
 )
 
 /** The kernel checks an 802.3ad or adaptive bond's members even at 0. */

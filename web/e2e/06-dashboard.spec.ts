@@ -14,7 +14,7 @@ test('the dashboard summarises interfaces, rules, services, and warnings', async
   await expect(interfaces).toContainText('wan')
 
   // Counters come from the kernel (the stub nft here).
-  const rules = page.getByRole('region', { name: 'Busiest rules' })
+  const rules = page.getByRole('region', { name: 'Busiest Rules' })
   await expect(rules).toContainText('Allow LAN to any')
   await expect(rules).toContainText('42')
   await expect(rules).toContainText('Blocked by the default policy: 9 packets')
@@ -43,18 +43,18 @@ test('the dashboard keeps the layout this browser gives it', async ({ page }) =>
   expect(await before('rules', 'router')).toBe(true)
 
   await page.getByRole('button', { name: 'Layout' }).click()
-  const dialog = page.getByRole('dialog', { name: 'Dashboard layout' })
+  const dialog = page.getByRole('dialog', { name: 'Dashboard Layout' })
   await expect(dialog.getByRole('button', { name: 'Restore' })).toHaveCount(0)
 
   await dialog.getByRole('switch', { name: 'Show Services' }).uncheck()
   await expect(page.locator('[data-card="services"]')).toHaveCount(0)
 
-  // Router onto the slot Busiest rules holds, with the mouse.
+  // Router onto the slot Busiest Rules holds, with the mouse.
   const handle = await dialog
     .locator('li', { hasText: 'Router' })
     .locator('[data-handle]')
     .boundingBox()
-  const target = await dialog.locator('li', { hasText: 'Busiest rules' }).boundingBox()
+  const target = await dialog.locator('li', { hasText: 'Busiest Rules' }).boundingBox()
   if (!handle || !target) throw new Error('the drag handle or its target is not on the page')
   await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2)
   await page.mouse.down()

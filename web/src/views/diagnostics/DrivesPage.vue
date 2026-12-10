@@ -398,7 +398,7 @@ const hasLBA = (drive: Drive) =>
         </div>
 
         <div class="space-y-4">
-          <h3 class="group-title">Self-test log</h3>
+          <h3 class="group-title">Self-Test Log</h3>
           <div class="overflow-x-auto">
             <table class="table">
               <thead>

@@ -84,7 +84,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="zone ? `Busy hosts on ${zone.name}` : 'Hold back busy hosts'"
+    :title="zone ? `Busy Hosts on ${zone.name}` : 'Hold Back Busy Hosts'"
     description="A device with a lot of connections open at once is usually sharing files, whatever port it is doing it on. Its connections past the limit go in a lower priority until it settles down."
   >
     <form id="busy-hosts-form" class="space-y-4" @submit.prevent="save">

@@ -50,7 +50,7 @@ test('add a tunnel from a file and apply it', async ({ page }) => {
   ).toBeVisible()
 
   await page.getByRole('button', { name: 'Add from file' }).click()
-  const dialog = page.getByRole('dialog', { name: 'Add OpenVPN tunnel from file' })
+  const dialog = page.getByRole('dialog', { name: 'Add OpenVPN Tunnel from File' })
   await dialog.getByLabel('File', { exact: true }).fill(FILE)
   await expect(dialog).toContainText('vpn.example:1194')
   await expect(dialog.getByLabel('Interface name')).toHaveValue('ovpn0')

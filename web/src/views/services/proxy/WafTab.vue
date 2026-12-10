@@ -30,7 +30,7 @@ function edit(profile: WAFProfile) {
 
 <template>
   <div class="space-y-5">
-    <SectionCard title="WAF profiles" :count="profiles.length" flush>
+    <SectionCard title="WAF Profiles" :count="profiles.length" flush>
       <template v-if="!auth.readOnly" #actions>
         <button type="button" class="btn-secondary" @click="add">
           <Plus class="size-4" aria-hidden="true" /> Add profile

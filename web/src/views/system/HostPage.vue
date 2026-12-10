@@ -46,7 +46,7 @@ function unitClass(u: UnitState) {
 </script>
 
 <template>
-  <SectionCard title="This router">
+  <SectionCard title="This Router">
     <template #intro>
       What Ostiole found underneath itself. To put the packages and units back, run
       <code class="font-mono text-code">ostiole repair</code> on the console.

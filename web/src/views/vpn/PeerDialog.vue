@@ -438,7 +438,7 @@ async function copyFile() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="device ? `File for ${device.name}` : peer ? `Peer ${peer.name}` : 'Add peer'"
+    :title="device ? `File for ${device.name}` : peer ? `Peer ${peer.name}` : 'Add Peer'"
     :description="`On ${current?.name ?? 'the tunnel'}.`"
   >
     <div v-if="device" class="space-y-4">

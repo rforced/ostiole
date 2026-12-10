@@ -187,7 +187,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="gateway ? `Gateway ${gateway.name}` : 'Add gateway'"
+    :title="gateway ? `Gateway ${gateway.name}` : 'Add Gateway'"
     :description="
       onTailscale
         ? 'With the exit node down, its traffic is dropped.'

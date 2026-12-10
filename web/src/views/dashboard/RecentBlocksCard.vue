@@ -31,7 +31,7 @@ function pieces(addr: string | undefined, port: number | undefined) {
 </script>
 
 <template>
-  <SectionCard title="Recent blocks" flush :aria-busy="loaded ? undefined : 'true'">
+  <SectionCard title="Recent Blocks" flush :aria-busy="loaded ? undefined : 'true'">
     <table class="table">
       <thead>
         <tr>

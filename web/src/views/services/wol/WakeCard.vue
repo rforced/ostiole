@@ -39,7 +39,7 @@ function send() {
 </script>
 
 <template>
-  <SectionCard title="Wake a device">
+  <SectionCard title="Wake a Device">
     <form class="form-row" @submit.prevent="send">
       <FormField id="wol-once-mac" label="MAC address">
         <input

@@ -46,7 +46,7 @@ const thisStep = () => Math.floor(Date.now() / 30_000)
 const nextCode = (secret: string) => code(secret, thisStep() + 1)
 
 const card = (page: Page) =>
-  page.getByRole('region', { name: 'Multi-factor authentication', exact: true })
+  page.getByRole('region', { name: 'Multi-Factor Authentication', exact: true })
 
 const OFF = 'Sign-in asks for your password alone.'
 const ON = 'Sign-in asks for a code from your authenticator app after your password.'
@@ -93,7 +93,7 @@ async function setUpAuthenticator(page: Page) {
 async function openRemoveApp(page: Page, password: string) {
   const app = card(page).getByRole('group', { name: 'Authenticator app' })
   await app.getByRole('button', { name: 'Remove', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: 'Remove the authenticator app' })
+  const dialog = page.getByRole('dialog', { name: 'Remove the Authenticator App' })
   await dialog.getByLabel('Password', { exact: true }).fill(password)
   return dialog
 }
@@ -199,7 +199,7 @@ test('a passkey made at a host name signs in on its own, or after the password',
 
   // The password is checked before the browser is asked for a passkey.
   await card(page).getByRole('button', { name: 'Add passkey' }).click()
-  const dialog = page.getByRole('dialog', { name: 'Add passkey' })
+  const dialog = page.getByRole('dialog', { name: 'Add Passkey' })
   await expect(dialog).toContainText('Made for localhost. It signs in only there.')
   await dialog.getByLabel('Name', { exact: true }).fill('laptop')
   await dialog.getByLabel('Password', { exact: true }).fill('not the password')

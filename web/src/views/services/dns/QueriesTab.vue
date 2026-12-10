@@ -172,7 +172,7 @@ function explain(name: string) {
     <LogRetention
       v-model="retention"
       log="queries"
-      title="Query log"
+      title="Query Log"
       :intro="keptLine(filesOn)"
       :off="!enabled"
     >

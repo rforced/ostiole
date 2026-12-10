@@ -123,7 +123,7 @@ function reverted() {
 <template>
   <div class="mx-auto max-w-2xl space-y-5">
     <PageHeader
-      title="Set up this router"
+      title="Set Up This Router"
       intro="Pick the interface facing your network and the one facing the internet."
     />
 
@@ -231,7 +231,7 @@ function reverted() {
       </div>
     </form>
 
-    <SectionCard v-if="preview && !applied" title="What will be applied">
+    <SectionCard v-if="preview && !applied" title="What Will Be Applied">
       <ul class="list-disc space-y-1 pl-5">
         <li v-for="z in preview.zones" :key="z.name">
           Zone <span class="font-mono">{{ z.name }}</span

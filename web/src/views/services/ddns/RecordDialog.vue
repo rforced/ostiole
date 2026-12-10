@@ -100,7 +100,7 @@ function problem() {
   if (!name.value) return 'A name is needed.'
   if (!f.ipv4 && !f.ipv6) return 'Keep the A record, the AAAA record or both.'
   if (!found.value) {
-    return `No DNS provider holds ${name.value}. Add its domain to one under System › DNS providers.`
+    return `No DNS provider holds ${name.value}. Add its domain to one under System › DNS Providers.`
   }
   if (props.kinds.length && !kind.value) {
     return `${found.value.provider.id} cannot keep a dynamic DNS record.`
@@ -161,7 +161,7 @@ function sentence(r: CheckResult) {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="record ? `Record ${record.name}` : 'Add record'"
+    :title="record ? `Record ${record.name}` : 'Add Record'"
     description="Anyone can look this name up."
   >
     <form id="ddns-record-form" class="space-y-4" @submit.prevent="save">

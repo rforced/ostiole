@@ -14,7 +14,7 @@ test('the page is honest about the sidecar not being installed', async ({ page }
   await login(page)
   await page.goto('/services/proxy')
   await expect(
-    page.getByRole('heading', { name: 'Reverse proxy', exact: true, level: 1 }),
+    page.getByRole('heading', { name: 'Reverse Proxy', exact: true, level: 1 }),
   ).toBeVisible()
   // The e2e server is not root and has no ostiole-proxy, so the strip says
   // so rather than the page claiming the proxy runs.

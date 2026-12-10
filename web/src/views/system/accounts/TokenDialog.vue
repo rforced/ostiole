@@ -53,7 +53,7 @@ function submit() {
   <AppDialog
     v-model:open="open"
     :read-only="false"
-    title="Add token"
+    title="Add Token"
     description="The secret is shown once and never stored."
   >
     <form id="token-form" class="space-y-4" @submit.prevent="submit">

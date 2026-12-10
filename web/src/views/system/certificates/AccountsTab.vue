@@ -28,7 +28,7 @@ function edit(account: ACMEAccount) {
 <template>
   <div class="space-y-5">
     <SectionCard
-      title="ACME accounts"
+      title="ACME Accounts"
       :count="config.acmeAccounts.length"
       intro="One account per CA. The key is generated here and kept in the configuration."
       flush

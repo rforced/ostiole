@@ -6,16 +6,16 @@ test.describe.configure({ mode: 'serial' })
 test('schedule a nightly backup and see what the router does by itself', async ({ page }) => {
   await login(page)
   await page.goto('/system/crons')
-  // Exact: the page also has a "Your cron jobs" heading, which a substring
+  // Exact: the page also has a "Your Cron Jobs" heading, which a substring
   // match resolves to as well.
   await expect(
-    page.getByRole('heading', { name: 'Cron jobs', exact: true, level: 1 }),
+    page.getByRole('heading', { name: 'Cron Jobs', exact: true, level: 1 }),
   ).toBeVisible()
 
   // The work Ostiole does on its own account is listed whether or not
   // anyone has configured a cron, and every timer the daemon starts is
   // on it.
-  const system = page.getByRole('region', { name: "Ostiole's cron jobs" })
+  const system = page.getByRole('region', { name: "Ostiole's Cron Jobs" })
   await expect(system).toContainText('Refresh firewall alias lists')
   await expect(system).toContainText('Refresh DNS block lists')
   // One gateway has nowhere to fail over to, so only the probing is promised.

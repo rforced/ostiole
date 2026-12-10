@@ -61,7 +61,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="server ? server.host : 'Add time server'"
+    :title="server ? server.host : 'Add Time Server'"
     description="The clock follows the servers that agree with each other."
   >
     <form id="time-server-form" class="space-y-4" @submit.prevent="save">

@@ -123,7 +123,7 @@ describe('MfaCard', () => {
     const wrapper = await open(mfa())
     await button(group(wrapper, 'Authenticator app'), 'Replace').trigger('click')
     await flushPromises()
-    expect(dialog(wrapper).get('h2').text()).toBe('Replace authenticator app')
+    expect(dialog(wrapper).get('h2').text()).toBe('Replace Authenticator App')
     expect(api.auth.totpStart).toHaveBeenCalledOnce()
   })
 
@@ -217,7 +217,7 @@ describe('MfaCard', () => {
   it('removes the app on the password, naming the passkeys that go with it', async () => {
     const wrapper = await open(mfa({ passkeys: [passkey('a1', 'Laptop')] }))
     await button(group(wrapper, 'Authenticator app'), 'Remove').trigger('click')
-    expect(dialog(wrapper).get('h2').text()).toBe('Remove the authenticator app')
+    expect(dialog(wrapper).get('h2').text()).toBe('Remove the Authenticator App')
     expect(dialog(wrapper).get('li').text()).toBe('Laptop')
     await wrapper.get('#remove-app-password').setValue('pw pw pw pw pw')
     vi.mocked(api.auth.mfaClear).mockResolvedValue(undefined)

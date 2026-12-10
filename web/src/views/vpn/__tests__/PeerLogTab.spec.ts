@@ -97,7 +97,7 @@ describe('PeerLogTab', () => {
     expect(must(rows[0]).find('.badge').classes()).toContain('badge-warn')
     expect(must(rows[1]).text()).toContain('wg0')
     expect(must(rows[1]).text()).toContain('203.0.113.5:51820')
-    expect(wrapper.text()).toContain('WireGuard log')
+    expect(wrapper.text()).toContain('WireGuard Log')
   })
 
   it('shows Tailscale peers without a tunnel column', async () => {

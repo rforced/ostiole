@@ -54,7 +54,7 @@ async function run(kind: 'ping' | 'trace') {
 
 <template>
   <div class="space-y-5">
-    <SectionCard title="Ping and traceroute">
+    <SectionCard title="Ping and Traceroute">
       <p v-if="auth.readOnly" class="text-ink-muted">Only an operator or an admin can run these.</p>
       <form v-else class="form-row" @submit.prevent="run('ping')">
         <FormField id="dg-target" label="Target" hint="An address or a name this router resolves.">

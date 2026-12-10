@@ -94,7 +94,7 @@ const empty = computed(() => {
 
 <template>
   <div class="space-y-5">
-    <LogRetention v-model="retention" log="firewall" title="Firewall log">
+    <LogRetention v-model="retention" log="firewall" title="Firewall Log">
       <ToggleRow
         v-model="logDrops"
         label="Log dropped packets"

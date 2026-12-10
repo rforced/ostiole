@@ -44,7 +44,7 @@ const empty = computed(() => {
 </script>
 
 <template>
-  <SectionCard ref="card" title="Gateway events" flush>
+  <SectionCard ref="card" title="Gateway Events" flush>
     <template #intro>
       {{ log.updatedAt.value ? heldLine(log.held.value, log.oldest.value) : '' }}
       Kept 30 days.

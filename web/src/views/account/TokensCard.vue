@@ -83,7 +83,7 @@ async function deleteToken(id: string) {
 </script>
 
 <template>
-  <SectionCard title="API tokens" :count="tokens.length" flush>
+  <SectionCard title="API Tokens" :count="tokens.length" flush>
     <template #intro>
       Sent as <span class="font-mono">Authorization: Bearer ost_…</span>.
     </template>

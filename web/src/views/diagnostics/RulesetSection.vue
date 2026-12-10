@@ -60,7 +60,7 @@ const render = useAsync(async (what: string) => {
 </script>
 
 <template>
-  <SectionCard title="Rendered configuration">
+  <SectionCard title="Rendered Configuration">
     <template #actions>
       <button
         type="button"

@@ -163,7 +163,7 @@ function edit(r: DDNSRecord) {
         <p class="text-sm">
           No DNS provider can keep a record yet. Add a {{ kindNames }} provider with its domain
           under
-          <RouterLink to="/system/dns-providers" class="link">System › DNS providers</RouterLink>.
+          <RouterLink to="/system/dns-providers" class="link">System › DNS Providers</RouterLink>.
         </p>
       </div>
       <table class="table table-stack">

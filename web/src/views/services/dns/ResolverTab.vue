@@ -394,7 +394,7 @@ function toggleInterface(name: string, on: boolean) {
     </SectionCard>
 
     <SectionCard
-      title="Domain overrides"
+      title="Domain Overrides"
       :count="domains.length"
       intro="A domain here goes to its own resolvers, and stops answering while they are unreachable."
       flush

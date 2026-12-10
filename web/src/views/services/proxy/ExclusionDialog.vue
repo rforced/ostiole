@@ -43,7 +43,7 @@ watch(
 
 const editing = computed(() => props.index >= 0)
 const title = computed(() =>
-  editing.value ? `Exclusion of rule ${props.exclusion?.rule}` : 'Add exclusion',
+  editing.value ? `Exclusion of Rule ${props.exclusion?.rule}` : 'Add Exclusion',
 )
 
 const entry = computed(() => ({

@@ -207,7 +207,7 @@ const lists = sort.sorted
 
 <template>
   <div class="space-y-5">
-    <SectionCard title="Block lists" :locked="auth.readOnly">
+    <SectionCard title="Block Lists" :locked="auth.readOnly">
       <template #actions>
         <ToggleRow
           v-model="blocking.enabled"

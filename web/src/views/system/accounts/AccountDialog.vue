@@ -29,7 +29,7 @@ function submit() {
 </script>
 
 <template>
-  <AppDialog v-model:open="open" title="Add account" description="They can sign in at once.">
+  <AppDialog v-model:open="open" title="Add Account" description="They can sign in at once.">
     <form id="user-form" class="space-y-4" @submit.prevent="submit">
       <FormField id="user-name" label="Username">
         <input

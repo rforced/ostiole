@@ -76,7 +76,7 @@ const entries = computed(() => [
 <template>
   <div class="space-y-5">
     <SectionCard
-      title="Busy hosts"
+      title="Busy Hosts"
       :count="config.busyZones.length"
       intro="A device with a lot of connections open at once is usually sharing files, whatever port
         it is doing it on and however well encrypted. Counting them catches that where a list of
@@ -135,7 +135,7 @@ const entries = computed(() => [
     </SectionCard>
 
     <SectionCard
-      title="Rules and port forwards"
+      title="Rules and Port Forwards"
       :count="entries.length"
       intro="A priority is set on the rule or port forward that admits the traffic, and follows the
         connection both ways. Anything not listed here keeps whatever marking its device asked for."

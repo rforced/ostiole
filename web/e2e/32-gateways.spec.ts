@@ -64,7 +64,7 @@ test('a gateway that stops answering goes down, and comes back', async ({ page, 
   await page.goto('/routing')
   const badge = gatewayRow(page, wan.name).locator('.badge').first()
   await expect(badge).toHaveText('up', { timeout: 15_000 })
-  const events = card(page, 'Gateway events')
+  const events = card(page, 'Gateway Events')
 
   answers(server, { '192.0.2.1': { silent: true } })
   await expect(badge).toHaveText('down', { timeout: 15_000 })
@@ -101,7 +101,7 @@ test('a gateway that never answered says so, until it has a monitor', async ({ p
   await expect(row.locator('.badge').first()).toHaveText('never answered', { timeout: 15_000 })
   await expect(row).toContainText('Set a monitor address, or remove the gateway.')
   await page.getByRole('tab', { name: 'Events' }).click()
-  const events = card(page, 'Gateway events')
+  const events = card(page, 'Gateway Events')
   await expect(events.getByRole('row').filter({ hasText: 'Never answered' })).toContainText('lte')
 
   await page.getByRole('tab', { name: 'Gateways' }).click()
@@ -133,7 +133,7 @@ test("the gateways' history and events clear", async ({ page }) => {
   expect((await cleared).status()).toBe(200)
 
   await page.getByRole('tab', { name: 'Events' }).click()
-  const events = card(page, 'Gateway events')
+  const events = card(page, 'Gateway Events')
   await events.getByRole('button', { name: 'Clear', exact: true }).click()
   await confirmDialog(page, { confirm: 'Clear' })
   await expect(events).toContainText('No events.')

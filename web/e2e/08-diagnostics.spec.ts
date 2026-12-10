@@ -7,7 +7,7 @@ test('the ping form returns a result or an error, and never hangs', async ({ pag
   await login(page)
   await page.goto('/diagnostics')
   await expect(page).toHaveURL(/\/diagnostics\/ping$/)
-  await expect(page.getByRole('heading', { name: 'Ping and traceroute', level: 1 })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Ping and Traceroute', level: 1 })).toBeVisible()
 
   // The loopback always answers, so this works even in a test sandbox.
   await page.getByLabel('Target').fill('127.0.0.1')

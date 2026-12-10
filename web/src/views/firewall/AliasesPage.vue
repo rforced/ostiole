@@ -265,7 +265,7 @@ async function readEntries(q: string, offset: number, limit: number) {
     <AliasDialog v-model:open="open" :alias="editing" :feeds="status" />
     <ListContentsDialog
       v-model:open="showingOpen"
-      :title="`Entries fetched for ${showing?.name ?? ''}`"
+      :title="`Entries Fetched for ${showing?.name ?? ''}`"
       label="Entries"
       :placeholder="showing?.type === 'ports' ? 'port' : 'address or network'"
       :read="readEntries"

@@ -168,7 +168,7 @@ test('an alias with two URL lines fetches both lists', async ({ page }) => {
 
   // What it fetched can be read, and an address finds the network holding it.
   await row.getByRole('button', { name: '5 fetched for cloud' }).click()
-  const fetched = page.getByRole('dialog', { name: 'Entries fetched for cloud' })
+  const fetched = page.getByRole('dialog', { name: 'Entries Fetched for cloud' })
   const entries = fetched.getByRole('list', { name: 'Entries' })
   await expect(entries.getByRole('listitem')).toHaveCount(5)
   await fetched.getByLabel('Search').fill('2001:db8:b::1')

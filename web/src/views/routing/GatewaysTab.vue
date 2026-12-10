@@ -272,7 +272,7 @@ function tierSummary(group: GatewayGroup) {
     </SectionCard>
 
     <SectionCard
-      title="Detected routes"
+      title="Detected Routes"
       :count="detected.length"
       intro="The default routes this router has right now, whether Ostiole put them there or not."
       flush
@@ -335,7 +335,7 @@ function tierSummary(group: GatewayGroup) {
       </table>
     </SectionCard>
 
-    <SectionCard title="Gateway groups" :count="groupRows.length" flush>
+    <SectionCard title="Gateway Groups" :count="groupRows.length" flush>
       <template v-if="!auth.readOnly" #actions>
         <button
           type="button"

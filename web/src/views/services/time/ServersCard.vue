@@ -87,7 +87,7 @@ function useDefaults() {
 
 <template>
   <SectionCard
-    title="Time servers"
+    title="Time Servers"
     :count="servers.length"
     :intro="usingDefaults ? `These follow Ostiole's defaults until you edit the list.` : ''"
     flush

@@ -209,7 +209,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="rule?.id ? `Rule ${rule.id}` : `Add rule in ${zoneName}`"
+    :title="rule?.id ? `Rule ${rule.id}` : `Add Rule in ${zoneName}`"
     :description="`Traffic entering ${zoneName}, whether for this router or forwarded through it.`"
   >
     <form id="rule-form" class="space-y-4" @submit.prevent="save">

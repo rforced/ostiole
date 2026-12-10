@@ -75,7 +75,7 @@ const dnsHint = computed(() => {
 </script>
 
 <template>
-  <SectionCard title="System settings" :locked="auth.readOnly">
+  <SectionCard title="System Settings" :locked="auth.readOnly">
     <div class="space-y-4">
       <div class="fields fields-card">
         <FormField id="sys-hostname" label="Hostname">

@@ -54,7 +54,7 @@ async function submit() {
   <AppDialog
     v-model:open="open"
     :read-only="false"
-    title="Add passkey"
+    title="Add Passkey"
     :description="rpId ? `Made for ${rpId}. It signs in only there.` : ''"
   >
     <form id="passkey-form" class="space-y-4" @submit.prevent="submit">

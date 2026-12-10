@@ -61,7 +61,7 @@ describe('NatPage automatic rules', () => {
   it('lists what automatic mode writes, locked', async () => {
     const { config, wrapper } = await mountPage(draft('automatic'))
     expect(api.systemNat).toHaveBeenCalledWith(config.draft)
-    expect(wrapper.text()).toContain('Automatic rules')
+    expect(wrapper.text()).toContain('Automatic Rules')
     const row = must(rows(wrapper).find((r) => r.text().includes('any IPv4')))
     expect(row.text()).toContain('wan')
     expect(row.text()).toContain('eth0')
@@ -99,7 +99,7 @@ describe('NatPage automatic rules', () => {
     'lists none in %s mode, whatever the last read said',
     async (mode) => {
       const { wrapper } = await mountPage(draft(mode))
-      expect(wrapper.text()).not.toContain('Automatic rules')
+      expect(wrapper.text()).not.toContain('Automatic Rules')
       expect(wrapper.text()).not.toContain('any IPv4')
     },
   )

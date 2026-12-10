@@ -75,7 +75,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="schedule ? `Schedule ${schedule.name}` : 'Add schedule'"
+    :title="schedule ? `Schedule ${schedule.name}` : 'Add Schedule'"
     description="Rules that name this schedule match only inside the window. An end before the start runs over midnight."
   >
     <form id="schedule-form" class="space-y-4" @submit.prevent="save">

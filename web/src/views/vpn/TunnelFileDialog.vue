@@ -147,7 +147,7 @@ async function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    title="Add tunnel from file"
+    title="Add Tunnel from File"
     description="A wg-quick file, as a provider or another router hands it out."
   >
     <form id="tunnel-file-form" class="space-y-4" @submit.prevent="save">

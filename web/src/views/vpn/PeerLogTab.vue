@@ -32,6 +32,8 @@ type Kind = 'wireguard' | 'tailscale'
 
 interface KindSpec {
   title: string
+  /** What a sentence calls the log. */
+  name: string
   setting: 'wireguardLog' | 'tailscaleLog'
   intro: string
   read: (params: Record<string, unknown>, signal: AbortSignal) => Promise<PeerLogPage>
@@ -44,7 +46,8 @@ interface KindSpec {
 
 const KINDS: Record<Kind, KindSpec> = {
   wireguard: {
-    title: 'WireGuard log',
+    title: 'WireGuard Log',
+    name: 'WireGuard log',
     setting: 'wireguardLog',
     intro:
       'Each peer connecting, going quiet after three minutes without a handshake, and roaming.',
@@ -56,7 +59,8 @@ const KINDS: Record<Kind, KindSpec> = {
     where: 'Endpoint',
   },
   tailscale: {
-    title: 'Tailscale log',
+    title: 'Tailscale Log',
+    name: 'Tailscale log',
     setting: 'tailscaleLog',
     intro: 'Each peer going online and offline, and the way its traffic goes.',
     read: (params, signal) => api.tailscale.log(params, signal),
@@ -133,7 +137,7 @@ const QUIET = ['quiet', 'offline']
         <LiveButton v-model="live" :failing="Boolean(error)" />
         <ClearLogButton
           v-if="kept"
-          :name="spec.title"
+          :name="spec.name"
           noun="event"
           :busy="clear.busy.value"
           @confirm="clear.run()"
@@ -142,7 +146,7 @@ const QUIET = ['quiet', 'offline']
       <div class="card-strip space-y-2">
         <SearchBox v-model="query" :placeholder="spec.placeholder" />
         <p v-if="!kept" class="text-ink-muted">
-          The {{ spec.title }} is kept at the Info and Debug log levels, under
+          The {{ spec.name }} is kept at the Info and Debug log levels, under
           <RouterLink to="/system/general" class="link">System › General</RouterLink>.
         </p>
         <p v-else-if="off" class="text-ink-muted">{{ spec.off }}</p>

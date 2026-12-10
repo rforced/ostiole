@@ -153,7 +153,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="iface ? `Speed of ${iface.name}` : 'Set a speed'"
+    :title="iface ? `Speed of ${iface.name}` : 'Set a Speed'"
     description="Give the speed the line really reaches. The router then holds the queue here instead of leaving it in the equipment at the other end."
   >
     <form id="bandwidth-form" class="space-y-4" @submit.prevent="save">

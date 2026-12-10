@@ -84,7 +84,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="rule ? `Outbound NAT ${rule.id}` : 'Add outbound rule'"
+    :title="rule ? `Outbound NAT ${rule.id}` : 'Add Outbound Rule'"
     description="With nothing else set it masquerades everything leaving the zone."
   >
     <form id="outbound-form" class="space-y-4" @submit.prevent="save">

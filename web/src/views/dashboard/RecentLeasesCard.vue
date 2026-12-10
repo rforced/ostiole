@@ -27,7 +27,7 @@ function left(l: Lease) {
 </script>
 
 <template>
-  <SectionCard title="Recent leases" flush :aria-busy="loaded ? undefined : 'true'">
+  <SectionCard title="Recent Leases" flush :aria-busy="loaded ? undefined : 'true'">
     <table class="table">
       <thead>
         <tr>

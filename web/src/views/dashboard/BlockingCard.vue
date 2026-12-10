@@ -38,7 +38,7 @@ const blockedPct = computed(() => {
 </script>
 
 <template>
-  <SectionCard title="DNS blocking" :aria-busy="loaded ? undefined : 'true'">
+  <SectionCard title="DNS Blocking" :aria-busy="loaded ? undefined : 'true'">
     <template v-if="!loaded">
       <p class="sr-only">Reading…</p>
       <dl class="kv" aria-hidden="true" data-reading>

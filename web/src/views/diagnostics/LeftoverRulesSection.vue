@@ -47,7 +47,7 @@ async function flush(tables: string[]) {
 
 <template>
   <SectionCard
-    title="Leftover rules"
+    title="Leftover Rules"
     :count="legacy.length"
     intro="Rules an older firewall left in the kernel. They still filter traffic, and Ostiole
       never clears anybody else's rules on its own."

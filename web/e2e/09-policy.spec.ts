@@ -125,7 +125,7 @@ test('a default route the kernel already has is offered as a gateway', async ({ 
   await page.goto('/routing')
   const gateways = page.getByRole('region', { name: 'Gateways', exact: true }).getByRole('table')
   const detected = page
-    .getByRole('region', { name: 'Detected routes', exact: true })
+    .getByRole('region', { name: 'Detected Routes', exact: true })
     .getByRole('table')
 
   // This machine has a default route of its own; no configured gateway

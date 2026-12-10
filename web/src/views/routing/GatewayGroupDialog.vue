@@ -106,7 +106,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="group ? `Group ${group.name}` : 'Add gateway group'"
+    :title="group ? `Group ${group.name}` : 'Add Gateway Group'"
     description="The lowest tier that is up carries the traffic. Gateways in the same tier share it."
   >
     <form id="gateway-group-form" class="space-y-4" @submit.prevent="save">

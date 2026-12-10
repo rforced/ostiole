@@ -118,7 +118,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="account ? `Account ${account.id}` : 'Add ACME account'"
+    :title="account ? `Account ${account.id}` : 'Add ACME Account'"
     :read-only="!auth.isAdmin"
   >
     <form id="acme-account-form" class="space-y-4" @submit.prevent="save">

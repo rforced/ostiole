@@ -52,7 +52,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="entry ? `Access list entry ${index + 1}` : 'Add access list entry'"
+    :title="entry ? `Access List Entry ${index + 1}` : 'Add Access List Entry'"
     description="The first entry that matches the request decides it."
   >
     <form id="acl-form" class="space-y-4" @submit.prevent="save">

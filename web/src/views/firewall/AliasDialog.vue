@@ -225,7 +225,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="alias ? `Alias ${alias.name}` : 'Add alias'"
+    :title="alias ? `Alias ${alias.name}` : 'Add Alias'"
     description="Renaming it updates every rule that names it."
   >
     <form id="alias-form" class="space-y-4" @submit.prevent="save">

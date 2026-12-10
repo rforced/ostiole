@@ -45,7 +45,7 @@ function save() {
 </script>
 
 <template>
-  <AppDialog v-model:open="open" :title="route ? `Route ${route.id}` : 'Add static route'">
+  <AppDialog v-model:open="open" :title="route ? `Route ${route.id}` : 'Add Static Route'">
     <form id="static-route-form" class="space-y-4" @submit.prevent="save">
       <FormField id="rt-desc" label="Description">
         <input id="rt-desc" v-model="form.description" class="input" />

@@ -315,7 +315,7 @@ describe('RuleDialog prefill', () => {
       enabled: false,
     })
     const { wrapper, config } = openPrefill(value)
-    expect(wrapper.findComponent(stubs.AppDialog).props('title')).toBe('Add rule in wan')
+    expect(wrapper.findComponent(stubs.AppDialog).props('title')).toBe('Add Rule in wan')
     await wrapper.get('form').trigger('submit')
     expect({ ...must(config.rules[0]), id: '' }).toEqual({ ...value, id: '' })
   })

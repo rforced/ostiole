@@ -28,7 +28,7 @@ watch(open, (on) => {
 })
 
 const title = computed(() =>
-  props.override ? `Domain ${props.override.domain}` : 'Add domain override',
+  props.override ? `Domain ${props.override.domain}` : 'Add Domain Override',
 )
 
 function save() {

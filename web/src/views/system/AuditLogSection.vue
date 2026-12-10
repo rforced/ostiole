@@ -38,7 +38,7 @@ const empty = computed(() => {
 </script>
 
 <template>
-  <SectionCard ref="card" title="Audit log" flush>
+  <SectionCard ref="card" title="Audit Log" flush>
     <template #intro>
       {{ log.updatedAt.value ? heldLine(log.held.value, log.oldest.value) : '' }}
       Kept a year on this router, through restarts and updates.

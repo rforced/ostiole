@@ -54,7 +54,7 @@ describe('RulesetPage', () => {
     const wrapper = await page()
     const html = wrapper.html()
     expect(html.indexOf('ruleset-section-stub')).toBeGreaterThan(-1)
-    expect(html.indexOf('Leftover rules')).toBeGreaterThan(html.indexOf('ruleset-section-stub'))
+    expect(html.indexOf('Leftover Rules')).toBeGreaterThan(html.indexOf('ruleset-section-stub'))
     expect(wrapper.text()).toContain('ip filter')
     expect(wrapper.text()).toContain('Belongs to Docker, so it is left alone.')
   })

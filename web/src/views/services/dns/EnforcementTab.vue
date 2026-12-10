@@ -91,7 +91,7 @@ const exemptDestinations = aliasField('exemptDestinations')
       </div>
     </SectionCard>
 
-    <SectionCard title="Keep clients here" :locked="auth.readOnly">
+    <SectionCard title="Keep Clients Here" :locked="auth.readOnly">
       <div class="space-y-3">
         <ToggleRow
           v-model="enforce.redirectDns"

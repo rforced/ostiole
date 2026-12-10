@@ -77,7 +77,7 @@ function save() {
 </script>
 
 <template>
-  <AppDialog v-model:open="open" :title="device ? `Device ${deviceName(device)}` : 'Add device'">
+  <AppDialog v-model:open="open" :title="device ? `Device ${deviceName(device)}` : 'Add Device'">
     <form id="wol-device-form" class="space-y-4" @submit.prevent="save">
       <div class="fields">
         <FormField id="wol-desc" label="Description">

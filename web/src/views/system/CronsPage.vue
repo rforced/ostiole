@@ -106,7 +106,7 @@ function describe(c: Cron) {
   <div class="space-y-5">
     <template v-if="config.draft">
       <SectionCard
-        title="Your cron jobs"
+        title="Your Cron Jobs"
         :count="rows.length"
         intro="Run now uses the saved configuration, so apply a new cron job before trying it."
         flush
@@ -218,7 +218,7 @@ function describe(c: Cron) {
       </SectionCard>
     </template>
 
-    <SectionCard title="Ostiole's cron jobs" :count="system.length" flush>
+    <SectionCard title="Ostiole's Cron Jobs" :count="system.length" flush>
       <table class="table table-stack">
         <thead>
           <tr>

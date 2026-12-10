@@ -142,7 +142,7 @@ const sees = computed(() => {
 </script>
 
 <template>
-  <AppDialog v-model:open="open" :title="provider ? `Provider ${provider.id}` : 'Add DNS provider'">
+  <AppDialog v-model:open="open" :title="provider ? `Provider ${provider.id}` : 'Add DNS Provider'">
     <form id="provider-form" class="space-y-4" @submit.prevent="save">
       <div class="fields">
         <FormField id="prov-id" label="Name">

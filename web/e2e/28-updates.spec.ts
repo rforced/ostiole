@@ -63,7 +63,7 @@ test.afterAll(() => api?.close())
 test('a release the key did not sign is refused before its binary is fetched', async ({ page }) => {
   await login(page)
   await page.goto('/system/updates')
-  const updates = page.getByRole('region', { name: 'Ostiole updates' })
+  const updates = page.getByRole('region', { name: 'Ostiole Updates' })
   // The field says … until the status arrives; read it after.
   const field = updates.locator('dt:text-is("Installed") + dd')
   await expect(field).not.toHaveText('…')

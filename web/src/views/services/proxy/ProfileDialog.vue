@@ -182,7 +182,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="profile ? `Profile ${profile.id}` : 'Add WAF profile'"
+    :title="profile ? `Profile ${profile.id}` : 'Add WAF Profile'"
     description="How requests to a site are inspected."
   >
     <form id="profile-form" class="space-y-4" @submit.prevent="save">

@@ -64,7 +64,7 @@ const empty = computed(() => {
     <LogRetention
       v-model="retention"
       log="dhcp"
-      title="DHCP log"
+      title="DHCP Log"
       intro="What the DHCP server says of each client, for IPv4 and IPv6."
     />
 

@@ -167,7 +167,7 @@ function edit(index: number) {
     </SectionCard>
 
     <SectionCard
-      title="Access list"
+      title="Access List"
       :count="acl.length"
       intro="Read top to bottom, first match wins. IPv6 clients are not matched."
       flush

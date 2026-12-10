@@ -96,7 +96,7 @@ function editOb(r: OutboundRule) {
 
 <template>
   <div class="space-y-5">
-    <SectionCard title="Port forwards" :count="forwards.length" flush>
+    <SectionCard title="Port Forwards" :count="forwards.length" flush>
       <template v-if="!auth.readOnly" #actions>
         <AskAiButton />
         <button type="button" class="btn-secondary" @click="addPf">
@@ -302,7 +302,7 @@ function editOb(r: OutboundRule) {
       </template>
     </SectionCard>
 
-    <SectionCard v-if="shownAutomatic.length" title="Automatic rules" flush>
+    <SectionCard v-if="shownAutomatic.length" title="Automatic Rules" flush>
       <table class="table table-flow">
         <thead>
           <tr>

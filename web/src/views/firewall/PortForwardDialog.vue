@@ -92,7 +92,7 @@ function save() {
 <template>
   <AppDialog
     v-model:open="open"
-    :title="forward ? `Port forward ${forward.id}` : 'Add port forward'"
+    :title="forward ? `Port Forward ${forward.id}` : 'Add Port Forward'"
     description="Forwarded traffic is allowed without a rule of its own."
   >
     <form id="port-forward-form" class="space-y-4" @submit.prevent="save">

@@ -197,7 +197,7 @@ async function loadIntoDraft() {
 <template>
   <div class="space-y-5">
     <SectionCard
-      title="Remote backup"
+      title="Remote Backup"
       intro="Encrypted before it leaves. The administrator accounts and their password hashes are
         inside."
     >

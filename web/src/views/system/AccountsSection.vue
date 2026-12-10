@@ -252,7 +252,7 @@ async function clearMFA(username: string) {
 
     <AppDialog
       :open="repassword !== null"
-      :title="`Set a password for ${repassword?.username}`"
+      :title="`Set a Password for ${repassword?.username}`"
       description="Signs them out of every session."
       @update:open="repassword = null"
     >
