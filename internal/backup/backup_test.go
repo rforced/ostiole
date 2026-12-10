@@ -179,3 +179,220 @@ func TestSummaryCounts(t *testing.T) {
 		t.Errorf("users = %d", s.Users)
 	}
 }
+
+func withAI(t *testing.T, raw []byte, section string) []byte {
+	t.Helper()
+	var file map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	file["ai"] = json.RawMessage(section)
+	out, err := json.Marshal(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestAISettingsOrNil(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		in   *AISettings
+		want *AISettings
+	}{
+		"nil":               {nil, nil},
+		"empty":             {&AISettings{}, nil},
+		"off, a model only": {&AISettings{Model: "example-org/model-1"}, nil},
+		"off, a key":        {&AISettings{Model: "example-org/model-1", Key: "k"}, &AISettings{Model: "example-org/model-1", Key: "k"}},
+		"on":                {&AISettings{Enabled: true, Key: "k"}, &AISettings{Enabled: true, Key: "k"}},
+		"on, no key":        {&AISettings{Enabled: true}, &AISettings{Enabled: true}},
+	} {
+		got := tc.in.OrNil()
+		if (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
+			t.Errorf("%s: OrNil = %+v, want %+v", name, got, tc.want)
+		}
+		if got != nil && got == tc.in {
+			t.Errorf("%s: OrNil hands back its receiver", name)
+		}
+	}
+}
+
+func TestAISectionRoundTrip(t *testing.T) {
+	t.Parallel()
+	ai := &AISettings{Enabled: true, Model: "example-org/model-1", Key: "key-one"}
+	a, err := Create(cfg(), Options{AI: ai, Now: at("2026-09-16T10:11:12Z")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := a.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back.AI == nil || *back.AI != *ai || back.AIInvalid {
+		t.Fatalf("AI = %+v, invalid %v", back.AI, back.AIInvalid)
+	}
+	s := back.Summary()
+	if s.AI == nil || *s.AI != (AISummary{Enabled: true, Model: "example-org/model-1", KeySet: true}) {
+		t.Errorf("summary AI = %+v", s.AI)
+	}
+	if out, _ := json.Marshal(s); bytes.Contains(out, []byte("key-one")) {
+		t.Errorf("the summary holds the key: %s", out)
+	}
+	// What the caller passed is not shared with the archive.
+	ai.Key = "changed"
+	if a.AI.Key != "key-one" {
+		t.Error("the archive shares the caller's section")
+	}
+	// Encrypted or not, the section is inside.
+	enc, err := Create(cfg(), Options{AI: &AISettings{Key: "key-one"}, Passphrase: "correct horse"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := enc.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(sealed, []byte("key-one")) {
+		t.Error("the key is in an encrypted archive in clear")
+	}
+	plain, err := Decrypt(sealed, "correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Parse(plain); err != nil || got.AI == nil || got.AI.Key != "key-one" {
+		t.Errorf("after decrypting: %+v, %v", got, err)
+	}
+}
+
+func TestAISectionLeftOutWhenThereIsNothingToKeep(t *testing.T) {
+	t.Parallel()
+	plain, err := Create(cfg(), Options{Now: at("2026-10-01T08:00:00Z")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := plain.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, opts := range map[string]Options{
+		"nil":              {},
+		"empty":            {AI: &AISettings{}},
+		"off with a model": {AI: &AISettings{Model: "example-org/model-1"}},
+		"redacted":         {AI: &AISettings{Enabled: true, Model: "example-org/model-1", Key: "key-one"}, Redact: true},
+	} {
+		opts.Now = at("2026-10-01T08:00:00Z")
+		a, err := Create(cfg(), opts)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		raw, err := a.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, []byte(`"ai"`)) || bytes.Contains(raw, []byte("key-one")) {
+			t.Errorf("%s: the archive has an ai section: %s", name, raw)
+		}
+		if name != "redacted" && !bytes.Equal(raw, want) {
+			t.Errorf("%s: the archive differs from the one written before the section existed", name)
+		}
+	}
+}
+
+func TestParseKeepsAGoodAISection(t *testing.T) {
+	t.Parallel()
+	a, err := Create(cfg(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := a.Marshal()
+	for name, tc := range map[string]struct {
+		section string
+		want    *AISettings
+	}{
+		"on":               {`{"enabled":true,"model":"example-org/model-1","key":"k"}`, &AISettings{Enabled: true, Model: "example-org/model-1", Key: "k"}},
+		"off with a key":   {`{"key":"k"}`, &AISettings{Key: "k"}},
+		"no model":         {`{"enabled":true,"key":"k"}`, &AISettings{Enabled: true, Key: "k"}},
+		"unknown field":    {`{"enabled":true,"key":"k","later":1}`, &AISettings{Enabled: true, Key: "k"}},
+		"empty object":     {`{}`, nil},
+		"null":             {`null`, nil},
+		"off with a model": {`{"model":"example-org/model-1"}`, nil},
+	} {
+		got, err := Parse(withAI(t, raw, tc.section))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if got.AIInvalid || (got.AI == nil) != (tc.want == nil) || got.AI != nil && *got.AI != *tc.want {
+			t.Errorf("%s: AI = %+v, invalid %v", name, got.AI, got.AIInvalid)
+		}
+	}
+	got, err := Parse(raw)
+	if err != nil || got.AI != nil || got.AIInvalid || got.Summary().AI != nil {
+		t.Errorf("an archive without the section: %+v, %v", got, err)
+	}
+}
+
+// A section that cannot be read is dropped and marked. It must not fail the
+// restore of the configuration, which an operator may press.
+func TestParseDropsABadAISection(t *testing.T) {
+	t.Parallel()
+	a, err := Create(cfg(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := a.Marshal()
+	for name, section := range map[string]string{
+		"an array":              `[]`,
+		"a number":              `5`,
+		"a string":              `"on"`,
+		"enabled is a string":   `{"enabled":"yes"}`,
+		"key is a number":       `{"key":5}`,
+		"model is an object":    `{"model":{}}`,
+		"key with a space":      `{"key":"a b"}`,
+		"key too long":          `{"key":"` + strings.Repeat("a", 2049) + `"}`,
+		"key not ascii":         `{"key":"clé"}`,
+		"forbidden model":       `{"model":"anthropic/claude-example","key":"k"}`,
+		"forbidden model, case": `{"model":"Google/Gemma-Example","key":"k"}`,
+		"model with a space":    `{"model":"a b","key":"k"}`,
+		"on without a key":      `{"enabled":true}`,
+	} {
+		got, err := Parse(withAI(t, raw, section))
+		if err != nil {
+			t.Errorf("%s: Parse failed: %v", name, err)
+			continue
+		}
+		if got.AI != nil || !got.AIInvalid || got.Config == nil {
+			t.Errorf("%s: AI = %+v, invalid %v", name, got.AI, got.AIInvalid)
+		}
+		if s := got.Summary(); s.AI == nil || *s.AI != (AISummary{Invalid: true}) {
+			t.Errorf("%s: summary AI = %+v", name, s.AI)
+		}
+		if out, err := got.Marshal(); err != nil || bytes.Contains(out, []byte(`"ai"`)) || bytes.Contains(out, []byte("AIInvalid")) {
+			t.Errorf("%s: a dropped section was written back: %v", name, err)
+		}
+	}
+}
+
+func TestSummaryAIHoldsNoKey(t *testing.T) {
+	t.Parallel()
+	a, err := Create(cfg(), Options{AI: &AISettings{Key: "key-one"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := a.Summary()
+	if s.AI == nil || s.AI.Enabled || !s.AI.KeySet || s.AI.Model != "" {
+		t.Errorf("summary AI = %+v", s.AI)
+	}
+	out, _ := json.Marshal(s)
+	if bytes.Contains(out, []byte("key-one")) {
+		t.Errorf("summary = %s", out)
+	}
+	plain, _ := Create(cfg(), Options{})
+	if plain.Summary().AI != nil {
+		t.Error("an archive without the section has an AI summary")
+	}
+}

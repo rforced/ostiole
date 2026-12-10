@@ -38,6 +38,9 @@ type Actions struct {
 	Saved func() *model.Config
 	// Users supplies accounts when a backup asks for them.
 	Users func() []auth.User
+	// AI supplies the AI assistant's settings, which every backup that is
+	// not redacted carries; nil carries none. It is read once per run.
+	AI func() *backup.AISettings
 	// Refresh fetches the address lists and country ranges.
 	Refresh func(ctx context.Context) error
 	// RefreshBlocklists fetches the DNS blocklists.
@@ -240,7 +243,11 @@ func (a *Actions) remoteBackup(ctx context.Context, c model.Cron) (string, error
 	if a.Users != nil {
 		users = a.Users()
 	}
-	sum, err := backup.Fingerprint(cfg, users)
+	var ai *backup.AISettings
+	if a.AI != nil {
+		ai = a.AI()
+	}
+	sum, err := backup.Fingerprint(cfg, users, ai)
 	if err != nil {
 		return "", err
 	}
@@ -316,6 +323,7 @@ func (a *Actions) remoteBackup(ctx context.Context, c model.Cron) (string, error
 		Note:       "scheduled backup " + model.CronIDRemoteBackup,
 		Passphrase: r.Passphrase,
 		Users:      users,
+		AI:         ai,
 		Now:        a.Now,
 	})
 	if err != nil {
@@ -481,6 +489,9 @@ func (a *Actions) backup(c model.Cron) (string, error) {
 	}
 	if c.WithUsers && a.Users != nil {
 		opts.Users = a.Users()
+	}
+	if a.AI != nil {
+		opts.AI = a.AI()
 	}
 	archive, err := backup.Create(cfg, opts)
 	if err != nil {

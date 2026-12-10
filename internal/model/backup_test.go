@@ -30,12 +30,12 @@ func TestRemoteBackupDefaults(t *testing.T) {
 func TestRemoteBackupRegionComesFromTheEndpoint(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ endpoint, region, want string }{
-		{"https://s3.us-west-004.backblazeb2.com", "", "us-west-004"},
+		{"https://s3.us-west-004.example.com", "", "us-west-004"},
 		{"https://s3.eu-central-1.amazonaws.com", "", "eu-central-1"},
-		{"https://s3.us-east-005.backblazeb2.com/", "", "us-east-005"},
+		{"https://s3.us-east-005.example.com/", "", "us-east-005"},
 		{"https://minio.example.net", "", DefaultRemoteRegion},
 		{"https://s3.example.net", "", DefaultRemoteRegion},
-		{"https://s3.us-west-004.backblazeb2.com", "somewhere", "somewhere"},
+		{"https://s3.us-west-004.example.com", "somewhere", "somewhere"},
 		{"", "", DefaultRemoteRegion},
 	} {
 		got := (RemoteBackup{Endpoint: tc.endpoint, Region: tc.region}).RegionOr()
@@ -51,7 +51,7 @@ func remoteConfig(t *testing.T) *Config {
 	cfg := Starter(StarterOptions{Hostname: "router", LAN: "eth0", LANAddress: "192.168.1.1/24"})
 	cfg.Backup.Remote = RemoteBackup{
 		Enabled:    true,
-		Endpoint:   "https://s3.us-west-004.backblazeb2.com",
+		Endpoint:   "https://s3.us-west-004.example.com",
 		Bucket:     "router-backups",
 		KeyID:      "0055abc",
 		Secret:     "not-a-real-key",
@@ -104,7 +104,7 @@ func TestValidateRemoteBackup(t *testing.T) {
 func TestValidateAcceptsAnUnfinishedRemoteBackup(t *testing.T) {
 	t.Parallel()
 	cfg := Starter(StarterOptions{Hostname: "router", LAN: "eth0", LANAddress: "192.168.1.1/24"})
-	cfg.Backup.Remote = RemoteBackup{Endpoint: "https://s3.us-west-004.backblazeb2.com"}
+	cfg.Backup.Remote = RemoteBackup{Endpoint: "https://s3.us-west-004.example.com"}
 	if err := cfg.Validate(); err != nil {
 		t.Errorf("a disabled block with only an endpoint was refused: %v", err)
 	}

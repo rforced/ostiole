@@ -26,6 +26,7 @@ func (a *api) registerBackup(mux *router) {
 	mux.HandleFunc("POST /api/v1/config/backup/remote/restore", a.write(a.restoreRemote))
 	mux.HandleFunc("POST /api/v1/config/backup/remote/delete", a.write(a.deleteRemote))
 	mux.HandleFunc("POST /api/v1/config/backup/remote/delete-all", a.admin(a.needEngine(a.deleteAllRemote)))
+	mux.HandleFunc("POST /api/v1/ai/settings/restore", a.admin(a.needAI(a.restoreAISettings)))
 }
 
 // backupRequest is what the browser asks for. It is a POST body and not a
@@ -55,6 +56,7 @@ func (a *api) downloadBackup(w http.ResponseWriter, r *http.Request) error {
 		Note:       req.Note,
 		Passphrase: req.Passphrase,
 		Redact:     req.Redact,
+		AI:         a.aiArchive(),
 	}
 	if req.Users && a.auth != nil {
 		opts.Users = a.auth.Users()
@@ -209,27 +211,9 @@ func (a *api) restoreRemote(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(r, &req); err != nil {
 		return err
 	}
-	remote, settings, err := a.remoteBucket()
+	plain, err := a.remoteBackup(r.Context(), req.Key, req.Passphrase)
 	if err != nil {
 		return err
-	}
-	if remote == nil {
-		return &badRequest{errors.New("remote backup is off")}
-	}
-	raw, err := remote.Fetch(r.Context(), req.Key)
-	switch {
-	case errors.Is(err, backup.ErrNotACopy):
-		return &badRequest{err}
-	case err != nil:
-		return &upstream{err}
-	}
-	passphrase := req.Passphrase
-	if passphrase == "" {
-		passphrase = settings.Passphrase
-	}
-	plain, err := backup.Decrypt(raw, passphrase)
-	if err != nil {
-		return &badRequest{err}
 	}
 	archive, err := backup.Parse(plain)
 	if err != nil {

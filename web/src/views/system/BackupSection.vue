@@ -20,17 +20,18 @@ const config = useConfigStore()
 const confirm = useConfirmStore()
 const note = ref('')
 const withUsers = ref(false)
-const passphrase = ref('')
+const downloadPassphrase = ref('')
 const redact = ref(false)
 const restorePassphrase = ref('')
 const pending = ref<RestoreResponse | null>(null)
+const chosen = ref<{ file: File; passphrase: string } | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
 
 const download = useAsync(async () => {
   const { blob, name } = await api.config.backup({
     users: withUsers.value && !redact.value,
     note: note.value,
-    passphrase: passphrase.value,
+    passphrase: downloadPassphrase.value,
     redact: redact.value,
   })
   const url = URL.createObjectURL(blob)
@@ -39,14 +40,25 @@ const download = useAsync(async () => {
   a.download = name
   a.click()
   URL.revokeObjectURL(url)
+  downloadPassphrase.value = ''
 })
 
 const restore = useAsync(async (file: File) => {
+  const passphrase = restorePassphrase.value
   pending.value = null
-  pending.value = await api.config.restore(file, restorePassphrase.value)
+  chosen.value = null
+  pending.value = await api.config.restore(file, passphrase)
+  chosen.value = { file, passphrase }
+  restorePassphrase.value = ''
 })
 
 const busy = computed(() => download.busy.value || restore.busy.value)
+
+function forget() {
+  pending.value = null
+  chosen.value = null
+  restorePassphrase.value = ''
+}
 
 async function chooseFile(event: Event) {
   const file = (event.target as HTMLInputElement).files?.[0]
@@ -67,7 +79,7 @@ async function loadIntoDraft() {
     return
   if (!pending.value) return
   config.replaceDraft(pending.value.config)
-  pending.value = null
+  forget()
 }
 </script>
 
@@ -85,11 +97,11 @@ async function loadIntoDraft() {
           <FormField
             id="bk-passphrase"
             label="Passphrase"
-            hint="Empty writes plain JSON anyone can read."
+            hint="Empty writes plain JSON anyone can read, the AI assistant key included."
           >
             <input
               id="bk-passphrase"
-              v-model="passphrase"
+              v-model="downloadPassphrase"
               type="password"
               class="input"
               autocomplete="new-password"
@@ -100,7 +112,7 @@ async function loadIntoDraft() {
           id="bk-redact"
           v-model="redact"
           label="Leave secrets out"
-          hint="For sharing. The draft asks for them on restore."
+          hint="For sharing. The draft asks for them on restore, and the AI assistant key is left out."
         />
         <ToggleRow
           id="bk-users"
@@ -164,8 +176,10 @@ async function loadIntoDraft() {
         <RestorePreview
           v-if="pending"
           :pending="pending"
+          :ai-source="chosen"
           @load="loadIntoDraft"
-          @cancel="pending = null"
+          @cancel="forget"
+          @release="chosen = null"
         />
       </div>
     </SectionCard>

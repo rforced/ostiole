@@ -299,24 +299,24 @@ func TestARedirectWithALocationIsNotFollowed(t *testing.T) {
 
 func TestNewRefusesAnEndpointThatIsNotJustAService(t *testing.T) {
 	for _, endpoint := range []string{
-		"http://s3.us-west-004.backblazeb2.com",
-		"https://s3.us-west-004.backblazeb2.com/my-bucket",
-		"https://s3.us-west-004.backblazeb2.com?x=1",
-		"s3.us-west-004.backblazeb2.com",
+		"http://s3.us-west-004.example.com",
+		"https://s3.us-west-004.example.com/my-bucket",
+		"https://s3.us-west-004.example.com?x=1",
+		"s3.us-west-004.example.com",
 		"",
 	} {
 		if _, err := s3.New(endpoint, "us-west-004", "bucket", "key", "secret"); err == nil {
 			t.Errorf("New(%q) was accepted", endpoint)
 		}
 	}
-	c, err := s3.New("https://s3.us-west-004.backblazeb2.com/", "", "bucket", "key", "secret")
+	c, err := s3.New("https://s3.us-west-004.example.com/", "", "bucket", "key", "secret")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	if c.Region != s3.DefaultRegion {
 		t.Errorf("region %q, want %q", c.Region, s3.DefaultRegion)
 	}
-	if c.Endpoint.String() != "https://s3.us-west-004.backblazeb2.com" {
+	if c.Endpoint.String() != "https://s3.us-west-004.example.com" {
 		t.Errorf("endpoint %q", c.Endpoint)
 	}
 }

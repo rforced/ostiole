@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api, type Session } from '@/lib/api'
 import * as webauthn from '@/lib/webauthn'
+import { useAiStore } from '@/stores/ai'
 import { ADMIN_ONLY, adminOnly, useAuthStore } from '@/stores/auth'
 
 vi.mock('@/lib/api', () => ({
@@ -14,6 +15,7 @@ vi.mock('@/lib/api', () => ({
       loginTOTP: vi.fn(),
       passkeyLoginOptions: vi.fn(),
       loginPasskey: vi.fn(),
+      logout: vi.fn(),
     },
   },
 }))
@@ -150,5 +152,33 @@ describe('signing in with MFA', () => {
     auth.cancelPending()
     expect(auth.pending).toBeNull()
     expect(api.auth.loginTOTP).not.toHaveBeenCalled()
+  })
+})
+
+describe('ending a session', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.mocked(api.auth.logout).mockResolvedValue(undefined)
+  })
+
+  const remembered = () => {
+    const ai = useAiStore()
+    ai.settings = { enabled: true, ready: true, model: 'acme/model-a', keySet: true }
+    ai.models = { models: [] }
+    return ai
+  }
+
+  it('forgets the AI assistant settings on sign-out and when the session lapses', async () => {
+    const auth = useAuthStore()
+    let ai = remembered()
+    await auth.logout()
+    expect(ai.settings).toBeNull()
+    expect(ai.models).toBeNull()
+
+    ai = remembered()
+    auth.invalidate()
+    expect(ai.settings).toBeNull()
+    expect(ai.models).toBeNull()
   })
 })

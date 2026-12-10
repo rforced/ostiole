@@ -1,0 +1,191 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/spf13/cobra"
+
+	"ostiole/internal/ai"
+	"ostiole/internal/backup"
+	"ostiole/internal/engine"
+	"ostiole/internal/model"
+	"ostiole/internal/nft/nfttest"
+	"ostiole/internal/store"
+)
+
+func aiRouter(t *testing.T) *globals {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := model.Starter(model.StarterOptions{Hostname: "gateway", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	if _, err := store.New(dir).Save(cfg, "", store.Author{}); err != nil {
+		t.Fatal(err)
+	}
+	return &globals{configDir: dir}
+}
+
+func runCmd(t *testing.T, cmd *cobra.Command, args ...string) (string, error) {
+	t.Helper()
+	cmd.SetArgs(args)
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	err := cmd.Execute()
+	return out.String(), err
+}
+
+func TestBackupCarriesTheAISettings(t *testing.T) {
+	t.Parallel()
+	g := aiRouter(t)
+	file := filepath.Join(t.TempDir(), "backup.json")
+	if _, err := runCmd(t, newBackupCmd(g), "-o", file); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(file); strings.Contains(string(raw), `"ai"`) {
+		t.Error("a router that never used the assistant writes an ai section")
+	}
+
+	if err := g.aiStore().Set(ai.Settings{Enabled: true, Model: "example-org/model-1", Key: aiTestKey}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCmd(t, newBackupCmd(g), "-o", file); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := backup.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.AI == nil || !a.AI.Enabled || a.AI.Model != "example-org/model-1" || a.AI.Key != aiTestKey {
+		t.Errorf("AI = %+v", a.AI)
+	}
+
+	redacted := filepath.Join(t.TempDir(), "redacted.json")
+	if _, err := runCmd(t, newBackupCmd(g), "--redact", "-o", redacted); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = os.ReadFile(redacted)
+	if strings.Contains(string(raw), aiTestKey) || strings.Contains(string(raw), `"ai"`) {
+		t.Error("a redacted backup carries the assistant's settings")
+	}
+}
+
+func aiBackupFile(t *testing.T, section string) string {
+	t.Helper()
+	cfg := model.Starter(model.StarterOptions{Hostname: "gateway", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	a, err := backup.Create(cfg, backup.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := a.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if section != "" {
+		var file map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &file); err != nil {
+			t.Fatal(err)
+		}
+		file["ai"] = json.RawMessage(section)
+		if raw, err = json.Marshal(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "backup.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestRestoreWithAIWritesTheSettingsOnlyWhenAsked(t *testing.T) {
+	t.Parallel()
+	file := aiBackupFile(t, `{"enabled":true,"model":"example-org/model-1","key":"`+aiTestKey+`"}`)
+	g := aiRouter(t)
+	fake := &nfttest.Fake{}
+	g.eng = engine.New(g.store(), fake, nil, slog.New(slog.DiscardHandler))
+	settings := filepath.Join(g.configDir, "ai.json")
+
+	out, err := runCmd(t, newRestoreCmd(g), file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "AI assistant settings: on, example-org/model-1, key set\n") || strings.Contains(out, aiTestKey) {
+		t.Errorf("the report was\n%s", out)
+	}
+	if _, err := os.Stat(settings); err == nil {
+		t.Error("a report wrote the settings")
+	}
+
+	out, err = runCmd(t, newRestoreCmd(g), file, "--apply", "--yes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "were left alone; pass --with-ai") || strings.Contains(out, aiTestKey) {
+		t.Errorf("the restore said\n%s", out)
+	}
+	if _, err := os.Stat(settings); err == nil {
+		t.Error("a restore without --with-ai wrote the settings")
+	}
+
+	out, err = runCmd(t, newRestoreCmd(g), file, "--apply", "--yes", "--with-ai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "restored the AI assistant settings; no call was made to DeepInfra") || strings.Contains(out, aiTestKey) {
+		t.Errorf("the restore said\n%s", out)
+	}
+	got := g.aiStore().Get()
+	if !got.Enabled || got.Model != "example-org/model-1" || got.Key != aiTestKey {
+		t.Errorf("settings = %+v", got)
+	}
+	info, err := os.Stat(settings)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("the settings file: %v, %v", info, err)
+	}
+}
+
+func TestRestoreWithAIRefusesWhatItCannotRestoreBeforeChangingAnything(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		section string
+		want    string
+	}{
+		"no section":        {``, "this backup holds no AI assistant settings"},
+		"an empty section":  {`{}`, "this backup holds no AI assistant settings"},
+		"an unreadable one": {`[]`, "the AI assistant settings in this backup cannot be read"},
+		"a forbidden model": {`{"model":"anthropic/claude-example","key":"k"}`, "the AI assistant settings in this backup cannot be read"},
+		"on without a key":  {`{"enabled":true}`, "the AI assistant settings in this backup cannot be read"},
+	} {
+		g := aiRouter(t)
+		fake := &nfttest.Fake{}
+		g.eng = engine.New(g.store(), fake, nil, slog.New(slog.DiscardHandler))
+		out, err := runCmd(t, newRestoreCmd(g), aiBackupFile(t, tc.section), "--apply", "--yes", "--with-ai")
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v\n%s", name, err, out)
+		}
+		if len(fake.Applied()) != 0 {
+			t.Errorf("%s: the configuration was applied", name)
+		}
+		if _, err := os.Stat(filepath.Join(g.configDir, "ai.json")); err == nil {
+			t.Errorf("%s: the settings were written", name)
+		}
+	}
+}
+
+func TestRestoreReportsABadAISectionWithoutFailing(t *testing.T) {
+	t.Parallel()
+	g := aiRouter(t)
+	out, err := runCmd(t, newRestoreCmd(g), aiBackupFile(t, `{"enabled":"yes"}`))
+	if err != nil || !strings.Contains(out, "the AI assistant settings in this backup cannot be read") {
+		t.Errorf("err = %v\n%s", err, out)
+	}
+}

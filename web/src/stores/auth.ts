@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 
 import { ApiError, api, type PendingLogin, type Role, type Session } from '@/lib/api'
 import * as webauthn from '@/lib/webauthn'
+import { useAiStore } from '@/stores/ai'
 import { useConfigStore } from '@/stores/config'
 import { useSystemStore } from '@/stores/system'
 
@@ -156,6 +157,7 @@ export const useAuthStore = defineStore('auth', () => {
       pending.value = null
       useSystemStore().reset()
       useConfigStore().reset()
+      useAiStore().reset()
     }
   }
 
@@ -165,6 +167,7 @@ export const useAuthStore = defineStore('auth', () => {
     pending.value = null
     useSystemStore().reset()
     useConfigStore().reset()
+    useAiStore().reset()
   }
 
   return {

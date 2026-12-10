@@ -213,7 +213,7 @@ func TestViewerReadsTheConfigurationWithoutSecrets(t *testing.T) {
 	srv, _, _ := roleServer(t)
 	cfg := starter()
 	cfg.Backup.Remote = model.RemoteBackup{
-		Enabled: true, Endpoint: "https://s3.us-west-004.backblazeb2.com", Bucket: "router-backups",
+		Enabled: true, Endpoint: "https://s3.us-west-004.example.com", Bucket: "router-backups",
 		KeyID: "key-id-1", Secret: "s3-secret-1", Passphrase: "correct horse battery",
 	}
 	// Twice, so the first is in the history too.

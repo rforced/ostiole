@@ -13,7 +13,7 @@ type Backup struct {
 type RemoteBackup struct {
 	Enabled bool `json:"enabled"`
 	// Endpoint is the service URL, https only, no path:
-	// https://s3.us-west-004.backblazeb2.com
+	// https://s3.us-west-004.example.com
 	Endpoint string `json:"endpoint,omitempty"`
 	// Region signs the requests. Empty reads it from the endpoint's host
 	// name and otherwise uses us-east-1, which every S3-compatible
@@ -76,7 +76,7 @@ func (r RemoteBackup) PrefixOr() string {
 }
 
 // RegionOr is the region the requests are signed for. An endpoint like
-// s3.us-west-004.backblazeb2.com carries its region in the host name, so
+// s3.us-west-004.example.com carries its region in the host name, so
 // an operator who copied the endpoint out of a console does not have to
 // find it twice.
 func (r RemoteBackup) RegionOr() string {

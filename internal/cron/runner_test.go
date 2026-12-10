@@ -983,7 +983,7 @@ func TestRemoteBackupCronHandsOverAnEncryptedArchive(t *testing.T) {
 	t.Parallel()
 	cfg := config()
 	cfg.Backup.Remote = model.RemoteBackup{
-		Enabled: true, Endpoint: "https://s3.us-west-004.backblazeb2.com", Bucket: "router-backups",
+		Enabled: true, Endpoint: "https://s3.us-west-004.example.com", Bucket: "router-backups",
 		KeyID: "k", Secret: "s", Passphrase: "correct horse",
 	}
 	var gotArchive *backup.Archive

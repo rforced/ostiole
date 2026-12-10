@@ -238,8 +238,9 @@ var routeDocs = map[string]routeDoc{
 	"POST /api/v1/system/updates/check":         {summary: "Ask the distro package manager what is waiting.", role: auth.RoleOperator},
 
 	"POST /api/v1/tailscale/logout":                {summary: "Drop this router's tailnet key. The node stays in the admin console.", role: auth.RoleAdmin},
-	"POST /api/v1/config/backup":                   {summary: "Download the configuration as a backup file.", role: auth.RoleAdmin},
+	"POST /api/v1/config/backup":                   {summary: "Download the configuration as a backup file. Unless it is redacted it also holds the AI assistant's settings and API key, when it has any.", role: auth.RoleAdmin},
 	"POST /api/v1/config/backup/remote/delete-all": {summary: "Delete every copy in the folder, hidden ones included.", role: auth.RoleAdmin},
+	"POST /api/v1/ai/settings/restore":             {summary: "Write the AI assistant settings and key from a backup file, or from a copy in the bucket, as they were archived: on or off, the model and the key. The configuration restores never do this. It makes no call to DeepInfra. A backup with no such section, or one that cannot be read, is refused with 400. Answers with the settings as GET /api/v1/ai/settings gives an administrator.", role: auth.RoleAdmin},
 	"POST /api/v1/certificates/self-signed":        {summary: "Generate a new built-in self-signed certificate.", role: auth.RoleAdmin},
 	"POST /api/v1/certificates/{id}/issue":         {summary: "Order a certificate now rather than waiting for the renewal cron job.", role: auth.RoleAdmin},
 	"GET /api/v1/certificates/{id}/files":          {summary: "The certificate, its chain and its key. Also open to a token restricted to this certificate.", role: auth.RoleAdmin},

@@ -79,10 +79,13 @@ func ClearLast(s State) error {
 	return s.RemoveState(LastFile)
 }
 
-// Fingerprint identifies what a copy of cfg and users would hold. Two
-// that match would restore the same router, so the second need not be
-// uploaded.
-func Fingerprint(cfg *model.Config, users []auth.User) (string, error) {
+// Fingerprint identifies what a copy of cfg, users and the AI assistant's
+// settings would hold. Two that match would restore the same router, so the
+// second need not be uploaded. The settings save outside Apply, so without
+// them a new key would never reach the bucket and a removed one would stay
+// in the newest copy. A router with none hashes as it did before they
+// existed.
+func Fingerprint(cfg *model.Config, users []auth.User, ai *AISettings) (string, error) {
 	if cfg == nil {
 		return "", ErrNoConfig
 	}
@@ -104,7 +107,8 @@ func Fingerprint(cfg *model.Config, users []auth.User) (string, error) {
 	raw, err := json.Marshal(struct {
 		Config *model.Config `json:"config"`
 		Users  []auth.User   `json:"users"`
-	}{cfg, steady})
+		AI     *AISettings   `json:"ai,omitempty"`
+	}{cfg, steady, ai.OrNil()})
 	if err != nil {
 		return "", err
 	}

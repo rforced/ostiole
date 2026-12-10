@@ -53,13 +53,61 @@ type Archive struct {
 	// Users carries administrator accounts, password hashes included, so a
 	// rebuilt router can be signed into. It is left out unless asked for.
 	Users []auth.User `json:"users,omitempty"`
+	// AI carries the AI assistant's settings and key, which live in their
+	// own file and not in the configuration. It is left out of a redacted
+	// backup, and of one from a router that never used the feature.
+	AI *AISettings `json:"ai,omitempty"`
 	// Redacted says every secret was blanked before the file was written,
 	// so restoring it loads a draft that needs them typed back in.
 	Redacted bool `json:"redacted,omitempty"`
+	// AIInvalid says the file had an ai section that could not be read, so
+	// Parse dropped it. It is never written.
+	AIInvalid bool `json:"-"`
 
 	// passphrase is what Bytes encrypts with. It has no tag because it
 	// never goes in the file.
 	passphrase string
+}
+
+// AISettings is the AI assistant's section of an archive: the switch, the
+// model and the key, as the settings file holds them. It is defined here so
+// this package does not import the assistant's.
+type AISettings struct {
+	Enabled bool   `json:"enabled"`
+	Model   string `json:"model,omitempty"`
+	Key     string `json:"key,omitempty"`
+}
+
+// String hides the key, so a log line or an error that formats the section
+// cannot carry it.
+func (s AISettings) String() string {
+	key := "unset"
+	if s.Key != "" {
+		key = "set"
+	}
+	return fmt.Sprintf("{enabled:%t model:%s key:%s}", s.Enabled, s.Model, key)
+}
+
+// GoString is String for %#v.
+func (s AISettings) GoString() string { return s.String() }
+
+// OrNil is the section as an archive carries it: nil when the feature is
+// off and holds no key, whatever the model says, so a router that never used
+// it writes the archive it always did.
+func (s *AISettings) OrNil() *AISettings {
+	if s == nil || !s.Enabled && s.Key == "" {
+		return nil
+	}
+	c := *s
+	return &c
+}
+
+// valid says the section is one a restore may write: the key and the model
+// have the right shape, and the feature is not on without a key.
+func (s *AISettings) valid() bool {
+	return (s.Key == "" || CheckAIKey(s.Key) == nil) &&
+		(s.Model == "" || CheckAIModel(s.Model) == nil) &&
+		(!s.Enabled || s.Key != "")
 }
 
 // Options tune what Create puts in the archive.
@@ -68,7 +116,10 @@ type Options struct {
 	Hostname string
 	Note     string
 	Users    []auth.User
-	Now      func() time.Time
+	// AI is the assistant's settings. Create leaves them out of a redacted
+	// archive and when they are empty, which OrNil decides.
+	AI  *AISettings
+	Now func() time.Time
 	// Passphrase encrypts the file; empty writes plain JSON.
 	Passphrase string
 	// Redact blanks every secret and drops the accounts.
@@ -91,8 +142,10 @@ func Create(cfg *model.Config, opts Options) (*Archive, error) {
 	if hostname == "" {
 		hostname = cfg.System.Hostname
 	}
+	ai := opts.AI.OrNil()
 	if opts.Redact {
 		cfg = cfg.Redacted()
+		ai = nil
 	}
 	return &Archive{
 		Kind:       Kind,
@@ -103,6 +156,7 @@ func Create(cfg *model.Config, opts Options) (*Archive, error) {
 		Note:       opts.Note,
 		Config:     cfg,
 		Users:      opts.Users,
+		AI:         ai,
 		Redacted:   opts.Redact,
 		passphrase: opts.Passphrase,
 	}, nil
@@ -138,9 +192,12 @@ func (a *Archive) Encrypted() bool { return a.passphrase != "" }
 func Parse(raw []byte) (*Archive, error) {
 	// The configuration is read on its own, so one an older Ostiole wrote
 	// is brought up to date and restores like one saved today.
+	// The ai section is read on its own too: a wrong type in it must not
+	// fail a restore of the configuration, which an operator may press.
 	var file struct {
 		Archive
 		Config json.RawMessage `json:"config"`
+		AI     json.RawMessage `json:"ai"`
 	}
 	if err := json.Unmarshal(raw, &file); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrNotABackup, err)
@@ -160,6 +217,14 @@ func Parse(raw []byte) (*Archive, error) {
 		return nil, fmt.Errorf("%w: %w", ErrNotABackup, err)
 	}
 	a.Config = cfg
+	if len(file.AI) > 0 && string(file.AI) != "null" {
+		var ai AISettings
+		if err := json.Unmarshal(file.AI, &ai); err != nil || !ai.valid() {
+			a.AIInvalid = true
+		} else {
+			a.AI = ai.OrNil()
+		}
+	}
 	// A redacted backup is invalid by design: the secrets were taken out
 	// so the file could be shared. It loads as a draft and validation is
 	// what names each one that has to be typed back in.
@@ -225,6 +290,17 @@ type Summary struct {
 	// Redacted says the secrets were left out, so the draft needs them
 	// before it can apply.
 	Redacted bool `json:"redacted,omitempty"`
+	// AI says what the AI assistant section holds, never the key.
+	AI *AISummary `json:"ai,omitempty"`
+}
+
+// AISummary describes the AI assistant section of a backup.
+type AISummary struct {
+	Enabled bool   `json:"enabled"`
+	Model   string `json:"model,omitempty"`
+	KeySet  bool   `json:"keySet"`
+	// Invalid says the file had a section that could not be read.
+	Invalid bool `json:"invalid,omitempty"`
 }
 
 // Summary counts what the archive holds.
@@ -243,6 +319,12 @@ func (a *Archive) Summary() Summary {
 		s.Rules = len(a.Config.Rules)
 		s.Aliases = len(a.Config.Aliases)
 		s.Gateways = len(a.Config.Gateways) + len(a.Config.GatewayGroups)
+	}
+	switch {
+	case a.AI != nil:
+		s.AI = &AISummary{Enabled: a.AI.Enabled, Model: a.AI.Model, KeySet: a.AI.Key != ""}
+	case a.AIInvalid:
+		s.AI = &AISummary{Invalid: true}
 	}
 	return s
 }

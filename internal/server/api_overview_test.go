@@ -550,7 +550,7 @@ func TestOverviewWarnsAboutAFailedRemoteBackup(t *testing.T) {
 	srv := newTestServerWith(t, func(d *Deps) { d.Crons = crons })
 	cfg := starter()
 	cfg.Backup.Remote = model.RemoteBackup{
-		Enabled: true, Endpoint: "https://s3.us-west-004.backblazeb2.com", Bucket: "router-backups",
+		Enabled: true, Endpoint: "https://s3.us-west-004.example.com", Bucket: "router-backups",
 		KeyID: "k", Secret: "s", Passphrase: "correct horse",
 	}
 	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/apply", applyRequest{BaseRevision: revision(t, srv), Config: (*draftConfig)(cfg)}); resp.StatusCode != http.StatusOK {

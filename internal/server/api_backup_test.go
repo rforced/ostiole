@@ -8,10 +8,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"ostiole/internal/ai"
 	"ostiole/internal/auth"
 	"ostiole/internal/backup"
 	"ostiole/internal/engine"
@@ -168,7 +170,7 @@ func remoteServerIn(t *testing.T, dir string) (*httptest.Server, *s3test.Bucket,
 	cfg := starter()
 	cfg.Backup.Remote = model.RemoteBackup{
 		Enabled:    true,
-		Endpoint:   "https://s3.us-west-004.backblazeb2.com",
+		Endpoint:   "https://s3.us-west-004.example.com",
 		Bucket:     bucket.Name,
 		KeyID:      "0055abc",
 		Secret:     "not-a-real-key",
@@ -659,6 +661,127 @@ func TestAViewersDiffCarriesNoSecret(t *testing.T) {
 		resp, raw := do(t, srv, http.MethodPost, "/api/v1/config/diff", map[string]any{"from": from, "toConfig": starter()})
 		if resp.StatusCode != http.StatusOK || strings.Contains(string(raw), "hunter2") {
 			t.Errorf("%s: %d %s", from, resp.StatusCode, raw)
+		}
+	}
+}
+
+// The archive carries the assistant's settings and key, as the MaxMind key
+// travels in the configuration, and a redacted one carries neither.
+func TestBackupDownloadCarriesTheAISettings(t *testing.T) {
+	t.Parallel()
+	h := newAIHarness(t)
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/apply", applyRequest{BaseRevision: revision(t, h.srv), Config: (*draftConfig)(starter())}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("apply: %d %s", resp.StatusCode, raw)
+	}
+	download := func(body map[string]any) []byte {
+		t.Helper()
+		resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/config/backup", body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("backup: %d %s", resp.StatusCode, raw)
+		}
+		return raw
+	}
+
+	// A router that never used the feature writes the file it always did.
+	raw := download(map[string]any{})
+	if strings.Contains(string(raw), `"ai"`) {
+		t.Errorf("a router with the assistant off has an ai section: %s", raw)
+	}
+	if a, err := backup.Parse(raw); err != nil || a.AI != nil || a.AIInvalid {
+		t.Errorf("parsed: %+v %v", a, err)
+	}
+
+	if err := h.settings.Set(ai.Settings{Enabled: true, Model: aiModelB, Key: aiKeyGood}); err != nil {
+		t.Fatal(err)
+	}
+	want := backup.AISettings{Enabled: true, Model: aiModelB, Key: aiKeyGood}
+	a, err := backup.Parse(download(map[string]any{}))
+	if err != nil || a.AI == nil || *a.AI != want {
+		t.Errorf("section = %v, %v; want %v", a.AI, err, want)
+	}
+	enc, err := backup.Decrypt(download(map[string]any{"passphrase": "correct horse battery"}), "correct horse battery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, err := backup.Parse(enc); err != nil || a.AI == nil || *a.AI != want {
+		t.Errorf("encrypted section = %v, %v", a.AI, err)
+	}
+	// Off with a key is still saved, so the key is not lost with the switch.
+	if err := h.settings.Set(ai.Settings{Model: ai.DefaultModel, Key: aiKeyGood}); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := backup.Parse(download(map[string]any{})); err != nil || a.AI == nil || a.AI.Enabled || a.AI.Key != aiKeyGood {
+		t.Errorf("off with a key: %v, %v", a.AI, err)
+	}
+
+	redacted := download(map[string]any{"redact": true})
+	if strings.Contains(string(redacted), aiKeyGood) || strings.Contains(string(redacted), `"ai"`) {
+		t.Errorf("a redacted backup holds the assistant's section: %s", redacted)
+	}
+	if n := h.fake.total(); n != 0 {
+		t.Errorf("a backup called DeepInfra %d times", n)
+	}
+}
+
+// An operator may restore a configuration into the draft. Nothing it reads
+// back holds the key, and it never writes the settings file.
+func TestConfigRestoresLeaveTheAISettingsAlone(t *testing.T) {
+	t.Parallel()
+	h := newAIHarness(t)
+	keep := ai.Settings{Model: ai.DefaultModel, Key: aiKeyGood}
+	if err := h.settings.Set(keep); err != nil {
+		t.Fatal(err)
+	}
+	op := signedInAs(t, h.as, "ops", auth.RoleOperator)
+	file := aiBackup(t, &backup.AISettings{Enabled: true, Model: aiModelB, Key: aiKeyOther}, "")
+	resp, raw := doAs(t, h.srv, op, http.MethodPost, "/api/v1/config/restore", map[string]any{"data": file})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("restore: %d %s", resp.StatusCode, raw)
+	}
+	for _, secret := range []string{aiKeyOther, aiKeyGood} {
+		if strings.Contains(string(raw), secret) {
+			t.Errorf("a key is in the restore answer: %s", raw)
+		}
+	}
+	var res restoreResponse
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatal(err)
+	}
+	if got := res.Summary.AI; got == nil || !got.Enabled || got.Model != aiModelB || !got.KeySet || got.Invalid {
+		t.Errorf("summary.ai = %+v", got)
+	}
+	if got := h.settings.Get(); got.Enabled != keep.Enabled || got.Model != keep.Model || got.Key != keep.Key {
+		t.Errorf("a configuration restore wrote the settings: %v", got)
+	}
+
+	// A section that cannot be read never fails the configuration restore.
+	bad := withAIField(t, aiBackup(t, nil, ""), `{"enabled":"yes"}`)
+	resp, raw = doAs(t, h.srv, op, http.MethodPost, "/api/v1/config/restore", map[string]any{"data": bad})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("restore with a bad section: %d %s", resp.StatusCode, raw)
+	}
+	res = restoreResponse{}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatal(err)
+	}
+	if got := res.Summary.AI; got == nil || !got.Invalid || got.KeySet {
+		t.Errorf("summary.ai for a bad section = %+v", got)
+	}
+	if n := h.fake.total(); n != 0 {
+		t.Errorf("a restore called DeepInfra %d times", n)
+	}
+}
+
+// restoreResponse never grows a field that could hold the key: the
+// operator's restores answer with it.
+func TestRestoreResponseCannotHoldTheAIKey(t *testing.T) {
+	t.Parallel()
+	for _, typ := range []reflect.Type{reflect.TypeFor[restoreResponse](), reflect.TypeFor[backup.Summary](), reflect.TypeFor[backup.AISummary]()} {
+		for f := range typ.Fields() {
+			if f.Type == reflect.TypeFor[*backup.AISettings]() || f.Type == reflect.TypeFor[backup.AISettings]() ||
+				f.Type == reflect.TypeFor[*backup.Archive]() || strings.EqualFold(f.Name, "Key") {
+				t.Errorf("%s.%s could carry the key", typ.Name(), f.Name)
+			}
 		}
 	}
 }

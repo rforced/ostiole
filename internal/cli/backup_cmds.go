@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -31,7 +32,9 @@ them, so keep it somewhere you would keep a password. With --encrypt it is
 locked with a passphrase instead, in the age format, so ` + "`age -d`" + ` opens it
 anywhere. With --redact the secrets are left out, which makes a file safe
 to share and a restore that asks for them back. With --with-users it also
-carries the administrator accounts and their password hashes.`,
+carries the administrator accounts and their password hashes. A file that is
+not redacted also carries the AI assistant's settings and API key, if it has
+any.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if withUsers && redact {
@@ -45,7 +48,7 @@ carries the administrator accounts and their password hashes.`,
 			if err != nil {
 				return err
 			}
-			opts := backup.Options{Ostiole: version.Version, Note: note, Passphrase: pass, Redact: redact}
+			opts := backup.Options{Ostiole: version.Version, Note: note, Passphrase: pass, Redact: redact, AI: g.aiStore().Archive()}
 			if withUsers {
 				as, err := auth.NewService(g.configDir)
 				if err != nil {
@@ -132,7 +135,7 @@ func readPassphraseFile(path string) (string, error) {
 }
 
 func newRestoreCmd(g *globals) *cobra.Command {
-	var apply, withUsers, yes bool
+	var apply, withUsers, withAI, yes bool
 	var passFile string
 	var timeout time.Duration
 	cmd := &cobra.Command{
@@ -142,7 +145,8 @@ func newRestoreCmd(g *globals) *cobra.Command {
 configuration. Nothing changes until you pass --apply, which loads it
 through the same confirmation window as a normal apply. With --with-users
 the administrator accounts in the backup replace the ones on this router,
-which signs everyone out.`,
+which signs everyone out. With --with-ai the AI assistant's settings and
+API key replace this router's; no call is made to DeepInfra.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			raw, err := os.ReadFile(args[0])
@@ -168,6 +172,9 @@ which signs everyone out.`,
 			if s.Redacted {
 				fmt.Fprintln(out, "secrets were left out of this backup; validation names each one it needs")
 			}
+			if line := aiSummaryLine(s.AI); line != "" {
+				fmt.Fprintln(out, line)
+			}
 
 			current, base, err := g.store().LoadSum()
 			if err == nil {
@@ -184,6 +191,17 @@ which signs everyone out.`,
 				fmt.Fprintln(out, "\nnothing changed; pass --apply to load this backup")
 				return nil
 			}
+			if withAI {
+				if err := aiRestorable(archive); err != nil {
+					return err
+				}
+			}
+			if yes {
+				timeout = 0
+			}
+			if timeout > 0 && !stdinIsTerminal() {
+				return errors.New("confirmation needs an interactive terminal; use --yes to commit immediately")
+			}
 			if withUsers {
 				as, err := auth.NewService(g.configDir)
 				if err != nil {
@@ -194,12 +212,6 @@ which signs everyone out.`,
 				}
 				fmt.Fprintf(out, "restored %d account(s); everyone must sign in again\n", len(archive.Users))
 			}
-			if yes {
-				timeout = 0
-			}
-			if timeout > 0 && !stdinIsTerminal() {
-				return errors.New("confirmation needs an interactive terminal; use --yes to commit immediately")
-			}
 			eng, err := g.engine()
 			if err != nil {
 				return err
@@ -209,20 +221,86 @@ which signs everyone out.`,
 			if err != nil {
 				return err
 			}
+			// The settings are written once the configuration has gone in, and
+			// been confirmed when it asked to be.
+			if res.Pending {
+				fmt.Fprintf(out, "restored; press Enter within %s to confirm, or it reverts\n", timeout.Truncate(time.Second))
+				if err := waitForConfirmation(cmd.Context(), eng, by, res.Deadline, os.Stdin, out); err != nil {
+					return err
+				}
+			}
+			if err := restoreAI(g, out, archive, withAI); err != nil {
+				return err
+			}
 			if !res.Pending {
 				fmt.Fprintln(out, "restored and committed")
-				return nil
 			}
-			fmt.Fprintf(out, "restored; press Enter within %s to confirm, or it reverts\n", timeout.Truncate(time.Second))
-			return waitForConfirmation(cmd.Context(), eng, by, res.Deadline, os.Stdin, out)
+			return nil
 		},
 	}
 	cmd.Flags().BoolVar(&apply, "apply", false, "load the backup instead of only reporting on it")
 	cmd.Flags().StringVar(&passFile, "passphrase-file", "", "read an encrypted backup's passphrase from the first line of this file")
 	cmd.Flags().BoolVar(&withUsers, "with-users", false, "also replace the administrator accounts")
+	cmd.Flags().BoolVar(&withAI, "with-ai", false, "also replace the AI assistant's settings and API key")
 	cmd.Flags().DurationVar(&timeout, "confirm-timeout", 60*time.Second, "how long to wait for confirmation before reverting")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "commit immediately without a confirmation window")
 	return cmd
+}
+
+// restoreAI writes the backup's AI assistant settings when asked to, and
+// says that it left them alone when not.
+func restoreAI(g *globals, out io.Writer, archive *backup.Archive, with bool) error {
+	switch {
+	case with:
+		store := g.aiStore()
+		if err := store.Restore(archive.AI); err != nil {
+			return fmt.Errorf("restore the AI assistant settings: %w", err)
+		}
+		got := store.Get()
+		g.audit().Add(audit.Event{
+			Action: audit.AISettings, By: audit.ShellActor(),
+			Detail: audit.AIDetail("restored from a backup", got.Enabled, got.Model, audit.AIKeyState(got.Key != "")),
+		})
+		fmt.Fprintln(out, "restored the AI assistant settings; no call was made to DeepInfra")
+	case archive.AI != nil:
+		fmt.Fprintln(out, "the AI assistant settings in this backup were left alone; pass --with-ai to restore them")
+	}
+	return nil
+}
+
+// aiSummaryLine says what a backup's AI assistant section holds, never the
+// key. It is empty for a backup without one.
+func aiSummaryLine(s *backup.AISummary) string {
+	switch {
+	case s == nil:
+		return ""
+	case s.Invalid:
+		return "the AI assistant settings in this backup cannot be read"
+	}
+	state, key := "off", "no key"
+	if s.Enabled {
+		state = "on"
+	}
+	if s.KeySet {
+		key = "key set"
+	}
+	name := s.Model
+	if name == "" {
+		name = "the default model"
+	}
+	return fmt.Sprintf("AI assistant settings: %s, %s, %s", state, name, key)
+}
+
+// aiRestorable refuses what --with-ai cannot restore, before anything
+// changes.
+func aiRestorable(a *backup.Archive) error {
+	switch {
+	case a.AIInvalid:
+		return errors.New("the AI assistant settings in this backup cannot be read")
+	case a.AI == nil:
+		return errors.New("this backup holds no AI assistant settings")
+	}
+	return nil
 }
 
 func newDiffCmd(g *globals) *cobra.Command {

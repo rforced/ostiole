@@ -83,6 +83,7 @@ var accountAPITypes = []reflect.Type{
 	reflect.TypeFor[backupRequest](),
 	reflect.TypeFor[restoreRequest](),
 	reflect.TypeFor[restoreResponse](),
+	reflect.TypeFor[aiRestoreRequest](),
 	reflect.TypeFor[remoteCopiesResponse](),
 	reflect.TypeFor[remoteRestoreRequest](),
 	reflect.TypeFor[remoteDeleteRequest](),

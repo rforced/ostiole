@@ -11,6 +11,12 @@ import type {
   Account,
   Actor,
   AddPasskeyRequest,
+  AiKeyTestReply,
+  AiKeyTestRequest,
+  AiModelsReply,
+  AiRestoreRequest,
+  AiSettingsReply,
+  AiSettingsRequest,
   Applied,
   ApplyRequest,
   ApplyResult,
@@ -242,6 +248,7 @@ async function request<T = unknown>(
 const get = <T = unknown>(path: string, signal?: AbortSignal) =>
   request<T>('GET', path, undefined, signal)
 const post = <T = unknown>(path: string, body?: unknown) => request<T>('POST', path, body)
+const put = <T = unknown>(path: string, body?: unknown) => request<T>('PUT', path, body)
 
 /**
  * Appends the filter parameters that are actually set. An empty one means
@@ -721,6 +728,29 @@ export const api = {
       post<ServiceActionReply>(`/system/services/${encodeURIComponent(unit)}/restart`),
     start: (unit: string) =>
       post<ServiceActionReply>(`/system/services/${encodeURIComponent(unit)}/start`),
+  },
+  ai: {
+    /** The assistant's state from the cache. An admin also gets the key flag and the model's price. */
+    settings: () => get<AiSettingsReply>('/ai/settings'),
+    /** Saves at once, outside the draft. Refused with 422 and a code when DeepInfra or the catalog says no. */
+    saveSettings: (body: AiSettingsRequest) => put<AiSettingsReply>('/ai/settings', body),
+    /** Asks DeepInfra about a typed key, or the saved one when none is given. */
+    testKey: (key = '') =>
+      post<AiKeyTestReply>('/ai/key/test', (key ? { key } : {}) satisfies AiKeyTestRequest),
+    /** The model list as last loaded; it never reaches DeepInfra. */
+    models: () => get<AiModelsReply>('/ai/models'),
+    /** Loads the model list from DeepInfra. Needs a saved key. */
+    refreshModels: () => post<AiModelsReply>('/ai/models/refresh'),
+    /** Writes a backup's AI settings section at once: an uploaded file, or a copy in the bucket. */
+    restore: async (
+      source: { file: File; passphrase?: string } | { remote: string; passphrase?: string },
+    ): Promise<AiSettingsReply> => {
+      const body: AiRestoreRequest =
+        'file' in source
+          ? { data: base64(await source.file.arrayBuffer()), passphrase: source.passphrase ?? '' }
+          : { remote: source.remote, passphrase: source.passphrase ?? '' }
+      return post<AiSettingsReply>('/ai/settings/restore', body)
+    },
   },
   notifications: {
     /** How mail and the webhook have done, and what went out lately. */

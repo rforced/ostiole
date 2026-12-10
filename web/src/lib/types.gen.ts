@@ -2518,6 +2518,14 @@ export interface Summary {
   gateways: number
   users: number
   redacted?: boolean
+  ai?: AISummary
+}
+
+export interface AISummary {
+  enabled: boolean
+  model?: string
+  keySet: boolean
+  invalid?: boolean
 }
 
 export interface Change {
@@ -2528,6 +2536,12 @@ export interface Change {
 }
 
 export type DiffKind = 'added' | 'removed' | 'changed'
+
+export interface AiRestoreRequest {
+  data?: string
+  passphrase?: string
+  remote?: string
+}
 
 export interface RemoteCopiesResponse {
   enabled: boolean

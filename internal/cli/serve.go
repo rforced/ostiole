@@ -268,6 +268,7 @@ at your own.`,
 					return cfg
 				},
 				Users:             as.Users,
+				AI:                aiStore.Archive,
 				Version:           version.Version,
 				BackupDir:         g.backupDir,
 				Refresh:           func(ctx context.Context) error { refresher.Tick(ctx, true); return nil },

@@ -1,11 +1,14 @@
 package backup
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,7 +33,7 @@ func account() auth.User {
 func TestFingerprintLeavesTheAccountsAsTheyWere(t *testing.T) {
 	t.Parallel()
 	users := []auth.User{account()}
-	before, err := Fingerprint(cfg(), users)
+	before, err := Fingerprint(cfg(), users, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +44,7 @@ func TestFingerprintLeavesTheAccountsAsTheyWere(t *testing.T) {
 	users[0].TOTP.LastStep++
 	users[0].Passkeys[0].SignCount++
 	users[0].Passkeys[0].LastUsed = users[0].Passkeys[0].LastUsed.Add(time.Hour)
-	after, err := Fingerprint(cfg(), users)
+	after, err := Fingerprint(cfg(), users, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +53,7 @@ func TestFingerprintLeavesTheAccountsAsTheyWere(t *testing.T) {
 	}
 
 	users[0].Passkeys[0].PublicKey = "another"
-	if changed, _ := Fingerprint(cfg(), users); changed == before {
+	if changed, _ := Fingerprint(cfg(), users, nil); changed == before {
 		t.Error("a different passkey left the fingerprint alone")
 	}
 }
@@ -78,7 +81,7 @@ func TestAConfigurationReadAgainFingerprintsTheSame(t *testing.T) {
 			if err := json.Unmarshal(raw, &read); err != nil {
 				t.Fatalf("%s: %v", file, err)
 			}
-			if sums[i], err = Fingerprint(&read, []auth.User{account()}); err != nil {
+			if sums[i], err = Fingerprint(&read, []auth.User{account()}, nil); err != nil {
 				t.Fatalf("%s: %v", file, err)
 			}
 		}
@@ -94,7 +97,7 @@ func TestAConfigurationReadAgainFingerprintsTheSame(t *testing.T) {
 
 func TestFingerprintNeedsAConfiguration(t *testing.T) {
 	t.Parallel()
-	if _, err := Fingerprint(nil, nil); err == nil {
+	if _, err := Fingerprint(nil, nil, nil); err == nil {
 		t.Error("no configuration fingerprinted without complaint")
 	}
 }
@@ -216,4 +219,82 @@ func TestNamesTellsWhetherTheRecordNamesACopy(t *testing.T) {
 			t.Error("an unreadable record did not count as naming the copy")
 		}
 	})
+}
+
+// A router without the assistant hashes as it did before the section
+// existed, so the update does not upload one more copy.
+func TestFingerprintWithoutAISettingsIsWhatItWas(t *testing.T) {
+	t.Parallel()
+	users := []auth.User{account()}
+	steady := account()
+	steady.TOTP = &auth.TOTP{Secret: steady.TOTP.Secret}
+	steady.Passkeys = []auth.Passkey{{ID: "cred", PublicKey: "key", RPID: "gateway.example.com"}}
+	raw, err := json.Marshal(struct {
+		Config *model.Config `json:"config"`
+		Users  []auth.User   `json:"users"`
+	}{cfg(), []auth.User{steady}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.Sum256(raw)
+	for name, ai := range map[string]*AISettings{
+		"nil":               nil,
+		"empty":             {},
+		"off, a model only": {Model: "example-org/model-1"},
+		"off, the default":  {Model: "deepseek-ai/DeepSeek-V4.1-Flash-1017"},
+	} {
+		got, err := Fingerprint(cfg(), users, ai)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != hex.EncodeToString(want[:]) {
+			t.Errorf("%s: the fingerprint moved", name)
+		}
+	}
+}
+
+// The settings save outside Apply, so the fingerprint is the only thing that
+// sends a new, rotated or removed key to the bucket.
+func TestFingerprintCoversTheAISettings(t *testing.T) {
+	t.Parallel()
+	sum := func(ai *AISettings) string {
+		t.Helper()
+		s, err := Fingerprint(cfg(), nil, ai)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	none := sum(nil)
+	keyed := sum(&AISettings{Model: "example-org/model-1", Key: "key-one"})
+	for name, other := range map[string]*AISettings{
+		"a saved key":      {Model: "example-org/model-1", Key: "key-one"},
+		"another key":      {Model: "example-org/model-1", Key: "key-two"},
+		"the feature on":   {Enabled: true, Model: "example-org/model-1", Key: "key-one"},
+		"another model":    {Model: "example-org/model-2", Key: "key-one"},
+		"on, an empty key": {Enabled: true},
+	} {
+		got := sum(other)
+		if got == none {
+			t.Errorf("%s left the fingerprint as it was with no settings", name)
+		}
+		if name != "a saved key" && got == keyed {
+			t.Errorf("%s left the fingerprint as it was with the first key", name)
+		}
+	}
+	if sum(&AISettings{Model: "example-org/model-1", Key: "key-one"}) != keyed {
+		t.Error("the same settings fingerprint differently")
+	}
+	// A removed key goes back to the sum of a router that never had one.
+	if sum(&AISettings{Model: "example-org/model-1"}) != none {
+		t.Error("a removed key does not return to the earlier fingerprint")
+	}
+}
+
+func TestFingerprintDoesNotHoldTheKey(t *testing.T) {
+	t.Parallel()
+	s, err := Fingerprint(cfg(), nil, &AISettings{Enabled: true, Key: "key-one"})
+	if err != nil || len(s) != 64 || strings.Contains(s, "key") {
+		t.Errorf("fingerprint = %q, %v", s, err)
+	}
 }

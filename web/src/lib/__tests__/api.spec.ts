@@ -190,3 +190,63 @@ describe('api', () => {
     expect(await api.ruleset()).toBe('table inet ostiole')
   })
 })
+
+function mockEachFetch(body: unknown) {
+  const fn = vi.fn<(url: string, init: Sent) => Promise<Response>>().mockImplementation(() =>
+    Promise.resolve(
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    ),
+  )
+  vi.stubGlobal('fetch', fn)
+  return fn
+}
+
+describe('api ai', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('saves with PUT and tests the stored key with an empty body', async () => {
+    const fetch = mockFetch(200, { enabled: false, ready: false, model: 'acme/m' })
+    await api.ai.saveSettings({ enabled: false, model: 'acme/m', clearKey: true })
+    const [url, init] = must(fetch.mock.calls[0])
+    expect(url).toBe('/api/v1/ai/settings')
+    expect(init.method).toBe('PUT')
+    expect(init.headers['X-Requested-With']).toBe('ostiole')
+    expect(JSON.parse(must(init.body))).toEqual({ enabled: false, model: 'acme/m', clearKey: true })
+
+    const stored = mockEachFetch({ ok: true })
+    await api.ai.testKey()
+    expect(JSON.parse(must(must(stored.mock.calls[0])[1].body))).toEqual({})
+    await api.ai.testKey('typed-key')
+    expect(JSON.parse(must(must(stored.mock.calls[1])[1].body))).toEqual({ key: 'typed-key' })
+  })
+
+  it('sends an uploaded backup as base64, or the name of a copy', async () => {
+    const fetch = mockEachFetch({ enabled: true, ready: true, model: 'acme/m' })
+    await api.ai.restore({ file: new File(['{"a":1}'], 'b.json'), passphrase: 'pw' })
+    const [url, init] = must(fetch.mock.calls[0])
+    expect(url).toBe('/api/v1/ai/settings/restore')
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(must(init.body))).toEqual({ data: btoa('{"a":1}'), passphrase: 'pw' })
+
+    await api.ai.restore({ remote: 'copy-1' })
+    expect(JSON.parse(must(must(fetch.mock.calls[1])[1].body))).toEqual({
+      remote: 'copy-1',
+      passphrase: '',
+    })
+  })
+
+  it('reads the settings and the model list through two GET routes', async () => {
+    const fetch = mockEachFetch({ models: [] })
+    await api.ai.settings()
+    await api.ai.models()
+    expect(fetch.mock.calls.map((c) => `${must(c)[1].method} ${must(c)[0]}`)).toEqual([
+      'GET /api/v1/ai/settings',
+      'GET /api/v1/ai/models',
+    ])
+    await api.ai.refreshModels()
+    expect(must(fetch.mock.calls[2])[0]).toBe('/api/v1/ai/models/refresh')
+  })
+})

@@ -22,13 +22,14 @@ vi.mock('@/lib/api', async () => {
         deleteAllRemote: vi.fn(),
       },
       crons: { list: vi.fn(), run: vi.fn() },
+      ai: { restore: vi.fn(), models: vi.fn(), settings: vi.fn() },
     },
   }
 })
 
 const remote = {
   enabled: true,
-  endpoint: 'https://s3.us-west-004.backblazeb2.com',
+  endpoint: 'https://s3.us-west-004.example.com',
   bucket: 'router-backups',
   keyId: '0055abc',
   secret: 'not-a-real-key',
@@ -99,6 +100,13 @@ describe('RemoteBackupSection', () => {
       }),
     ])
     vi.mocked(api.crons.run).mockResolvedValue({ id: 'system:remote-backup' })
+    vi.mocked(api.ai.settings).mockResolvedValue({
+      enabled: false,
+      ready: false,
+      model: 'acme/model-a',
+      keySet: false,
+      modelState: 'unknown',
+    })
   })
 
   it('shows what the draft holds', async () => {
@@ -124,9 +132,9 @@ describe('RemoteBackupSection', () => {
 
   it('writes a typed endpoint into the draft', async () => {
     const { wrapper, store } = await open()
-    await wrapper.get('#rb-endpoint').setValue('https://s3.us-east-005.backblazeb2.com')
+    await wrapper.get('#rb-endpoint').setValue('https://s3.us-east-005.example.com')
     expect(must(must(draftOf(store).backup).remote).endpoint).toBe(
-      'https://s3.us-east-005.backblazeb2.com',
+      'https://s3.us-east-005.example.com',
     )
     await wrapper.get('#rb-keep').setValue('3')
     expect(must(must(draftOf(store).backup).remote).keep).toBe(3)
@@ -175,6 +183,102 @@ describe('RemoteBackupSection', () => {
     await flushPromises()
     expect(api.config.restoreRemote).toHaveBeenCalledWith('ostiole/fw-20260920-030000.json.age', '')
     expect(wrapper.get('[role="note"]').text()).toContain('What it would change')
+  })
+
+  // The AI assistant settings in a copy are restored from that copy, with the
+  // passphrase that opened it, and never by loading the configuration.
+  it('restores the AI assistant settings of the copy it read', async () => {
+    vi.mocked(api.config.restoreRemote).mockResolvedValue(
+      fixture<RestoreResponse>({
+        summary: {
+          hostname: 'fw',
+          createdAt: '2026-09-20T03:00:00Z',
+          zones: 2,
+          interfaces: 2,
+          rules: 3,
+          aliases: 0,
+          gateways: 1,
+          ai: { enabled: true, model: 'acme/model-a', keySet: true },
+        },
+        config: config(),
+        changes: [],
+      }),
+    )
+    vi.mocked(api.ai.restore).mockResolvedValue({
+      enabled: true,
+      ready: true,
+      model: 'acme/model-a',
+    })
+    vi.mocked(api.ai.models).mockResolvedValue({ models: [] })
+    const { wrapper } = await open()
+    await must(wrapper.findAll('tbody tr')[0]).get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('with a key')
+    expect(api.ai.restore).not.toHaveBeenCalled()
+    await button(wrapper, 'Restore AI assistant settings').trigger('click')
+    await flushPromises()
+    expect(api.ai.restore).toHaveBeenCalledWith({
+      remote: 'ostiole/fw-20260920-030000.json.age',
+      passphrase: '',
+    })
+    expect((wrapper.vm as unknown as { source: unknown }).source).toBeNull()
+    expect(wrapper.find('[role="note"]').exists()).toBe(true)
+  })
+
+  describe('forgets the copy it read', () => {
+    const summary = (ai?: { enabled: boolean; model: string; keySet: boolean }) => ({
+      hostname: 'fw',
+      createdAt: '2026-09-20T03:00:00Z',
+      zones: 2,
+      interfaces: 2,
+      rules: 3,
+      aliases: 0,
+      gateways: 1,
+      ...(ai ? { ai } : {}),
+    })
+    const held = { enabled: true, model: 'acme/model-a', keySet: true }
+
+    async function readCopy(ai: typeof held | null = held, role = 'admin') {
+      vi.mocked(api.config.restoreRemote).mockResolvedValue(
+        fixture<RestoreResponse>({
+          summary: summary(ai ?? undefined),
+          config: config(),
+          changes: [],
+        }),
+      )
+      const { wrapper } = await open({ remote }, role)
+      await must(wrapper.findAll('tbody tr')[0]).get('button').trigger('click')
+      await flushPromises()
+      const state = () => (wrapper.vm as unknown as { source: unknown }).source
+      return { wrapper, state }
+    }
+
+    it('when the preview is cancelled', async () => {
+      const { wrapper, state } = await readCopy()
+      expect(state()).not.toBeNull()
+      await button(wrapper, 'Cancel').trigger('click')
+      expect(state()).toBeNull()
+    })
+
+    it('when it is loaded into the draft', async () => {
+      const { wrapper, state } = await readCopy()
+      expect(state()).not.toBeNull()
+      await button(wrapper, 'Load into draft').trigger('click')
+      await flushPromises()
+      expect(state()).toBeNull()
+    })
+
+    it('at once when the copy holds no AI settings', async () => {
+      const { wrapper, state } = await readCopy(null)
+      expect(wrapper.get('[role="note"]').text()).toContain('What it would change')
+      expect(state()).toBeNull()
+    })
+
+    it('at once for an operator, who cannot restore them', async () => {
+      const { wrapper, state } = await readCopy(held, 'operator')
+      expect(wrapper.get('[role="note"]').text()).toContain('What it would change')
+      expect(state()).toBeNull()
+    })
   })
 
   // An older copy may have been locked with another passphrase; that is

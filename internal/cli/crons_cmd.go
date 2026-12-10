@@ -82,6 +82,7 @@ it works whether or not the daemon is up.`,
 			actions := &cron.Actions{
 				Config:    source,
 				Users:     as.Users,
+				AI:        g.aiStore().Archive,
 				Version:   version.Version,
 				BackupDir: g.backupDir,
 				Refresh: func(ctx context.Context) error {

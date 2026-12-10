@@ -35,6 +35,8 @@ const confirm = useConfirmStore()
 const status = ref<CronStatus | null>(null)
 const copies = ref<Copy[]>([])
 const pending = ref<RestoreResponse | null>(null)
+/** The copy `pending` was read from, so its AI assistant settings can be restored from it. */
+const source = ref<{ remote: string; passphrase: string } | null>(null)
 /** The copy whose own passphrase is being asked for, and the answer. */
 const asking = ref('')
 const rowPassphrase = ref('')
@@ -87,9 +89,15 @@ const backUpNow = useAsync(async () => {
   await loadCopies.run()
 })
 
+function forget() {
+  pending.value = null
+  source.value = null
+}
+
 const restore = useAsync(async (key: string, passphrase?: string) => {
   try {
     pending.value = await api.config.restoreRemote(key, passphrase)
+    source.value = { remote: key, passphrase: passphrase ?? '' }
     asking.value = ''
     rowPassphrase.value = ''
   } catch (e) {
@@ -182,7 +190,7 @@ async function loadIntoDraft() {
     return
   if (!pending.value) return
   config.replaceDraft(pending.value.config)
-  pending.value = null
+  forget()
 }
 </script>
 
@@ -451,8 +459,10 @@ async function loadIntoDraft() {
     <RestorePreview
       v-if="pending"
       :pending="pending"
+      :ai-source="source"
       @load="loadIntoDraft"
-      @cancel="pending = null"
+      @cancel="forget"
+      @release="source = null"
     />
   </div>
 </template>

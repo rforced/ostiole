@@ -1,20 +1,87 @@
 <script setup lang="ts">
+import { computed, ref, watch } from 'vue'
 import type { PropType } from 'vue'
 
+import ActionButton from '@/components/ActionButton.vue'
 import AppNotice from '@/components/AppNotice.vue'
 import ChangeList from '@/components/ChangeList.vue'
+import ErrorLine from '@/components/ErrorLine.vue'
+import { useAsync } from '@/lib/async'
 import type { RestoreResponse } from '@/lib/types.gen'
 import { formatWhen } from '@/lib/format'
+import { useAiStore } from '@/stores/ai'
+import { useAuthStore } from '@/stores/auth'
+import { useConfirmStore } from '@/stores/confirm'
 
 /**
  * What a backup holds and what restoring it would change. It is the same
  * panel whether the backup came from a file or out of the bucket, and
  * nothing it shows has been applied.
  */
-defineProps({
+const props = defineProps({
   pending: { type: Object as PropType<RestoreResponse>, required: true },
+  /** Where the backup came from, so its AI assistant settings can be restored from it. */
+  aiSource: {
+    type: Object as PropType<
+      { file: File; passphrase?: string } | { remote: string; passphrase?: string } | null
+    >,
+    default: null,
+  },
 })
-defineEmits<{ load: []; cancel: [] }>()
+const emit = defineEmits<{ load: []; cancel: []; release: [] }>()
+
+const auth = useAuthStore()
+const ai = useAiStore()
+const confirm = useConfirmStore()
+const restored = ref(false)
+
+watch(
+  () => props.pending,
+  () => {
+    restored.value = false
+    restoreAi.error.value = ''
+  },
+)
+
+const restoreAi = useAsync(async () => {
+  if (!props.aiSource) return
+  await ai.loadSettings()
+  if (ai.settings?.keySet && !(await confirm.ask(overwrite()))) return
+  await ai.restore(props.aiSource)
+  restored.value = true
+  emit('release')
+})
+
+const heldAi = computed(() => props.pending.summary.ai)
+
+// The backup's passphrase is kept by the parent only while the settings can still be restored.
+const canRestoreAi = computed(
+  () => !!heldAi.value && !heldAi.value.invalid && auth.isAdmin && !auth.readOnly,
+)
+watch(
+  [() => props.pending, canRestoreAi],
+  () => {
+    if (!canRestoreAi.value) emit('release')
+  },
+  { immediate: true },
+)
+
+function overwrite() {
+  const key = heldAi.value?.keySet
+    ? 'The key saved now is replaced by the one in this backup.'
+    : 'The key saved now is removed, because this backup holds none.'
+  return {
+    question: 'Replace the AI assistant settings?',
+    description: `${key} The assistant turns ${heldAi.value?.enabled ? 'on' : 'off'}.`,
+    confirmLabel: 'Restore',
+  }
+}
+const heldLine = computed(() => {
+  const held = heldAi.value
+  if (!held || held.invalid) return ''
+  const model = held.model ? `, ${held.model}` : ''
+  return `${held.enabled ? 'on' : 'off'}${model}, ${held.keySet ? 'with a key' : 'without a key'}`
+})
 
 /** "1 rule" or "3 rules"; pass the plural where an -s will not do. */
 function count(n: number, one: string, many = `${one}s`) {
@@ -46,6 +113,28 @@ function count(n: number, one: string, many = `${one}s`) {
     <p v-if="pending.summary.redacted">
       Secrets were left out of this backup. The draft needs them before it applies.
     </p>
+    <template v-if="heldAi && !auth.readOnly">
+      <p v-if="heldAi.invalid">The AI assistant settings in this backup cannot be read.</p>
+      <p v-else-if="!auth.isAdmin">
+        This backup also holds AI assistant settings that an admin can restore.
+      </p>
+      <div v-else class="space-y-1">
+        <p>This backup also holds AI assistant settings: {{ heldLine }}.</p>
+        <p v-if="restored" role="status" class="text-ok">AI assistant settings restored.</p>
+        <template v-else-if="aiSource">
+          <ErrorLine v-if="restoreAi.error.value">{{ restoreAi.error.value }}</ErrorLine>
+          <ActionButton
+            label="Restore AI assistant settings"
+            busy-label="Restoring…"
+            :busy="restoreAi.busy.value"
+            @click="restoreAi.run"
+          />
+          <p class="text-sm text-ink-muted">
+            Saves at once, turned {{ heldAi.enabled ? 'on' : 'off' }}, and is not part of the draft.
+          </p>
+        </template>
+      </div>
+    </template>
     <div>
       <p class="mb-1 font-medium">What it would change:</p>
       <ChangeList
