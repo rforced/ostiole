@@ -296,6 +296,12 @@ var routeDocs = map[string]routeDoc{
 	"GET /api/v1/host":               {summary: "What this router is: distribution, kernel, Ostiole's units, the daemons it has, who owns the addresses, and leftover rulesets.", role: auth.RoleViewer},
 	"POST /api/v1/host/legacy/flush": {summary: "Clear the rulesets an older firewall left in the kernel.", role: auth.RoleAdmin},
 
+	"GET /api/v1/ai/settings":        {summary: "Whether the AI rule assistant is on and ready to be asked, and its model. An administrator also gets whether a key is saved, what the cached model catalog says of the model and its price. The key is never returned, and nothing here calls DeepInfra.", role: auth.RoleOperator},
+	"PUT /api/v1/ai/settings":        {summary: "Save the AI rule assistant's switch, model and key, at once and outside Apply. Turning it on needs a key. clearKey removes the key and turns it off, with no call to DeepInfra, as does any save that leaves it off. A save that leaves it on verifies a changed key with DeepInfra, and a changed model or a switch just turned on against a fresh model catalog; an unreachable DeepInfra refuses the save. The key is never returned.", role: auth.RoleAdmin},
+	"POST /api/v1/ai/key/test":       {summary: "Ask DeepInfra whether a key is one it knows: the key in the body, or the saved one. Answers with ok and a reason when it is not. Limited to 6 a minute per caller; over the limit is 429 with Retry-After.", role: auth.RoleAdmin},
+	"GET /api/v1/ai/models":          {summary: "The model catalog as last fetched, filtered to the models the assistant may use, with its time. Empty before any fetch; it never fetches.", role: auth.RoleAdmin},
+	"POST /api/v1/ai/models/refresh": {summary: "Fetch DeepInfra's model catalog now, which shows it this router's address. Needs a saved key: without one the answer is 409 with code no_key. Limited to 30 an hour per caller; over the limit is 429 with Retry-After.", role: auth.RoleAdmin},
+
 	"GET /metrics":             {summary: "Metrics in the Prometheus text format. A token limited to the metrics reads them and nothing else.", role: auth.RoleViewer},
 	"GET /api/v1/openapi.json": {summary: "This description.", public: true},
 }

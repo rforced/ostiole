@@ -21,6 +21,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"ostiole/internal/acme"
+	"ostiole/internal/ai"
 	"ostiole/internal/atomicfile"
 	"ostiole/internal/auth"
 	"ostiole/internal/backup"
@@ -252,6 +253,11 @@ at your own.`,
 			packages.Reattach(ctx)
 			packages.RecheckReboot(ctx)
 			updater := newUpdater(cfg, g.updatesDir(), g.updateClient())
+			// One store, read by the API and the backups the crons write. It
+			// re-reads its file, so `restore --with-ai` shows without a
+			// restart.
+			aiStore := g.aiStore()
+			aiClient := g.aiClient()
 			actions := &cron.Actions{
 				Config: eng.Effective,
 				Saved: func() *model.Config {
@@ -298,6 +304,7 @@ at your own.`,
 			deps := server.Deps{
 				Engine:     eng,
 				Audit:      g.audit(),
+				AI:         server.AIDeps{Store: aiStore, Client: aiClient, Catalog: ai.NewCatalog(aiClient)},
 				Auth:       as,
 				Updater:    updater,
 				Packages:   packages,

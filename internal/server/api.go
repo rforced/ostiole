@@ -102,6 +102,13 @@ type api struct {
 	blocklists BlocklistRefresher
 	blockCache *dnsblock.Cache
 	crons      CronRunner
+	// assistant is the AI rule assistant's settings, catalog and client;
+	// limits counts what each caller asks of it.
+	assistant AIDeps
+	limits    limiter
+	// aiSave serialises the reads and writes of the settings in a save and
+	// a restore. It is never held across a call to DeepInfra.
+	aiSave sync.Mutex
 	// bucket reaches the bucket the remote backups go in; nil builds the
 	// client from the configuration, which is what a router does.
 	bucket func(r model.RemoteBackup, hostname string) (*backup.Remote, error)
@@ -223,6 +230,7 @@ func (a *api) register(mux *router) {
 	a.registerWoL(mux)
 	a.registerDDNS(mux)
 	a.registerBackup(mux)
+	a.registerAI(mux)
 	a.registerCerts(mux)
 	a.registerTokens(mux)
 	a.registerUsers(mux)
@@ -781,6 +789,12 @@ func writeError(w http.ResponseWriter, status int, err error) {
 		resp.Error = "invalid configuration"
 		resp.Issues = ve.Issues
 	}
+	if ar, ok := errors.AsType[*aiRefusal](err); ok {
+		resp.Code = ar.code
+	}
+	if rl, ok := errors.AsType[*rateLimited](err); ok {
+		w.Header().Set("Retry-After", strconv.Itoa(rl.seconds()))
+	}
 	writeJSON(w, status, resp)
 }
 
@@ -792,6 +806,8 @@ func statusFor(err error) int {
 	var up *upstream
 	var nf *notFound
 	var pe *services.PreflightError
+	var rl *rateLimited
+	var ar *aiRefusal
 	switch {
 	case errors.As(err, &be):
 		return http.StatusBadRequest
@@ -810,8 +826,10 @@ func statusFor(err error) int {
 		return http.StatusForbidden
 	case errors.Is(err, auth.ErrTokenNotFound), errors.Is(err, auth.ErrNoSuchUser):
 		return http.StatusNotFound
-	case errors.Is(err, auth.ErrRateLimited), errors.Is(err, errTooManyStreams):
+	case errors.Is(err, auth.ErrRateLimited), errors.Is(err, errTooManyStreams), errors.As(err, &rl):
 		return http.StatusTooManyRequests
+	case errors.As(err, &ar):
+		return ar.status
 	case errors.Is(err, auth.ErrBusy):
 		return http.StatusServiceUnavailable
 	case errors.Is(err, auth.ErrSetupDone), errors.Is(err, auth.ErrUserExists),

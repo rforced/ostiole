@@ -310,3 +310,25 @@ func countLines(raw []byte) int {
 	}
 	return n
 }
+
+func TestAIEventsNeverCarryAKey(t *testing.T) {
+	detail := AIDetail("", true, "example-org/model-1", AIKeySet)
+	if detail != "on, model example-org/model-1, key set" {
+		t.Errorf("detail = %q", detail)
+	}
+	if got := AIDetail("restored from a backup", false, "m", AINoKey); got != "restored from a backup, off, model m, no key" {
+		t.Errorf("restore detail = %q", got)
+	}
+	for _, c := range []struct {
+		ev   Event
+		want string
+	}{
+		{Event{Action: AISettings, Detail: detail}, "Changed the AI assistant settings: on, model example-org/model-1, key set"},
+		{Event{Action: AISettings}, "Changed the AI assistant settings"},
+		{Event{Action: AIAsk}, "Asked the AI assistant"},
+	} {
+		if got := c.ev.Sentence(); got != c.want {
+			t.Errorf("%s: %q, want %q", c.ev.Action, got, c.want)
+		}
+	}
+}

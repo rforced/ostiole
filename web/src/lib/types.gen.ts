@@ -3197,3 +3197,45 @@ export interface Peer {
   rxBytes: number
   txBytes: number
 }
+
+export interface AiSettingsReply {
+  enabled: boolean
+  ready: boolean
+  model: string
+  keySet?: boolean
+  modelState?: AiState
+  inPerM?: number
+  outPerM?: number
+}
+
+export type AiState = 'ok' | 'deprecated' | 'notZdr' | 'unknown'
+
+export interface AiSettingsRequest {
+  enabled: boolean
+  model: string
+  key?: string
+  clearKey?: boolean
+}
+
+export interface AiKeyTestRequest {
+  key?: string
+}
+
+export interface AiKeyTestReply {
+  ok: boolean
+  reason?: string
+}
+
+export interface AiModel {
+  id: string
+  inPerM: number
+  outPerM: number
+  context: number
+  reasoning: boolean
+  default: boolean
+}
+
+export interface AiModelsReply {
+  models: AiModel[] | null
+  fetchedAt?: string
+}

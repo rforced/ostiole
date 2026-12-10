@@ -208,6 +208,9 @@ type Deps struct {
 	// Audit keeps who did what; nil keeps nothing and answers 503 for the
 	// list. The engine records into the same log.
 	Audit *audit.Log
+	// AI is the rule assistant's settings, model catalog and DeepInfra
+	// client; with no store its endpoints answer 503.
+	AI AIDeps
 }
 
 // Handler builds the full HTTP handler: API routes plus the SPA.
@@ -278,6 +281,7 @@ func build(d Deps) (http.Handler, *api) {
 		host:            hostDeps(d),
 		notifier:        d.Notify,
 		audit:           d.Audit,
+		assistant:       d.AI,
 	}
 	api.gatewayHistory = d.GatewayHistory
 	if d.Tokens != nil && d.Auth != nil {

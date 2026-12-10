@@ -124,6 +124,12 @@ func (g *Getter) check(r rule, address string) error {
 	return g.allow(r, ip)
 }
 
+// PublicClient is the client that reaches the internet only, for a caller
+// that sends something a redirect must not carry along, an API key. It
+// checks each address when it dials and follows no redirect and no proxy,
+// where Get follows a redirect hop by hop.
+func PublicClient() *http.Client { return std.clients[public] }
+
 // Get asks for raw and answers with the response its redirects end at;
 // the caller closes its body, and the context bounds reading it too. A
 // nil Getter is the one with this router's own addresses.

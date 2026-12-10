@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"ostiole/internal/ai"
 	"ostiole/internal/audit"
 	"ostiole/internal/backup"
 	"ostiole/internal/certs"
@@ -71,6 +73,9 @@ type globals struct {
 	// cloudflareAPI is where dynamic DNS writes Cloudflare records;
 	// empty is Cloudflare's API.
 	cloudflareAPI string
+	// deepinfraAPI is where the AI assistant sends its questions; empty is
+	// DeepInfra's API, reached only through the public-address rule.
+	deepinfraAPI string
 	// fakeProbes has a daemon that is not root watch its gateways through
 	// the file named, for the end-to-end tests.
 	fakeProbes string
@@ -170,6 +175,24 @@ func (g *globals) updateClient() *update.Client {
 	c.BaseURL = g.updateAPI
 	return c
 }
+
+// aiClient talks to DeepInfra. On a router that is always through the
+// client that reaches public addresses only and follows no redirect, so a
+// changed answer cannot send the key to the router or its network. With
+// --deepinfra-api, which only the end-to-end tests set, it is a plain
+// client for the stand-in on the loopback, with no proxy and no redirect.
+func (g *globals) aiClient() *ai.Client {
+	if g.deepinfraAPI == "" {
+		return ai.NewClient(fetch.PublicClient(), ai.BaseURL)
+	}
+	return ai.NewClient(&http.Client{
+		Transport:     &http.Transport{},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, g.deepinfraAPI)
+}
+
+// aiStore is the AI assistant's settings file beside the configuration.
+func (g *globals) aiStore() *ai.Store { return ai.NewStore(g.configDir) }
 
 // updatesDir is where what the router last learned about its own updates is
 // kept: pending packages, the last run, whether a reboot is waiting.
@@ -288,6 +311,10 @@ func newRootCmd() *cobra.Command {
 	// that is not a real zone.
 	pf.StringVar(&g.cloudflareAPI, "cloudflare-api", "", "API dynamic DNS writes Cloudflare records through; empty is Cloudflare's")
 	_ = pf.MarkHidden("cloudflare-api")
+	// And at a stand-in for DeepInfra, so a question is asked of nothing
+	// that bills.
+	pf.StringVar(&g.deepinfraAPI, "deepinfra-api", "", "API the AI assistant asks through; empty is DeepInfra's")
+	_ = pf.MarkHidden("deepinfra-api")
 	// And at a directory it may write, since it is not root.
 	pf.StringVar(&g.backupDir, "backup-dir", backup.Dir, "directory backup crons write to")
 	_ = pf.MarkHidden("backup-dir")

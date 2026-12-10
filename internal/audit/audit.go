@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -104,6 +105,8 @@ const (
 	CertificateExport = "certificate-export" // Target: the certificate
 	LeftoversClear    = "leftovers-clear"    // Detail: the tables
 	BlocklistImport   = "blocklist-import"   // Target: the list
+	AISettings        = "ai.settings"        // Detail: AIDetail, never the key
+	AIAsk             = "ai.ask"             // the actor and the time, nothing of the question or the answer
 
 	MFATOTP         = "mfa-totp"
 	MFAClear        = "mfa-clear"
@@ -115,6 +118,35 @@ const (
 	MFABypass       = "mfa-bypass"        // Detail: how long, as a duration or in seconds
 	MFABypassEnd    = "mfa-bypass-end"    //nolint:gosec // an action name, not a credential
 )
+
+// What an AI settings event says of the key.
+const (
+	AIKeySet     = "key set"
+	AIKeyRemoved = "key removed"
+	AINoKey      = "no key"
+)
+
+// AIKeyState says whether a key is saved, as an AI settings event words it.
+func AIKeyState(set bool) string {
+	if set {
+		return AIKeySet
+	}
+	return AINoKey
+}
+
+// AIDetail is the Detail of an AI settings event: an optional note, the
+// switch, the model and what became of the key, which is never in it.
+func AIDetail(note string, enabled bool, model, key string) string {
+	state := "off"
+	if enabled {
+		state = "on"
+	}
+	parts := []string{state, "model " + model, key}
+	if note != "" {
+		parts = append([]string{note}, parts...)
+	}
+	return strings.Join(parts, ", ")
+}
 
 // Event is one thing someone did.
 type Event struct {
@@ -245,6 +277,13 @@ func (e *Event) Sentence() string {
 		return "Cleared leftover rules: " + d
 	case BlocklistImport:
 		return "Imported the blocklist " + t
+	case AISettings:
+		if d == "" {
+			return "Changed the AI assistant settings"
+		}
+		return "Changed the AI assistant settings: " + d
+	case AIAsk:
+		return "Asked the AI assistant"
 	case MFATOTP:
 		return "Set up an authenticator app"
 	case MFAClear:
