@@ -256,3 +256,4 @@ affiliate links: the same price for you, a small cut for me.
 ## License
 
 [AGPL-3.0-or-later](LICENSE).
+The AI assistant's English word list comes from SCOWL, Copyright 2000-2018 by Kevin Atkinson; see [third_party/scowl/Copyright](third_party/scowl/Copyright).

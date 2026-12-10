@@ -33,6 +33,11 @@ regexes = [
   # The made-up MaxMind licence keys in the feeds tests and the Fetched
   # aliases spec, each built around the counting run 0123456789.
   '''[A-Za-z]*0123456789[A-Za-z_]*''',
+  # The pseudonymiser's made-up WireGuard keys, spelled from short English
+  # words to show that key material never makes a word private.
+  '''kGoUpWe\+AnTheDoBeMeUsOn1234567890AbCdEfGh0=''',
+  '''xSoNoIfGoMyHiOx\+Ab1234567890QrStUvWxYzAbCd=''',
+  '''pUpGoWeSoAm1234567890\+AbCdEfGhIjKlMnOpQr0=''',
 ]
 # The rendered OpenVPN golden carries the same made-up key over several
 # lines, where a line regex cannot see the body.

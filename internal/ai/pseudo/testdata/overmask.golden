@@ -1,0 +1,6 @@
+default	allow anna-phone to reach the nas on port 445	anna-phone (on no safe list)
+home	block xbox live ports	live (a word of a name here)
+home	block the room	room (a word of a name here)
+allow	allow the kids tablet only in the evening	evening (a word of a name here)
+allow	block the MAC 00:00:5e:00:53:01	MAC (a word of a name here)
+allow	stop the thermostat talking to the cloud	cloud (a word of a name here)

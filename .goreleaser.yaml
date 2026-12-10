@@ -47,6 +47,7 @@ archives:
     files:
       - LICENSE
       - README.md
+      - third_party/scowl/Copyright
   - id: proxy
     ids: [ostiole-proxy]
     formats: [tar.gz]
