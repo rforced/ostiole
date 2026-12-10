@@ -43,6 +43,86 @@ func TestAllowed(t *testing.T) {
 		"fd7a:115c:a1e0::1":    network,
 		"100.64.0.1":           network,
 		"100.100.100.100":      network,
+		"0.0.0.1":              never,
+		"0.255.255.255":        never,
+		"::ffff:0.1.2.3":       never,
+		"1.0.0.0":              internet,
+	} {
+		ip := netip.MustParseAddr(addr)
+		got := says{allowed(anywhere, ip, own), allowed(inside, ip, own), allowed(public, ip, own), allowed(typedPlain, ip, own)}
+		if got != want {
+			t.Errorf("%s: %v, want %v", addr, got, want)
+		}
+	}
+}
+
+// An IPv6 address that carries an IPv4 one for a translator or a tunnel is
+// held to the rule as that address.
+func TestAllowedJudgesAnEmbeddedIPv4ByItself(t *testing.T) {
+	t.Parallel()
+	own := []netip.Addr{netip.MustParseAddr("198.51.100.7")}
+	type says struct{ anywhere, inside, public, typedPlain error }
+	never := says{ErrNotAllowed, ErrNotAllowed, ErrNotAllowed, ErrNotAllowed}
+	internet := says{nil, ErrPlainHTTP, nil, ErrPlainHTTP}
+	network := says{nil, ErrPlainHTTP, ErrNotPublic, ErrNotPublic}
+	for addr, want := range map[string]says{
+		// 127.0.0.1
+		"64:ff9b::7f00:1": never,
+		"2002:7f00:1::":   never,
+		"::7f00:1":        never,
+		// 169.254.169.254
+		"64:ff9b::a9fe:a9fe": never,
+		"2002:a9fe:a9fe::":   never,
+		"::a9fe:a9fe":        never,
+		// this router's own 198.51.100.7
+		"64:ff9b::c633:6407": never,
+		"2002:c633:6407::":   never,
+		"::c633:6407":        never,
+		// 0.0.0.0, 224.0.0.1 and 255.255.255.255
+		"64:ff9b::":          never,
+		"2002::":             never,
+		"64:ff9b::e000:1":    never,
+		"2002:e000:1::":      never,
+		"64:ff9b::ffff:ffff": never,
+		"2002:ffff:ffff::":   never,
+		"2002:7f00:1:5::9":   never,
+		// 10.0.0.1, 192.168.1.1 and 100.64.0.1
+		"64:ff9b::a00:1":  network,
+		"2002:a00:1::":    network,
+		"::a00:1":         network,
+		"2002:c0a8:101::": network,
+		"64:ff9b::6440:1": network,
+		// 198.51.100.8
+		"64:ff9b::c633:6408": internet,
+		"2002:c633:6408::":   internet,
+		"::c633:6408":        internet,
+		"2001:db8::7f00:1":   internet,
+		"2003:7f00:1::":      internet,
+		// RFC 8215's local-use NAT64 prefix is refused whole, whatever
+		// offset its IPv4 address may sit at.
+		"64:ff9b:1::":                        never,
+		"64:ff9b:1::7f00:1":                  never,
+		"64:ff9b:1:5::7f00:1":                never,
+		"64:ff9b:1::c633:6408":               never,
+		"64:ff9b:1::a00:1":                   never,
+		"64:ff9b:1:ffff:ffff::1":             never,
+		"64:ff9b:1:ffff:ffff:ffff:ffff:ffff": never,
+		// SIIT carries the IPv4 address in the last 32 bits: 127.0.0.1,
+		// 169.254.169.254, this router's own, 10.0.0.1, 198.51.100.8.
+		"::ffff:0:7f00:1":    never,
+		"::ffff:0:a9fe:a9fe": never,
+		"::ffff:0:c633:6407": never,
+		"::ffff:0:a00:1":     network,
+		"::ffff:0:c633:6408": internet,
+		"64:ff9b::2":         never,
+		"::2":                never,
+		"2002:1::":           never,
+		// Teredo is judged as the global IPv6 address it is.
+		"2001:0:4136:e378:8000:63bf:80ff:fffe": internet,
+		// Just outside the ranges.
+		"64:ff9b:2::7f00:1":                     internet,
+		"64:ff9a:ffff:ffff:ffff:ffff:ffff:ffff": internet,
+		"::fffe:0:7f00:1":                       internet,
 	} {
 		ip := netip.MustParseAddr(addr)
 		got := says{allowed(anywhere, ip, own), allowed(inside, ip, own), allowed(public, ip, own), allowed(typedPlain, ip, own)}

@@ -210,8 +210,15 @@ func allowedHere(r rule, ip netip.Addr) error {
 // being this router's.
 func allowed(r rule, ip netip.Addr, own []netip.Addr) error {
 	ip = ip.Unmap().WithZone("")
-	if !ip.IsGlobalUnicast() || slices.Contains(own, ip) {
+	if !ip.IsGlobalUnicast() || refused(ip) || slices.Contains(own, ip) {
 		return ErrNotAllowed
+	}
+	// A translator or a tunnel hands the packet on to the IPv4 address
+	// inside, so that address is held to the same rule.
+	if v4, ok := embeddedV4(ip); ok {
+		if err := allowed(r, v4, own); err != nil {
+			return err
+		}
 	}
 	inner := ip.IsPrivate() || ip.Is4() && cgnat.Contains(ip)
 	switch {
@@ -225,6 +232,44 @@ func allowed(r rule, ip netip.Addr, own []netip.Addr) error {
 
 // cgnat is carrier-grade NAT, which a tailnet numbers itself from too.
 var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
+// neverReached are ranges Go counts as global unicast that no connection
+// goes to: 0.0.0.0/8, which no route is meant to reach, and RFC 8215's
+// local-use NAT64 prefix, which can carry an IPv4 address at several offsets
+// that cannot be told apart.
+var neverReached = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+}
+
+func refused(ip netip.Addr) bool {
+	return slices.ContainsFunc(neverReached, func(p netip.Prefix) bool { return p.Contains(ip) })
+}
+
+// The IPv6 ranges that carry an IPv4 address for a translator or a tunnel.
+// Teredo is left out: the addresses it carries are public by construction.
+var (
+	nat64     = netip.MustParsePrefix("64:ff9b::/96")
+	v4compat  = netip.MustParsePrefix("::/96")
+	siit      = netip.MustParsePrefix("::ffff:0:0:0/96")
+	sixToFour = netip.MustParsePrefix("2002::/16")
+)
+
+// embeddedV4 is the IPv4 address an IPv6 one carries in the last 32 bits,
+// or for 6to4 in bits 16 to 47.
+func embeddedV4(ip netip.Addr) (netip.Addr, bool) {
+	if !ip.Is6() {
+		return netip.Addr{}, false
+	}
+	b := ip.As16()
+	switch {
+	case nat64.Contains(ip), v4compat.Contains(ip), siit.Contains(ip):
+		return netip.AddrFrom4([4]byte(b[12:])), true
+	case sixToFour.Contains(ip):
+		return netip.AddrFrom4([4]byte(b[2:6])), true
+	}
+	return netip.Addr{}, false
+}
 
 // ownAddrs is every address on this router's interfaces. A connection to
 // its public one would reach its own services.
