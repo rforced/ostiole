@@ -11,9 +11,13 @@ import type {
   Account,
   Actor,
   AddPasskeyRequest,
+  AiAskReply,
+  AiAskRequest,
   AiKeyTestReply,
   AiKeyTestRequest,
   AiModelsReply,
+  AiPreviewReply,
+  AiPreviewRequest,
   AiRestoreRequest,
   AiSettingsReply,
   AiSettingsRequest,
@@ -186,6 +190,10 @@ export class ApiError extends Error {
   issues: ApiIssue[]
   /** What kind of refusal it is, e.g. "stale". */
   code: string
+  /** Seconds the router asked to wait, from Retry-After; 0 when it did not. */
+  retryAfter = 0
+  /** The JSON body of the refusal, for the few that carry more than a message. */
+  body: unknown = null
 
   constructor(status: number, message: string, issues: ApiIssue[] = [], code = '') {
     super(message)
@@ -270,15 +278,20 @@ async function apiError(res: Response) {
   let message = res.statusText || `HTTP ${res.status}`
   let issues: ApiIssue[] = []
   let code = ''
+  let body: unknown = null
   try {
     const err = (await res.json()) as { error?: string; issues?: unknown; code?: unknown } | null
+    body = err
     if (err?.error) message = err.error
     if (Array.isArray(err?.issues)) issues = err.issues as ApiIssue[]
     if (typeof err?.code === 'string') code = err.code
   } catch {
     /* non-JSON error body */
   }
-  return new ApiError(res.status, message, issues, code)
+  const error = new ApiError(res.status, message, issues, code)
+  error.body = body
+  error.retryAfter = Number(res.headers.get('Retry-After')) || 0
+  return error
 }
 
 /**
@@ -741,6 +754,12 @@ export const api = {
     models: () => get<AiModelsReply>('/ai/models'),
     /** Loads the model list from DeepInfra. Needs a saved key. */
     refreshModels: () => post<AiModelsReply>('/ai/models/refresh'),
+    /** The exact text a question would send; it sends nothing. */
+    preview: (body: AiPreviewRequest, signal?: AbortSignal) =>
+      request<AiPreviewReply>('POST', '/ai/preview', body, signal),
+    /** Sends the question to the model. A stale previewHash is a 409 whose body holds the new preview. */
+    ask: (body: AiAskRequest, signal?: AbortSignal) =>
+      request<AiAskReply>('POST', '/ai/ask', body, signal),
     /** Writes a backup's AI settings section at once: an uploaded file, or a copy in the bucket. */
     restore: async (
       source: { file: File; passphrase?: string } | { remote: string; passphrase?: string },

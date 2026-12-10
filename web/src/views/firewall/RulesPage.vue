@@ -10,13 +10,15 @@ import { api } from '@/lib/api'
 import { useAsync } from '@/lib/async'
 import { actionTone } from '@/lib/badge'
 import { useDraftRows } from '@/lib/draft'
+import { describeEndpoint } from '@/lib/endpoint'
 import { formatCount } from '@/lib/format'
 import { useReorder } from '@/lib/reorder'
 import { useTabHash } from '@/lib/tabs'
 import { tierBadge, tierLabel } from '@/lib/tiers'
 import { useAuthStore } from '@/stores/auth'
-import type { Counters, Endpoint, Rule, SystemRule } from '@/lib/types.gen'
+import type { Counters, Rule, SystemRule } from '@/lib/types.gen'
 import { useConfigStore } from '@/stores/config'
+import AskAiButton from '@/views/firewall/ai/AskAiButton.vue'
 import RuleDialog from '@/views/firewall/RuleDialog.vue'
 import SystemRuleRow from '@/views/firewall/SystemRuleRow.vue'
 import SystemRulesSummary from '@/views/firewall/SystemRulesSummary.vue'
@@ -169,21 +171,6 @@ useAsync(
   { interval: 5000, immediate: true },
 )
 
-function describe(ep: Endpoint | undefined, ports: boolean, destZone = '') {
-  let who = 'any'
-  if (ep?.self) who = 'this router'
-  else if (ep?.alias) who = `@${ep.alias}`
-  else if (ep?.peer) who = ep.peer.replace(/^([^/]*)\/(.*)$/, '$2 on $1')
-  else if (ep?.addresses?.length) who = ep.addresses.join(', ')
-  else if (destZone) who = `zone ${destZone}`
-  if (ep?.notAddresses) who = `not ${who}`
-  let p = ''
-  if (ep?.portAlias) p = `@${ep.portAlias}`
-  else if (ep?.ports?.length) p = ep.ports.join(', ')
-  if (p && ep?.notPorts) p = `not ${p}`
-  return ports && p ? `${who} : ${p}` : who
-}
-
 function add() {
   editing.value = null
   open.value = true
@@ -262,6 +249,7 @@ onMounted(() => {
             {{ z.name }}
           </button>
         </div>
+        <AskAiButton />
         <button
           v-if="!auth.readOnly"
           type="button"
@@ -340,11 +328,13 @@ onMounted(() => {
               </span>
             </td>
             <td class="font-mono text-code max-sm:order-3">{{ r.protocol }}</td>
-            <td class="font-mono text-code max-sm:order-3">{{ describe(r.source, true) }}</td>
+            <td class="font-mono text-code max-sm:order-3">
+              {{ describeEndpoint(r.source, true) }}
+            </td>
             <td
               class="font-mono text-code max-sm:order-3 max-sm:before:mr-2 max-sm:before:content-['→']"
             >
-              {{ describe(r.destination, true, r.destZone) }}
+              {{ describeEndpoint(r.destination, true, r.destZone) }}
             </td>
             <td class="font-mono text-code max-sm:hidden">
               <span class="inline-flex items-center gap-1.5">

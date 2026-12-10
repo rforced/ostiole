@@ -17,6 +17,7 @@ import type {
 import { tierBadge, tierLabel } from '@/lib/tiers'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
+import AskAiButton from '@/views/firewall/ai/AskAiButton.vue'
 import OneToOneDialog from '@/views/firewall/OneToOneDialog.vue'
 import OutboundDialog from '@/views/firewall/OutboundDialog.vue'
 import PortForwardDialog from '@/views/firewall/PortForwardDialog.vue'
@@ -97,6 +98,7 @@ function editOb(r: OutboundRule) {
   <div class="space-y-5">
     <SectionCard title="Port forwards" :count="forwards.length" flush>
       <template v-if="!auth.readOnly" #actions>
+        <AskAiButton />
         <button type="button" class="btn-secondary" @click="addPf">
           <Plus class="size-4" aria-hidden="true" /> Add port forward
         </button>

@@ -2,16 +2,114 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
 import { ApiError, api } from '@/lib/api'
-import type { AiModelsReply, AiSettingsReply, AiSettingsRequest } from '@/lib/types.gen'
+import { errorMessage } from '@/lib/async'
+import { useConfigStore } from '@/stores/config'
+import type {
+  AiAskReply,
+  AiMasked,
+  AiModelsReply,
+  AiPreviewReply,
+  AiSettingsReply,
+  AiSettingsRequest,
+  AiStaleReply,
+  AiUsage,
+  Alias,
+  Config,
+  Flag,
+  Issue,
+  OutboundRule,
+  PortForward,
+  Rule,
+} from '@/lib/types.gen'
+
+export type ItemKind = 'alias' | 'rule' | 'portForward' | 'outboundRule'
+export type ProposedValue = Alias | Rule | PortForward | OutboundRule
+
+/** Where a rule names a proposed alias: its side, its field, and the alias item. */
+export interface AliasRef {
+  side: 'source' | 'destination'
+  field: 'alias' | 'portAlias'
+  item: number
+}
+
+/** One item of a proposal. `value` is what its editor opens with, and stays the same object. */
+export interface ProposedItem {
+  kind: ItemKind
+  value: ProposedValue
+  /** For a rule: 'top', a rule id, 'bottom', or empty for the end. */
+  placeAfter: string
+  flags: Flag[]
+  invented: string[]
+  /** Went through its editor. Whether it is still in the draft is `isAdded`. */
+  added: boolean
+  /** For a rule: the proposed aliases it names, by item and not by name. */
+  refs: AliasRef[]
+}
+
+export type Outcome =
+  | {
+      status: 'proposal'
+      model: string
+      explanation: string
+      warnings: string[]
+      truncated: boolean
+      usage?: AiUsage
+    }
+  | { status: 'empty'; explanation: string; model: string }
+  | { status: 'invalid'; issues: Issue[] }
+  | { status: 'failed' | 'error'; text: string }
+
+const FAILED: Record<string, string> = {
+  bad_reply: "The model's answer could not be read.",
+  unknown_standin: 'The model named something that is not in this configuration.',
+  bad_reference: "The model's answer pointed at something that does not exist.",
+  truncated_reply: 'The model ran out of room before it finished.',
+  refused: "The model's provider declined to answer.",
+}
+
+const sentence = (text: string) => {
+  const t = text.trim()
+  return `${t.charAt(0).toUpperCase()}${t.slice(1)}${/[.!?]$/.test(t) ? '' : '.'}`
+}
+
+/** A wait in the unit a person says it in: seconds under a minute, minutes under an hour. */
+function waitText(seconds: number) {
+  const unit = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
+  if (seconds < 60) return unit(seconds, 'second')
+  const minutes = Math.ceil(seconds / 60)
+  return minutes < 60 ? unit(minutes, 'minute') : unit(Math.ceil(minutes / 60), 'hour')
+}
+
+function refusal(e: ApiError) {
+  if (e.status === 429) {
+    return `Too many questions. Try again in ${e.retryAfter > 0 ? waitText(e.retryAfter) : 'a minute'}.`
+  }
+  if (e.code === 'ai_off') return 'The AI assistant is turned off.'
+  if (e.code === 'no_key') return 'The AI assistant has no key saved.'
+  return sentence(e.message)
+}
+
+const SLOTS = [
+  ['source', 'alias'],
+  ['source', 'portAlias'],
+  ['destination', 'alias'],
+  ['destination', 'portAlias'],
+] as const
 
 /**
- * The AI assistant's settings and model list as the router last said them.
- * Nothing here reaches DeepInfra except refreshModels, which an admin asks
- * for. Memory only; sign-out calls reset.
+ * The AI assistant's settings and model list as the router last said them,
+ * and the question and proposal of the person asking. Nothing here reaches
+ * DeepInfra except ask and refreshModels, which an operator or an admin
+ * asks for. Memory only; sign-out calls reset.
  */
 export const useAiStore = defineStore('ai', () => {
   const settings = ref<AiSettingsReply | null>(null)
   const models = ref<AiModelsReply | null>(null)
+  const question = ref('')
+  const outcome = ref<Outcome | null>(null)
+  const items = ref<ProposedItem[]>([])
+  /** The words of the question that went out as stand-ins. Local only: the router never sends them. */
+  const masked = ref<AiMasked[]>([])
 
   /** On, with a key and a model the catalog does not refuse. */
   const ready = computed(() => settings.value?.ready === true)
@@ -59,20 +157,268 @@ export const useAiStore = defineStore('ai', () => {
     return written(() => api.ai.restore(source))
   }
 
+  function preview(config: Config, signal?: AbortSignal) {
+    return api.ai.preview({ question: question.value, config }, signal)
+  }
+
+  /** Binds each name a rule uses to the proposed alias that carries it, once, at the start. */
+  function trackAliases() {
+    const owner = new Map<string, number>()
+    items.value.forEach((it, i) => {
+      if (it.kind === 'alias' && !owner.has((it.value as Alias).name)) {
+        owner.set((it.value as Alias).name, i)
+      }
+    })
+    for (const it of items.value) {
+      if (it.kind !== 'rule') continue
+      const rule = it.value as Rule
+      for (const [side, field] of SLOTS) {
+        const at = owner.get(rule[side]?.[field] ?? '')
+        if (at !== undefined) it.refs.push({ side, field, item: at })
+      }
+    }
+  }
+
+  function take(r: AiAskReply) {
+    items.value = []
+    masked.value = r.masked ?? []
+    switch (r.status) {
+      case 'proposal':
+        items.value = (r.items ?? []).map((it) => ({
+          kind: it.kind as ItemKind,
+          value: it.value as ProposedValue,
+          placeAfter: it.placeAfter ?? '',
+          flags: it.flags ?? [],
+          invented: it.invented ?? [],
+          added: false,
+          refs: [],
+        }))
+        trackAliases()
+        outcome.value = {
+          status: 'proposal',
+          model: r.model,
+          explanation: r.explanation ?? '',
+          warnings: r.warnings ?? [],
+          truncated: r.truncated,
+          usage: r.usage,
+        }
+        return
+      case 'empty':
+        outcome.value = { status: 'empty', explanation: r.explanation ?? '', model: r.model }
+        return
+      case 'invalid':
+        outcome.value = { status: 'invalid', issues: r.issues ?? [] }
+        return
+      default:
+        outcome.value = {
+          status: 'failed',
+          text: FAILED[r.reason ?? ''] ?? 'The answer could not be used.',
+        }
+    }
+  }
+
+  /**
+   * Sends the question. Resolves to a fresh preview when what would go out
+   * changed since the one the person read, which sends nothing; otherwise to
+   * null, with the outcome set. A request that was aborted leaves it as it was.
+   */
+  async function ask(
+    config: Config,
+    previewHash?: string,
+    signal?: AbortSignal,
+  ): Promise<AiPreviewReply | null> {
+    try {
+      take(
+        await api.ai.ask(
+          { question: question.value, config, ...(previewHash ? { previewHash } : {}) },
+          signal,
+        ),
+      )
+    } catch (e) {
+      if (signal?.aborted) return null
+      if (e instanceof ApiError && e.status === 409 && e.code === 'stale_preview') {
+        return (e.body as AiStaleReply).preview
+      }
+      items.value = []
+      masked.value = []
+      outcome.value = {
+        status: 'error',
+        text: e instanceof ApiError ? refusal(e) : sentence(errorMessage(e)),
+      }
+    }
+    return null
+  }
+
+  /** Back to the question, keeping what was typed. */
+  function clearOutcome() {
+    outcome.value = null
+    items.value = []
+    masked.value = []
+  }
+
+  /** Whether the draft holds the item now: the alias by its name, the others by the id they were saved with. */
+  function isAdded(item: ProposedItem) {
+    if (!item.added) return false
+    const config = useConfigStore()
+    switch (item.kind) {
+      case 'alias':
+        return config.aliases.some((a) => a.name === (item.value as Alias).name)
+      case 'rule':
+        return config.rules.some((r) => r.id === (item.value as Rule).id)
+      case 'portForward':
+        return (config.nat.portForwards ?? []).some((f) => f.id === (item.value as PortForward).id)
+      default:
+        return (config.nat.outbound.rules ?? []).some(
+          (o) => o.id === (item.value as OutboundRule).id,
+        )
+    }
+  }
+
+  /** The rules still to be added follow an alias to its new name, by the slots that named it and no others. */
+  function followRename(index: number, now: string) {
+    for (const other of items.value) {
+      if (other.kind !== 'rule' || isAdded(other)) continue
+      const rule = other.value as Rule
+      for (const ref of other.refs) {
+        if (ref.item === index && rule[ref.side]) rule[ref.side][ref.field] = now
+      }
+    }
+  }
+
+  /** A name belongs to the alias that was last saved under it, not to one that left the draft. */
+  function claimName(index: number, name: string) {
+    items.value.forEach((other, i) => {
+      if (i !== index && other.kind === 'alias' && (other.value as Alias).name === name) {
+        other.added = false
+      }
+    })
+  }
+
+  /**
+   * Notes that an item went into the draft as `saved`. An alias saved under
+   * another name than the model gave it carries that name into the rules
+   * that are still to be added. A rule whose editor pointed a slot at another
+   * alias stops following the proposed one.
+   */
+  function markAdded(index: number, saved: ProposedValue) {
+    const item = items.value[index]
+    if (!item) return
+    if (item.kind === 'alias') {
+      const now = (saved as Alias).name
+      claimName(index, now)
+      if ((item.value as Alias).name !== now) followRename(index, now)
+    } else if (item.kind === 'rule') {
+      const rule = saved as Rule
+      item.refs = item.refs.filter((ref) => {
+        const owner = items.value[ref.item]
+        return owner !== undefined && rule[ref.side]?.[ref.field] === (owner.value as Alias).name
+      })
+    }
+    item.value = saved
+    item.added = true
+  }
+
+  // An alias renamed on the Aliases page is still the one that was added.
+  useConfigStore().$onAction(({ name, args, after }) => {
+    if (name !== 'upsertAlias') return
+    const [alias, previous = alias.name] = args
+    if (previous === alias.name) return
+    const moved = items.value.flatMap((it, i) =>
+      it.kind === 'alias' && isAdded(it) && (it.value as Alias).name === previous ? [i] : [],
+    )
+    if (moved.length === 0) return
+    after(() => {
+      for (const i of moved) {
+        const it = items.value[i]
+        if (!it) continue
+        claimName(i, alias.name)
+        it.value = { ...(it.value as Alias), name: alias.name }
+        followRename(i, alias.name)
+      }
+    })
+  }, true)
+
+  /**
+   * The aliases a rule waits for: a proposed one until the draft holds it,
+   * any other until the draft has one under that name.
+   */
+  function blockedBy(item: ProposedItem) {
+    if (item.kind !== 'rule') return []
+    const have = new Set(useConfigStore().aliases.map((a) => a.name))
+    const rule = item.value as Rule
+    const names = new Set<string>()
+    for (const [side, field] of SLOTS) {
+      const name = rule[side]?.[field]
+      if (!name) continue
+      const ref = item.refs.find((r) => r.side === side && r.field === field)
+      const owner = ref ? items.value[ref.item] : undefined
+      if (owner ? !isAdded(owner) : !have.has(name)) names.add(name)
+    }
+    return [...names]
+  }
+
+  /**
+   * Where a rule goes when it is added now, and whether that is beside a rule
+   * proposed for the same place. Those keep the order they were proposed in
+   * whichever is reviewed first: one follows the nearest proposed rule before
+   * it that is in the draft, or precedes the nearest after it.
+   */
+  function placing(index: number): { after: string; mate: 'above' | 'below' | null } {
+    const item = items.value[index]
+    if (!item || item.kind !== 'rule') return { after: '', mate: null }
+    const rule = item.value as Rule
+    const spot = (it: ProposedItem) => (it.placeAfter === 'bottom' ? '' : it.placeAfter)
+    const mates = items.value
+      .map((it, i) => ({ it, i }))
+      .filter(
+        ({ it }) =>
+          it.kind === 'rule' && (it.value as Rule).zone === rule.zone && spot(it) === spot(item),
+      )
+    const before = mates.filter((m) => m.i < index && isAdded(m.it)).at(-1)
+    if (before) return { after: (before.it.value as Rule).id, mate: 'above' }
+    const after = mates.find((m) => m.i > index && isAdded(m.it))
+    if (after) {
+      const rules = useConfigStore().rules
+      const at = rules.findIndex((r) => r.id === (after.it.value as Rule).id)
+      return { after: at > 0 ? (rules[at - 1]?.id ?? 'top') : 'top', mate: 'below' }
+    }
+    return { after: item.placeAfter, mate: null }
+  }
+
+  function placementFor(index: number) {
+    return placing(index).after
+  }
+
   function reset() {
     settings.value = null
     models.value = null
+    question.value = ''
+    outcome.value = null
+    items.value = []
+    masked.value = []
   }
 
   return {
     settings,
     models,
+    question,
+    outcome,
+    items,
+    masked,
     ready,
     loadSettings,
     loadModels,
     save,
     refreshModels,
     restore,
+    preview,
+    ask,
+    clearOutcome,
+    isAdded,
+    markAdded,
+    blockedBy,
+    placing,
+    placementFor,
     reset,
   }
 })

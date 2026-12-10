@@ -24,6 +24,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import type { Alias, FeedsStatus } from '@/lib/types.gen'
 import AliasDialog from '@/views/firewall/AliasDialog.vue'
+import AskAiButton from '@/views/firewall/ai/AskAiButton.vue'
 
 const auth = useAuthStore()
 const config = useConfigStore()
@@ -167,6 +168,7 @@ async function readEntries(q: string, offset: number, limit: number) {
             label="Refresh lists"
             @click="refresh.run('')"
           />
+          <AskAiButton />
           <button type="button" class="btn-secondary" @click="add">
             <Plus class="size-4" aria-hidden="true" /> Add alias
           </button>

@@ -18,7 +18,8 @@ fi
 # so the updates card looks the same everywhere. The server is not root,
 # so nothing is ever run through it. Releases are asked of the stand-in
 # 28-updates.spec.ts runs, never of GitHub, and dynamic DNS writes to the
-# one 29-ddns.spec.ts runs, never to Cloudflare. Backups and log files go
+# one 29-ddns.spec.ts runs, never to Cloudflare, and the AI assistant asks
+# the one 31-ai.spec.ts runs, never DeepInfra. Backups and log files go
 # beside the configuration, since the server may not write /var. Lists come
 # from servers the specs run on the loopback, which a router never reads.
 # Gateways answer as probes.json in the directory says, since the server
@@ -29,6 +30,7 @@ fi
   --package-manager dnf \
   --update-api http://127.0.0.1:18096 \
   --cloudflare-api http://127.0.0.1:18097 \
+  --deepinfra-api http://127.0.0.1:18098 \
   --lists-on-loopback \
   --fake-probes "$DIR/probes.json" \
   --backup-dir "$DIR/backups" \
