@@ -102,12 +102,12 @@ type api struct {
 	blocklists BlocklistRefresher
 	blockCache *dnsblock.Cache
 	crons      CronRunner
-	// assistant is the AI rule assistant's settings, catalog and client;
-	// limits counts what each caller asks of it.
+	// assistant is the AI rule assistant's settings, model list cache and
+	// egress rule; limits counts what each caller asks of it.
 	assistant AIDeps
 	limits    limiter
 	// aiSave serialises the reads and writes of the settings in a save and
-	// a restore. It is never held across a call to DeepInfra.
+	// a restore. It is never held across a call to the endpoint.
 	aiSave sync.Mutex
 	// bucket reaches the bucket the remote backups go in; nil builds the
 	// client from the configuration, which is what a router does.
@@ -795,6 +795,9 @@ func writeError(w http.ResponseWriter, status int, err error) {
 	}
 	if rl, ok := errors.AsType[*rateLimited](err); ok {
 		w.Header().Set("Retry-After", strconv.Itoa(rl.seconds()))
+		if rl.code != "" {
+			resp.Code = rl.code
+		}
 	}
 	writeJSON(w, status, resp)
 }

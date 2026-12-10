@@ -10,7 +10,7 @@ import type {
   Config,
   Rule,
 } from '@/lib/types.gen'
-import { useAiStore } from '@/stores/ai'
+import { SELF_SIGNED, failureText, settingsText, useAiStore } from '@/stores/ai'
 import { useConfigStore } from '@/stores/config'
 import { fixture, must } from '@/test/fixtures'
 
@@ -18,23 +18,20 @@ const reply = (over: Partial<AiSettingsReply> = {}): AiSettingsReply => ({
   enabled: false,
   ready: false,
   model: 'acme/model-a',
+  host: 'api.example.com',
+  endpoint: 'https://api.example.com/v1',
   keySet: false,
-  modelState: 'unknown',
+  plainHttp: false,
+  updated: '2026-12-10T09:00:00Z',
   ...over,
 })
 
 const list: AiModelsReply = {
-  models: [
-    {
-      id: 'acme/model-a',
-      inPerM: 0.2,
-      outPerM: 0.6,
-      context: 64000,
-      reasoning: true,
-      default: true,
-    },
-  ],
+  models: [{ id: 'acme/model-a' }],
+  state: 'listed',
   fetchedAt: '2026-12-09T10:00:00Z',
+  skipped: 0,
+  truncated: false,
 }
 
 describe('AI store', () => {
@@ -64,21 +61,182 @@ describe('AI store', () => {
     vi.spyOn(api.ai, 'settings').mockResolvedValue(reply({ keySet: true }))
     const store = useAiStore()
     await store.loadSettings()
-    vi.spyOn(api.ai, 'saveSettings').mockRejectedValue(new Error('DeepInfra refused this key'))
+    vi.spyOn(api.ai, 'saveSettings').mockRejectedValue(new Error('the endpoint refused this key'))
     await expect(store.save({ enabled: true, model: 'acme/model-a' })).rejects.toThrow('refused')
     expect(store.settings?.enabled).toBe(false)
   })
 
+  // The stamp is what makes a form built from old settings lose to a newer save.
+  it('sends the stamp it read as basedOn and the saved endpoint when none is named', async () => {
+    const put = vi.spyOn(api.ai, 'saveSettings').mockResolvedValue(reply({ enabled: true }))
+    vi.spyOn(api.ai, 'models').mockResolvedValue(list)
+    const store = useAiStore()
+    store.settings = reply({ updated: '2026-12-10T09:30:00Z' })
+    await store.save({ enabled: true, model: 'acme/model-a' })
+    expect(put).toHaveBeenLastCalledWith({
+      enabled: true,
+      model: 'acme/model-a',
+      endpoint: 'https://api.example.com/v1',
+      basedOn: '2026-12-10T09:30:00Z',
+    })
+
+    await store.save({
+      enabled: false,
+      model: 'm',
+      endpoint: 'https://other.example.com/v1',
+      key: 'k',
+    })
+    expect(put).toHaveBeenLastCalledWith({
+      enabled: false,
+      model: 'm',
+      endpoint: 'https://other.example.com/v1',
+      key: 'k',
+      basedOn: '2026-12-10T09:00:00Z',
+    })
+  })
+
+  it('names nothing and sends an empty stamp for settings never saved', async () => {
+    const put = vi.spyOn(api.ai, 'saveSettings').mockResolvedValue(reply())
+    vi.spyOn(api.ai, 'models').mockResolvedValue(list)
+    const store = useAiStore()
+    store.settings = {
+      enabled: false,
+      ready: false,
+      model: '',
+      host: '',
+      endpoint: '',
+      updated: '',
+    }
+    await store.save({ enabled: false, model: '', endpoint: 'https://api.example.com/v1' })
+    expect(put).toHaveBeenLastCalledWith({
+      enabled: false,
+      model: '',
+      endpoint: 'https://api.example.com/v1',
+      basedOn: '',
+    })
+  })
+
+  it('hands back the reply, which says when the key was dropped', async () => {
+    vi.spyOn(api.ai, 'saveSettings').mockResolvedValue(reply({ keyCleared: true }))
+    vi.spyOn(api.ai, 'models').mockResolvedValue(list)
+    const store = useAiStore()
+    const saved = await store.save({
+      enabled: false,
+      model: 'm',
+      endpoint: 'https://b.example.com/v1',
+    })
+    expect(saved.keyCleared).toBe(true)
+  })
+
+  it('tests the saved settings by the stamp it read, and reads them again whatever the answer', async () => {
+    const read = vi
+      .spyOn(api.ai, 'settings')
+      .mockResolvedValue(reply({ mode: 'object', updated: 'T8' }))
+    const test = vi.spyOn(api.ai, 'test').mockResolvedValue({ ok: true, mode: 'object' })
+    const store = useAiStore()
+    store.settings = reply({ updated: 'T7' })
+    expect(await store.test()).toEqual({ ok: true, mode: 'object' })
+    expect(test).toHaveBeenCalledWith({ basedOn: 'T7' })
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(store.settings?.mode).toBe('object')
+
+    // The words for a refusal depend on the key that is saved, so a failed test reads it too.
+    test.mockResolvedValue({ ok: false, reason: 'auth' })
+    read.mockResolvedValue(reply({ keySet: true, updated: 'T9' }))
+    expect(await store.test()).toEqual({ ok: false, reason: 'auth' })
+    expect(test).toHaveBeenLastCalledWith({ basedOn: 'T8' })
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(store.settings?.keySet).toBe(true)
+  })
+
+  it('sends an empty stamp when it has read no settings, which the router refuses', async () => {
+    vi.spyOn(api.ai, 'settings').mockResolvedValue(reply())
+    const test = vi.spyOn(api.ai, 'test').mockResolvedValue({ ok: false, reason: 'auth' })
+    await useAiStore().test()
+    expect(test).toHaveBeenCalledWith({ basedOn: '' })
+  })
+
+  describe('when a test or a load of the models finds the settings moved', () => {
+    const other: AiModelsReply = {
+      models: [{ id: 'other/model' }],
+      state: 'listed',
+      skipped: 0,
+      truncated: false,
+    }
+
+    it.each([
+      ['test', 'settings_changed'],
+      ['test', 'not_set_up'],
+      ['refreshModels', 'settings_changed'],
+      ['refreshModels', 'no_endpoint'],
+    ] as const)(
+      'reads the settings and the list again after %s says %s, and keeps the refusal',
+      async (call, code) => {
+        vi.spyOn(api.ai, 'settings').mockResolvedValue(
+          reply({ endpoint: 'https://b.example.com/v1' }),
+        )
+        vi.spyOn(api.ai, 'models').mockResolvedValue(other)
+        vi.spyOn(api.ai, call).mockRejectedValue(new ApiError(409, 'moved', [], code))
+        const store = useAiStore()
+        store.settings = reply()
+        store.models = list
+        await expect(store[call]()).rejects.toMatchObject({ code })
+        expect(api.ai.settings).toHaveBeenCalledTimes(1)
+        expect(api.ai.models).toHaveBeenCalledTimes(1)
+        expect(store.settings?.endpoint).toBe('https://b.example.com/v1')
+        expect(store.models).toEqual(other)
+      },
+    )
+
+    it('reads the settings, but not the list, after any other failure', async () => {
+      const read = vi
+        .spyOn(api.ai, 'settings')
+        .mockResolvedValue(reply({ keySet: true, updated: 'T7' }))
+      const models = vi.spyOn(api.ai, 'models').mockResolvedValue(list)
+      vi.spyOn(api.ai, 'test').mockRejectedValue(new ApiError(429, 'busy', [], ''))
+      const refresh = vi
+        .spyOn(api.ai, 'refreshModels')
+        .mockRejectedValue(new ApiError(422, 'refused', [], 'key_refused'))
+      const store = useAiStore()
+      store.settings = reply({ updated: 'T7' })
+      await expect(store.test()).rejects.toThrow('busy')
+      expect(read).toHaveBeenCalledTimes(1)
+      expect(store.settings?.keySet).toBe(true)
+      await expect(store.refreshModels()).rejects.toThrow('refused')
+      expect(refresh).toHaveBeenCalledWith({ basedOn: 'T7' })
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(models).not.toHaveBeenCalled()
+    })
+
+    it('is not hidden by a read that fails', async () => {
+      vi.spyOn(api.ai, 'settings').mockRejectedValue(new Error('offline'))
+      vi.spyOn(api.ai, 'models').mockRejectedValue(new Error('offline'))
+      vi.spyOn(api.ai, 'test').mockRejectedValue(new ApiError(409, 'moved', [], 'settings_changed'))
+      await expect(useAiStore().test()).rejects.toMatchObject({ code: 'settings_changed' })
+    })
+  })
+
   it('reads the settings again when another admin got in front of a save', async () => {
     vi.spyOn(api.ai, 'settings').mockResolvedValue(reply({ keySet: false }))
+    const other: AiModelsReply = {
+      models: [{ id: 'other/model' }],
+      state: 'listed',
+      skipped: 0,
+      truncated: false,
+    }
+    vi.spyOn(api.ai, 'models').mockResolvedValue(other)
     const store = useAiStore()
     store.settings = reply({ keySet: true, enabled: true })
+    store.models = list
     vi.spyOn(api.ai, 'saveSettings').mockRejectedValue(
       new ApiError(409, 'the settings changed', [], 'settings_changed'),
     )
     await expect(store.save({ enabled: true, model: 'acme/model-a' })).rejects.toThrow('changed')
     expect(store.settings?.keySet).toBe(false)
     expect(api.ai.settings).toHaveBeenCalledTimes(1)
+    // The list that was shown belonged to the endpoint that was saved before.
+    expect(api.ai.models).toHaveBeenCalledTimes(1)
+    expect(store.models).toEqual(other)
   })
 
   it('reads them again after a restore that lost to another save too', async () => {
@@ -116,21 +274,109 @@ describe('AI store', () => {
     vi.spyOn(api.ai, 'saveSettings').mockResolvedValue(reply({ keySet: true }))
     vi.spyOn(api.ai, 'models').mockRejectedValue(new Error('offline'))
     const store = useAiStore()
-    await expect(store.save({ enabled: false, model: 'acme/model-a' })).resolves.toBeUndefined()
+    await expect(store.save({ enabled: false, model: 'acme/model-a' })).resolves.toMatchObject({
+      keySet: true,
+    })
     expect(store.settings?.keySet).toBe(true)
   })
 
-  it('loads the model list only when asked to, then reads the settings from the cache', async () => {
+  it('loads the model list only when asked to, then reads the settings again', async () => {
     const refresh = vi.spyOn(api.ai, 'refreshModels').mockResolvedValue(list)
-    const settings = vi
-      .spyOn(api.ai, 'settings')
-      .mockResolvedValue(reply({ modelState: 'ok', inPerM: 0.2 }))
+    const settings = vi.spyOn(api.ai, 'settings').mockResolvedValue(reply({ keySet: true }))
     const store = useAiStore()
     await store.refreshModels()
     expect(refresh).toHaveBeenCalledTimes(1)
     expect(store.models).toEqual(list)
-    expect(store.settings?.modelState).toBe('ok')
+    expect(store.settings?.keySet).toBe(true)
     expect(settings).toHaveBeenCalledTimes(1)
+  })
+
+  describe('a settings failure in a sentence', () => {
+    const e = (status: number, message: string, code = '', retryAfter = 0) => {
+      const err = new ApiError(status, message, [], code)
+      err.retryAfter = retryAfter
+      return err
+    }
+
+    it('by its code', () => {
+      expect(settingsText(e(409, 'x', 'settings_changed'))).toBe(
+        'These settings changed elsewhere. Check them and try again.',
+      )
+      expect(settingsText(e(502, 'x', 'certificate'))).toBe(SELF_SIGNED)
+      expect(settingsText(e(409, 'x', 'no_endpoint'))).toBe(
+        'These settings changed elsewhere. Check them and try again.',
+      )
+      expect(settingsText(e(409, 'x', 'not_set_up'))).toBe(
+        'These settings changed elsewhere. Check them and try again.',
+      )
+      expect(settingsText(e(429, 'busy', 'models_busy', 5))).toBe(
+        'The models are already being loaded. Try again in a moment.',
+      )
+      expect(settingsText(e(429, 'too many requests', '', 20))).toBe(
+        'Too many tries. Try again in 20 seconds.',
+      )
+      expect(settingsText(new Error('offline'))).toBe('Offline.')
+      expect(settingsText(e(400, 'the address is empty', 'bad'))).toBe('The address is empty.')
+    })
+
+    // One sentence per failure, whichever call met it and however the server said it.
+    it.each([
+      ['key_refused', 'auth'],
+      ['model_refused', 'model'],
+      ['too_small', 'too_small'],
+      ['request_refused', 'request_refused'],
+      ['endpoint_refused', 'endpoint_refused'],
+      ['quota', 'quota'],
+      ['timeout', 'timeout'],
+      ['canceled', 'canceled'],
+      ['upstream', 'upstream'],
+      ['bad_reply', 'bad_reply'],
+      ['unknown_host', 'unknown_host'],
+    ])('says %s as the test says %s', (code, reason) => {
+      const text = failureText(reason)
+      expect(text).toBeTruthy()
+      expect(settingsText(e(422, 'the server wording; with a semicolon', code))).toBe(text)
+      expect(text).not.toContain(';')
+    })
+
+    it('adds that nothing was saved to a 502 of a save, and to no other answer', () => {
+      expect(settingsText(e(502, 'x', 'upstream'), { saved: true })).toBe(
+        'The endpoint did not answer properly. Nothing was saved.',
+      )
+      expect(settingsText(e(502, 'x', 'upstream'))).toBe('The endpoint did not answer properly.')
+      expect(settingsText(e(422, 'x', 'model_refused'), { saved: true })).toBe(failureText('model'))
+    })
+
+    it('adds the status and the request id the router read out of an upstream failure', () => {
+      const said = (message: string, options = {}) =>
+        settingsText(e(502, message, 'upstream'), options)
+      expect(said('the endpoint did not answer properly: upstream HTTP 503 (request abc-1)')).toBe(
+        'The endpoint did not answer properly. It answered HTTP 503 (request abc-1).',
+      )
+      expect(said('the endpoint did not answer properly: upstream HTTP 200')).toBe(
+        'The endpoint did not answer properly. It answered HTTP 200.',
+      )
+      expect(said('upstream HTTP 502 (request r.1); nothing was saved', { saved: true })).toBe(
+        'The endpoint did not answer properly. It answered HTTP 502 (request r.1). Nothing was saved.',
+      )
+      expect(said('the endpoint did not answer properly (request lone)')).toBe(
+        'The endpoint did not answer properly.',
+      )
+      expect(said('the endpoint did not answer properly')).toBe(
+        'The endpoint did not answer properly.',
+      )
+      expect(settingsText(e(502, 'upstream HTTP 503', 'timeout'))).toBe(failureText('timeout'))
+    })
+
+    it('says the endpoint wants a key when none went with a call it refused', () => {
+      expect(settingsText(e(422, 'x', 'key_refused'))).toBe('The endpoint refused the key.')
+      expect(settingsText(e(422, 'x', 'key_refused'), { keyless: true })).toBe(
+        'The endpoint wants a key.',
+      )
+      expect(failureText('auth', true)).toBe('The endpoint wants a key.')
+      expect(failureText('model', true)).toBe(failureText('model'))
+      expect(failureText('nonsense')).toBeUndefined()
+    })
   })
 
   it('takes the settings a restore wrote', async () => {
@@ -302,12 +548,58 @@ describe('AI store asking', () => {
     refused(409, 'the AI assistant is off', 'ai_off')
     await store.ask(cfg)
     expect(store.outcome).toEqual({ status: 'error', text: 'The AI assistant is turned off.' })
-    refused(409, 'x', 'no_key')
+    refused(409, 'x', 'not_set_up')
     await store.ask(cfg)
-    expect(store.outcome).toEqual({ status: 'error', text: 'The AI assistant has no key saved.' })
-    refused(502, 'DeepInfra did not answer in time', 'timeout')
+    expect(store.outcome).toEqual({
+      status: 'error',
+      text: 'The AI assistant is not set up. An administrator can finish it under System › General.',
+    })
+    refused(502, 'x', 'request_refused')
     await store.ask(cfg)
-    expect(store.outcome).toEqual({ status: 'error', text: 'DeepInfra did not answer in time.' })
+    expect(store.outcome).toEqual({
+      status: 'error',
+      text: 'The endpoint refused the request. An administrator can test it under System › General.',
+    })
+    refused(502, 'x', 'endpoint_refused')
+    await store.ask(cfg)
+    expect(store.outcome).toMatchObject({ status: 'error' })
+    expect((store.outcome as { text: string }).text).toContain("the endpoint's address")
+    refused(502, 'x', 'unknown_host')
+    await store.ask(cfg)
+    expect(store.outcome).toEqual({
+      status: 'error',
+      text: "The endpoint's name does not resolve. An administrator can check its address under System › General.",
+    })
+    refused(502, 'the endpoint did not answer within three minutes', 'timeout')
+    await store.ask(cfg)
+    expect(store.outcome).toEqual({
+      status: 'error',
+      text: 'The endpoint did not answer within three minutes.',
+    })
+    refused(502, 'the endpoint refused the API key', 'auth')
+    await store.ask(cfg)
+    expect(store.outcome).toEqual({
+      status: 'error',
+      text: 'The endpoint did not accept the key, or needs one. An administrator can check it under System › General.',
+    })
+    refused(502, 'the endpoint does not know this model', 'model_unavailable')
+    await store.ask(cfg)
+    expect(store.outcome).toEqual({
+      status: 'error',
+      text: 'The endpoint does not know this model. An administrator can check it under System › General.',
+    })
+    refused(429, 'a question from this account is still waiting', 'ask_busy', 5)
+    await store.ask(cfg)
+    expect(store.outcome).toEqual({
+      status: 'error',
+      text: 'A question from this account is still waiting for its answer.',
+    })
+    refused(429, 'the assistant is busy', 'ask_busy_router', 5)
+    await store.ask(cfg)
+    expect(store.outcome).toEqual({
+      status: 'error',
+      text: 'The assistant is busy with other questions. Try again shortly.',
+    })
     refused(400, 'The question contains ZONE_1, a reserved stand-in name. Reword it.')
     await store.ask(cfg)
     expect(store.outcome).toEqual({

@@ -8,9 +8,12 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/backup"
 	"ostiole/internal/model"
 )
+
+const aiEndpoint = "https://api.example.com/v1"
 
 // The assistant's settings save outside Apply, so the remote run has to see
 // them change on its own: a new, rotated or removed key goes up, and a
@@ -19,7 +22,7 @@ func TestRemoteBackupCarriesAndWatchesTheAISettings(t *testing.T) {
 	t.Parallel()
 	c := newCopier(t)
 	var reads atomic.Int32
-	section := &backup.AISettings{Enabled: true, Model: "example-org/model-1", Key: "key-one"}
+	section := &backup.AISettings{Enabled: true, Endpoint: aiEndpoint, Model: "example-org/model-1", Mode: endpoint.ModeSchema, Key: "key-one"}
 	c.actions.AI = func() *backup.AISettings {
 		reads.Add(1)
 		return section
@@ -44,11 +47,14 @@ func TestRemoteBackupCarriesAndWatchesTheAISettings(t *testing.T) {
 	}
 
 	for name, next := range map[string]*backup.AISettings{
-		"a rotated key":        {Enabled: true, Model: "example-org/model-1", Key: "key-two"},
-		"another model":        {Enabled: true, Model: "example-org/model-2", Key: "key-two"},
-		"the feature off":      {Model: "example-org/model-2", Key: "key-two"},
-		"the key removed":      nil,
-		"the feature on again": {Enabled: true, Model: "example-org/model-1", Key: "key-three"},
+		"a rotated key":        {Enabled: true, Endpoint: aiEndpoint, Model: "example-org/model-1", Mode: endpoint.ModeSchema, Key: "key-two"},
+		"another model":        {Enabled: true, Endpoint: aiEndpoint, Model: "example-org/model-2", Mode: endpoint.ModeSchema, Key: "key-two"},
+		"another endpoint":     {Enabled: true, Endpoint: "https://llm.example.com/v1", Model: "example-org/model-2", Mode: endpoint.ModeSchema, Key: "key-two"},
+		"another mode":         {Enabled: true, Endpoint: "https://llm.example.com/v1", Model: "example-org/model-2", Mode: endpoint.ModePrompt, Key: "key-two"},
+		"the feature off":      {Endpoint: "https://llm.example.com/v1", Model: "example-org/model-2", Mode: endpoint.ModePrompt, Key: "key-two"},
+		"the key removed":      {Endpoint: "https://llm.example.com/v1", Model: "example-org/model-2", Mode: endpoint.ModePrompt},
+		"set up no more":       nil,
+		"the feature on again": {Enabled: true, Endpoint: aiEndpoint, Model: "example-org/model-1", Mode: endpoint.ModeSchema, Key: "key-three"},
 	} {
 		before := c.attempts()
 		section = next
@@ -68,9 +74,9 @@ func TestRemoteBackupCarriesAndWatchesTheAISettings(t *testing.T) {
 func TestRemoteBackupWithoutTheAssistantCarriesNoSection(t *testing.T) {
 	t.Parallel()
 	for name, ai := range map[string]func() *backup.AISettings{
-		"no source":       nil,
-		"never used":      func() *backup.AISettings { return nil },
-		"off and keyless": func() *backup.AISettings { return &backup.AISettings{Model: "example-org/model-1"} },
+		"no source":   nil,
+		"never used":  func() *backup.AISettings { return nil },
+		"no endpoint": func() *backup.AISettings { return &backup.AISettings{Model: "example-org/model-1"} },
 	} {
 		c := newCopier(t)
 		c.actions.AI = ai
@@ -94,7 +100,7 @@ func TestLocalBackupCarriesTheAISettings(t *testing.T) {
 		BackupDir: dir,
 		AI: func() *backup.AISettings {
 			reads.Add(1)
-			return &backup.AISettings{Enabled: true, Key: "key-one"}
+			return &backup.AISettings{Enabled: true, Endpoint: aiEndpoint, Model: "example-org/model-1", Mode: endpoint.ModeSchema, Key: "key-one"}
 		},
 	}
 	if _, err := actions.Run(context.Background(), model.Cron{ID: "nightly", Kind: model.CronBackup, Keep: 2}); err != nil {
@@ -112,7 +118,7 @@ func TestLocalBackupCarriesTheAISettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.AI == nil || !got.AI.Enabled || got.AI.Key != "key-one" || reads.Load() != 1 {
+	if got.AI == nil || !got.AI.Enabled || got.AI.Key != "key-one" || got.AI.Endpoint != aiEndpoint || reads.Load() != 1 {
 		t.Errorf("the file carries %+v after %d reads", got.AI, reads.Load())
 	}
 
@@ -127,7 +133,7 @@ func TestLocalBackupCarriesTheAISettings(t *testing.T) {
 	if len(files) != 1 {
 		t.Fatalf("files = %v", files)
 	}
-	if raw, _ := os.ReadFile(files[0]); strings.Contains(string(raw), `"ai"`) {
-		t.Error("a file from a router that never used the assistant has an ai section")
+	if raw, _ := os.ReadFile(files[0]); strings.Contains(string(raw), `"assistant"`) {
+		t.Error("a file from a router that never used the assistant has an assistant section")
 	}
 }

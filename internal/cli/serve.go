@@ -257,7 +257,6 @@ at your own.`,
 			// re-reads its file, so `restore --with-ai` shows without a
 			// restart.
 			aiStore := g.aiStore()
-			aiClient := g.aiClient()
 			actions := &cron.Actions{
 				Config: eng.Effective,
 				Saved: func() *model.Config {
@@ -305,7 +304,7 @@ at your own.`,
 			deps := server.Deps{
 				Engine:     eng,
 				Audit:      g.audit(),
-				AI:         server.AIDeps{Store: aiStore, Client: aiClient, Catalog: ai.NewCatalog(aiClient)},
+				AI:         server.AIDeps{Store: aiStore, Egress: g.aiEgress(), Models: ai.NewModelCache()},
 				Auth:       as,
 				Updater:    updater,
 				Packages:   packages,

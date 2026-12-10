@@ -31,9 +31,9 @@ func (a *api) aiArchive() *backup.AISettings {
 }
 
 // restoreAISettings writes the AI assistant section of a backup to the
-// settings file at once, as archived: on or off, the model and the key. The
-// configuration restores never do, since the section saves outside Apply. It
-// makes no call to DeepInfra; the first ask checks the model and the key.
+// settings file at once, as archived: on or off, the endpoint, the model, the
+// mode and the key, as one set. The configuration restores never do, since
+// the section saves outside Apply. It makes no call to the endpoint.
 func (a *api) restoreAISettings(w http.ResponseWriter, r *http.Request) error {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBackupBytes))
 	if err != nil {
@@ -72,8 +72,9 @@ func (a *api) restoreAISettings(w http.ResponseWriter, r *http.Request) error {
 	if err := a.assistant.Store.Restore(archive.AI); err != nil {
 		return err
 	}
+	a.assistant.Models.Drop()
 	got := a.assistant.Store.Get()
-	a.record(r, audit.AISettings, "", audit.AIDetail("restored from a backup", got.Enabled, got.Model, audit.AIKeyState(got.Key != "")))
+	a.record(r, audit.AISettings, "", audit.AIDetail("restored from a backup", got.Enabled, got.Host(), got.Model, audit.AIKeyState(got.Key != "")))
 	writeJSON(w, http.StatusOK, a.aiReply(true))
 	return nil
 }

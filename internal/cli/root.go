@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,9 +72,10 @@ type globals struct {
 	// cloudflareAPI is where dynamic DNS writes Cloudflare records;
 	// empty is Cloudflare's API.
 	cloudflareAPI string
-	// deepinfraAPI is where the AI assistant sends its questions; empty is
-	// DeepInfra's API, reached only through the public-address rule.
-	deepinfraAPI string
+	// aiOnLoopback has the AI assistant's endpoint judged as lists are with
+	// --lists-on-loopback: the loopback counts as inside the network. Only
+	// the end-to-end tests set it.
+	aiOnLoopback bool
 	// fakeProbes has a daemon that is not root watch its gateways through
 	// the file named, for the end-to-end tests.
 	fakeProbes string
@@ -176,19 +176,16 @@ func (g *globals) updateClient() *update.Client {
 	return c
 }
 
-// aiClient talks to DeepInfra. On a router that is always through the
-// client that reaches public addresses only and follows no redirect, so a
-// changed answer cannot send the key to the router or its network. With
-// --deepinfra-api, which only the end-to-end tests set, it is a plain
-// client for the stand-in on the loopback, with no proxy and no redirect.
-func (g *globals) aiClient() *ai.Client {
-	if g.deepinfraAPI == "" {
-		return ai.NewClient(fetch.PublicClient(), ai.BaseURL)
+// aiEgress is the rule the AI assistant's endpoint is dialed under: nil on a
+// router, which is its own addresses refused, loopback and link-local never,
+// and plain http to this network only. With --ai-on-loopback, which only the
+// end-to-end tests set, it is the rule that takes the loopback for an address
+// inside the network.
+func (g *globals) aiEgress() *fetch.Getter {
+	if g.aiOnLoopback {
+		return fetch.Inside()
 	}
-	return ai.NewClient(&http.Client{
-		Transport:     &http.Transport{},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}, g.deepinfraAPI)
+	return nil
 }
 
 // aiStore is the AI assistant's settings file beside the configuration.
@@ -311,10 +308,10 @@ func newRootCmd() *cobra.Command {
 	// that is not a real zone.
 	pf.StringVar(&g.cloudflareAPI, "cloudflare-api", "", "API dynamic DNS writes Cloudflare records through; empty is Cloudflare's")
 	_ = pf.MarkHidden("cloudflare-api")
-	// And at a stand-in for DeepInfra, so a question is asked of nothing
-	// that bills.
-	pf.StringVar(&g.deepinfraAPI, "deepinfra-api", "", "API the AI assistant asks through; empty is DeepInfra's")
-	_ = pf.MarkHidden("deepinfra-api")
+	// And at a stand-in for the AI endpoint on the loopback, so a question
+	// is asked of nothing that bills.
+	pf.BoolVar(&g.aiOnLoopback, "ai-on-loopback", false, "let the AI assistant's endpoint be served on the loopback, as if inside the network")
+	_ = pf.MarkHidden("ai-on-loopback")
 	// And at a directory it may write, since it is not root.
 	pf.StringVar(&g.backupDir, "backup-dir", backup.Dir, "directory backup crons write to")
 	_ = pf.MarkHidden("backup-dir")

@@ -164,8 +164,14 @@ describe('ending a session', () => {
 
   const remembered = () => {
     const ai = useAiStore()
-    ai.settings = { enabled: true, ready: true, model: 'acme/model-a', keySet: true }
-    ai.models = { models: [] }
+    ai.settings = {
+      enabled: true,
+      ready: true,
+      model: 'acme/model-a',
+      host: 'api.example.com',
+      keySet: true,
+    }
+    ai.models = { models: [], state: 'none', skipped: 0, truncated: false }
     return ai
   }
 

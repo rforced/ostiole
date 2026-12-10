@@ -13,14 +13,14 @@ import type {
   AddPasskeyRequest,
   AiAskReply,
   AiAskRequest,
-  AiKeyTestReply,
-  AiKeyTestRequest,
+  AiBasedOnRequest,
   AiModelsReply,
   AiPreviewReply,
   AiPreviewRequest,
   AiRestoreRequest,
   AiSettingsReply,
   AiSettingsRequest,
+  AiTestReply,
   Applied,
   ApplyRequest,
   ApplyResult,
@@ -743,17 +743,16 @@ export const api = {
       post<ServiceActionReply>(`/system/services/${encodeURIComponent(unit)}/start`),
   },
   ai: {
-    /** The assistant's state from the cache. An admin also gets the key flag and the model's price. */
+    /** The assistant's state. An admin also gets the endpoint, the key flag, the reply format and the stamp a save sends back as basedOn. */
     settings: () => get<AiSettingsReply>('/ai/settings'),
-    /** Saves at once, outside the draft. Refused with 422 and a code when DeepInfra or the catalog says no. */
+    /** Saves at once, outside the draft. Probes the endpoint when the result is on; refused with a code when it says no. */
     saveSettings: (body: AiSettingsRequest) => put<AiSettingsReply>('/ai/settings', body),
-    /** Asks DeepInfra about a typed key, or the saved one when none is given. */
-    testKey: (key = '') =>
-      post<AiKeyTestReply>('/ai/key/test', (key ? { key } : {}) satisfies AiKeyTestRequest),
-    /** The model list as last loaded; it never reaches DeepInfra. */
+    /** Probes the saved endpoint, key and model; a request format that works is stored. With the stamp of the settings the form shows, a 409 comes before any call if they moved. */
+    test: (body?: AiBasedOnRequest) => post<AiTestReply>('/ai/test', body),
+    /** The model list as last loaded; it never reaches the endpoint. */
     models: () => get<AiModelsReply>('/ai/models'),
-    /** Loads the model list from DeepInfra. Needs a saved key. */
-    refreshModels: () => post<AiModelsReply>('/ai/models/refresh'),
+    /** Loads the model list from the saved endpoint, refused with a 409 first when the stamp is not the saved one. */
+    refreshModels: (body?: AiBasedOnRequest) => post<AiModelsReply>('/ai/models/refresh', body),
     /** The exact text a question would send; it sends nothing. */
     preview: (body: AiPreviewRequest, signal?: AbortSignal) =>
       request<AiPreviewReply>('POST', '/ai/preview', body, signal),

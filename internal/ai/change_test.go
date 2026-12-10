@@ -1,0 +1,88 @@
+package ai
+
+import (
+	"testing"
+
+	"ostiole/internal/ai/endpoint"
+)
+
+// The key is bound to the endpoint it was saved with: any difference in the
+// normal form drops it, and only a key typed in the same save is kept.
+func TestChange(t *testing.T) {
+	t.Parallel()
+	cur := ready()
+	same := ChangeRequest{Enabled: true, Endpoint: cur.Endpoint, Model: cur.Model}
+	with := func(f func(*ChangeRequest)) ChangeRequest {
+		r := same
+		f(&r)
+		return r
+	}
+	for name, tc := range map[string]struct {
+		req         ChangeRequest
+		key         string
+		mode        endpoint.Mode
+		enabled     bool
+		keyCleared  bool
+		model, base string
+	}{
+		"nothing changed":    {req: same, key: testKey, mode: endpoint.ModeSchema, enabled: true},
+		"a typed key":        {req: with(func(r *ChangeRequest) { r.Key = "typed-key-1" }), key: "typed-key-1", enabled: true},
+		"the same key typed": {req: with(func(r *ChangeRequest) { r.Key = testKey }), key: testKey, mode: endpoint.ModeSchema, enabled: true},
+		"another model":      {req: with(func(r *ChangeRequest) { r.Model = "example-org/model-2" }), key: testKey, enabled: true},
+		"switched off":       {req: with(func(r *ChangeRequest) { r.Enabled = false }), key: testKey, mode: endpoint.ModeSchema},
+		"clear the key":      {req: with(func(r *ChangeRequest) { r.ClearKey = true }), key: ""},
+		"another scheme":     {req: with(func(r *ChangeRequest) { r.Endpoint = "http://api.example.com/v1" }), keyCleared: true},
+		"another host":       {req: with(func(r *ChangeRequest) { r.Endpoint = "https://api.example.org/v1" }), keyCleared: true},
+		"another port":       {req: with(func(r *ChangeRequest) { r.Endpoint = "https://api.example.com:8443/v1" }), keyCleared: true},
+		"another path":       {req: with(func(r *ChangeRequest) { r.Endpoint = "https://api.example.com/v2" }), keyCleared: true},
+		"a tenant path":      {req: with(func(r *ChangeRequest) { r.Endpoint = "https://api.example.com/t1/v1" }), keyCleared: true},
+		"endpoint, new key":  {req: with(func(r *ChangeRequest) { r.Endpoint = "https://llm.example.org/v1"; r.Key = "typed-key-2" }), key: "typed-key-2"},
+		"endpoint and clear": {req: with(func(r *ChangeRequest) { r.Endpoint = "https://llm.example.org/v1"; r.ClearKey = true }), key: ""},
+		"endpoint, off":      {req: with(func(r *ChangeRequest) { r.Endpoint = "https://llm.example.org/v1"; r.Enabled = false }), keyCleared: true},
+	} {
+		next, cleared := Change(cur, tc.req)
+		if next.Key != tc.key || next.Mode != tc.mode || next.Enabled != tc.enabled || cleared != tc.keyCleared {
+			t.Errorf("%s: key %q, mode %q, enabled %t, cleared %t; want %q, %q, %t, %t", name, next.Key, next.Mode, next.Enabled, cleared, tc.key, tc.mode, tc.enabled, tc.keyCleared)
+		}
+		if next.Endpoint != tc.req.Endpoint || next.Model != tc.req.Model {
+			t.Errorf("%s: endpoint %q, model %q", name, next.Endpoint, next.Model)
+		}
+	}
+}
+
+// A save that changes the endpoint leaves the assistant off, whatever it asks,
+// and an empty endpoint is not set up whatever else is sent.
+func TestChangeOfEndpointLeavesTheAssistantOff(t *testing.T) {
+	t.Parallel()
+	cur := ready()
+	next, _ := Change(cur, ChangeRequest{Enabled: true, Endpoint: "https://llm.example.org/v1", Model: cur.Model, Key: testKey})
+	if next.Enabled || next.Key != testKey || next.Model != cur.Model || next.Mode != "" {
+		t.Errorf("next = %+v", next)
+	}
+	next, cleared := Change(cur, ChangeRequest{Enabled: false, Endpoint: "", Model: cur.Model, Key: "typed", ClearKey: true})
+	if next != (Settings{}) || cleared {
+		t.Errorf("an empty endpoint kept %+v (cleared %t)", next, cleared)
+	}
+	if first, _ := Change(Settings{}, ChangeRequest{Enabled: true, Endpoint: testEndpoint, Model: testModel}); first.Enabled {
+		t.Error("a first save turned it on")
+	}
+}
+
+// With no stored key there is nothing to drop, so nothing is said to be.
+func TestChangeWithoutAKeyClearsNothing(t *testing.T) {
+	t.Parallel()
+	cur := Settings{Endpoint: testEndpoint, Model: testModel}
+	next, cleared := Change(cur, ChangeRequest{Endpoint: "https://llm.example.org/v1", Model: testModel})
+	if cleared || next.Key != "" {
+		t.Errorf("key %q, cleared %t", next.Key, cleared)
+	}
+}
+
+// A first save: nothing stored, the typed key goes with the endpoint.
+func TestChangeFirstSave(t *testing.T) {
+	t.Parallel()
+	next, cleared := Change(Settings{}, ChangeRequest{Endpoint: testEndpoint, Key: testKey})
+	if cleared || next.Key != testKey || next.Endpoint != testEndpoint || next.Mode != "" {
+		t.Errorf("next = %+v, cleared %t", next, cleared)
+	}
+}

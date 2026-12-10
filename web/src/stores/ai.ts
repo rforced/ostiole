@@ -12,6 +12,7 @@ import type {
   AiSettingsReply,
   AiSettingsRequest,
   AiStaleReply,
+  AiTestReply,
   AiUsage,
   Alias,
   Config,
@@ -80,12 +81,118 @@ function waitText(seconds: number) {
   return minutes < 60 ? unit(minutes, 'minute') : unit(Math.ceil(minutes / 60), 'hour')
 }
 
+const ADMIN = 'An administrator can check it under System › General.'
+const ADMIN_ADDRESS = 'An administrator can check its address under System › General.'
+
+/** What the Ask dialog says while the assistant is not on. */
+export const OFF_TEXT = 'The AI assistant is turned off.'
+
+/** What a person is told of a refused ask. The dialog names the host, never the address or the key, so these point at an admin. */
+const REFUSED: Record<string, string> = {
+  ai_off: OFF_TEXT,
+  not_set_up:
+    'The AI assistant is not set up. An administrator can finish it under System › General.',
+  auth: `The endpoint did not accept the key, or needs one. ${ADMIN}`,
+  model_unavailable: `The endpoint does not know this model. ${ADMIN}`,
+  request_refused:
+    'The endpoint refused the request. An administrator can test it under System › General.',
+  endpoint_refused: `This router does not send questions to the endpoint's address. ${ADMIN}`,
+  unknown_host: `The endpoint's name does not resolve. ${ADMIN_ADDRESS}`,
+  timeout: 'The endpoint did not answer within three minutes.',
+  ask_busy: 'A question from this account is still waiting for its answer.',
+  ask_busy_router: 'The assistant is busy with other questions. Try again shortly.',
+}
+
 function refusal(e: ApiError) {
+  const text = REFUSED[e.code]
+  if (text) return text
   if (e.status === 429) {
     return `Too many questions. Try again in ${e.retryAfter > 0 ? waitText(e.retryAfter) : 'a minute'}.`
   }
-  if (e.code === 'ai_off') return 'The AI assistant is turned off.'
-  if (e.code === 'no_key') return 'The AI assistant has no key saved.'
+  return sentence(e.message)
+}
+
+/** Shown for a certificate the router does not trust, wherever the endpoint is called. */
+export const SELF_SIGNED =
+  'A server with a self-signed certificate is refused. Use http with its private address, or give it a certificate from a public authority.'
+
+/**
+ * One sentence for each way a call to the endpoint fails, by the reason
+ * POST /test names. A save, a model list and a test that meet the same
+ * failure say the same thing, whatever the server's own words were.
+ */
+const FAILURE: Record<string, string> = {
+  auth: 'The endpoint refused the key.',
+  quota: 'The endpoint says the account is out of credit.',
+  model: 'The endpoint does not know this model, or its address is wrong.',
+  too_small: "The model's context is smaller than an answer needs.",
+  request_refused:
+    'The endpoint refused the request. The model may not accept this request or a 16000-token answer.',
+  endpoint_refused:
+    'This router does not send to that address. The router itself, loopback and link-local addresses are refused, and plain http only works for a private address.',
+  certificate: SELF_SIGNED,
+  bad_reply: 'The model answered, but not in the reply format. Try another model.',
+  unknown_host: "The endpoint's name does not resolve. Check its address.",
+  upstream: 'The endpoint did not answer properly.',
+  timeout: 'The endpoint did not answer in time.',
+  canceled: 'The request was cancelled.',
+}
+
+/** The reasons whose error code is worded differently. */
+const REASON_OF_CODE: Record<string, string> = { key_refused: 'auth', model_refused: 'model' }
+
+/**
+ * A failure by its reason. An endpoint that answers 401 to a call that sent no
+ * key wants one; it did not refuse a key.
+ */
+export function failureText(reason: string, keyless = false) {
+  if (reason === 'auth' && keyless) return 'The endpoint wants a key.'
+  return FAILURE[reason]
+}
+
+const CHANGED = 'These settings changed elsewhere. Check them and try again.'
+
+/**
+ * The codes that say the card's copy of the settings is out of date. Test and
+ * Load models are offered only for settings that hold what they need, so
+ * a refusal for want of it means another admin changed them.
+ */
+const STALE = new Set(['settings_changed', 'not_set_up', 'no_endpoint'])
+
+/** Whether a failure says the settings the card shows are no longer the saved ones. */
+export const staleSettings = (e: unknown) => e instanceof ApiError && STALE.has(e.code)
+
+const SETTINGS_REFUSED: Record<string, string> = {
+  settings_changed: CHANGED,
+  not_set_up: CHANGED,
+  no_endpoint: CHANGED,
+  models_busy: 'The models are already being loaded. Try again in a moment.',
+}
+
+/** What the server read out of an upstream failure: the status the endpoint answered, and its request id. */
+function answered(message: string) {
+  const status = /HTTP (\d{3})/.exec(message)?.[1]
+  if (!status) return ''
+  const id = /\(request ([A-Za-z0-9._-]+)\)/.exec(message)?.[1]
+  return ` It answered HTTP ${status}${id ? ` (request ${id})` : ''}.`
+}
+
+/**
+ * A failed settings call as a sentence for the card. `saved` is a save, whose
+ * 502 left everything as it was; `keyless` says no key went with the call.
+ */
+export function settingsText(e: unknown, { saved = false, keyless = false } = {}) {
+  if (!(e instanceof ApiError)) return sentence(errorMessage(e))
+  const text = SETTINGS_REFUSED[e.code]
+  if (text) return text
+  const failure = failureText(REASON_OF_CODE[e.code] ?? e.code, keyless)
+  if (failure) {
+    const said = `${failure}${e.code === 'upstream' ? answered(e.message) : ''}`
+    return saved && e.status === 502 ? `${said} Nothing was saved.` : said
+  }
+  if (e.status === 429) {
+    return `Too many tries. Try again in ${e.retryAfter > 0 ? waitText(e.retryAfter) : 'a minute'}.`
+  }
   return sentence(e.message)
 }
 
@@ -99,8 +206,9 @@ const SLOTS = [
 /**
  * The AI assistant's settings and model list as the router last said them,
  * and the question and proposal of the person asking. Nothing here reaches
- * DeepInfra except ask and refreshModels, which an operator or an admin
- * asks for. Memory only; sign-out calls reset.
+ * the endpoint except ask, test, refreshModels and a save that leaves the
+ * assistant on, each of which a person asks for. Memory only; sign-out calls
+ * reset.
  */
 export const useAiStore = defineStore('ai', () => {
   const settings = ref<AiSettingsReply | null>(null)
@@ -111,7 +219,7 @@ export const useAiStore = defineStore('ai', () => {
   /** The words of the question that went out as stand-ins. Local only: the router never sends them. */
   const masked = ref<AiMasked[]>([])
 
-  /** On, with a key and a model the catalog does not refuse. */
+  /** On, with an endpoint, a model and a reply format that worked. */
   const ready = computed(() => settings.value?.ready === true)
 
   async function loadSettings() {
@@ -131,24 +239,79 @@ export const useAiStore = defineStore('ai', () => {
     }
   }
 
-  /** A write another admin got in front of leaves the card showing what is no longer so. */
-  async function written(write: () => Promise<AiSettingsReply>) {
-    try {
-      settings.value = await write()
-    } catch (e) {
-      if (e instanceof ApiError && e.code === 'settings_changed') await alsoRead(loadSettings)
-      throw e
-    }
-    await alsoRead(loadModels)
+  /** A call that found the settings moved leaves the card showing what is no longer so. */
+  async function reread() {
+    await Promise.all([alsoRead(loadSettings), alsoRead(loadModels)])
   }
 
-  /** Saves at once; a save that turns it on may have refreshed the catalog, so the list is read again. */
-  function save(body: AiSettingsRequest) {
-    return written(() => api.ai.saveSettings(body))
+  /** A write another admin got in front of is refused, and the card reads what stands now. */
+  async function written(write: () => Promise<AiSettingsReply>) {
+    let reply: AiSettingsReply
+    try {
+      reply = await write()
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'settings_changed') await reread()
+      throw e
+    }
+    settings.value = reply
+    await alsoRead(loadModels)
+    return reply
+  }
+
+  /**
+   * Saves at once. The saved endpoint stands in for one that is not named, and
+   * the stamp of the settings last read goes as basedOn, so a form built from
+   * old settings is refused. A save that changes the endpoint or the key may
+   * have dropped the list, so it is read again.
+   */
+  function save(change: Omit<AiSettingsRequest, 'endpoint' | 'basedOn'> & { endpoint?: string }) {
+    const saved = settings.value
+    return written(() =>
+      api.ai.saveSettings({
+        ...change,
+        endpoint: change.endpoint ?? saved?.endpoint ?? '',
+        basedOn: saved?.updated ?? '',
+      }),
+    )
+  }
+
+  /** The stamp of the settings the card shows, so a call is refused when they are not the saved ones. */
+  const stamp = () => ({ basedOn: settings.value?.updated ?? '' })
+
+  /**
+   * A call that failed reads the settings again, since the words for a failure
+   * depend on them (a key saved, an endpoint). One that says they moved reads
+   * the list too.
+   */
+  async function afterFailure(e: unknown) {
+    if (staleSettings(e)) await reread()
+    else await alsoRead(loadSettings)
+  }
+
+  /**
+   * Probes the saved settings the card shows. A format that worked is stored,
+   * and any answer may follow a change elsewhere, so the settings are read
+   * again.
+   */
+  async function test(): Promise<AiTestReply> {
+    let r: AiTestReply
+    try {
+      r = await api.ai.test(stamp())
+    } catch (e) {
+      await afterFailure(e)
+      throw e
+    }
+    await alsoRead(loadSettings)
+    return r
   }
 
   async function refreshModels() {
-    models.value = await api.ai.refreshModels()
+    try {
+      models.value = await api.ai.refreshModels(stamp())
+    } catch (e) {
+      await afterFailure(e)
+      throw e
+    }
     await alsoRead(loadSettings)
   }
 
@@ -409,6 +572,7 @@ export const useAiStore = defineStore('ai', () => {
     loadSettings,
     loadModels,
     save,
+    test,
     refreshModels,
     restore,
     preview,

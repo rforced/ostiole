@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Check } from '@lucide/vue'
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import ActionButton from '@/components/ActionButton.vue'
 import AppDialog from '@/components/AppDialog.vue'
@@ -19,7 +19,13 @@ import type {
   PortForward,
   Rule,
 } from '@/lib/types.gen'
-import { useAiStore, type ItemKind, type ProposedItem, type ProposedValue } from '@/stores/ai'
+import {
+  OFF_TEXT,
+  useAiStore,
+  type ItemKind,
+  type ProposedItem,
+  type ProposedValue,
+} from '@/stores/ai'
 import { useConfigStore } from '@/stores/config'
 import AliasDialog from '@/views/firewall/AliasDialog.vue'
 import OutboundDialog from '@/views/firewall/OutboundDialog.vue'
@@ -40,11 +46,44 @@ const MAX = 1000
 const preview = ref<AiPreviewReply | null>(null)
 const stale = ref(false)
 const asking = ref(false)
+const stopped = ref(false)
 let controller: AbortController | null = null
+
+const host = computed(() => ai.settings?.host ?? '')
+// Known from the settings: an answer already given stays to review, but nothing more is asked.
+const off = computed(() => ai.settings !== null && !ai.ready)
+
+/** A slow model is waited for; the line that says so shows after this many seconds. */
+const WAIT_SHOWN = 10
+const elapsed = ref(0)
+let ticker = 0
+
+function stopTicker() {
+  window.clearInterval(ticker)
+  ticker = 0
+}
+
+function startTicker() {
+  const began = Date.now()
+  elapsed.value = 0
+  stopTicker()
+  ticker = window.setInterval(() => {
+    elapsed.value = Math.floor((Date.now() - began) / 1000)
+  }, 1000)
+}
+onBeforeUnmount(() => {
+  stopTicker()
+  controller?.abort()
+})
+
+const clock = computed(() => {
+  const m = Math.floor(elapsed.value / 60)
+  return `${m}:${String(elapsed.value % 60).padStart(2, '0')}`
+})
 
 const length = computed(() => ai.question.length)
 const canAsk = computed(
-  () => config.draft !== null && ai.question.trim() !== '' && length.value <= MAX,
+  () => config.draft !== null && !off.value && ai.question.trim() !== '' && length.value <= MAX,
 )
 
 watch(
@@ -52,11 +91,26 @@ watch(
   () => {
     preview.value = null
     stale.value = false
+    stopped.value = false
   },
 )
 
+/** The host this names is read each time it opens, since an admin may have moved the endpoint since. */
+async function readHost() {
+  try {
+    await ai.loadSettings()
+  } catch {
+    /* the host already shown stands */
+  }
+}
+
 watch(open, (now) => {
-  if (!now) controller?.abort()
+  if (now) {
+    void readHost()
+    return
+  }
+  controller?.abort()
+  stopped.value = false
 })
 
 const showPreview = useAsync(async () => {
@@ -69,21 +123,27 @@ async function ask() {
   if (!config.draft || asking.value) return
   controller = new AbortController()
   asking.value = true
+  stopped.value = false
+  startTicker()
   try {
     const fresh = await ai.ask(config.draft, preview.value?.hash, controller.signal)
+    // A Stop that came after the answer did not stop anything.
+    if (ai.outcome) stopped.value = false
     if (fresh) {
       preview.value = fresh
       stale.value = true
     }
   } finally {
+    stopTicker()
     asking.value = false
     controller = null
   }
 }
 
-function cancel() {
+/** Ends the request and keeps the dialog, so the question can be changed and asked again. */
+function stop() {
+  stopped.value = true
   controller?.abort()
-  open.value = false
 }
 
 const editing = ref<number | null>(null)
@@ -195,8 +255,8 @@ const outcome = computed(() => ai.outcome)
 const usage = computed(() => {
   const o = ai.outcome
   if (o?.status !== 'proposal' || !o.usage) return ''
-  const cost = o.usage.costUsd ? `, about $${o.usage.costUsd.toFixed(4)}` : ''
-  return `${o.model}: ${formatCount(o.usage.in)} tokens in, ${formatCount(o.usage.out)} out${cost}.`
+  if (o.usage.in === 0 && o.usage.out === 0) return `${o.model}.`
+  return `${o.model}: ${formatCount(o.usage.in)} tokens in, ${formatCount(o.usage.out)} out.`
 })
 </script>
 
@@ -207,6 +267,7 @@ const usage = computed(() => {
     description="Describe what to allow, block or forward. The answer is a proposal you review before anything is added."
   >
     <div class="space-y-4">
+      <AppNotice v-if="off" kind="info" role="status">{{ OFF_TEXT }}</AppNotice>
       <template v-if="!outcome">
         <FormField
           id="ai-question"
@@ -218,13 +279,22 @@ const usage = computed(() => {
             v-model="ai.question"
             class="input h-28"
             :maxlength="MAX"
+            :readonly="asking"
             spellcheck="true"
           ></textarea>
         </FormField>
         <p class="text-sm text-ink-muted">
           Names and addresses become stand-ins before the question is sent. Of the words you type,
           only common English words, firewall terms and product names go as typed.
+          <template v-if="host && !off">Sent to {{ host }}.</template>
         </p>
+        <p v-if="asking && elapsed >= WAIT_SHOWN" class="text-sm text-ink-muted">
+          Waiting for {{ host || 'the endpoint' }}, {{ clock }}. A slow model can take up to three
+          minutes.
+        </p>
+        <AppNotice v-if="stopped && !asking" kind="info" role="status">
+          Stopped. The endpoint may still finish this request and bill it.
+        </AppNotice>
         <div class="space-y-2">
           <div class="flex flex-wrap items-center gap-3">
             <ActionButton
@@ -295,7 +365,7 @@ const usage = computed(() => {
 
         <template v-else-if="outcome.status === 'proposal' || outcome.status === 'empty'">
           <div class="space-y-1">
-            <h3 class="group-title">From the model</h3>
+            <h3 class="group-title">From the Model</h3>
             <p class="text-sm whitespace-pre-line">{{ outcome.explanation }}</p>
             <ul
               v-if="outcome.status === 'proposal' && outcome.warnings.length"
@@ -376,7 +446,9 @@ const usage = computed(() => {
     </div>
     <template #footer>
       <template v-if="!outcome">
-        <button type="button" class="btn-secondary" @click="cancel">Cancel</button>
+        <button type="button" class="btn-secondary" @click="asking ? stop() : (open = false)">
+          {{ asking ? 'Stop' : 'Cancel' }}
+        </button>
         <ActionButton
           kind="primary"
           label="Ask"

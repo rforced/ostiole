@@ -1,18 +1,20 @@
 package propose
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
+	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/ai/pseudo"
 )
 
 func TestPromptSystemTextIsFixed(t *testing.T) {
-	s1, u1 := Prompt("ctx one", "q one")
-	s2, u2 := Prompt("ctx two", "q two")
+	s1, u1 := Prompt("ctx one", "q one", endpoint.ModeSchema)
+	s2, u2 := Prompt("ctx two", "q two", endpoint.ModeSchemaEffort)
 	if s1 != s2 || s1 != systemText {
 		t.Error("the system text depends on the context or the question")
 	}
@@ -40,7 +42,7 @@ func TestPromptCarriesInjectionOnlyAsTokensAndAsTheRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, _ := m.Context()
-	sys, user := Prompt(ctx, q)
+	sys, user := Prompt(ctx, q, endpoint.ModeSchema)
 	context, request, ok := strings.Cut(user, "\n\nRequest:\n")
 	if !ok {
 		t.Fatalf("no request block: %q", user)
@@ -195,4 +197,36 @@ func tagsOf(v any) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// The two modes that send no reply format carry the schema in the system
+// text, so the preview shows what is sent. The others leave it out.
+func TestPromptPutsTheSchemaInTheTextOnlyWhenTheModeSendsNone(t *testing.T) {
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, Schema()); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range endpoint.Modes() {
+		sys, user := Prompt("ctx", "q", m)
+		if has := strings.Contains(sys, compact.String()); has != m.SchemaInText() {
+			t.Errorf("%s: schema in the system text = %t", m, has)
+		}
+		if !m.SchemaInText() && sys != systemText {
+			t.Errorf("%s: the system text is not the fixed one", m)
+		}
+		if m.SchemaInText() && !strings.HasPrefix(sys, systemText) {
+			t.Errorf("%s: the fixed text does not come first", m)
+		}
+		if !strings.Contains(sys, "JSON") {
+			t.Errorf("%s: the system text does not name JSON, which json_object needs", m)
+		}
+		if user != "ctx\n\nRequest:\nq" {
+			t.Errorf("%s: user = %q", m, user)
+		}
+	}
+	a, _ := Prompt("c", "q", endpoint.ModeObject)
+	b, _ := Prompt("c", "q", endpoint.ModePrompt)
+	if a != b {
+		t.Error("the two text modes differ")
+	}
 }

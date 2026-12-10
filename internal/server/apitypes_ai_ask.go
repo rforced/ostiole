@@ -83,12 +83,11 @@ const (
 	aiAskFailed aiAskStatus = "failed"
 )
 
-// aiUsage is what DeepInfra counted for the call, with its own cost estimate
-// when it sent one.
+// aiUsage is what the endpoint counted for the call; zeros when it sent no
+// usage.
 type aiUsage struct {
-	In      int64    `json:"in"`
-	Out     int64    `json:"out"`
-	CostUSD *float64 `json:"costUsd,omitempty"`
+	In  int64 `json:"in"`
+	Out int64 `json:"out"`
 }
 
 // aiItem is one proposed addition. Value is the model type of its kind, ready

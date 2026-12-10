@@ -30,11 +30,17 @@ const pendingOf = (ai?: AISummary): RestoreResponse => ({
 })
 
 const file = new File(['{}'], 'backup.json')
-const held: AISummary = { enabled: true, model: 'acme/model-a', keySet: true }
+const held: AISummary = {
+  enabled: true,
+  host: 'api.example.com',
+  model: 'acme/model-a',
+  keySet: true,
+}
 const written = (over: Partial<AiSettingsReply> = {}): AiSettingsReply => ({
   enabled: true,
   ready: true,
   model: 'acme/model-a',
+  host: 'api.example.com',
   ...over,
 })
 
@@ -50,7 +56,12 @@ describe('RestorePreview AI assistant settings', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.resetAllMocks()
-    vi.mocked(api.ai.models).mockResolvedValue({ models: [] })
+    vi.mocked(api.ai.models).mockResolvedValue({
+      models: [],
+      state: 'none',
+      skipped: 0,
+      truncated: false,
+    })
     vi.mocked(api.ai.settings).mockResolvedValue(written({ keySet: false }))
   })
 
@@ -63,14 +74,20 @@ describe('RestorePreview AI assistant settings', () => {
   it('tells an admin what the backup holds and what restoring does, before it is pressed', () => {
     let w = open('admin', pendingOf(held))
     expect(w.text()).toContain(
-      'This backup also holds AI assistant settings: on, acme/model-a, with a key.',
+      'This backup also holds AI assistant settings: on, acme/model-a at api.example.com, with a key.',
     )
     expect(w.text()).toContain('Saves at once, turned on, and is not part of the draft.')
     expect(restoreButton(w)).toBeTruthy()
 
-    w = open('admin', pendingOf({ enabled: false, model: 'acme/model-a', keySet: false }))
-    expect(w.text()).toContain('off, acme/model-a, without a key.')
+    w = open(
+      'admin',
+      pendingOf({ enabled: false, host: 'api.example.com', model: 'acme/model-a', keySet: false }),
+    )
+    expect(w.text()).toContain('off, acme/model-a at api.example.com, without a key.')
     expect(w.text()).toContain('Saves at once, turned off, and is not part of the draft.')
+
+    w = open('admin', pendingOf({ enabled: false, host: 'api.example.com', keySet: false }))
+    expect(w.text()).toContain('off, api.example.com, without a key.')
   })
 
   it('restores from the file already chosen, then says it is done', async () => {
@@ -121,41 +138,62 @@ describe('RestorePreview AI assistant settings', () => {
     expect(api.ai.restore).toHaveBeenCalledWith(source)
   })
 
-  describe('over a saved key', () => {
-    const saved = () => vi.mocked(api.ai.settings).mockResolvedValue(written({ keySet: true }))
-
-    it('asks first, and says the key is replaced when the backup holds one', async () => {
-      saved()
+  describe('over a saved endpoint', () => {
+    const ENDPOINT = 'https://llm.example.net/v1'
+    const saved = (over: Partial<AiSettingsReply> = {}) =>
+      vi.mocked(api.ai.settings).mockResolvedValue(written({ endpoint: ENDPOINT, ...over }))
+    const asked = async (held: AISummary) => {
       const ask = vi.spyOn(useConfirmStore(), 'ask').mockResolvedValue(true)
       vi.mocked(api.ai.restore).mockResolvedValue(written())
       const w = open('admin', pendingOf(held))
       await must(restoreButton(w)).trigger('click')
       await flushPromises()
+      return { ask, w }
+    }
+    const described = (ask: { mock: { calls: unknown[][] } }) =>
+      (ask.mock.calls[0]?.[0] as { description: string }).description
+
+    it('asks first, and says the key is replaced when both hold one', async () => {
+      saved({ keySet: true })
+      const { ask, w } = await asked(held)
       expect(ask).toHaveBeenCalledTimes(1)
       expect(ask).toHaveBeenCalledWith(
         expect.objectContaining({
+          question: 'Replace the AI assistant settings?',
           confirmLabel: 'Restore',
-          description: expect.stringContaining('replaced') as string,
         }),
       )
+      expect(described(ask)).toContain('The key saved now is replaced by the one in this backup.')
+      expect(described(ask)).toContain('The endpoint and model are replaced too.')
       expect(api.ai.restore).toHaveBeenCalledTimes(1)
       expect(w.get('[role=status]').text()).toBe('AI assistant settings restored.')
     })
 
     it('says the key is removed when the backup holds none', async () => {
-      saved()
-      const ask = vi.spyOn(useConfirmStore(), 'ask').mockResolvedValue(true)
-      vi.mocked(api.ai.restore).mockResolvedValue(written({ keySet: false }))
-      const w = open('admin', pendingOf({ enabled: false, model: 'acme/model-a', keySet: false }))
-      await must(restoreButton(w)).trigger('click')
-      await flushPromises()
-      expect(ask).toHaveBeenCalledWith(
-        expect.objectContaining({ description: expect.stringContaining('removed') as string }),
+      saved({ keySet: true })
+      const { ask } = await asked({ enabled: false, model: 'acme/model-a', keySet: false })
+      expect(described(ask)).toContain(
+        'The key saved now is removed, because this backup holds none.',
       )
     })
 
+    it('asks over an endpoint that has no key, and says the backup brings one', async () => {
+      saved({ keySet: false })
+      const { ask } = await asked(held)
+      expect(ask).toHaveBeenCalledTimes(1)
+      expect(described(ask)).toContain("This backup's key is saved.")
+      expect(described(ask)).not.toContain('The key saved now')
+    })
+
+    it('asks over an endpoint that has no key when the backup holds none either', async () => {
+      saved({ keySet: false })
+      const { ask } = await asked({ enabled: true, model: 'acme/model-a', keySet: false })
+      expect(ask).toHaveBeenCalledTimes(1)
+      expect(described(ask)).toBe('The endpoint and model are replaced. The assistant turns on.')
+    })
+
     it('writes nothing when the confirm is declined', async () => {
-      saved()
+      saved({ keySet: true })
       vi.spyOn(useConfirmStore(), 'ask').mockResolvedValue(false)
       const w = open('admin', pendingOf(held))
       await must(restoreButton(w)).trigger('click')
@@ -165,7 +203,21 @@ describe('RestorePreview AI assistant settings', () => {
       expect(restoreButton(w)).toBeTruthy()
     })
 
-    it('does not ask when no key is saved', async () => {
+    it('asks over a settings file that could not be read, and says it is replaced', async () => {
+      vi.mocked(api.ai.settings).mockResolvedValue(written({ endpoint: '', damaged: true }))
+      const { ask } = await asked(held)
+      expect(ask).toHaveBeenCalledTimes(1)
+      expect(ask).toHaveBeenCalledWith(
+        expect.objectContaining({
+          question: 'Replace the AI assistant settings?',
+          description:
+            "The settings file could not be read. This restore replaces it. This backup's key is saved. The assistant turns on.",
+        }),
+      )
+      expect(api.ai.restore).toHaveBeenCalledTimes(1)
+    })
+
+    it('does not ask when nothing is set up', async () => {
       const ask = vi.spyOn(useConfirmStore(), 'ask').mockResolvedValue(true)
       vi.mocked(api.ai.restore).mockResolvedValue(written())
       const w = open('admin', pendingOf(held))

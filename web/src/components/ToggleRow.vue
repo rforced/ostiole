@@ -57,6 +57,7 @@ const isRadio = computed(() => props.variant === 'radio')
       :aria-describedby="hint || $slots.hint ? `${inputId}-hint` : undefined"
       @change="choose"
     />
+    <!-- An aria-label replaces the label, and the hint with it, so it is described instead. -->
     <input
       v-else
       :id="inputId"
@@ -66,6 +67,7 @@ const isRadio = computed(() => props.variant === 'radio')
       :class="isSwitch ? 'switch' : 'checkbox mt-0.5'"
       :disabled="disabled"
       :aria-label="ariaLabel || undefined"
+      :aria-describedby="ariaLabel && (hint || $slots.hint) ? `${inputId}-hint` : undefined"
     />
     <!-- On a phone the label reaches past its line, so a short one is still
          a thumb's height to tap, without moving anything. -->
@@ -82,7 +84,7 @@ const isRadio = computed(() => props.variant === 'radio')
       :class="{ 'flex-1': !isSwitch, 'opacity-60': disabled }"
     >
       {{ label }}
-      <span v-if="hint || $slots.hint" class="block text-ink-muted">
+      <span v-if="hint || $slots.hint" :id="`${inputId}-hint`" class="block text-ink-muted">
         <slot name="hint">{{ hint }}</slot>
       </span>
     </label>

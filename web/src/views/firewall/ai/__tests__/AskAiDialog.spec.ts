@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 
 import { ApiError, api } from '@/lib/api'
 import type { AiAskReply, AiItem, AiPreviewReply, Alias, Rule } from '@/lib/types.gen'
@@ -308,19 +309,221 @@ describe('AskAiDialog question', () => {
     expect(wrapper.find('#ai-question').exists()).toBe(true)
   })
 
-  it('aborts the request on Cancel and closes', async () => {
-    let signal: AbortSignal | undefined
-    vi.spyOn(api.ai, 'ask').mockImplementation((_body, s) => {
-      signal = s
-      return new Promise(() => {})
+  it('closes on Cancel when nothing is running', async () => {
+    const { wrapper } = mountDialog()
+    await button(wrapper, 'Cancel').trigger('click')
+    expect(wrapper.props('open')).toBe(false)
+  })
+
+  it('names the host the question goes to, once the settings are known', async () => {
+    const { wrapper, ai } = mountDialog()
+    expect(wrapper.text()).not.toContain('Sent to')
+    ai.settings = { enabled: true, ready: true, model: 'acme/model-a', host: 'api.example.com' }
+    await nextTick()
+    expect(wrapper.text()).toContain('Sent to api.example.com.')
+  })
+
+  it('holds the question and says so when the assistant is not on', async () => {
+    const send = vi.spyOn(api.ai, 'ask')
+    const { wrapper, ai } = mountDialog()
+    ai.settings = { enabled: false, ready: false, model: 'acme/model-a', host: 'api.example.com' }
+    await type(wrapper)
+    expect(wrapper.get('[role=status]').text()).toBe('The AI assistant is turned off.')
+    expect(wrapper.text()).not.toContain('Sent to')
+    expect(button(wrapper, 'Ask').element.disabled).toBe(true)
+    expect(button(wrapper, 'Show what will be sent').element.disabled).toBe(true)
+    await button(wrapper, 'Ask').trigger('click')
+    expect(send).not.toHaveBeenCalled()
+
+    ai.settings = { enabled: true, ready: true, model: 'acme/model-a', host: 'api.example.com' }
+    await nextTick()
+    expect(wrapper.find('[role=status]').exists()).toBe(false)
+    expect(button(wrapper, 'Ask').element.disabled).toBe(false)
+  })
+
+  it('reads the settings again each time it opens, since the endpoint may have moved', async () => {
+    const read = vi.spyOn(api.ai, 'settings').mockResolvedValue({
+      enabled: true,
+      ready: true,
+      model: 'acme/model-a',
+      host: 'llm.example.net',
     })
+    const { wrapper, ai } = mountDialog()
+    ai.settings = { enabled: true, ready: true, model: 'acme/model-a', host: 'api.example.com' }
+    await nextTick()
+    expect(wrapper.text()).toContain('Sent to api.example.com.')
+    expect(read).not.toHaveBeenCalled()
+
+    await wrapper.setProps({ open: false })
+    await wrapper.setProps({ open: true })
+    await flushPromises()
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('Sent to llm.example.net.')
+    expect(wrapper.text()).not.toContain('api.example.com')
+  })
+
+  it('keeps the host it has when the settings cannot be read', async () => {
+    vi.spyOn(api.ai, 'settings').mockRejectedValue(new Error('offline'))
+    const { wrapper, ai } = mountDialog()
+    ai.settings = { enabled: true, ready: true, model: 'acme/model-a', host: 'api.example.com' }
+    await wrapper.setProps({ open: false })
+    await wrapper.setProps({ open: true })
+    await flushPromises()
+    expect(wrapper.text()).toContain('Sent to api.example.com.')
+  })
+})
+
+describe('AskAiDialog waiting', () => {
+  let signal: AbortSignal | undefined
+  let answer: ((r: AiAskReply) => void) | undefined
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.restoreAllMocks()
+    vi.useFakeTimers()
+    signal = undefined
+    vi.spyOn(api.ai, 'ask').mockImplementation(
+      (_body, s) =>
+        new Promise((resolve, reject) => {
+          signal = s
+          answer = resolve
+          s?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+        }),
+    )
+  })
+  afterEach(() => vi.useRealTimers())
+
+  async function waiting() {
+    const made = mountDialog()
+    made.ai.settings = {
+      enabled: true,
+      ready: true,
+      model: 'acme/model-a',
+      host: 'api.example.com',
+    }
+    await type(made.wrapper)
+    await button(made.wrapper, 'Ask').trigger('click')
+    return made
+  }
+
+  const settle = async (ms = 0) => {
+    await vi.advanceTimersByTimeAsync(ms)
+    await nextTick()
+  }
+
+  it('holds the question as typed and read-only, with Asking and Stop', async () => {
+    const { wrapper } = await waiting()
+    expect(button(wrapper, 'Asking…').element.disabled).toBe(true)
+    expect(wrapper.get<HTMLTextAreaElement>('#ai-question').element.readOnly).toBe(true)
+    expect(wrapper.get<HTMLTextAreaElement>('#ai-question').element.value).toBe(QUESTION)
+    expect(button(wrapper, 'Stop')).toBeTruthy()
+    expect(wrapper.findAll('button').some((b) => b.text() === 'Cancel')).toBe(false)
+  })
+
+  it('says nothing for ten seconds, then shows the host and a clock that counts', async () => {
+    const { wrapper } = await waiting()
+    await settle(9000)
+    expect(wrapper.text()).not.toContain('Waiting for')
+    await settle(1000)
+    expect(wrapper.text()).toContain(
+      'Waiting for api.example.com, 0:10. A slow model can take up to three minutes.',
+    )
+    await settle(32000)
+    expect(wrapper.text()).toContain('Waiting for api.example.com, 0:42.')
+    await settle(60000)
+    expect(wrapper.text()).toContain('Waiting for api.example.com, 1:42.')
+  })
+
+  it('stops the clock when the answer comes', async () => {
+    const { wrapper } = await waiting()
+    await settle(15000)
+    expect(vi.getTimerCount()).toBe(1)
+    must(answer)(proposal([item({ kind: 'alias', value: aliasValue() })]))
+    await settle()
+    expect(wrapper.text()).not.toContain('Waiting for')
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('aborts on Stop, keeps the dialog and the question, and says what may still happen', async () => {
+    const { wrapper, ai } = await waiting()
+    await button(wrapper, 'Stop').trigger('click')
+    await settle()
+    expect(must(signal).aborted).toBe(true)
+    expect(wrapper.props('open')).toBe(true)
+    expect(ai.outcome).toBeNull()
+    expect(wrapper.get<HTMLTextAreaElement>('#ai-question').element.value).toBe(QUESTION)
+    expect(wrapper.get<HTMLTextAreaElement>('#ai-question').element.readOnly).toBe(false)
+    expect(wrapper.get('[role=status]').text()).toBe(
+      'Stopped. The endpoint may still finish this request and bill it.',
+    )
+    expect(button(wrapper, 'Cancel')).toBeTruthy()
+    expect(button(wrapper, 'Ask').element.disabled).toBe(false)
+
+    await type(wrapper, `${QUESTION} now`)
+    expect(wrapper.find('[role=status]').exists()).toBe(false)
+  })
+
+  it('forgets the note when the next ask starts', async () => {
+    const { wrapper } = await waiting()
+    await button(wrapper, 'Stop').trigger('click')
+    await settle()
+    await button(wrapper, 'Ask').trigger('click')
+    expect(wrapper.find('[role=status]').exists()).toBe(false)
+  })
+
+  it('aborts when the dialog is closed', async () => {
+    const { wrapper } = await waiting()
+    await wrapper.setProps({ open: false })
+    expect(must(signal).aborted).toBe(true)
+  })
+
+  it('aborts when the page leaves while it waits, and stops its clock', async () => {
+    const { wrapper } = await waiting()
+    await settle(3000)
+    wrapper.unmount()
+    expect(must(signal).aborted).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('does not say it stopped an ask that was answered before Stop landed', async () => {
+    vi.mocked(api.ai.ask).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve
+        }),
+    )
+    const { wrapper } = await waiting()
+    await button(wrapper, 'Stop').trigger('click')
+    must(answer)(proposal([item({ kind: 'alias', value: aliasValue() })]))
+    await settle()
+    expect(wrapper.text()).toContain('From the Model')
+    await button(wrapper, 'Ask again').trigger('click')
+    expect(wrapper.text()).not.toContain('Stopped.')
+  })
+
+  it.each([
+    ['ask_busy', 'A question from this account is still waiting for its answer.'],
+    ['ask_busy_router', 'The assistant is busy with other questions. Try again shortly.'],
+  ])('says %s as a sentence, with no number', async (code, text) => {
+    vi.mocked(api.ai.ask).mockRejectedValue(new ApiError(429, 'busy', [], code))
     const { wrapper } = mountDialog()
     await type(wrapper)
     await button(wrapper, 'Ask').trigger('click')
-    expect(button(wrapper, 'Asking…').element.disabled).toBe(true)
-    await button(wrapper, 'Cancel').trigger('click')
-    expect(must(signal).aborted).toBe(true)
-    expect(wrapper.props('open')).toBe(false)
+    await settle()
+    expect(wrapper.get('[role=alert]').text()).toBe(text)
+  })
+
+  it('says the three minutes when the endpoint does not answer', async () => {
+    vi.mocked(api.ai.ask).mockRejectedValue(
+      new ApiError(502, 'the endpoint did not answer within three minutes', [], 'timeout'),
+    )
+    const { wrapper } = mountDialog()
+    await type(wrapper)
+    await button(wrapper, 'Ask').trigger('click')
+    await settle()
+    expect(wrapper.get('[role=alert]').text()).toBe(
+      'The endpoint did not answer within three minutes.',
+    )
   })
 })
 
@@ -345,7 +548,7 @@ describe('AskAiDialog answer', () => {
         warnings: ['Check the address'],
       }),
     )
-    expect(wrapper.get('h3').text()).toBe('From the model')
+    expect(wrapper.get('h3').text()).toBe('From the Model')
     expect(wrapper.text()).toContain('<img src=x onerror=alert(1)> Lets lan print.')
     expect(wrapper.find('img').exists()).toBe(false)
     expect(wrapper.text()).toContain('Check the address')
@@ -406,13 +609,20 @@ describe('AskAiDialog answer', () => {
     expect(text.indexOf('Lets traffic in')).toBeLessThan(text.indexOf('accept tcp'))
   })
 
-  it('says how much the question cost, lightly', async () => {
+  it('says how many tokens the question took, and never a price', async () => {
     const { wrapper } = await answered(
-      proposal([item({ kind: 'alias', value: aliasValue() })], {
-        usage: { in: 12345, out: 80, costUsd: 0.0031 },
-      }),
+      proposal([item({ kind: 'alias', value: aliasValue() })], { usage: { in: 12345, out: 80 } }),
     )
-    expect(wrapper.text()).toContain('acme/model-a: 12,345 tokens in, 80 out, about $0.0031.')
+    expect(wrapper.text()).toContain('acme/model-a: 12,345 tokens in, 80 out.')
+    expect(wrapper.text()).not.toContain('$')
+  })
+
+  it('names only the model when the endpoint sent no usage', async () => {
+    const { wrapper } = await answered(
+      proposal([item({ kind: 'alias', value: aliasValue() })], { usage: { in: 0, out: 0 } }),
+    )
+    expect(wrapper.text()).toContain('acme/model-a.')
+    expect(wrapper.text()).not.toContain('0 tokens in')
   })
 
   it('says where each rule goes, and when the rule it was to follow is gone', async () => {
@@ -487,12 +697,14 @@ describe('AskAiDialog answer', () => {
 
   it('says a refusal in one sentence', async () => {
     vi.spyOn(api.ai, 'ask').mockRejectedValue(
-      new ApiError(502, 'DeepInfra refused the API key', [], 'auth'),
+      new ApiError(502, 'the endpoint refused the API key', [], 'auth'),
     )
     const { wrapper } = mountDialog()
     await type(wrapper)
     await ask(wrapper)
-    expect(wrapper.get('[role=alert]').text()).toBe('DeepInfra refused the API key.')
+    expect(wrapper.get('[role=alert]').text()).toBe(
+      'The endpoint did not accept the key, or needs one. An administrator can check it under System › General.',
+    )
   })
 })
 
@@ -520,7 +732,7 @@ describe('AskAiDialog review and add', () => {
     ])
     await button(wrapper, 'Review and add').trigger('click')
     expect(wrapper.props('open')).toBe(false)
-    expect(wrapper.text()).not.toContain('From the model')
+    expect(wrapper.text()).not.toContain('From the Model')
     expect(wrapper.get<HTMLInputElement>('#rule-desc').element.value).toBe('Printing')
     expect(config.dirty).toBe(false)
 
@@ -530,6 +742,29 @@ describe('AskAiDialog review and add', () => {
     expect(wrapper.props('open')).toBe(true)
     expect(wrapper.text()).toContain('Added to draft')
     expect(wrapper.text()).not.toContain('Review and add')
+  })
+
+  it('keeps an answer to review when the assistant is turned off, and asks no more', async () => {
+    const { wrapper, ai } = await answered([
+      item({ kind: 'rule', value: ruleValue({ destination: {} }) }),
+      item({ kind: 'alias', value: aliasValue() }),
+    ])
+    vi.spyOn(api.ai, 'settings').mockResolvedValue({
+      enabled: false,
+      ready: false,
+      model: 'acme/model-a',
+      host: 'api.example.com',
+    })
+    await button(wrapper, 'Review and add').trigger('click')
+    await button(wrapper, 'Cancel').trigger('click')
+    await flushPromises()
+    expect(wrapper.props('open')).toBe(true)
+    expect(ai.ready).toBe(false)
+    expect(wrapper.get('[role=status]').text()).toBe('The AI assistant is turned off.')
+    expect(wrapper.findAll('button').filter((b) => b.text() === 'Review and add')).toHaveLength(2)
+
+    await button(wrapper, 'Ask again').trigger('click')
+    expect(button(wrapper, 'Ask').element.disabled).toBe(true)
   })
 
   it('puts a rule at the top of its zone', async () => {

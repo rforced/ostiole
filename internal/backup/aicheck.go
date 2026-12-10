@@ -4,23 +4,18 @@ import (
 	"errors"
 	"strings"
 	"unicode"
+
+	"ostiole/internal/ai/endpoint"
 )
 
-// Errors from the AI assistant's shape checks. They carry no value.
-var (
-	ErrAIKeyFormat      = errors.New("this is not a valid API key")
-	ErrAIModelShape     = errors.New("this is not a valid model name")
-	ErrAIModelForbidden = errors.New("models from this vendor are not allowed")
-)
+// ErrAIKeyFormat is a key of the wrong shape. It carries no value.
+var ErrAIKeyFormat = errors.New("this is not a valid API key")
 
-const (
-	// maxAIKeyLen leaves room for DeepInfra's scoped "jwt:" keys, which carry
-	// their model list and limits.
-	maxAIKeyLen   = 2048
-	maxAIModelLen = 128
-)
+// maxAIKeyLen leaves room for a signed token, which some endpoints issue as
+// a key.
+const maxAIKeyLen = 2048
 
-// CheckAIKey is a shape check only; DeepInfra verifies the key.
+// CheckAIKey is a shape check only; the endpoint verifies the key.
 func CheckAIKey(key string) error {
 	if key == "" || len(key) > maxAIKeyLen || strings.ContainsFunc(key, func(r rune) bool {
 		return unicode.IsSpace(r) || unicode.IsControl(r) || r > unicode.MaxASCII
@@ -30,21 +25,5 @@ func CheckAIKey(key string) error {
 	return nil
 }
 
-// CheckAIModel checks a model name's shape and refuses the vendors whose
-// retention rules differ from DeepInfra's own: DeepInfra forwards
-// anthropic/ and google/ models to them.
-func CheckAIModel(id string) error {
-	if id == "" || len(id) > maxAIModelLen || strings.ContainsFunc(id, notModelRune) {
-		return ErrAIModelShape
-	}
-	lower := strings.ToLower(id)
-	if strings.HasPrefix(lower, "anthropic/") || strings.HasPrefix(lower, "google/") {
-		return ErrAIModelForbidden
-	}
-	return nil
-}
-
-func notModelRune(r rune) bool {
-	letter := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z'
-	return !letter && (r < '0' || r > '9') && !strings.ContainsRune("._/:+-", r)
-}
+// CheckAIModel checks a model name's shape. It is endpoint.CheckModel.
+func CheckAIModel(id string) error { return endpoint.CheckModel(id) }

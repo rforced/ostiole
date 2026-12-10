@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"ostiole/internal/ai"
+	"ostiole/internal/ai/endpoint"
+	"ostiole/internal/ai/endpoint/endpointtest"
 	"ostiole/internal/ai/pseudo"
 	"ostiole/internal/audit"
 	"ostiole/internal/auth"
@@ -94,9 +96,7 @@ func newAskHarness(t *testing.T) *askHarness {
 		d.Services = &services.Dnsmasq{Leases: leases}
 		d.AI.Log = slog.New(slog.NewTextHandler(&buf, nil))
 	})
-	if err := h.settings.Set(ai.Settings{Enabled: true, Model: ai.DefaultModel, Key: aiKeyGood}); err != nil {
-		t.Fatal(err)
-	}
+	h.setUp(t)
 	return &askHarness{aiHarness: h, cfg: askFixture(t), log: &buf, leases: leases}
 }
 
@@ -148,26 +148,40 @@ func tokenOf(t *testing.T, m *pseudo.Map, kind pseudo.Kind, name string) string 
 // completion is a chat reply holding content.
 func completion(content, finish string) string {
 	raw, _ := json.Marshal(content)
-	return `{"choices":[{"message":{"content":` + string(raw) + `},"finish_reason":"` + finish + `"}],"usage":{"prompt_tokens":1200,"completion_tokens":300,"estimated_cost":0.0004}}`
+	return `{"choices":[{"message":{"content":` + string(raw) + `},"finish_reason":"` + finish + `"}],"usage":{"prompt_tokens":1200,"completion_tokens":300}}`
 }
 
-func answer(content string) func(http.ResponseWriter, *http.Request, []byte) {
-	return func(w http.ResponseWriter, _ *http.Request, _ []byte) {
-		w.Header().Set("X-Request-Id", "req-1")
-		_, _ = io.WriteString(w, completion(content, "stop"))
+// say makes the fake's chat answers hold content.
+func (h *aiHarness) say(content string) {
+	h.fake.Set(func(c *endpointtest.Config) { c.Reply = content })
+}
+
+// chatBodies are the chat requests the fake received.
+func chatBodies(f *endpointtest.Server) [][]byte {
+	var out [][]byte
+	for _, r := range f.Requests() {
+		if r.Path == aiChatPath {
+			out = append(out, r.Body)
+		}
 	}
+	return out
 }
 
-func (f *fakeDeepInfra) setChat(h func(http.ResponseWriter, *http.Request, []byte)) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.chat = h
-}
-
-func (f *fakeDeepInfra) chatBodies() [][]byte {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([][]byte(nil), f.bodies...)
+// rawEndpoint answers every chat request with the same completion, which
+// the fake cannot: a finish reason other than stop, and its own usage. The
+// settings are pointed at it.
+func (h *aiHarness) rawEndpoint(t *testing.T, content, finish string) {
+	t.Helper()
+	raw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Request-Id", "req-1")
+		_, _ = io.WriteString(w, completion(content, finish))
+	}))
+	t.Cleanup(raw.Close)
+	s := h.ready()
+	s.Endpoint = raw.URL + "/v1"
+	if err := h.settings.Set(s); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func j(t *testing.T, v any) string {
@@ -256,8 +270,8 @@ func TestAIPreviewShowsTheOutgoingTextAndSendsNothing(t *testing.T) {
 	if other := h.previewReply(t); other.Hash == got.Hash {
 		t.Error("a changed draft kept the hash")
 	}
-	if n := h.fake.total(); n != 0 {
-		t.Errorf("a preview made %d calls to DeepInfra", n)
+	if n := len(h.fake.Requests()); n != 0 {
+		t.Errorf("a preview made %d calls to the endpoint", n)
 	}
 	if got := h.auditAsks(t); len(got) != 0 {
 		t.Errorf("a preview wrote %+v", got)
@@ -290,8 +304,8 @@ func TestAIPreviewRefusals(t *testing.T) {
 	if status, raw := h.preview(t, strings.Repeat("a", 1000)); status != http.StatusOK {
 		t.Errorf("1000 characters = %d %s", status, raw)
 	}
-	if n := h.fake.total(); n != 0 {
-		t.Errorf("%d calls to DeepInfra", n)
+	if n := len(h.fake.Requests()); n != 0 {
+		t.Errorf("%d calls to the endpoint", n)
 	}
 }
 
@@ -329,7 +343,7 @@ func TestAIPreviewIsLimitedAndForOperators(t *testing.T) {
 func TestAIAskSendsOnlyStandInsAndAnswersWithRealValues(t *testing.T) {
 	t.Parallel()
 	h := newAskHarness(t)
-	h.fake.setChat(answer(h.printerRule(t, "631")))
+	h.say(h.printerRule(t, "631"))
 	pv := h.previewReply(t)
 
 	status, raw := h.ask(t, askQuestion, pv.Hash)
@@ -338,14 +352,17 @@ func TestAIAskSendsOnlyStandInsAndAnswersWithRealValues(t *testing.T) {
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != aiAskProposal || got.Model != ai.DefaultModel || got.Truncated {
+	if got.Status != aiAskProposal || got.Model != aiModelA || got.Truncated {
 		t.Fatalf("reply = %s", raw)
 	}
 	if got.Explanation != "Lets the lan reach printer-upstairs." || len(got.Warnings) != 1 || got.Warnings[0] != "Check printer-upstairs first." {
 		t.Errorf("explanation = %q, warnings = %q", got.Explanation, got.Warnings)
 	}
-	if got.Usage == nil || got.Usage.In != 1200 || got.Usage.Out != 300 || got.Usage.CostUSD == nil || *got.Usage.CostUSD != 0.0004 {
+	if got.Usage == nil || got.Usage.In != 10 || got.Usage.Out != 5 {
 		t.Errorf("usage = %+v", got.Usage)
+	}
+	if strings.Contains(string(raw), "costUsd") {
+		t.Errorf("a cost in the reply: %s", raw)
 	}
 	if len(got.Items) != 1 || got.Items[0].Kind != "rule" || got.Items[0].Flags == nil || got.Items[0].Invented == nil || got.Items[0].PlaceAfter != "top" {
 		t.Fatalf("items = %s", raw)
@@ -368,7 +385,7 @@ func TestAIAskSendsOnlyStandInsAndAnswersWithRealValues(t *testing.T) {
 	}
 
 	// The request.
-	bodies := h.fake.chatBodies()
+	bodies := chatBodies(h.fake)
 	if len(bodies) != 1 {
 		t.Fatalf("%d chat requests", len(bodies))
 	}
@@ -388,28 +405,22 @@ func TestAIAskSendsOnlyStandInsAndAnswersWithRealValues(t *testing.T) {
 	if err := json.Unmarshal(bodies[0], &sent); err != nil {
 		t.Fatal(err)
 	}
-	if sent.Model != ai.DefaultModel || len(sent.Messages) != 2 || sent.Format.Type != "json_schema" || !sent.Format.JSONSchema.Strict {
+	if sent.Model != aiModelA || len(sent.Messages) != 2 || sent.Format.Type != "json_schema" || !sent.Format.JSONSchema.Strict {
 		t.Errorf("request = %s", bodies[0])
 	}
 	// What was previewed is what was sent.
 	if "System:\n"+sent.Messages[0].Content+"\n\nUser:\n"+sent.Messages[1].Content != pv.Text {
 		t.Error("the request is not the text the preview showed")
 	}
-	if got := h.fake.lastAuth(aiChatPath); got != "Bearer "+aiKeyGood {
+	if got := lastAuth(h.fake, aiChatPath); got != "Bearer "+aiKeyGood {
 		t.Errorf("authorization = %q", got)
 	}
-	// The catalog is fetched once, and not again within the hour.
-	if n := h.fake.calls("/models/list"); n != 1 {
-		t.Errorf("%d catalog fetches", n)
-	}
+	// An ask makes one chat call and nothing else: no probe, no model list.
 	if status, raw := h.ask(t, askQuestion, ""); status != http.StatusOK {
 		t.Fatalf("second ask: %d %s", status, raw)
 	}
-	if n, c := h.fake.calls("/models/list"), h.fake.calls(aiChatPath); n != 1 || c != 2 {
-		t.Errorf("after two asks: %d catalog fetches, %d chat calls", n, c)
-	}
-	if n := h.fake.calls("/v1/me"); n != 0 {
-		t.Errorf("%d key checks", n)
+	if n, c := calls(h.fake, aiModelsPath), calls(h.fake, aiChatPath); n != 0 || c != 2 {
+		t.Errorf("after two asks: %d model lists, %d chat calls", n, c)
 	}
 
 	// The audit entry is the actor and the time.
@@ -426,23 +437,24 @@ func TestAIAskSendsOnlyStandInsAndAnswersWithRealValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range append([]string{askQuestion, aiKeyGood, "631", ai.DefaultModel}, askPrivate...) {
+	for _, s := range append([]string{askQuestion, aiKeyGood, "631", aiModelA, h.fake.URL()}, askPrivate...) {
 		if bytes.Contains(file, []byte(s)) {
 			t.Errorf("the audit log holds %q", s)
 		}
 	}
 
-	// The daemon log has one line per ask with the cost and none of the text.
+	// The daemon log has one line per ask with the host and none of the text.
 	lines := strings.Split(strings.TrimSpace(h.log.String()), "\n")
 	if len(lines) != 2 {
 		t.Fatalf("log = %q, want two lines", h.log.String())
 	}
-	for _, want := range []string{`msg="ai ask"`, "user=admin", "model=" + ai.DefaultModel, "in=1200", "out=300", "latency_ms=", "outcome=proposal"} {
+	host := strings.TrimSuffix(strings.TrimPrefix(h.fake.URL(), "http://"), "/v1")
+	for _, want := range []string{`msg="ai ask"`, "user=admin", "host=" + host, "model=" + aiModelA, "in=10", "out=5", "latency_ms=", "outcome=proposal"} {
 		if !strings.Contains(lines[0], want) {
 			t.Errorf("log line %q lacks %q", lines[0], want)
 		}
 	}
-	for _, s := range append([]string{askQuestion, aiKeyGood, "ZONE_", "HOST_", "Request", "631", "reason=", "status="}, askPrivate...) {
+	for _, s := range append([]string{askQuestion, aiKeyGood, "ZONE_", "HOST_", "Request", "631", "reason=", "status=", "/v1", "cost"}, askPrivate...) {
 		if strings.Contains(h.log.String(), s) {
 			t.Errorf("the log holds %q:\n%s", s, h.log.String())
 		}
@@ -481,9 +493,7 @@ func TestAIAskAnswers(t *testing.T) {
 		{"the content filter", "", "content_filter", aiAskFailed, "refused", nil},
 	} {
 		h := newAskHarness(t)
-		h.fake.setChat(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
-			_, _ = io.WriteString(w, completion(tc.content, tc.finish))
-		})
+		h.rawEndpoint(t, tc.content, tc.finish)
 		status, raw := h.ask(t, askQuestion, "")
 		if status != http.StatusOK {
 			t.Errorf("%s: %d %s", tc.name, status, raw)
@@ -519,55 +529,123 @@ func TestAIAskFailuresAreBadGateways(t *testing.T) {
 	h := newAskHarness(t)
 	for _, tc := range []struct {
 		name   string
-		status int
-		body   string
+		cfg    endpointtest.Config
 		code   string
+		reason string
 	}{
-		{"a refused key", 401, `{"error":{"message":"bad key"}}`, "auth"},
-		{"no credit", 402, `{}`, "quota"},
-		{"an unknown model", 404, `{}`, "model_unavailable"},
-		{"too large for the model", 400, `{"error":{"message":"maximum context length is 4096"}}`, "too_large"},
-		{"rate limited by DeepInfra", 429, `{}`, "upstream"},
+		{"a refused key", endpointtest.Config{Key: aiKeyWrong}, "auth", "reason=auth status=401 request_id=req-test"},
+		{"a refused key that is echoed", endpointtest.Config{Key: aiKeyWrong, EchoKey: true}, "auth", "reason=auth status=401"},
+		{"no credit", endpointtest.Config{ChatStatus: 402}, "quota", "reason=quota status=402"},
+		{"an unknown model", endpointtest.Config{ChatStatus: 404}, "model_unavailable", "reason=model status=404"},
+		{"too large for the model", endpointtest.Config{ContextRefusal: true}, "too_large", "reason=too_large status=400"},
+		{"a refused request", endpointtest.Config{Modes: []string{"object"}}, "request_refused", "reason=request_refused status=400"},
+		{"rate limited", endpointtest.Config{ChatStatus: 429}, "upstream", "reason=upstream status=429"},
+		{"a failing server", endpointtest.Config{ChatStatus: 500}, "upstream", "reason=upstream status=500"},
 	} {
-		h.fake.setChat(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
-			w.Header().Set("X-Request-Id", "req-9")
-			w.WriteHeader(tc.status)
-			_, _ = io.WriteString(w, tc.body)
-		})
+		h.fake.Set(func(c *endpointtest.Config) { *c = tc.cfg })
+		h.fake.Reset()
+		h.resetLimits()
 		status, raw := h.ask(t, askQuestion, "")
 		if status != http.StatusBadGateway || fields(t, raw)["code"] != tc.code {
 			t.Errorf("%s: %d %s, want 502 with code %q", tc.name, status, raw, tc.code)
 		}
-		for _, s := range []string{aiKeyGood, "bad key", "4096"} {
+		// One call: nothing steps down or tries again by itself.
+		if n := calls(h.fake, aiChatPath); n != 1 {
+			t.Errorf("%s: %d chat calls, want 1", tc.name, n)
+		}
+		for _, s := range []string{aiKeyGood, "context length", "max_tokens", "vendor"} {
 			if strings.Contains(string(raw), s) {
 				t.Errorf("%s: %q reached the asker: %s", tc.name, s, raw)
 			}
 		}
-	}
-	// The log says why, with the status and the request id, and still no text.
-	logged := h.log.String()
-	for _, want := range []string{"outcome=failed reason=auth status=401 request_id=req-9", "reason=quota status=402", "reason=tooLarge", "reason=upstream status=429"} {
-		if !strings.Contains(logged, want) {
-			t.Errorf("the log lacks %q:\n%s", want, logged)
+		if !strings.Contains(h.log.String(), "outcome=failed "+tc.reason) {
+			t.Errorf("%s: the log lacks %q:\n%s", tc.name, tc.reason, h.log.String())
 		}
 	}
-	if bad := containsAny(logged, append([]string{askQuestion, aiKeyGood, "bad key"}, askPrivate...)); bad != "" {
+	if s := h.settings.Get(); s.Mode != endpoint.ModeSchemaEffort || !s.Enabled {
+		t.Errorf("a failed ask changed the settings: %v", s)
+	}
+	if bad := containsAny(h.log.String(), append([]string{askQuestion, aiKeyGood, "bad key"}, askPrivate...)); bad != "" {
 		t.Errorf("the log holds %q", bad)
+	}
+}
+
+// An ask uses the stored mode as it is: the reply format of the mode, the
+// schema in the text when the mode sends none, and the hash a preview showed.
+func TestAIAskUsesTheStoredMode(t *testing.T) {
+	t.Parallel()
+	for _, mode := range endpoint.Modes() {
+		h := newAskHarness(t)
+		s := h.ready()
+		s.Mode = mode
+		if err := h.settings.Set(s); err != nil {
+			t.Fatal(err)
+		}
+		h.say(`{"items":[],"warnings":[],"explanation":"?"}`)
+		pv := h.previewReply(t)
+		if status, raw := h.ask(t, askQuestion, pv.Hash); status != http.StatusOK {
+			t.Fatalf("%s: %d %s", mode, status, raw)
+		}
+		bodies := chatBodies(h.fake)
+		if len(bodies) != 1 || endpointtest.ModeOf(bodies[0]) != string(mode) {
+			t.Fatalf("%s: the request was %s", mode, bodies)
+		}
+		var sent struct {
+			Messages []struct{ Role, Content string }
+		}
+		if err := json.Unmarshal(bodies[0], &sent); err != nil {
+			t.Fatal(err)
+		}
+		if "System:\n"+sent.Messages[0].Content+"\n\nUser:\n"+sent.Messages[1].Content != pv.Text {
+			t.Errorf("%s: the request is not the text the preview showed", mode)
+		}
+		if has := strings.Contains(pv.Text, `"additionalProperties":false`); has != mode.SchemaInText() {
+			t.Errorf("%s: the schema is in the text = %t", mode, has)
+		}
+	}
+}
+
+// A Test that finds another mode between a preview and its ask makes the
+// preview stale rather than sending one mode's text in another's shape.
+func TestAIAskAfterAModeChangeIsAStalePreview(t *testing.T) {
+	t.Parallel()
+	h := newAskHarness(t)
+	h.say(`{"items":[],"warnings":[],"explanation":"?"}`)
+	pv := h.previewReply(t)
+	h.fake.Set(func(c *endpointtest.Config) { c.Modes = []string{"object"} })
+	if status, raw := h.reply(t, http.MethodPost, "/api/v1/ai/test", nil); status != http.StatusOK || fields(t, raw)["mode"] != "object" {
+		t.Fatalf("test = %d %s", status, raw)
+	}
+	h.fake.Reset()
+	status, raw := h.ask(t, askQuestion, pv.Hash)
+	if status != http.StatusConflict || fields(t, raw)["code"] != "stale_preview" {
+		t.Fatalf("ask = %d %s", status, raw)
+	}
+	if n := calls(h.fake, aiChatPath); n != 0 {
+		t.Errorf("%d chat calls for a stale preview", n)
+	}
+	var stale aiStaleReply
+	_ = json.Unmarshal(raw, &stale)
+	if status, raw := h.ask(t, askQuestion, stale.Preview.Hash); status != http.StatusOK {
+		t.Fatalf("ask with the new preview = %d %s", status, raw)
+	}
+	if bodies := chatBodies(h.fake); len(bodies) != 1 || endpointtest.ModeOf(bodies[0]) != "object" {
+		t.Errorf("the request was %s", bodies)
 	}
 }
 
 func TestAIAskMakesNoCallWhenItShouldNot(t *testing.T) {
 	t.Parallel()
 	h := newAskHarness(t)
-	h.fake.setChat(answer(`{"items":[],"warnings":[],"explanation":"?"}`))
+	h.say(`{"items":[],"warnings":[],"explanation":"?"}`)
 	silent := func(what string, status int, want string) {
 		t.Helper()
 		got, raw := h.ask(t, askQuestion, "")
 		if got != status || !strings.Contains(string(raw), want) {
 			t.Errorf("%s: %d %s, want %d with %q", what, got, raw, status, want)
 		}
-		if n := h.fake.total(); n != 0 {
-			t.Errorf("%s: %d calls to DeepInfra", what, n)
+		if n := len(h.fake.Requests()); n != 0 {
+			t.Errorf("%s: %d calls to the endpoint", what, n)
 		}
 		if asks := h.auditAsks(t); len(asks) != 0 {
 			t.Errorf("%s: wrote %+v", what, asks)
@@ -587,7 +665,7 @@ func TestAIAskMakesNoCallWhenItShouldNot(t *testing.T) {
 	if status, raw := h.reply(t, http.MethodPost, "/api/v1/ai/ask", map[string]any{"question": "allow dns"}); status != http.StatusBadRequest {
 		t.Errorf("no draft: %d %s", status, raw)
 	}
-	if n := h.fake.total(); n != 0 || len(h.auditAsks(t)) != 0 || h.log.String() != "" {
+	if n := len(h.fake.Requests()); n != 0 || len(h.auditAsks(t)) != 0 || h.log.String() != "" {
 		t.Errorf("a refused question: %d calls, audit %+v, log %q", n, h.auditAsks(t), h.log.String())
 	}
 
@@ -609,77 +687,51 @@ func TestAIAskMakesNoCallWhenItShouldNot(t *testing.T) {
 	if bad := containsAny(string(raw), askPrivate); bad != "" {
 		t.Errorf("the 409 holds %q", bad)
 	}
-	if n := h.fake.total(); n != 0 || len(h.auditAsks(t)) != 0 || h.log.String() != "" {
+	if n := len(h.fake.Requests()); n != 0 || len(h.auditAsks(t)) != 0 || h.log.String() != "" {
 		t.Errorf("a stale hash: %d calls, audit %+v, log %q", n, h.auditAsks(t), h.log.String())
 	}
 
-	// The feature off, and on with no key.
-	if err := h.settings.Set(ai.Settings{Model: ai.DefaultModel, Key: aiKeyGood}); err != nil {
+	// The feature off.
+	off := h.ready()
+	off.Enabled = false
+	if err := h.settings.Set(off); err != nil {
 		t.Fatal(err)
 	}
 	silent("the feature off", http.StatusConflict, "ai_off")
-	if err := os.WriteFile(filepath.Join(h.dir, ai.SettingsFile), []byte(`{"enabled":true,"model":"`+ai.DefaultModel+`","key":""}`), 0o600); err != nil {
+	// On with something missing is a file the store reads as not set up, so
+	// it is off to an ask; a hand-written one that is whole but has no
+	// stored mode never gets this far either.
+	if err := os.WriteFile(filepath.Join(h.dir, ai.SettingsFile), []byte(`{"enabled":true,"endpoint":"`+h.fake.URL()+`","model":"`+aiModelA+`","mode":""}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	silent("no key", http.StatusConflict, "no_key")
+	silent("no mode", http.StatusConflict, "ai_off")
 }
 
-// A model the catalog no longer allows is refused before the chat call, and
-// so is any model when the catalog cannot be had.
-func TestAIAskIsFailClosedOnTheModel(t *testing.T) {
+// A key is optional: an endpoint that needs none is asked without one.
+func TestAIAskWithoutAKeySendsNoAuthorization(t *testing.T) {
 	t.Parallel()
 	h := newAskHarness(t)
-	h.fake.setChat(answer(`{"items":[],"warnings":[],"explanation":"?"}`))
-	for _, id := range []string{aiModelOld, aiModelNoZDR, "example-org/unlisted"} {
-		if err := h.settings.Set(ai.Settings{Enabled: true, Model: id, Key: aiKeyGood}); err != nil {
-			t.Fatal(err)
-		}
-		status, raw := h.ask(t, askQuestion, "")
-		if status != http.StatusBadGateway || fields(t, raw)["code"] != "model_unavailable" {
-			t.Errorf("%s: %d %s", id, status, raw)
-		}
+	s := h.ready()
+	s.Key = ""
+	if err := h.settings.Set(s); err != nil {
+		t.Fatal(err)
 	}
-	if n := h.fake.calls(aiChatPath); n != 0 {
-		t.Errorf("%d chat calls for a model that is not allowed", n)
+	h.say(`{"items":[],"warnings":[],"explanation":"?"}`)
+	if status, raw := h.ask(t, askQuestion, ""); status != http.StatusOK {
+		t.Fatalf("ask = %d %s", status, raw)
 	}
-	// Each of them was an ask that passed the local checks.
-	if got := len(h.auditAsks(t)); got != 3 {
-		t.Errorf("%d audit entries, want 3", got)
-	}
-	if !strings.Contains(h.log.String(), "outcome=failed reason=model_unavailable") {
-		t.Errorf("log = %s", h.log.String())
-	}
-
-	// With the catalog out of reach and nothing cached, nothing is sent.
-	h2 := newAskHarness(t)
-	h2.fake.setChat(answer(`{"items":[],"warnings":[],"explanation":"?"}`))
-	h2.fake.srv.Close()
-	status, raw := h2.ask(t, askQuestion, "")
-	if status != http.StatusBadGateway || fields(t, raw)["code"] != "upstream" {
-		t.Errorf("unreachable: %d %s", status, raw)
-	}
-	if len(h2.fake.chatBodies()) != 0 {
-		t.Error("a chat request went out with no catalog")
+	if got := lastAuth(h.fake, aiChatPath); got != "" {
+		t.Errorf("Authorization = %q", got)
 	}
 }
 
-// Two asks at once from one caller: the second is turned away, and the first
-// is not disturbed.
+// Two asks at once from one caller: the second is turned away with its own
+// code, and the first is not disturbed.
 func TestAIAskAllowsOneInFlight(t *testing.T) {
 	t.Parallel()
 	h := newAskHarness(t)
-	started, release := make(chan struct{}), make(chan struct{})
-	h.fake.setChat(func(w http.ResponseWriter, r *http.Request, body []byte) {
-		select {
-		case started <- struct{}{}:
-		default:
-		}
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
-		answer(`{"items":[],"warnings":[],"explanation":"done"}`)(w, r, body)
-	})
+	h.say(`{"items":[],"warnings":[],"explanation":"done"}`)
+	release := holdAt(t, h.fake)
 	type result struct {
 		status int
 		raw    []byte
@@ -689,26 +741,17 @@ func TestAIAskAllowsOneInFlight(t *testing.T) {
 		status, raw := h.ask(t, askQuestion, "")
 		first <- result{status, raw}
 	}()
-	select {
-	case <-started:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the first ask never reached DeepInfra")
-	}
+	endpointtest.Await(t, h.fake.Held(), 1)
 	resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/ask", aiAskRequest{Question: "allow dns", Config: (*draftConfig)(h.cfg)})
-	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") != "1" {
+	if got := fields(t, raw); resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") != "5" || got["code"] != "ask_busy" {
 		t.Errorf("the second ask = %d %s, Retry-After %q", resp.StatusCode, raw, resp.Header.Get("Retry-After"))
 	}
-	// Another caller is not held up by it.
-	if n := len(h.fake.chatBodies()); n != 1 {
+	if n := len(chatBodies(h.fake)); n != 1 {
 		t.Errorf("%d chat requests while one is in flight", n)
 	}
-	close(release)
-	select {
-	case r := <-first:
-		wantStatus(t, "the first ask", r.status, http.StatusOK, r.raw)
-	case <-time.After(10 * time.Second):
-		t.Fatal("the first ask never finished")
-	}
+	release()
+	r := <-first
+	wantStatus(t, "the first ask", r.status, http.StatusOK, r.raw)
 	if status, raw := h.ask(t, askQuestion, ""); status != http.StatusOK {
 		t.Errorf("after the first: %d %s", status, raw)
 	}
@@ -718,66 +761,10 @@ func TestAIAskAllowsOneInFlight(t *testing.T) {
 	}
 }
 
-// The browser giving up ends the call to DeepInfra and gives the place back.
-func TestAIAskEndsWhenTheBrowserAborts(t *testing.T) {
-	t.Parallel()
-	h := newAskHarness(t)
-	started, gone := make(chan struct{}, 1), make(chan struct{}, 1)
-	h.fake.setChat(func(w http.ResponseWriter, r *http.Request, body []byte) {
-		started <- struct{}{}
-		<-r.Context().Done()
-		gone <- struct{}{}
-		answer(`{"items":[],"warnings":[],"explanation":"late"}`)(w, r, body)
-	})
-	ctx, cancel := context.WithCancel(t.Context())
-	raw, err := json.Marshal(aiAskRequest{Question: askQuestion, Config: (*draftConfig)(h.cfg)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.srv.URL+"/api/v1/ai/ask", bytes.NewReader(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set(RequestHeader, RequestHeaderValue)
-	done := make(chan error, 1)
-	go func() {
-		resp, err := h.srv.Client().Do(req)
-		if resp != nil {
-			resp.Body.Close()
-		}
-		done <- err
-	}()
-	select {
-	case <-started:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the ask never reached DeepInfra")
-	}
-	cancel()
-	if err := <-done; err == nil {
-		t.Error("the aborted request succeeded")
-	}
-	select {
-	case <-gone:
-	case <-time.After(10 * time.Second):
-		t.Fatal("DeepInfra's request was not cancelled")
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for !strings.Contains(h.log.String(), "outcome=failed reason=canceled") {
-		if time.Now().After(deadline) {
-			t.Fatalf("the abort was not logged: %q", h.log.String())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	h.fake.setChat(answer(`{"items":[],"warnings":[],"explanation":"ok"}`))
-	if status, raw := h.ask(t, askQuestion, ""); status != http.StatusOK {
-		t.Errorf("after the abort: %d %s", status, raw)
-	}
-}
-
 func TestAIAskIsLimitedPerCaller(t *testing.T) {
 	t.Parallel()
 	h := newAskHarness(t)
-	h.fake.setChat(answer(`{"items":[],"warnings":[],"explanation":"?"}`))
+	h.say(`{"items":[],"warnings":[],"explanation":"?"}`)
 	for i := range 6 {
 		if status, raw := h.ask(t, "allow dns", ""); status != http.StatusOK {
 			t.Fatalf("ask %d: %d %s", i+1, status, raw)
@@ -790,7 +777,7 @@ func TestAIAskIsLimitedPerCaller(t *testing.T) {
 	if wait, err := strconv.Atoi(resp.Header.Get("Retry-After")); err != nil || wait < 1 || wait > 60 {
 		t.Errorf("Retry-After = %q", resp.Header.Get("Retry-After"))
 	}
-	if n := h.fake.calls(aiChatPath); n != 6 {
+	if n := calls(h.fake, aiChatPath); n != 6 {
 		t.Errorf("%d chat calls, want 6", n)
 	}
 	if got := len(h.auditAsks(t)); got != 6 {
@@ -910,14 +897,14 @@ func TestAIPreviewListsWhatADeviceNameTookOver(t *testing.T) {
 // A name that is also a common word is still withheld when it names an
 // account or an API token here: the question is the only place the browser's
 // own words could leave. The words go back to the browser that asked, never
-// to DeepInfra, the log or the audit entry.
+// to the endpoint, the log or the audit entry.
 func TestAIWithholdsAccountAndTokenNames(t *testing.T) {
 	t.Parallel()
 	h := newAskHarness(t)
 	signedInAs(t, h.as, "garden", auth.RoleViewer)
 	mintToken(t, h.srv, "window", "operator")
 	const question = "let garden and window reach the printer on port 631"
-	h.fake.setChat(answer(`{"items":[],"warnings":[],"explanation":"?"}`))
+	h.say(`{"items":[],"warnings":[],"explanation":"?"}`)
 
 	status, raw := h.preview(t, question)
 	wantStatus(t, "preview", status, http.StatusOK, raw)
@@ -949,7 +936,7 @@ func TestAIWithholdsAccountAndTokenNames(t *testing.T) {
 	if !reflect.DeepEqual(got.Masked, want) {
 		t.Errorf("the ask's masked = %+v, want %+v", got.Masked, want)
 	}
-	bodies := h.fake.chatBodies()
+	bodies := chatBodies(h.fake)
 	if len(bodies) != 1 {
 		t.Fatalf("%d chat requests", len(bodies))
 	}

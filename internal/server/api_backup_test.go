@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"ostiole/internal/ai"
+	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/auth"
 	"ostiole/internal/backup"
 	"ostiole/internal/engine"
@@ -684,17 +685,19 @@ func TestBackupDownloadCarriesTheAISettings(t *testing.T) {
 
 	// A router that never used the feature writes the file it always did.
 	raw := download(map[string]any{})
-	if strings.Contains(string(raw), `"ai"`) {
-		t.Errorf("a router with the assistant off has an ai section: %s", raw)
+	if strings.Contains(string(raw), `"assistant"`) {
+		t.Errorf("a router that never set the assistant up has a section: %s", raw)
 	}
 	if a, err := backup.Parse(raw); err != nil || a.AI != nil || a.AIInvalid {
 		t.Errorf("parsed: %+v %v", a, err)
 	}
 
-	if err := h.settings.Set(ai.Settings{Enabled: true, Model: aiModelB, Key: aiKeyGood}); err != nil {
+	set := h.ready()
+	set.Model = aiModelB
+	if err := h.settings.Set(set); err != nil {
 		t.Fatal(err)
 	}
-	want := backup.AISettings{Enabled: true, Model: aiModelB, Key: aiKeyGood}
+	want := backup.AISettings{Enabled: true, Endpoint: h.fake.URL(), Model: aiModelB, Mode: endpoint.ModeSchemaEffort, Key: aiKeyGood}
 	a, err := backup.Parse(download(map[string]any{}))
 	if err != nil || a.AI == nil || *a.AI != want {
 		t.Errorf("section = %v, %v; want %v", a.AI, err, want)
@@ -707,19 +710,19 @@ func TestBackupDownloadCarriesTheAISettings(t *testing.T) {
 		t.Errorf("encrypted section = %v, %v", a.AI, err)
 	}
 	// Off with a key is still saved, so the key is not lost with the switch.
-	if err := h.settings.Set(ai.Settings{Model: ai.DefaultModel, Key: aiKeyGood}); err != nil {
+	if err := h.settings.Set(ai.Settings{Endpoint: h.fake.URL(), Model: aiModelA, Key: aiKeyGood}); err != nil {
 		t.Fatal(err)
 	}
-	if a, err := backup.Parse(download(map[string]any{})); err != nil || a.AI == nil || a.AI.Enabled || a.AI.Key != aiKeyGood {
+	if a, err := backup.Parse(download(map[string]any{})); err != nil || a.AI == nil || a.AI.Enabled || a.AI.Key != aiKeyGood || a.AI.Endpoint != h.fake.URL() {
 		t.Errorf("off with a key: %v, %v", a.AI, err)
 	}
 
 	redacted := download(map[string]any{"redact": true})
-	if strings.Contains(string(redacted), aiKeyGood) || strings.Contains(string(redacted), `"ai"`) {
+	if strings.Contains(string(redacted), aiKeyGood) || strings.Contains(string(redacted), `"assistant"`) {
 		t.Errorf("a redacted backup holds the assistant's section: %s", redacted)
 	}
-	if n := h.fake.total(); n != 0 {
-		t.Errorf("a backup called DeepInfra %d times", n)
+	if n := len(h.fake.Requests()); n != 0 {
+		t.Errorf("a backup called the endpoint %d times", n)
 	}
 }
 
@@ -728,12 +731,12 @@ func TestBackupDownloadCarriesTheAISettings(t *testing.T) {
 func TestConfigRestoresLeaveTheAISettingsAlone(t *testing.T) {
 	t.Parallel()
 	h := newAIHarness(t)
-	keep := ai.Settings{Model: ai.DefaultModel, Key: aiKeyGood}
+	keep := ai.Settings{Endpoint: h.fake.URL(), Model: aiModelA, Key: aiKeyGood}
 	if err := h.settings.Set(keep); err != nil {
 		t.Fatal(err)
 	}
 	op := signedInAs(t, h.as, "ops", auth.RoleOperator)
-	file := aiBackup(t, &backup.AISettings{Enabled: true, Model: aiModelB, Key: aiKeyOther}, "")
+	file := aiBackup(t, &backup.AISettings{Enabled: true, Endpoint: "https://llm.example.org/v1", Model: aiModelB, Mode: endpoint.ModeSchema, Key: aiKeyOther}, "")
 	resp, raw := doAs(t, h.srv, op, http.MethodPost, "/api/v1/config/restore", map[string]any{"data": file})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("restore: %d %s", resp.StatusCode, raw)
@@ -747,10 +750,10 @@ func TestConfigRestoresLeaveTheAISettingsAlone(t *testing.T) {
 	if err := json.Unmarshal(raw, &res); err != nil {
 		t.Fatal(err)
 	}
-	if got := res.Summary.AI; got == nil || !got.Enabled || got.Model != aiModelB || !got.KeySet || got.Invalid {
+	if got := res.Summary.AI; got == nil || !got.Enabled || got.Host != "llm.example.org" || got.Model != aiModelB || !got.KeySet || got.Invalid {
 		t.Errorf("summary.ai = %+v", got)
 	}
-	if got := h.settings.Get(); got.Enabled != keep.Enabled || got.Model != keep.Model || got.Key != keep.Key {
+	if got := h.settings.Get(); got.Enabled != keep.Enabled || got.Endpoint != keep.Endpoint || got.Model != keep.Model || got.Key != keep.Key {
 		t.Errorf("a configuration restore wrote the settings: %v", got)
 	}
 
@@ -767,8 +770,8 @@ func TestConfigRestoresLeaveTheAISettingsAlone(t *testing.T) {
 	if got := res.Summary.AI; got == nil || !got.Invalid || got.KeySet {
 		t.Errorf("summary.ai for a bad section = %+v", got)
 	}
-	if n := h.fake.total(); n != 0 {
-		t.Errorf("a restore called DeepInfra %d times", n)
+	if n := len(h.fake.Requests()); n != 0 {
+		t.Errorf("a restore called the endpoint %d times", n)
 	}
 }
 

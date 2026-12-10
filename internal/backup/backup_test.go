@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/auth"
 	"ostiole/internal/model"
 )
@@ -180,13 +182,18 @@ func TestSummaryCounts(t *testing.T) {
 	}
 }
 
-func withAI(t *testing.T, raw []byte, section string) []byte {
+const (
+	aiEndpoint = "https://api.example.com/v1"
+	aiModel    = "example-org/model-1"
+)
+
+func withSection(t *testing.T, raw []byte, key, section string) []byte {
 	t.Helper()
 	var file map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &file); err != nil {
 		t.Fatal(err)
 	}
-	file["ai"] = json.RawMessage(section)
+	file[key] = json.RawMessage(section)
 	out, err := json.Marshal(file)
 	if err != nil {
 		t.Fatal(err)
@@ -194,18 +201,26 @@ func withAI(t *testing.T, raw []byte, section string) []byte {
 	return out
 }
 
+func withAI(t *testing.T, raw []byte, section string) []byte {
+	t.Helper()
+	return withSection(t, raw, "assistant", section)
+}
+
 func TestAISettingsOrNil(t *testing.T) {
 	t.Parallel()
+	setUp := AISettings{Endpoint: aiEndpoint, Model: aiModel, Mode: endpoint.ModeSchema, Key: "k"}
 	for name, tc := range map[string]struct {
 		in   *AISettings
 		want *AISettings
 	}{
-		"nil":               {nil, nil},
-		"empty":             {&AISettings{}, nil},
-		"off, a model only": {&AISettings{Model: "example-org/model-1"}, nil},
-		"off, a key":        {&AISettings{Model: "example-org/model-1", Key: "k"}, &AISettings{Model: "example-org/model-1", Key: "k"}},
-		"on":                {&AISettings{Enabled: true, Key: "k"}, &AISettings{Enabled: true, Key: "k"}},
-		"on, no key":        {&AISettings{Enabled: true}, &AISettings{Enabled: true}},
+		"nil":                {nil, nil},
+		"empty":              {&AISettings{}, nil},
+		"a model only":       {&AISettings{Model: aiModel}, nil},
+		"on, no endpoint":    {&AISettings{Enabled: true, Model: aiModel, Key: "k"}, nil},
+		"an endpoint only":   {&AISettings{Endpoint: aiEndpoint}, &AISettings{Endpoint: aiEndpoint}},
+		"an endpoint, a key": {&AISettings{Endpoint: aiEndpoint, Key: "k"}, &AISettings{Endpoint: aiEndpoint, Key: "k"}},
+		"set up":             {&setUp, &setUp},
+		"on":                 {&AISettings{Enabled: true, Endpoint: aiEndpoint, Model: aiModel, Mode: endpoint.ModeObject}, &AISettings{Enabled: true, Endpoint: aiEndpoint, Model: aiModel, Mode: endpoint.ModeObject}},
 	} {
 		got := tc.in.OrNil()
 		if (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
@@ -219,36 +234,45 @@ func TestAISettingsOrNil(t *testing.T) {
 
 func TestAISectionRoundTrip(t *testing.T) {
 	t.Parallel()
-	ai := &AISettings{Enabled: true, Model: "example-org/model-1", Key: "key-one"}
-	a, err := Create(cfg(), Options{AI: ai, Now: at("2026-09-16T10:11:12Z")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := a.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
-	back, err := Parse(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if back.AI == nil || *back.AI != *ai || back.AIInvalid {
-		t.Fatalf("AI = %+v, invalid %v", back.AI, back.AIInvalid)
-	}
-	s := back.Summary()
-	if s.AI == nil || *s.AI != (AISummary{Enabled: true, Model: "example-org/model-1", KeySet: true}) {
-		t.Errorf("summary AI = %+v", s.AI)
-	}
-	if out, _ := json.Marshal(s); bytes.Contains(out, []byte("key-one")) {
-		t.Errorf("the summary holds the key: %s", out)
-	}
-	// What the caller passed is not shared with the archive.
-	ai.Key = "changed"
-	if a.AI.Key != "key-one" {
-		t.Error("the archive shares the caller's section")
+	for _, mode := range endpoint.Modes() {
+		ai := &AISettings{Enabled: true, Endpoint: "http://192.0.2.10:8080/llm/v1", Model: aiModel, Mode: mode, Key: "key-one"}
+		a, err := Create(cfg(), Options{AI: ai, Now: at("2026-09-16T10:11:12Z")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := a.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var file map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &file); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := file["assistant"]; !ok || file["ai"] != nil {
+			t.Errorf("%s: the section is not under the key assistant: %s", mode, raw)
+		}
+		back, err := Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if back.AI == nil || *back.AI != *ai || back.AIInvalid {
+			t.Fatalf("%s: AI = %+v, invalid %v", mode, back.AI, back.AIInvalid)
+		}
+		s := back.Summary()
+		if s.AI == nil || *s.AI != (AISummary{Enabled: true, Host: "192.0.2.10:8080", Model: aiModel, KeySet: true}) {
+			t.Errorf("%s: summary AI = %+v", mode, s.AI)
+		}
+		if out, _ := json.Marshal(s); bytes.Contains(out, []byte("key-one")) || bytes.Contains(out, []byte("llm")) {
+			t.Errorf("%s: the summary holds the key or the path: %s", mode, out)
+		}
+		// What the caller passed is not shared with the archive.
+		ai.Key = "changed"
+		if a.AI.Key != "key-one" {
+			t.Error("the archive shares the caller's section")
+		}
 	}
 	// Encrypted or not, the section is inside.
-	enc, err := Create(cfg(), Options{AI: &AISettings{Key: "key-one"}, Passphrase: "correct horse"})
+	enc, err := Create(cfg(), Options{AI: &AISettings{Endpoint: aiEndpoint, Key: "key-one"}, Passphrase: "correct horse"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +287,7 @@ func TestAISectionRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := Parse(plain); err != nil || got.AI == nil || got.AI.Key != "key-one" {
+	if got, err := Parse(plain); err != nil || got.AI == nil || got.AI.Key != "key-one" || got.AI.Endpoint != aiEndpoint {
 		t.Errorf("after decrypting: %+v, %v", got, err)
 	}
 }
@@ -279,10 +303,11 @@ func TestAISectionLeftOutWhenThereIsNothingToKeep(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, opts := range map[string]Options{
-		"nil":              {},
-		"empty":            {AI: &AISettings{}},
-		"off with a model": {AI: &AISettings{Model: "example-org/model-1"}},
-		"redacted":         {AI: &AISettings{Enabled: true, Model: "example-org/model-1", Key: "key-one"}, Redact: true},
+		"nil":                {},
+		"empty":              {AI: &AISettings{}},
+		"a model only":       {AI: &AISettings{Model: aiModel}},
+		"a key, no endpoint": {AI: &AISettings{Model: aiModel, Key: "key-one"}},
+		"redacted":           {AI: &AISettings{Enabled: true, Endpoint: aiEndpoint, Model: aiModel, Mode: endpoint.ModeSchema, Key: "key-one"}, Redact: true},
 	} {
 		opts.Now = at("2026-10-01T08:00:00Z")
 		a, err := Create(cfg(), opts)
@@ -293,8 +318,8 @@ func TestAISectionLeftOutWhenThereIsNothingToKeep(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if bytes.Contains(raw, []byte(`"ai"`)) || bytes.Contains(raw, []byte("key-one")) {
-			t.Errorf("%s: the archive has an ai section: %s", name, raw)
+		if bytes.Contains(raw, []byte(`"assistant"`)) || bytes.Contains(raw, []byte(`"ai"`)) || bytes.Contains(raw, []byte("key-one")) {
+			t.Errorf("%s: the archive has an assistant section: %s", name, raw)
 		}
 		if name != "redacted" && !bytes.Equal(raw, want) {
 			t.Errorf("%s: the archive differs from the one written before the section existed", name)
@@ -309,17 +334,23 @@ func TestParseKeepsAGoodAISection(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := a.Marshal()
+	const ep = `"endpoint":"https://api.example.com/v1"`
 	for name, tc := range map[string]struct {
 		section string
 		want    *AISettings
 	}{
-		"on":               {`{"enabled":true,"model":"example-org/model-1","key":"k"}`, &AISettings{Enabled: true, Model: "example-org/model-1", Key: "k"}},
-		"off with a key":   {`{"key":"k"}`, &AISettings{Key: "k"}},
-		"no model":         {`{"enabled":true,"key":"k"}`, &AISettings{Enabled: true, Key: "k"}},
-		"unknown field":    {`{"enabled":true,"key":"k","later":1}`, &AISettings{Enabled: true, Key: "k"}},
-		"empty object":     {`{}`, nil},
+		"on":               {`{"enabled":true,` + ep + `,"model":"example-org/model-1","mode":"schema-effort","key":"k"}`, &AISettings{Enabled: true, Endpoint: aiEndpoint, Model: aiModel, Mode: endpoint.ModeSchemaEffort, Key: "k"}},
+		"on, no key":       {`{"enabled":true,` + ep + `,"model":"m","mode":"prompt"}`, &AISettings{Enabled: true, Endpoint: aiEndpoint, Model: "m", Mode: endpoint.ModePrompt}},
+		"off, set up":      {`{` + ep + `,"model":"m","mode":"object","key":"k"}`, &AISettings{Endpoint: aiEndpoint, Model: "m", Mode: endpoint.ModeObject, Key: "k"}},
+		"an endpoint only": {`{` + ep + `}`, &AISettings{Endpoint: aiEndpoint}},
+		"a key, no model":  {`{` + ep + `,"key":"k"}`, &AISettings{Endpoint: aiEndpoint, Key: "k"}},
+		"a model, no mode": {`{` + ep + `,"model":"m"}`, &AISettings{Endpoint: aiEndpoint, Model: "m"}},
+		"a port, no path":  {`{"endpoint":"http://192.0.2.10:8080"}`, &AISettings{Endpoint: "http://192.0.2.10:8080"}},
+		"an IPv6 host":     {`{"endpoint":"https://[2001:db8::1]:8443/v1"}`, &AISettings{Endpoint: "https://[2001:db8::1]:8443/v1"}},
+		"a model with @":   {`{` + ep + `,"model":"example@2026"}`, &AISettings{Endpoint: aiEndpoint, Model: "example@2026"}},
+		"a vendor prefix":  {`{` + ep + `,"model":"google/gemma-example"}`, &AISettings{Endpoint: aiEndpoint, Model: "google/gemma-example"}},
+		"unknown field":    {`{` + ep + `,"key":"k","later":1}`, &AISettings{Endpoint: aiEndpoint, Key: "k"}},
 		"null":             {`null`, nil},
-		"off with a model": {`{"model":"example-org/model-1"}`, nil},
 	} {
 		got, err := Parse(withAI(t, raw, tc.section))
 		if err != nil {
@@ -345,20 +376,45 @@ func TestParseDropsABadAISection(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := a.Marshal()
+	const ep = `"endpoint":"https://api.example.com/v1"`
 	for name, section := range map[string]string{
-		"an array":              `[]`,
-		"a number":              `5`,
-		"a string":              `"on"`,
-		"enabled is a string":   `{"enabled":"yes"}`,
-		"key is a number":       `{"key":5}`,
-		"model is an object":    `{"model":{}}`,
-		"key with a space":      `{"key":"a b"}`,
-		"key too long":          `{"key":"` + strings.Repeat("a", 2049) + `"}`,
-		"key not ascii":         `{"key":"clé"}`,
-		"forbidden model":       `{"model":"anthropic/claude-example","key":"k"}`,
-		"forbidden model, case": `{"model":"Google/Gemma-Example","key":"k"}`,
-		"model with a space":    `{"model":"a b","key":"k"}`,
-		"on without a key":      `{"enabled":true}`,
+		"an array":                        `[]`,
+		"a number":                        `5`,
+		"a string":                        `"on"`,
+		"enabled is a string":             `{"enabled":"yes",` + ep + `}`,
+		"endpoint is a number":            `{"endpoint":5}`,
+		"key is a number":                 `{` + ep + `,"key":5}`,
+		"model is an object":              `{` + ep + `,"model":{}}`,
+		"mode is a number":                `{` + ep + `,"mode":1}`,
+		"an empty object":                 `{}`,
+		"no endpoint, off":                `{"enabled":false}`,
+		"no endpoint, a key and model":    `{"model":"m","key":"k"}`,
+		"an empty endpoint":               `{"endpoint":"","key":"k"}`,
+		"key with a space":                `{` + ep + `,"key":"a b"}`,
+		"key too long":                    `{` + ep + `,"key":"` + strings.Repeat("a", 2049) + `"}`,
+		"key not ascii":                   `{` + ep + `,"key":"clé"}`,
+		"model with a space":              `{` + ep + `,"model":"a b"}`,
+		"model too long":                  `{` + ep + `,"model":"` + strings.Repeat("a", 201) + `"}`,
+		"an unknown mode":                 `{` + ep + `,"mode":"fast"}`,
+		"a mode in capitals":              `{` + ep + `,"mode":"Schema"}`,
+		"on without a model":              `{"enabled":true,` + ep + `,"mode":"schema"}`,
+		"on without a mode":               `{"enabled":true,` + ep + `,"model":"m"}`,
+		"on with only a key":              `{"enabled":true,` + ep + `,"key":"k"}`,
+		"not a normal form, scheme":       `{"endpoint":"HTTPS://api.example.com/v1"}`,
+		"not a normal form, host":         `{"endpoint":"https://API.example.com/v1"}`,
+		"not a normal form, slash":        `{"endpoint":"https://api.example.com/v1/"}`,
+		"not a normal form, default port": `{"endpoint":"https://api.example.com:443/v1"}`,
+		"not a normal form, pasted":       `{"endpoint":"https://api.example.com/v1/chat/completions"}`,
+		"no scheme":                       `{"endpoint":"api.example.com/v1"}`,
+		"another scheme":                  `{"endpoint":"ftp://api.example.com/v1"}`,
+		"a user name":                     `{"endpoint":"https://alice@api.example.com/v1"}`,
+		"a password":                      `{"endpoint":"https://alice:hunter2@api.example.com/v1"}`,
+		"a query":                         `{"endpoint":"https://api.example.com/v1?key=abc"}`,
+		"a fragment":                      `{"endpoint":"https://api.example.com/v1#x"}`,
+		"an escape in the path":           `{"endpoint":"https://api.example.com/%2e%2e/v1"}`,
+		"a space":                         `{"endpoint":"https://api.example.com/v 1"}`,
+		"a dot segment":                   `{"endpoint":"https://api.example.com/../v1"}`,
+		"too long":                        `{"endpoint":"https://api.example.com/` + strings.Repeat("a", 2048) + `"}`,
 	} {
 		got, err := Parse(withAI(t, raw, section))
 		if err != nil {
@@ -371,24 +427,93 @@ func TestParseDropsABadAISection(t *testing.T) {
 		if s := got.Summary(); s.AI == nil || *s.AI != (AISummary{Invalid: true}) {
 			t.Errorf("%s: summary AI = %+v", name, s.AI)
 		}
-		if out, err := got.Marshal(); err != nil || bytes.Contains(out, []byte(`"ai"`)) || bytes.Contains(out, []byte("AIInvalid")) {
+		if out, err := got.Marshal(); err != nil || bytes.Contains(out, []byte(`"assistant"`)) || bytes.Contains(out, []byte("AIInvalid")) {
 			t.Errorf("%s: a dropped section was written back: %v", name, err)
+		}
+	}
+}
+
+// A build before the endpoint was a setting wrote its section under "ai",
+// where the live router's build reads whatever it finds as {enabled, model,
+// key}. The new section lives under another name, and the old one is not
+// read.
+func TestParseIgnoresTheOldAISection(t *testing.T) {
+	t.Parallel()
+	a, err := Create(cfg(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := a.Marshal()
+	old := `{"enabled":true,"model":"example-org/model-1","key":"k"}`
+	for name, file := range map[string][]byte{
+		"only the old key":          withSection(t, raw, "ai", old),
+		"a bad old section":         withSection(t, raw, "ai", `[]`),
+		"an old and a new section":  withSection(t, withSection(t, raw, "ai", old), "assistant", `{"endpoint":"https://api.example.com/v1"}`),
+		"an old and a null section": withSection(t, withSection(t, raw, "ai", old), "assistant", `null`),
+	} {
+		got, err := Parse(file)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		wantNew := name == "an old and a new section"
+		if got.AIInvalid || (got.AI != nil) != wantNew || (got.Summary().AI != nil) != wantNew {
+			t.Errorf("%s: AI = %+v, invalid %v", name, got.AI, got.AIInvalid)
+		}
+		if wantNew && got.AI.Endpoint != aiEndpoint {
+			t.Errorf("%s: AI = %+v", name, got.AI)
+		}
+		if wantNew && got.AI.Key != "" {
+			t.Errorf("%s: the old section's key came through", name)
+		}
+	}
+}
+
+func TestAISettingsStringHoldsTheHostAndNoSecret(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		in      AISettings
+		want    string
+		notWant []string
+	}{
+		"a path and a key": {
+			AISettings{Enabled: true, Endpoint: "https://api.example.com:8443/tenant-42/v1", Model: aiModel, Mode: endpoint.ModeSchema, Key: "key-one"},
+			"host:api.example.com:8443", []string{"tenant-42", "key-one", "https://"},
+		},
+		"no endpoint": {AISettings{Key: "key-one"}, "host: ", []string{"key-one"}},
+		"a credential in the endpoint": {
+			AISettings{Endpoint: "https://alice:hunter2@api.example.com/v1"},
+			"host:invalid", []string{"hunter2", "alice", "api.example.com"},
+		},
+	} {
+		for _, got := range []string{
+			tc.in.String(), tc.in.GoString(),
+			fmt.Sprintf("%v", tc.in), fmt.Sprintf("%+v", &tc.in), fmt.Sprintf("%#v", tc.in),
+		} {
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("%s: %q lacks %q", name, got, tc.want)
+			}
+			for _, bad := range tc.notWant {
+				if strings.Contains(got, bad) {
+					t.Errorf("%s: %q holds %q", name, got, bad)
+				}
+			}
 		}
 	}
 }
 
 func TestSummaryAIHoldsNoKey(t *testing.T) {
 	t.Parallel()
-	a, err := Create(cfg(), Options{AI: &AISettings{Key: "key-one"}})
+	a, err := Create(cfg(), Options{AI: &AISettings{Endpoint: aiEndpoint, Key: "key-one"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := a.Summary()
-	if s.AI == nil || s.AI.Enabled || !s.AI.KeySet || s.AI.Model != "" {
+	if s.AI == nil || s.AI.Enabled || !s.AI.KeySet || s.AI.Model != "" || s.AI.Host != "api.example.com" {
 		t.Errorf("summary AI = %+v", s.AI)
 	}
 	out, _ := json.Marshal(s)
-	if bytes.Contains(out, []byte("key-one")) {
+	if bytes.Contains(out, []byte("key-one")) || bytes.Contains(out, []byte("/v1")) {
 		t.Errorf("summary = %s", out)
 	}
 	plain, _ := Create(cfg(), Options{})

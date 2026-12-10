@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/auth"
 	"ostiole/internal/model"
 	"ostiole/internal/store"
@@ -266,34 +267,42 @@ func TestFingerprintCoversTheAISettings(t *testing.T) {
 		return s
 	}
 	none := sum(nil)
-	keyed := sum(&AISettings{Model: "example-org/model-1", Key: "key-one"})
-	for name, other := range map[string]*AISettings{
-		"a saved key":      {Model: "example-org/model-1", Key: "key-one"},
-		"another key":      {Model: "example-org/model-1", Key: "key-two"},
-		"the feature on":   {Enabled: true, Model: "example-org/model-1", Key: "key-one"},
-		"another model":    {Model: "example-org/model-2", Key: "key-one"},
-		"on, an empty key": {Enabled: true},
+	base := AISettings{Endpoint: aiEndpoint, Model: aiModel, Mode: endpoint.ModeSchema, Key: "key-one"}
+	keyed := sum(&base)
+	for name, change := range map[string]func(*AISettings){
+		"another key":      func(s *AISettings) { s.Key = "key-two" },
+		"the feature on":   func(s *AISettings) { s.Enabled = true },
+		"another model":    func(s *AISettings) { s.Model = "example-org/model-2" },
+		"another endpoint": func(s *AISettings) { s.Endpoint = "https://api.example.com/v2" },
+		"another host":     func(s *AISettings) { s.Endpoint = "https://llm.example.com/v1" },
+		"another mode":     func(s *AISettings) { s.Mode = endpoint.ModePrompt },
+		"a removed key":    func(s *AISettings) { s.Key = "" },
 	} {
-		got := sum(other)
+		other := base
+		change(&other)
+		got := sum(&other)
 		if got == none {
 			t.Errorf("%s left the fingerprint as it was with no settings", name)
 		}
-		if name != "a saved key" && got == keyed {
-			t.Errorf("%s left the fingerprint as it was with the first key", name)
+		if got == keyed {
+			t.Errorf("%s left the fingerprint as it was with the first settings", name)
 		}
 	}
-	if sum(&AISettings{Model: "example-org/model-1", Key: "key-one"}) != keyed {
+	if saved := base; sum(&saved) != keyed {
 		t.Error("the same settings fingerprint differently")
 	}
-	// A removed key goes back to the sum of a router that never had one.
-	if sum(&AISettings{Model: "example-org/model-1"}) != none {
-		t.Error("a removed key does not return to the earlier fingerprint")
+	if sum(&AISettings{Endpoint: aiEndpoint}) == none {
+		t.Error("an endpoint alone leaves the fingerprint as it was")
+	}
+	// Without an endpoint there is nothing to keep, key or not.
+	if sum(&AISettings{Model: aiModel, Key: "key-one"}) != none {
+		t.Error("settings with no endpoint change the fingerprint")
 	}
 }
 
 func TestFingerprintDoesNotHoldTheKey(t *testing.T) {
 	t.Parallel()
-	s, err := Fingerprint(cfg(), nil, &AISettings{Enabled: true, Key: "key-one"})
+	s, err := Fingerprint(cfg(), nil, &AISettings{Enabled: true, Endpoint: aiEndpoint, Key: "key-one"})
 	if err != nil || len(s) != 64 || strings.Contains(s, "key") {
 		t.Errorf("fingerprint = %q, %v", s, err)
 	}

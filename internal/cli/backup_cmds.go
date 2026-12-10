@@ -145,8 +145,8 @@ func newRestoreCmd(g *globals) *cobra.Command {
 configuration. Nothing changes until you pass --apply, which loads it
 through the same confirmation window as a normal apply. With --with-users
 the administrator accounts in the backup replace the ones on this router,
-which signs everyone out. With --with-ai the AI assistant's settings and
-API key replace this router's; no call is made to DeepInfra.`,
+which signs everyone out. With --with-ai the AI assistant's settings, its
+endpoint and API key replace this router's; no call is made to the endpoint.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			raw, err := os.ReadFile(args[0])
@@ -259,9 +259,9 @@ func restoreAI(g *globals, out io.Writer, archive *backup.Archive, with bool) er
 		got := store.Get()
 		g.audit().Add(audit.Event{
 			Action: audit.AISettings, By: audit.ShellActor(),
-			Detail: audit.AIDetail("restored from a backup", got.Enabled, got.Model, audit.AIKeyState(got.Key != "")),
+			Detail: audit.AIDetail("restored from a backup", got.Enabled, got.Host(), got.Model, audit.AIKeyState(got.Key != "")),
 		})
-		fmt.Fprintln(out, "restored the AI assistant settings; no call was made to DeepInfra")
+		fmt.Fprintln(out, "restored the AI assistant settings; no call was made to the endpoint")
 	case archive.AI != nil:
 		fmt.Fprintln(out, "the AI assistant settings in this backup were left alone; pass --with-ai to restore them")
 	}
@@ -277,18 +277,25 @@ func aiSummaryLine(s *backup.AISummary) string {
 	case s.Invalid:
 		return "the AI assistant settings in this backup cannot be read"
 	}
-	state, key := "off", "no key"
+	state, key := "off", "without a key"
 	if s.Enabled {
 		state = "on"
 	}
 	if s.KeySet {
-		key = "key set"
+		key = "with a key"
 	}
-	name := s.Model
-	if name == "" {
-		name = "the default model"
+	line := state
+	if s.Model != "" {
+		line += ", " + s.Model
 	}
-	return fmt.Sprintf("AI assistant settings: %s, %s, %s", state, name, key)
+	if s.Host != "" {
+		if s.Model != "" {
+			line += " at " + s.Host
+		} else {
+			line += ", " + s.Host
+		}
+	}
+	return fmt.Sprintf("AI assistant settings: %s, %s", line, key)
 }
 
 // aiRestorable refuses what --with-ai cannot restore, before anything

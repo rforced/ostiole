@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"net/http"
@@ -10,10 +11,17 @@ import (
 )
 
 // rateLimited is a call over its limit. It carries the wait, which the
-// error writer sends as Retry-After.
-type rateLimited struct{ wait time.Duration }
+// error writer sends as Retry-After, and for a busy answer the code and text
+// the page words itself.
+type rateLimited struct {
+	wait      time.Duration
+	code, msg string
+}
 
 func (e *rateLimited) Error() string {
+	if e.msg != "" {
+		return e.msg
+	}
 	return fmt.Sprintf("too many requests; try again in %d seconds", e.seconds())
 }
 
@@ -35,15 +43,28 @@ var aiLimits = map[string][]window{
 	"test":    {{6, time.Minute}},
 }
 
+// aiAsksInFlight is how many asks the daemon holds at once, whoever asks:
+// each keeps a draft and a chat reply of up to 1 MiB in memory for as long as
+// 180 seconds.
+const aiAsksInFlight = 4
+
+// aiBusyWait is the Retry-After of a busy answer. An ask can last minutes,
+// so a second is no help.
+const aiBusyWait = 5 * time.Second
+
 // limiter counts the calls of each caller in sliding windows. The zero value
 // is ready; now is the clock, time.Now when nil.
 type limiter struct {
 	now func() time.Time
+	// inFlight is the daemon-wide count of asks; aiAsksInFlight when zero.
+	inFlight int
 
-	mu    sync.Mutex
-	hits  map[string][]time.Time
-	busy  map[string]bool
-	swept time.Time
+	mu      sync.Mutex
+	hits    map[string][]time.Time
+	busy    map[string]bool
+	asking  int
+	listing bool
+	swept   time.Time
 }
 
 func (l *limiter) clock() time.Time {
@@ -76,7 +97,7 @@ func (l *limiter) take(bucket, who string) error {
 	}
 	if wait > 0 {
 		l.hits[key] = h
-		return &rateLimited{wait}
+		return &rateLimited{wait: wait}
 	}
 	if l.hits == nil {
 		l.hits = map[string][]time.Time{}
@@ -108,25 +129,52 @@ func (l *limiter) sweep(now time.Time) {
 	}
 }
 
-// hold lets one ask by who through at a time; the release gives the place
-// back.
+// hold lets one ask by who through at a time, and at most aiAsksInFlight in
+// the daemon; the release gives both places back. The refusals are 429 with
+// the code ask_busy (who has one waiting) or ask_busy_router (the daemon is
+// full).
 func (l *limiter) hold(who string) (func(), error) {
 	key := "ask|" + who
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.busy[key] {
-		return nil, &rateLimited{wait: time.Second}
+		return nil, &rateLimited{wait: aiBusyWait, code: "ask_busy", msg: "a question from this account is still waiting for its answer"}
+	}
+	if l.asking >= cmp.Or(l.inFlight, aiAsksInFlight) {
+		return nil, &rateLimited{wait: aiBusyWait, code: "ask_busy_router", msg: "the assistant is busy with other questions; try again shortly"}
 	}
 	if l.busy == nil {
 		l.busy = map[string]bool{}
 	}
 	l.busy[key] = true
+	l.asking++
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			delete(l.busy, key)
+			l.asking--
+		})
+	}, nil
+}
+
+// holdList lets one fetch of a model list run in the daemon at a time, whoever
+// asks; the release gives the place back. A second is 429 with the code
+// models_busy.
+func (l *limiter) holdList() (func(), error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.listing {
+		return nil, &rateLimited{wait: aiBusyWait, code: "models_busy", msg: "the model list is already being loaded; try again shortly"}
+	}
+	l.listing = true
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.listing = false
 		})
 	}, nil
 }

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"ostiole/internal/ai"
+	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/audit"
 	"ostiole/internal/auth"
 	"ostiole/internal/backup"
@@ -30,15 +30,20 @@ func aiBackup(t *testing.T, section *backup.AISettings, passphrase string) []byt
 	return raw
 }
 
-// withAIField replaces the archive's ai field with raw JSON, which Create
-// would never write.
+// withAIField replaces the archive's assistant field with raw JSON, which
+// Create would never write.
 func withAIField(t *testing.T, file []byte, raw string) []byte {
+	t.Helper()
+	return withField(t, file, "assistant", raw)
+}
+
+func withField(t *testing.T, file []byte, name, raw string) []byte {
 	t.Helper()
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(file, &m); err != nil {
 		t.Fatal(err)
 	}
-	m["ai"] = json.RawMessage(raw)
+	m[name] = json.RawMessage(raw)
 	out, err := json.Marshal(m)
 	if err != nil {
 		t.Fatal(err)
@@ -52,7 +57,7 @@ func (h *aiHarness) restore(t *testing.T, body map[string]any) (int, []byte) {
 }
 
 // Only an administrator restores the settings; the answer to an empty body
-// shows who got past the gate, and nothing reaches DeepInfra.
+// shows who got past the gate, and nothing reaches the endpoint.
 func TestAIRestoreIsForAdministrators(t *testing.T) {
 	t.Parallel()
 	h := newAIHarness(t)
@@ -80,8 +85,8 @@ func TestAIRestoreIsForAdministrators(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("no credentials: %d", resp.StatusCode)
 	}
-	if n := h.fake.total(); n != 0 {
-		t.Errorf("%d calls to DeepInfra", n)
+	if n := len(h.fake.Requests()); n != 0 {
+		t.Errorf("%d calls to the endpoint", n)
 	}
 
 	srv, _ := newTestServer(t)
@@ -93,23 +98,26 @@ func TestAIRestoreIsForAdministrators(t *testing.T) {
 func TestAIRestoreWritesTheSectionAsArchived(t *testing.T) {
 	t.Parallel()
 	h := newAIHarness(t)
-	file := aiBackup(t, &backup.AISettings{Enabled: true, Model: aiModelB, Key: aiKeyOther}, "")
-	// Something else is saved, which the restore replaces whole.
-	if err := h.settings.Set(ai.Settings{Model: ai.DefaultModel, Key: aiKeyGood}); err != nil {
-		t.Fatal(err)
-	}
+	host := strings.TrimSuffix(strings.TrimPrefix(h.fake.URL(), "http://"), "/v1")
+	archived := &backup.AISettings{Enabled: true, Endpoint: "https://llm.example.org/v1", Model: aiModelB, Mode: endpoint.ModeObject, Key: aiKeyOther}
+	file := aiBackup(t, archived, "")
+	// Something else is saved, which the restore replaces whole. A restore to
+	// another endpoint stays on, unlike a save: the archive's mode was found
+	// where the backup was taken, and no call is made here.
+	h.setUp(t)
 	h.expectCalls(t, "restore", 0, 0, func() {
 		status, raw := h.restore(t, map[string]any{"data": file})
 		wantStatus(t, "restore", status, http.StatusOK, raw)
 		got := fields(t, raw)
-		if got["enabled"] != true || got["model"] != aiModelB || got["keySet"] != true || got["ready"] != true {
+		if got["enabled"] != true || got["model"] != aiModelB || got["keySet"] != true || got["ready"] != true ||
+			got["endpoint"] != archived.Endpoint || got["mode"] != "object" || got["host"] != "llm.example.org" {
 			t.Errorf("reply = %s", raw)
 		}
 		if strings.Contains(string(raw), aiKeyOther) {
 			t.Errorf("the key is in the reply: %s", raw)
 		}
 	})
-	if s := h.settings.Get(); !s.Enabled || s.Model != aiModelB || s.Key != aiKeyOther {
+	if s := h.settings.Get(); !s.Enabled || s.Endpoint != archived.Endpoint || s.Model != aiModelB || s.Mode != endpoint.ModeObject || s.Key != aiKeyOther {
 		t.Errorf("stored = %v", s)
 	}
 
@@ -127,7 +135,7 @@ func TestAIRestoreWritesTheSectionAsArchived(t *testing.T) {
 	for _, e := range page.Entries {
 		if e.Action == audit.AISettings {
 			found = true
-			if want := "restored from a backup, on, model " + aiModelB + ", key set"; e.Detail != want || e.By.Name != "admin" {
+			if want := "restored from a backup, on, endpoint llm.example.org, model " + aiModelB + ", key set"; e.Detail != want || e.By.Name != "admin" {
 				t.Errorf("entry = %+v, want detail %q", e, want)
 			}
 		}
@@ -136,15 +144,23 @@ func TestAIRestoreWritesTheSectionAsArchived(t *testing.T) {
 		t.Error("the restore was not audited")
 	}
 
-	// An archived off stays off, key and all.
-	off := aiBackup(t, &backup.AISettings{Model: ai.DefaultModel, Key: aiKeyGood}, "")
+	// An archived off stays off, key and all. The pair is the archive's: the
+	// key that was saved for another endpoint does not come along.
+	off := aiBackup(t, &backup.AISettings{Endpoint: h.fake.URL(), Model: aiModelA, Key: aiKeyGood}, "")
 	status, raw := h.restore(t, map[string]any{"data": off})
 	wantStatus(t, "restore off", status, http.StatusOK, raw)
-	if s := h.settings.Get(); s.Enabled || s.Model != ai.DefaultModel || s.Key != aiKeyGood {
+	if s := h.settings.Get(); s.Enabled || s.Endpoint != h.fake.URL() || s.Model != aiModelA || s.Key != aiKeyGood || s.Mode != "" {
 		t.Errorf("stored = %v", s)
 	}
-	if got := fields(t, raw); got["enabled"] != false || got["keySet"] != true || got["ready"] != false {
+	if got := fields(t, raw); got["enabled"] != false || got["keySet"] != true || got["ready"] != false || got["host"] != host {
 		t.Errorf("reply = %s", raw)
+	}
+	noKey := aiBackup(t, &backup.AISettings{Endpoint: "https://llm.example.org/v1"}, "")
+	if status, raw := h.restore(t, map[string]any{"data": noKey}); status != http.StatusOK {
+		t.Fatalf("restore with no key: %d %s", status, raw)
+	}
+	if s := h.settings.Get(); s.Endpoint != "https://llm.example.org/v1" || s.Key != "" || s.Model != "" {
+		t.Errorf("the saved key followed the endpoint: %v", s)
 	}
 }
 
@@ -155,11 +171,8 @@ func TestAIRestoreRefusals(t *testing.T) {
 	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/apply", applyRequest{BaseRevision: revision(t, h.srv), Config: (*draftConfig)(starter())}); resp.StatusCode != http.StatusOK {
 		t.Fatalf("apply: %d %s", resp.StatusCode, raw)
 	}
-	keep := ai.Settings{Enabled: true, Model: ai.DefaultModel, Key: aiKeyGood}
-	if err := h.settings.Set(keep); err != nil {
-		t.Fatal(err)
-	}
-	section := &backup.AISettings{Enabled: true, Model: aiModelB, Key: aiKeyOther}
+	keep := h.setUp(t)
+	section := &backup.AISettings{Enabled: true, Endpoint: "https://llm.example.org/v1", Model: aiModelB, Mode: endpoint.ModeSchema, Key: aiKeyOther}
 	plain := aiBackup(t, nil, "")
 	for _, tc := range []struct {
 		name string
@@ -167,12 +180,17 @@ func TestAIRestoreRefusals(t *testing.T) {
 		want string
 	}{
 		{"no AI section", map[string]any{"data": plain}, "this backup holds no AI assistant settings"},
-		{"off with no key is no section", map[string]any{"data": aiBackup(t, &backup.AISettings{Model: aiModelB}, "")}, "this backup holds no AI assistant settings"},
+		{"no endpoint is no section", map[string]any{"data": aiBackup(t, &backup.AISettings{Model: aiModelB}, "")}, "this backup holds no AI assistant settings"},
+		{"a section under the key an earlier build wrote is ignored", map[string]any{"data": withField(t, plain, "ai", `{"enabled":true,"model":"`+aiModelB+`","key":"`+aiKeyOther+`"}`)}, "this backup holds no AI assistant settings"},
 		{"a section of the wrong type", map[string]any{"data": withAIField(t, plain, `[]`)}, "the AI assistant settings in this backup cannot be read"},
 		{"a section with a field of the wrong type", map[string]any{"data": withAIField(t, plain, `{"enabled":"yes","key":"`+aiKeyOther+`"}`)}, "the AI assistant settings in this backup cannot be read"},
-		{"a section with a forbidden model", map[string]any{"data": withAIField(t, plain, `{"enabled":true,"model":"anthropic/claude-example","key":"`+aiKeyOther+`"}`)}, "the AI assistant settings in this backup cannot be read"},
-		{"a section with a key of the wrong shape", map[string]any{"data": withAIField(t, plain, `{"enabled":false,"key":"has a space"}`)}, "the AI assistant settings in this backup cannot be read"},
-		{"on with no key", map[string]any{"data": withAIField(t, plain, `{"enabled":true,"model":"`+aiModelB+`"}`)}, "the AI assistant settings in this backup cannot be read"},
+		{"a section without an endpoint", map[string]any{"data": withAIField(t, plain, `{"enabled":false,"model":"`+aiModelB+`","key":"`+aiKeyOther+`"}`)}, "the AI assistant settings in this backup cannot be read"},
+		{"an endpoint that is not a normal form", map[string]any{"data": withAIField(t, plain, `{"endpoint":"HTTPS://llm.example.org/v1/","key":"`+aiKeyOther+`"}`)}, "the AI assistant settings in this backup cannot be read"},
+		{"an endpoint with a credential", map[string]any{"data": withAIField(t, plain, `{"endpoint":"https://user:secret@llm.example.org/v1"}`)}, "the AI assistant settings in this backup cannot be read"},
+		{"a model of the wrong shape", map[string]any{"data": withAIField(t, plain, `{"endpoint":"https://llm.example.org/v1","model":"not a model"}`)}, "the AI assistant settings in this backup cannot be read"},
+		{"a section with a key of the wrong shape", map[string]any{"data": withAIField(t, plain, `{"endpoint":"https://llm.example.org/v1","key":"has a space"}`)}, "the AI assistant settings in this backup cannot be read"},
+		{"an unknown mode", map[string]any{"data": withAIField(t, plain, `{"endpoint":"https://llm.example.org/v1","model":"`+aiModelB+`","mode":"magic"}`)}, "the AI assistant settings in this backup cannot be read"},
+		{"on with no mode", map[string]any{"data": withAIField(t, plain, `{"enabled":true,"endpoint":"https://llm.example.org/v1","model":"`+aiModelB+`"}`)}, "the AI assistant settings in this backup cannot be read"},
 		{"not a backup", map[string]any{"data": []byte("hello")}, "not an Ostiole backup file"},
 		{"an encrypted backup without its passphrase", map[string]any{"data": aiBackup(t, section, "one")}, "passphrase is needed"},
 		{"the wrong passphrase", map[string]any{"data": aiBackup(t, section, "one"), "passphrase": "two"}, "does not open"},
@@ -189,12 +207,12 @@ func TestAIRestoreRefusals(t *testing.T) {
 				t.Errorf("%s: a key is in the answer: %s", tc.name, raw)
 			}
 		}
-		if got := h.settings.Get(); got.Enabled != keep.Enabled || got.Model != keep.Model || got.Key != keep.Key {
+		if got := h.settings.Get(); got != keep {
 			t.Fatalf("%s: a refused restore changed the settings: %v", tc.name, got)
 		}
 	}
-	if n := h.fake.total(); n != 0 {
-		t.Errorf("%d calls to DeepInfra", n)
+	if n := len(h.fake.Requests()); n != 0 {
+		t.Errorf("%d calls to the endpoint", n)
 	}
 	// Something that is not JSON at all.
 	resp, _ := do(t, h.srv, http.MethodPost, "/api/v1/ai/settings/restore", "not an object")
@@ -209,7 +227,7 @@ func TestAIRestoreBodyCap(t *testing.T) {
 	t.Parallel()
 	h := newAIHarness(t)
 	a, err := backup.Create(starter(), backup.Options{
-		Note: strings.Repeat("x", 2<<20), AI: &backup.AISettings{Model: aiModelB, Key: aiKeyOther},
+		Note: strings.Repeat("x", 2<<20), AI: &backup.AISettings{Endpoint: "https://llm.example.org/v1", Model: aiModelB, Key: aiKeyOther},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -257,7 +275,7 @@ func TestAIRestoreFromTheBucket(t *testing.T) {
 		bucket.Store(model.DefaultBackupPrefix+a.Filename(), body, when)
 	}
 	store(nil, time.Date(2026, 9, 19, 3, 0, 0, 0, time.UTC))
-	store(&backup.AISettings{Enabled: true, Model: aiModelB, Key: aiKeyOther}, time.Date(2026, 9, 20, 3, 0, 0, 0, time.UTC))
+	store(&backup.AISettings{Enabled: true, Endpoint: "https://llm.example.org/v1", Model: aiModelB, Mode: endpoint.ModeSchema, Key: aiKeyOther}, time.Date(2026, 9, 20, 3, 0, 0, 0, time.UTC))
 	keys := listedKeys(t, h.srv)
 	if len(keys) != 2 {
 		t.Fatalf("keys = %v", keys)
@@ -293,14 +311,14 @@ func TestAIRestoreFromTheBucket(t *testing.T) {
 	}
 }
 
-// A restore never waits on a save that is waiting on DeepInfra.
-func TestAIRestoreDoesNotWaitOnASaveThatWaitsOnDeepInfra(t *testing.T) {
+// A restore never waits on a save that is waiting on the endpoint.
+func TestAIRestoreDoesNotWaitOnASaveThatWaitsOnTheEndpoint(t *testing.T) {
 	t.Parallel()
 	h := newAIHarness(t)
-	file := aiBackup(t, &backup.AISettings{Model: aiModelB, Key: aiKeyOther}, "")
+	file := aiBackup(t, &backup.AISettings{Endpoint: h.fake.URL(), Model: aiModelB, Key: aiKeyOther}, "")
 	finish := h.blockedSave(t, false)
-	status, raw := within(t, "restore", func() { finish() }, func() (int, []byte) { return h.restore(t, map[string]any{"data": file}) })
-	wantStatus(t, "restore while a save waits on DeepInfra", status, http.StatusOK, raw)
+	status, raw := within(t, "restore", func() (int, []byte) { return h.restore(t, map[string]any{"data": file}) })
+	wantStatus(t, "restore while a save waits on the endpoint", status, http.StatusOK, raw)
 	status, raw = finish()
 	if status != http.StatusConflict || fields(t, raw)["code"] != "settings_changed" {
 		t.Errorf("the waiting save = %d %s, want 409 settings_changed", status, raw)

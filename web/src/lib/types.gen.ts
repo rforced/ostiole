@@ -2523,6 +2523,7 @@ export interface Summary {
 
 export interface AISummary {
   enabled: boolean
+  host?: string
   model?: string
   keySet: boolean
   invalid?: boolean
@@ -3216,43 +3217,48 @@ export interface AiSettingsReply {
   enabled: boolean
   ready: boolean
   model: string
+  host: string
+  endpoint?: string
   keySet?: boolean
-  modelState?: AiState
-  inPerM?: number
-  outPerM?: number
+  mode?: Mode
+  plainHttp?: boolean
+  updated?: string
+  damaged?: boolean
+  keyCleared?: boolean
 }
 
-export type AiState = 'ok' | 'deprecated' | 'notZdr' | 'unknown'
+export type Mode = 'schema-effort' | 'schema' | 'object' | 'prompt'
 
 export interface AiSettingsRequest {
   enabled: boolean
+  endpoint: string | null
   model: string
+  basedOn: string | null
   key?: string
   clearKey?: boolean
 }
 
-export interface AiKeyTestRequest {
-  key?: string
+export interface AiBasedOnRequest {
+  basedOn?: string
 }
 
-export interface AiKeyTestReply {
+export interface AiTestReply {
   ok: boolean
+  mode?: Mode
   reason?: string
 }
 
-export interface AiModel {
-  id: string
-  inPerM: number
-  outPerM: number
-  context: number
-  reasoning: boolean
-  default: boolean
-}
+export type AiModel = IdReply
 
 export interface AiModelsReply {
   models: AiModel[] | null
+  state: ModelsState | ''
   fetchedAt?: string
+  skipped: number
+  truncated: boolean
 }
+
+export type ModelsState = 'none' | 'listed' | 'unlisted'
 
 export interface AiPreviewRequest {
   question: string
@@ -3315,7 +3321,6 @@ export interface Issue {
 export interface AiUsage {
   in: number
   out: number
-  costUsd?: number
 }
 
 export interface AiStaleReply {

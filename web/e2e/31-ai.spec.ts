@@ -15,42 +15,32 @@ import {
 
 test.describe.configure({ mode: 'serial' })
 
-// A stand-in for DeepInfra, where serve.sh points the assistant. It lists a few
-// models, knows one key, and answers a question the way a model would: with
-// the stand-ins the router sent it, which it reads out of the text.
+// A stand-in for an OpenAI-compatible server, where serve.sh lets the assistant
+// reach the loopback. Under /v1 it wants a key and lists two models. Under
+// /nolist/v1 it wants none and has no list. Neither takes a json_schema reply
+// format, so the probe settles on json_object. It answers a question the way a
+// model would: with the stand-ins the router sent it, which it reads out of the
+// text. It records every request, and can hold a question's reply back until
+// the caller gives up.
 const PORT = 18098
+const HOST = `127.0.0.1:${PORT}`
+const BASE = `http://${HOST}/v1`
+const OPEN = `http://${HOST}/nolist/v1`
 const KEY = 'e2e-fixture-key'
-const MODEL = 'deepseek-ai/DeepSeek-V4.1-Flash-1017'
+const MODEL = 'acme/model-a'
 const OTHER = 'acme/model-b'
+const TYPED = 'local/model-x'
 
 let standIn: Server | undefined
-const asked: string[] = []
-let chats: { auth: string; body: string }[] = []
+const seen: { path: string; auth: string; body: string }[] = []
 let mode: 'ok' | 'unknown' = 'ok'
+let hold = false
+let heldNow = 0
+let heldEnded = 0
 
-const catalog = [
-  entry(MODEL, { in: 0.00002, out: 0.00006, tags: ['structured-output', 'reasoning'] }),
-  entry(OTHER, { in: 0.0001, out: 0.00035, tags: ['structured-output'] }),
-  entry('acme/keeps-prompts', { zdr: false }),
-  entry('anthropic/claude-x', {}),
-  entry('acme/no-schema', { tags: [] }),
-]
-
-function entry(
-  name: string,
-  { zdr = true, tags = ['structured-output'], in: pin = 0.00001, out: pout = 0.00002 } = {},
-) {
-  return {
-    model_name: name,
-    type: 'text-generation',
-    tags,
-    zdr,
-    deprecated: null,
-    private: 0,
-    max_tokens: 128000,
-    pricing: { cents_per_input_token: pin, cents_per_output_token: pout },
-  }
-}
+const isChat = (s: { path: string }) => s.path.endsWith('/chat/completions')
+const formatOf = (s: { body: string }) =>
+  (JSON.parse(s.body) as { response_format?: { type: string } }).response_format?.type ?? 'none'
 
 const readBody = (req: IncomingMessage) =>
   new Promise<string>((resolve) => {
@@ -63,8 +53,10 @@ const readBody = (req: IncomingMessage) =>
  * The reply for the text the router sent: allow the zone and the alias the
  * question names, after the first rule of that zone. Everything it names is a
  * stand-in it found in the text. In 'unknown' mode it names one that is not.
+ * Anything that is not a question, the probe's two lines, gets an empty answer.
  */
 function answer(user: string) {
+  if (!user.includes('Request:')) return { items: [], warnings: [], explanation: 'ok' }
   const asking = user.slice(user.lastIndexOf('Request:'))
   const zone = /ZONE_\d+/.exec(asking)?.[0] ?? 'ZONE_1'
   const alias = /ALIAS_\d+/.exec(asking)?.[0] ?? 'ALIAS_1'
@@ -100,22 +92,44 @@ function answer(user: string) {
 test.beforeAll(async () => {
   const server = createServer((req, res) => {
     void (async () => {
-      const path = new URL(req.url ?? '', `http://127.0.0.1:${PORT}`).pathname
+      const path = new URL(req.url ?? '', `http://${HOST}`).pathname
       const body = await readBody(req)
-      asked.push(path)
+      const auth = req.headers.authorization ?? ''
+      seen.push({ path, auth, body })
       const json = (status: number, payload: unknown) => {
         res.writeHead(status, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(payload))
       }
-      const authorised = req.headers.authorization === `Bearer ${KEY}`
-      if (path === '/models/list') return json(200, catalog)
-      if (path === '/v1/me') return authorised ? json(200, { id: 'acct' }) : json(401, {})
-      if (path === '/v1/openai/chat/completions') {
-        chats.push({ auth: req.headers.authorization ?? '', body })
-        if (!authorised) return json(401, {})
-        const messages = (JSON.parse(body) as { messages: { role: string; content: string }[] })
-          .messages
-        const user = messages.find((m) => m.role === 'user')?.content ?? ''
+      const open = path.startsWith('/nolist/v1/')
+      const prefix = open ? '/nolist/v1' : '/v1'
+      const authorised = open || auth === `Bearer ${KEY}`
+      if (path === `${prefix}/models`) {
+        if (open) return json(404, { error: { message: 'no such route' } })
+        if (!authorised)
+          return json(401, { error: { code: 'invalid_api_key', message: 'bad key' } })
+        return json(200, { data: [{ id: MODEL }, { id: OTHER }] })
+      }
+      if (path === `${prefix}/chat/completions`) {
+        if (!authorised)
+          return json(401, { error: { code: 'invalid_api_key', message: 'bad key' } })
+        const request = JSON.parse(body) as {
+          messages: { role: string; content: string }[]
+          response_format?: { type: string }
+        }
+        if (request.response_format?.type === 'json_schema') {
+          return json(400, {
+            error: { code: 'unsupported', message: 'json_schema is not accepted' },
+          })
+        }
+        const user = request.messages.find((m) => m.role === 'user')?.content ?? ''
+        if (hold && user.includes('Request:')) {
+          heldNow++
+          res.on('close', () => {
+            heldNow--
+            if (!res.writableEnded) heldEnded++
+          })
+          return
+        }
         return json(200, {
           choices: [{ message: { content: JSON.stringify(answer(user)) }, finish_reason: 'stop' }],
           usage: { prompt_tokens: 1234, completion_tokens: 56 },
@@ -132,6 +146,7 @@ test.afterAll(() => standIn?.close())
 
 test.beforeEach(() => {
   mode = 'ok'
+  hold = false
 })
 
 const OPERATOR = { username: 'sam', password: 'an operator for the assistant' }
@@ -140,11 +155,16 @@ const headers = { 'X-Requested-With': 'ostiole' }
 /** The card on System › General, read after its first answer. */
 async function openCard(page: Page) {
   await page.goto('/system/general')
-  const card = page.getByRole('region', { name: 'AI assistant' })
+  const card = page.getByRole('region', { name: 'AI Assistant' })
   await expect(card).toBeVisible()
   await expect(card.getByText('Reading…')).toHaveCount(0)
   return card
 }
+
+const switchOf = (card: ReturnType<Page['locator']>) =>
+  card.getByRole('switch', { name: 'AI Assistant enabled' })
+const save = (card: ReturnType<Page['locator']>) =>
+  card.getByRole('button', { name: 'Save', exact: true })
 
 /** A router with an alias and two rules in lan that the question can lean on. */
 async function seedRules(page: Page) {
@@ -180,7 +200,15 @@ const QUESTION = 'let lan reach payroll_servers on 631'
 
 async function readSettings(page: Page) {
   const reply = await page.request.get('/api/v1/ai/settings')
-  return (await reply.json()) as { enabled: boolean; keySet?: boolean }
+  return (await reply.json()) as {
+    enabled: boolean
+    host: string
+    endpoint?: string
+    model: string
+    keySet?: boolean
+    mode?: string
+    updated?: string
+  }
 }
 
 async function askForPrinting(page: Page) {
@@ -195,51 +223,70 @@ test('opening the card and the pages reaches nothing, and the button waits for t
 }) => {
   await login(page)
   const card = await openCard(page)
-  await expect(card.getByLabel('Model', { exact: true })).toBeDisabled()
+  await expect(card.getByLabel('Endpoint', { exact: true })).toHaveValue('')
+  await expect(card.getByLabel('Model', { exact: true })).toBeVisible()
   await expect(card.getByRole('button', { name: 'Load models' })).toBeDisabled()
-  await expect(card.getByRole('switch', { name: 'AI assistant enabled' })).toBeDisabled()
+  await expect(card.getByRole('button', { name: 'Test', exact: true })).toBeDisabled()
+  await expect(switchOf(card)).toBeDisabled()
 
   await page.goto('/firewall/rules')
   await expect(page.getByRole('button', { name: 'Add rule' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Ask AI' })).toHaveCount(0)
-  expect(asked).toEqual([])
+  expect(seen).toEqual([])
 })
 
-test('save a key, load the models, and turn it on', async ({ page }) => {
+test('set up from nothing: save the address and the key, load the models, pick one and turn it on', async ({
+  page,
+}) => {
   await login(page)
   const card = await openCard(page)
+  const endpoint = card.getByLabel('Endpoint', { exact: true })
+  const key = card.getByLabel('Key', { exact: true })
 
-  // A key saved while the feature is off is kept unchecked.
-  await card.getByLabel('DeepInfra key').fill(KEY)
-  await card.getByRole('button', { name: 'Save', exact: true }).click()
-  await expect(card.getByLabel('DeepInfra key')).toHaveAttribute('readonly', '')
-  await expect(card.getByLabel('DeepInfra key')).not.toHaveValue(KEY)
+  await endpoint.fill(BASE)
+  await expect(card.getByText('This endpoint uses plain http.')).toBeVisible()
+  await key.fill(KEY)
+  await save(card).click()
+  await expect(key).toHaveAttribute('readonly', '')
+  await expect(key).not.toHaveValue(KEY)
   await expect(card.getByRole('button', { name: 'Replace' })).toBeVisible()
-  expect(asked).toEqual([])
+  await expect(endpoint).toHaveValue(BASE)
+  // Saving while it is off asks the endpoint nothing.
+  expect(seen).toEqual([])
 
-  await card.getByRole('button', { name: 'Test key' }).click()
-  await expect(card.getByRole('status')).toBeVisible()
-  await expect(card.getByRole('alert')).toHaveCount(0)
-  expect(asked).toEqual(['/v1/me'])
-
-  // The list is fetched on request, and only what a router may use is offered.
+  // The list is fetched on request, with the key.
   await card.getByRole('button', { name: 'Load models' }).click()
-  const picker = card.getByLabel('Model', { exact: true })
-  await expect(picker.locator('option')).toHaveCount(2)
-  const offered = await picker
-    .locator('option')
+  const model = card.getByLabel('Model', { exact: true })
+  await expect(model.locator('option:not([disabled])')).toHaveCount(2)
+  const offered = await model
+    .locator('option:not([disabled])')
     .evaluateAll((os) => os.map((o) => (o as HTMLOptionElement).value).sort())
   expect(offered).toEqual([MODEL, OTHER].sort())
-  await expect(picker).toHaveValue(MODEL)
-  expect(asked).toContain('/models/list')
+  expect(seen).toHaveLength(1)
+  expect(seen[0]).toMatchObject({ path: '/v1/models', auth: `Bearer ${KEY}` })
 
-  await card.getByRole('switch', { name: 'AI assistant enabled' }).check()
-  await expect(card.getByRole('switch', { name: 'AI assistant enabled' })).toBeChecked()
-  await expect(card.getByLabel('DeepInfra key')).not.toHaveValue(KEY)
+  // The picked model goes with the switch, in the one save that probes the endpoint.
+  await model.selectOption(MODEL)
+  expect(seen).toHaveLength(1)
+  await expect(switchOf(card)).toBeEnabled()
+  await switchOf(card).check()
+  // It refuses json_schema twice, then takes json_object.
+  await expect
+    .poll(() => readSettings(page))
+    .toMatchObject({ enabled: true, model: MODEL, mode: 'object' })
+  expect(seen.filter(isChat).map(formatOf)).toEqual(['json_schema', 'json_schema', 'json_object'])
+  expect(seen.filter(isChat).every((s) => s.auth === `Bearer ${KEY}`)).toBe(true)
+  await expect(card.getByText('Reply format: JSON object.')).toBeVisible()
+  await expect(key).not.toHaveValue(KEY)
+
+  // Test asks again, and says what it found.
+  await card.getByRole('button', { name: 'Test', exact: true }).click()
+  await expect(card.getByText('The endpoint answered. Reply format: JSON object.')).toBeVisible()
+
   // The key is in no answer the router gives.
   const settings = await page.request.get('/api/v1/ai/settings')
   expect(await settings.text()).not.toContain(KEY)
-  expect(await readSettings(page)).toMatchObject({ enabled: true, keySet: true })
+  expect(await readSettings(page)).toMatchObject({ enabled: true, keySet: true, endpoint: BASE })
 })
 
 test('ask, read what is sent, review the rule and find it where the reply put it', async ({
@@ -248,8 +295,9 @@ test('ask, read what is sent, review the rule and find it where the reply put it
   await login(page)
   await seedRules(page)
   await page.goto('/firewall/rules')
-  chats = []
+  const start = seen.length
   const dialog = await askForPrinting(page)
+  await expect(dialog.getByText(`Sent to ${HOST}.`)).toBeVisible()
 
   // The preview is there when asked for, and holds no name or address of ours.
   await expect(dialog.locator('#ai-preview')).toHaveCount(0)
@@ -259,15 +307,19 @@ test('ask, read what is sent, review the rule and find it where the reply put it
   expect(sent).toContain('ALIAS_')
   expect(sent).not.toContain('payroll')
   expect(sent).not.toContain('192.0.2.20')
+  expect(seen).toHaveLength(start)
 
   await dialog.getByRole('button', { name: 'Ask', exact: true }).click()
   await expect(dialog.getByRole('button', { name: 'Review and add' })).toHaveCount(1)
   await expect(dialog.getByRole('listitem')).toContainText('@payroll_servers')
+  await expect(dialog.getByText('1,234 tokens in, 56 out.')).toBeVisible()
 
-  // What went out holds none of it either, and carries the saved key.
+  // What went out holds none of it either, in the stored format, with the saved key.
+  const chats = seen.slice(start).filter(isChat)
   expect(chats).toHaveLength(1)
   const out = chats[0]
   expect(out?.auth).toBe(`Bearer ${KEY}`)
+  expect(out ? formatOf(out) : '').toBe('json_object')
   expect(out?.body).not.toContain('payroll')
   expect(out?.body).not.toContain('192.0.2.20')
 
@@ -303,7 +355,7 @@ test('a word the assistant does not know is withheld, and listed here and nowher
   await login(page)
   await seedRules(page)
   await page.goto('/firewall/rules')
-  chats = []
+  const start = seen.length
   const dialog = await askForPrinting(page)
   await dialog.getByLabel('Question').fill(`${QUESTION} for zorblax`)
 
@@ -316,6 +368,7 @@ test('a word the assistant does not know is withheld, and listed here and nowher
   await dialog.getByRole('button', { name: 'Ask', exact: true }).click()
   await expect(dialog.getByRole('button', { name: 'Review and add' })).toHaveCount(1)
   await expect(listed).toHaveCount(1)
+  const chats = seen.slice(start).filter(isChat)
   expect(chats).toHaveLength(1)
   expect(chats[0]?.body).not.toContain('zorblax')
 })
@@ -332,7 +385,49 @@ test('a reply that names something that is not there is refused', async ({ page 
   await expect(dialog.getByLabel('Question')).toHaveValue(QUESTION)
 })
 
-test('an operator can ask and cannot see the settings', async ({ page, browser, baseURL }) => {
+test('Stop ends the request at the endpoint, keeps the question, and the next ask goes through', async ({
+  page,
+}) => {
+  await login(page)
+  await seedRules(page)
+  await page.goto('/firewall/rules')
+  const dialog = await askForPrinting(page)
+  const question = dialog.getByLabel('Question')
+
+  hold = true
+  const ended = heldEnded
+  await dialog.getByRole('button', { name: 'Ask', exact: true }).click()
+  await expect.poll(() => heldNow).toBe(1)
+  await expect(question).toHaveAttribute('readonly', '')
+  await expect(question).toHaveValue(QUESTION)
+  await expect(dialog.getByRole('button', { name: 'Asking…' })).toBeDisabled()
+
+  await dialog.getByRole('button', { name: 'Stop', exact: true }).click()
+  await expect(
+    dialog.getByText('Stopped. The endpoint may still finish this request and bill it.'),
+  ).toBeVisible()
+  await expect.poll(() => heldEnded).toBe(ended + 1)
+  await expect(question).toHaveValue(QUESTION)
+  await expect(question).not.toHaveAttribute('readonly', '')
+  await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible()
+
+  // The router frees the slot a moment after the abort, so a quick ask may meet a busy answer.
+  hold = false
+  await expect(async () => {
+    const again = dialog.getByRole('button', { name: 'Ask again' })
+    if (await again.isVisible()) await again.click()
+    await dialog.getByRole('button', { name: 'Ask', exact: true }).click()
+    await expect(dialog.getByRole('button', { name: 'Review and add' })).toHaveCount(1, {
+      timeout: 1000,
+    })
+  }).toPass({ timeout: 3000 })
+})
+
+test('an operator can ask, sees only where it goes, and cannot see the settings', async ({
+  page,
+  browser,
+  baseURL,
+}) => {
   await login(page)
   const created = await page.request.post('/api/v1/users', {
     data: { ...OPERATOR, role: 'operator' },
@@ -351,17 +446,20 @@ test('an operator can ask and cannot see the settings', async ({ page, browser, 
 
     await op.goto('/system/general')
     await expect(op.getByRole('region', { name: 'Fetched aliases' })).toBeVisible()
-    await expect(op.getByRole('region', { name: 'AI assistant' })).toHaveCount(0)
+    await expect(op.getByRole('region', { name: 'AI Assistant' })).toHaveCount(0)
     expect((await op.request.get('/api/v1/ai/models')).status()).toBe(403)
-    const settings = (await (await op.request.get('/api/v1/ai/settings')).json()) as {
-      ready: boolean
-      keySet?: boolean
+    const settings = (await (await op.request.get('/api/v1/ai/settings')).json()) as Record<
+      string,
+      unknown
+    >
+    expect(settings).toMatchObject({ ready: true, host: HOST, model: MODEL })
+    for (const hidden of ['endpoint', 'keySet', 'mode', 'plainHttp', 'updated']) {
+      expect(settings).not.toHaveProperty(hidden)
     }
-    expect(settings.ready).toBe(true)
-    expect(settings.keySet).toBeUndefined()
 
     await op.goto('/firewall/rules')
     const dialog = await askForPrinting(op)
+    await expect(dialog.getByText(`Sent to ${HOST}.`)).toBeVisible()
     await dialog.getByRole('button', { name: 'Ask', exact: true }).click()
     await expect(dialog.getByRole('button', { name: 'Review and add' })).toHaveCount(1)
   } finally {
@@ -379,36 +477,46 @@ test('a backup holds the key, removing it is offline, and the settings come back
   await page.getByRole('button', { name: 'Download backup' }).click()
   const file = await (await download).path()
   const saved = JSON.parse(readFileSync(file, 'utf8')) as {
-    ai?: { enabled: boolean; model: string; key: string }
+    assistant?: { enabled: boolean; endpoint: string; model: string; mode: string; key: string }
   }
-  expect(saved.ai).toEqual({ enabled: true, model: MODEL, key: KEY })
+  expect(saved.assistant).toEqual({
+    enabled: true,
+    endpoint: BASE,
+    model: MODEL,
+    mode: 'object',
+    key: KEY,
+  })
 
-  // Removing the key needs no answer from DeepInfra.
-  const before = asked.length
+  // Removing the key needs no answer from the endpoint, and loading the page asks it nothing.
+  const before = seen.length
   let card = await openCard(page)
   await card.getByRole('button', { name: 'Remove key' }).click()
   await confirmDialog(page, { confirm: 'Remove' })
-  await expect(card.getByLabel('DeepInfra key')).toHaveValue('')
-  await expect(card.getByRole('switch', { name: 'AI assistant enabled' })).not.toBeChecked()
-  expect(asked.length).toBe(before)
-  expect(await readSettings(page)).toMatchObject({ enabled: false, keySet: false })
+  await expect(card.getByLabel('Key', { exact: true })).toHaveValue('')
+  await expect(switchOf(card)).not.toBeChecked()
+  expect(seen.length).toBe(before)
+  expect(await readSettings(page)).toMatchObject({ enabled: false, keySet: false, endpoint: BASE })
 
   // Loading a backup into the draft never touches the settings; its own button does.
   await page.goto('/system/configuration#backup')
   await page.getByLabel('Backup file').setInputFiles(file)
   const summary = page.getByRole('note').filter({ hasText: 'What it would change' })
+  await expect(summary).toContainText(`on, ${MODEL} at ${HOST}, with a key.`)
   const restore = summary.getByRole('button', { name: 'Restore AI assistant settings' })
   await expect(restore).toBeVisible()
   expect(await readSettings(page)).toMatchObject({ keySet: false })
+  // The endpoint is still saved, so the file's settings go over it only once confirmed.
   await restore.click()
+  await confirmDialog(page, { confirm: 'Restore' })
   await expect.poll(() => readSettings(page)).toMatchObject({ enabled: true, keySet: true })
+  expect(seen.length).toBe(before)
 
   card = await openCard(page)
-  await expect(card.getByLabel('DeepInfra key')).not.toHaveValue(KEY)
-  await expect(card.getByRole('switch', { name: 'AI assistant enabled' })).toBeChecked()
+  await expect(card.getByLabel('Key', { exact: true })).not.toHaveValue(KEY)
+  await expect(switchOf(card)).toBeChecked()
 
-  // A key is saved now, so the file's settings go over it only once confirmed.
-  await card.getByRole('switch', { name: 'AI assistant enabled' }).uncheck()
+  // Declining leaves what is saved.
+  await switchOf(card).uncheck()
   await expect.poll(async () => (await readSettings(page)).enabled).toBe(false)
   await page.goto('/system/configuration#backup')
   await page.getByLabel('Backup file').setInputFiles(file)
@@ -421,5 +529,136 @@ test('a backup holds the key, removing it is offline, and the settings come back
   expect((await readSettings(page)).enabled).toBe(false)
   await restoreAgain.click()
   await confirmDialog(page, { confirm: 'Restore' })
-  await expect.poll(() => readSettings(page)).toMatchObject({ enabled: true })
+  await expect.poll(() => readSettings(page)).toMatchObject({ enabled: true, keySet: true })
+})
+
+test('a different endpoint turns the assistant off and takes the key with it, and no other endpoint is ever sent the key', async ({
+  page,
+}) => {
+  await login(page)
+  const card = await openCard(page)
+  const key = card.getByLabel('Key', { exact: true })
+  await expect(key).toHaveValue('A key is saved')
+  const before = seen.length
+
+  const endpoint = card.getByLabel('Endpoint', { exact: true })
+  await endpoint.fill(OPEN)
+  await expect(
+    card.getByText(
+      'Saving a new endpoint removes the saved key. Type its key here if it needs one.',
+    ),
+  ).toBeVisible()
+  await expect(
+    card.getByText(
+      'Saving a new endpoint turns the assistant off. Then load its models, pick one and turn it on.',
+    ),
+  ).toBeVisible()
+  // The old endpoint's models are not offered for the new one.
+  await expect(card.getByLabel('Model', { exact: true }).locator('option')).toHaveCount(0)
+  await expect(card.getByText('Models are not loaded.')).toBeVisible()
+  await save(card).click()
+  await expect(
+    card.getByText('The saved key was removed because the endpoint changed.'),
+  ).toBeVisible()
+  await expect(key).toHaveValue('')
+  await expect(endpoint).toHaveValue(OPEN)
+  await expect(switchOf(card)).not.toBeChecked()
+  expect(await readSettings(page)).toMatchObject({
+    enabled: false,
+    keySet: false,
+    endpoint: OPEN,
+  })
+  expect((await readSettings(page)).mode ?? '').toBe('')
+
+  // Nothing went to either endpoint: a save that changes the address asks it nothing.
+  expect(seen.slice(before)).toEqual([])
+})
+
+test('an endpoint with no list takes a typed model, and turning it on probes it with no key', async ({
+  page,
+}) => {
+  await login(page)
+  const before = seen.length
+  const card = await openCard(page)
+  expect(seen.length).toBe(before)
+
+  await card.getByRole('button', { name: 'Load models' }).click()
+  await expect(
+    card.getByText("This endpoint does not list its models. Type the model's name."),
+  ).toBeVisible()
+  const model = card.getByLabel('Model', { exact: true })
+  await expect(model).toHaveValue(MODEL)
+  await model.fill(TYPED)
+  await save(card).click()
+  await expect.poll(async () => (await readSettings(page)).model).toBe(TYPED)
+  expect(seen.slice(before).filter(isChat)).toEqual([])
+
+  await switchOf(card).check()
+  await expect.poll(() => readSettings(page)).toMatchObject({ enabled: true, mode: 'object' })
+  await expect(card.getByText('Reply format: JSON object.')).toBeVisible()
+
+  const since = seen.slice(before)
+  expect(since.map((s) => s.path)).toContain('/nolist/v1/models')
+  const probes = since.filter(isChat)
+  expect(probes.length).toBeGreaterThan(0)
+  expect(probes.every((s) => s.auth === '')).toBe(true)
+  expect(probes.every((s) => (JSON.parse(s.body) as { model: string }).model === TYPED)).toBe(true)
+})
+
+test('a save from a form older than another save is refused, and the card shows the newer settings', async ({
+  page,
+}) => {
+  await login(page)
+  const card = await openCard(page)
+  const now = await readSettings(page)
+  expect(now).toMatchObject({ enabled: true, model: TYPED })
+
+  // Another admin switches the assistant off while this page still shows it on.
+  const other = await page.request.put('/api/v1/ai/settings', {
+    data: {
+      enabled: false,
+      endpoint: OPEN,
+      model: TYPED,
+      basedOn: now.updated ?? '',
+    },
+    headers,
+  })
+  expect(other.ok(), await other.text()).toBe(true)
+
+  await card.getByLabel('Model', { exact: true }).fill('local/model-y')
+  await save(card).click()
+  await expect(
+    card.getByText('These settings changed elsewhere. Check them and try again.'),
+  ).toBeVisible()
+  await expect(card.getByLabel('Model', { exact: true })).toHaveValue(TYPED)
+  await expect(switchOf(card)).not.toBeChecked()
+  expect(await readSettings(page)).toMatchObject({ enabled: false, model: TYPED })
+})
+
+test('Remove endpoint takes the card back to never set up, without asking the endpoint', async ({
+  page,
+}) => {
+  await login(page)
+  const card = await openCard(page)
+  const before = seen.length
+
+  await card.getByRole('button', { name: 'Remove endpoint' }).click()
+  await confirmDialog(page, { confirm: 'Remove' })
+  await expect(card.getByLabel('Endpoint', { exact: true })).toHaveValue('')
+  await expect(card.getByLabel('Model', { exact: true })).toHaveValue('')
+  await expect(card.getByRole('button', { name: 'Remove endpoint' })).toHaveCount(0)
+  await expect(switchOf(card)).toBeDisabled()
+  await expect(card.getByRole('button', { name: 'Load models' })).toBeDisabled()
+  expect(await readSettings(page)).toMatchObject({
+    enabled: false,
+    host: '',
+    model: '',
+    keySet: false,
+  })
+  expect(seen.length).toBe(before)
+
+  // The Ask AI button is gone with it.
+  await page.goto('/firewall/rules')
+  await expect(page.getByRole('button', { name: 'Add rule' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Ask AI' })).toHaveCount(0)
 })

@@ -19,7 +19,7 @@ func TestStoreSeesAReplacementWithTheSameTimeAndSize(t *testing.T) {
 	fixed := time.Date(2026, 12, 9, 10, 11, 12, 0, time.UTC)
 	daemon := NewStore(dir)
 	daemon.now = func() time.Time { return fixed }
-	if err := daemon.Set(Settings{Model: "example-org/model-1", Key: "restored-key-aaaa"}); err != nil {
+	if err := daemon.Set(Settings{Endpoint: testEndpoint, Model: "example-org/model-1", Key: "restored-key-aaaa"}); err != nil {
 		t.Fatal(err)
 	}
 	if daemon.Get().Key != "restored-key-aaaa" {
@@ -31,7 +31,7 @@ func TestStoreSeesAReplacementWithTheSameTimeAndSize(t *testing.T) {
 	}
 	cli := NewStore(dir)
 	cli.now = func() time.Time { return fixed }
-	if err := cli.Set(Settings{Model: "example-org/model-1", Key: "restored-key-bbbb"}); err != nil {
+	if err := cli.Set(Settings{Endpoint: testEndpoint, Model: "example-org/model-1", Key: "restored-key-bbbb"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
@@ -47,7 +47,7 @@ func TestStoreSeesAReplacementWithTheSameTimeAndSize(t *testing.T) {
 func TestStoreRetriesAReadThatFailed(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	if err := NewStore(dir).Set(Settings{Enabled: true, Model: "example-org/model-1", Key: testKey}); err != nil {
+	if err := NewStore(dir).Set(ready()); err != nil {
 		t.Fatal(err)
 	}
 	s := NewStore(dir)
@@ -67,20 +67,27 @@ func TestStoreRetriesAReadThatFailed(t *testing.T) {
 	}
 }
 
-// A file that holds a key or a model Set would refuse reads as off.
-func TestStoreReadsAForbiddenFileAsOff(t *testing.T) {
+// A file that holds what Set would refuse reads as not set up.
+func TestStoreReadsAFileSetWouldRefuseAsOff(t *testing.T) {
 	t.Parallel()
+	const ep = `"endpoint":"https://api.example.com/v1"`
 	for name, content := range map[string]string{
-		"a forbidden vendor": `{"enabled":true,"model":"anthropic/claude-example","key":"` + testKey + `"}`,
-		"a key with a space": `{"enabled":true,"model":"example-org/model-1","key":"has a space"}`,
-		"a bad model name":   `{"enabled":true,"model":"not a model","key":"` + testKey + `"}`,
+		"a key with a space":        `{"enabled":false,` + ep + `,"model":"example-org/model-1","key":"has a space"}`,
+		"a bad model name":          `{"enabled":false,` + ep + `,"model":"not a model","key":"` + testKey + `"}`,
+		"an endpoint not normal":    `{"enabled":false,"endpoint":"HTTPS://API.example.com/v1/","key":"` + testKey + `"}`,
+		"an endpoint with userinfo": `{"enabled":false,"endpoint":"https://user:pw@api.example.com/v1","key":"` + testKey + `"}`,
+		"on without a mode":         `{"enabled":true,` + ep + `,"model":"example-org/model-1","key":"` + testKey + `"}`,
+		"an unknown mode":           `{"enabled":false,` + ep + `,"model":"example-org/model-1","mode":"magic"}`,
+		"a key and no endpoint":     `{"enabled":false,"key":"` + testKey + `"}`,
+		"a model and no endpoint":   `{"enabled":false,"model":"example-org/model-1"}`,
+		"on and no endpoint":        `{"enabled":true,"model":"example-org/model-1","mode":"schema","key":"` + testKey + `"}`,
 	} {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, "ai.json"), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := NewStore(dir).Get(); got != (Settings{Model: DefaultModel}) {
-			t.Errorf("%s: Get = %+v, want off", name, got)
+		if got := NewStore(dir).Get(); got != (Settings{}) {
+			t.Errorf("%s: Get = %+v, want not set up", name, got)
 		}
 	}
 }
@@ -89,7 +96,7 @@ func TestStoreReadsAForbiddenFileAsOff(t *testing.T) {
 // swaps the default logger.
 func TestStoreLogsAFaultOnce(t *testing.T) {
 	dir := t.TempDir()
-	if err := NewStore(dir).Set(Settings{Model: "example-org/model-1", Key: testKey}); err != nil {
+	if err := NewStore(dir).Set(Settings{Endpoint: testEndpoint, Model: "example-org/model-1", Key: testKey}); err != nil {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer

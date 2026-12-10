@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/backup"
 )
 
@@ -22,10 +23,12 @@ func TestStoreSeesAnotherWritersArchive(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	daemon, cli := NewStore(dir), NewStore(dir)
-	if err := daemon.Set(Settings{Key: testKey}); err != nil {
+	if err := daemon.Set(Settings{Endpoint: testEndpoint, Key: testKey}); err != nil {
 		t.Fatal(err)
 	}
-	if err := cli.Set(Settings{Enabled: true, Model: "example-org/model-2-longer-name", Key: "restored-key-value"}); err != nil {
+	other := ready()
+	other.Key = "restored-key-value"
+	if err := cli.Set(other); err != nil {
 		t.Fatal(err)
 	}
 	if got := daemon.Archive(); got == nil || got.Key != "restored-key-value" {
@@ -36,23 +39,21 @@ func TestStoreSeesAnotherWritersArchive(t *testing.T) {
 func TestStoreArchive(t *testing.T) {
 	t.Parallel()
 	s := NewStore(t.TempDir())
-	if err := s.Set(Settings{Model: "example-org/model-1"}); err != nil {
-		t.Fatal(err)
-	}
 	if s.Archive() != nil {
-		t.Error("off with no key, whatever the model, is no section")
+		t.Error("nothing saved is no section")
 	}
-	if err := s.Set(Settings{Model: "example-org/model-1", Key: testKey}); err != nil {
+	if err := s.Set(Settings{Endpoint: testEndpoint}); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Archive(); got == nil || got.Enabled || got.Key != testKey || got.Model != "example-org/model-1" {
-		t.Errorf("a saved key while off: %+v", got)
+	if got := s.Archive(); got == nil || got.Endpoint != testEndpoint || got.Enabled || got.Key != "" {
+		t.Errorf("an endpoint alone: %+v", got)
 	}
-	if err := s.Set(Settings{Enabled: true, Key: testKey}); err != nil {
+	if err := s.Set(ready()); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Archive(); got == nil || !got.Enabled || got.Model != DefaultModel {
-		t.Errorf("on: %+v", got)
+	want := backup.AISettings{Enabled: true, Endpoint: testEndpoint, Model: testModel, Mode: endpoint.ModeSchema, Key: testKey}
+	if got := s.Archive(); got == nil || *got != want {
+		t.Errorf("on: %+v, want %+v", got, want)
 	}
 }
 
@@ -63,23 +64,29 @@ func TestStoreRestore(t *testing.T) {
 	if err := s.Restore(nil); err == nil {
 		t.Error("restoring no section did not fail")
 	}
-	if err := s.Restore(&backup.AISettings{Enabled: true, Model: "example-org/model-1", Key: testKey}); err != nil {
+	in := backup.AISettings{Enabled: true, Endpoint: testEndpoint, Model: testModel, Mode: endpoint.ModeObject, Key: testKey}
+	if err := s.Restore(&in); err != nil {
 		t.Fatal(err)
 	}
-	if got := NewStore(dir).Get(); !got.Enabled || got.Model != "example-org/model-1" || got.Key != testKey {
+	if got := NewStore(dir).Get(); !got.Enabled || got.Endpoint != testEndpoint || got.Model != testModel || got.Mode != endpoint.ModeObject || got.Key != testKey {
 		t.Errorf("restored %+v", got)
 	}
-	if err := s.Restore(&backup.AISettings{Key: testKey}); err != nil {
+	// The pair is the archive's own: a section for another endpoint replaces
+	// the key with its own and never keeps this one.
+	other := backup.AISettings{Endpoint: "https://llm.example.org/v1"}
+	if err := s.Restore(&other); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Get(); got.Enabled || got.Model != DefaultModel {
+	if got := s.Get(); got.Enabled || got.Endpoint != other.Endpoint || got.Key != "" || got.Model != "" || got.Mode != "" {
 		t.Errorf("restored %+v", got)
 	}
 	before, _ := os.ReadFile(filepath.Join(dir, "ai.json"))
 	for name, bad := range map[string]*backup.AISettings{
-		"bad key":         {Key: "a b"},
-		"forbidden model": {Model: "google/gemma-example", Key: testKey},
-		"on without key":  {Enabled: true},
+		"bad key":           {Endpoint: testEndpoint, Key: "a b"},
+		"bad model":         {Endpoint: testEndpoint, Model: "a b"},
+		"on without a mode": {Enabled: true, Endpoint: testEndpoint, Model: testModel},
+		"no endpoint":       {Key: testKey},
+		"another normal":    {Endpoint: "https://API.example.com/v1"},
 	} {
 		if err := s.Restore(bad); err == nil {
 			t.Errorf("%s: no error", name)

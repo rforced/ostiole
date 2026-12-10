@@ -47,13 +47,18 @@ describe('BackupSection', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.resetAllMocks()
-    vi.mocked(api.ai.models).mockResolvedValue({ models: [] })
+    vi.mocked(api.ai.models).mockResolvedValue({
+      models: [],
+      state: 'none',
+      skipped: 0,
+      truncated: false,
+    })
     vi.mocked(api.ai.settings).mockResolvedValue({
       enabled: false,
       ready: false,
       model: 'acme/model-a',
+      host: 'api.example.com',
       keySet: false,
-      modelState: 'unknown',
     })
   })
 
@@ -71,6 +76,7 @@ describe('BackupSection', () => {
       enabled: true,
       ready: true,
       model: 'acme/model-a',
+      host: 'api.example.com',
     })
     const wrapper = open()
     await wrapper.get('#bk-restore-passphrase').setValue('pw')
@@ -125,6 +131,7 @@ describe('BackupSection', () => {
       enabled: true,
       ready: true,
       model: 'acme/model-a',
+      host: 'api.example.com',
     })
     const wrapper = open()
     await wrapper.get('#bk-restore-passphrase').setValue('pw')

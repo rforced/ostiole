@@ -19,9 +19,9 @@ fi
 # so nothing is ever run through it. Releases are asked of the stand-in
 # 28-updates.spec.ts runs, never of GitHub, and dynamic DNS writes to the
 # one 29-ddns.spec.ts runs, never to Cloudflare, and the AI assistant asks
-# the one 31-ai.spec.ts runs, never DeepInfra. Backups and log files go
-# beside the configuration, since the server may not write /var. Lists come
-# from servers the specs run on the loopback, which a router never reads.
+# the one 31-ai.spec.ts runs on the loopback, which a router never reads.
+# Backups and log files go beside the configuration, since the server may
+# not write /var. Lists come from servers the specs run on the loopback too.
 # Gateways answer as probes.json in the directory says, since the server
 # cannot probe.
 "$BIN" --config-dir "$DIR" --nft "$PWD/e2e/nft-stub.sh" --tc "$PWD/e2e/tc-stub.sh" \
@@ -30,7 +30,7 @@ fi
   --package-manager dnf \
   --update-api http://127.0.0.1:18096 \
   --cloudflare-api http://127.0.0.1:18097 \
-  --deepinfra-api http://127.0.0.1:18098 \
+  --ai-on-loopback \
   --lists-on-loopback \
   --fake-probes "$DIR/probes.json" \
   --backup-dir "$DIR/backups" \

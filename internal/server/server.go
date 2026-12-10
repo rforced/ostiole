@@ -208,8 +208,8 @@ type Deps struct {
 	// Audit keeps who did what; nil keeps nothing and answers 503 for the
 	// list. The engine records into the same log.
 	Audit *audit.Log
-	// AI is the rule assistant's settings, model catalog and DeepInfra
-	// client; with no store its endpoints answer 503.
+	// AI is the rule assistant's settings, model list cache and egress
+	// rule; with no store its endpoints answer 503.
 	AI AIDeps
 }
 
@@ -332,6 +332,28 @@ func hostDeps(d Deps) host.Deps {
 	return h
 }
 
+// httpTimeouts are the limits on a connection. There is no write timeout: a
+// log stream and a long call to the AI endpoint hold a response open.
+type httpTimeouts struct{ readHeader, read, idle time.Duration }
+
+// serveTimeouts are what Run serves with. A request body that is read to its
+// end clears the read deadline (net/http starts a background read then), so
+// ReadTimeout does not cancel a handler that is still working; a test pins it.
+var serveTimeouts = httpTimeouts{readHeader: 10 * time.Second, read: 30 * time.Second, idle: 120 * time.Second}
+
+// newHTTPServer is the server Run listens with, so a test can build the same
+// one with shorter timeouts.
+func newHTTPServer(addr string, handler http.Handler, logger *slog.Logger, t httpTimeouts) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: t.readHeader,
+		ReadTimeout:       t.read,
+		IdleTimeout:       t.idle,
+		ErrorLog:          log.New(serverLog{logger}, "", 0),
+	}
+}
+
 // Run serves until ctx is cancelled, then shuts down gracefully. With a
 // notifier it also watches for what to notify.
 func Run(ctx context.Context, cfg Config, d Deps, logger *slog.Logger) error {
@@ -340,14 +362,7 @@ func Run(ctx context.Context, cfg Config, d Deps, logger *slog.Logger) error {
 		go panics.Loop(ctx, logger, "notification watcher", api.watchConditions)
 		go panics.Loop(ctx, logger, "waf count", api.watchWAF)
 	}
-	srv := &http.Server{
-		Addr:              cfg.Listen,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		ErrorLog:          log.New(serverLog{logger}, "", 0),
-	}
+	srv := newHTTPServer(cfg.Listen, handler, logger, serveTimeouts)
 	srv.RegisterOnShutdown(api.endStreams)
 
 	// A certificate manager serves the certificate through a callback, so

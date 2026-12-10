@@ -2,143 +2,270 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 
 import ActionButton from '@/components/ActionButton.vue'
+import AppNotice from '@/components/AppNotice.vue'
 import ConfirmButton from '@/components/ConfirmButton.vue'
 import ErrorLine from '@/components/ErrorLine.vue'
 import FormField from '@/components/FormField.vue'
 import SectionCard from '@/components/SectionCard.vue'
 import ToggleRow from '@/components/ToggleRow.vue'
-import { api } from '@/lib/api'
 import { useAsync } from '@/lib/async'
 import { formatWhen } from '@/lib/format'
-import type { AiModel, AiSettingsRequest } from '@/lib/types.gen'
-import { useAiStore } from '@/stores/ai'
+import type { Mode } from '@/lib/types.gen'
+import { SELF_SIGNED, failureText, settingsText, staleSettings, useAiStore } from '@/stores/ai'
 
 const ai = useAiStore()
 
-const form = ref({ enabled: false, model: '' })
+const enabled = ref(false)
+const endpointInput = ref('')
+const model = ref('')
+const typingModel = ref(false)
 const keyInput = ref('')
 const replacing = ref(false)
-const tested = ref<{ ok: boolean; text: string } | null>(null)
+const keyCleared = ref(false)
+const failure = ref('')
+const tested = ref<{ ok: boolean; text: string; mode?: Mode } | null>(null)
 
+const savedEndpoint = computed(() => ai.settings?.endpoint ?? '')
+const savedModel = computed(() => ai.settings?.model ?? '')
+
+// A field the person has changed is theirs; a read of the settings moves the rest.
 watch(
   () => ai.settings,
   (s, was) => {
     if (!s) return
-    const keepModel = was && form.value.model !== was.model
-    form.value = { enabled: s.enabled, model: keepModel ? form.value.model : s.model }
+    enabled.value = s.enabled
+    if (!was || endpointInput.value === (was.endpoint ?? '')) endpointInput.value = s.endpoint ?? ''
+    if (!was || model.value === was.model) model.value = s.model
   },
   { immediate: true },
 )
 
-const keySet = computed(() => ai.settings?.keySet === true)
-const keyEditing = computed(() => !keySet.value || replacing.value)
-const typedKey = computed(() => keyInput.value.trim())
-const loaded = computed(() => (ai.models?.models ?? []).length > 0)
-
-const load = useAsync(async () => {
-  await Promise.all([ai.loadSettings(), ai.loadModels()])
-})
-onMounted(load.run)
-
-const price = (n: number) => `$${n.toFixed(2)}`
-
-function modelLabel(m: AiModel) {
-  const prices =
-    m.inPerM > 0 || m.outPerM > 0
-      ? ` · ${price(m.inPerM)} in, ${price(m.outPerM)} out per million tokens`
-      : ''
-  return `${m.id}${m.default ? ' (default)' : ''}${prices}`
-}
-
-const options = computed(() => {
-  const list = ai.models?.models ?? []
-  const rows = list.map((m) => ({ id: m.id, label: modelLabel(m) }))
-  if (form.value.model && !rows.some((r) => r.id === form.value.model)) {
-    rows.unshift({ id: form.value.model, label: form.value.model })
-  }
-  return rows
-})
-
-const modelHint = computed(() =>
-  loaded.value ? `Loaded ${formatWhen(ai.models?.fetchedAt)}.` : 'Models are not loaded.',
-)
-
-const REFUSED: Record<string, string> = {
-  deprecated: 'DeepInfra no longer offers this model for this use. Choose another.',
-  notZdr:
-    "This model is not covered by DeepInfra's zero-retention promise, or its vendor is not allowed. Choose another.",
-}
-const modelRefused = computed(() => REFUSED[ai.settings?.modelState ?? ''] ?? '')
-
-const keyHint = computed(() => {
-  if (!keySet.value) return 'Turning this on needs a saved key. It is never shown again.'
-  if (replacing.value) return 'The new key is saved here and never shown again.'
-  return 'Removing it does not revoke the key at DeepInfra. Older backups, remote and local, still hold it.'
-})
-
-const dirty = computed(() => typedKey.value !== '' || form.value.model !== ai.settings?.model)
-
-const saveCalls = computed(() => {
-  if (!ai.settings?.enabled) return ''
-  const key = typedKey.value !== ''
-  const model = form.value.model !== ai.settings?.model
-  if (key && model) return 'Checks the key and the model with DeepInfra.'
-  if (key) return 'Checks the key with DeepInfra.'
-  if (model) return 'Checks the model with DeepInfra.'
-  return ''
-})
-
-function settled() {
+/** The form as the saved settings have it. */
+function reseed() {
+  endpointInput.value = savedEndpoint.value
+  model.value = savedModel.value
+  typingModel.value = false
   keyInput.value = ''
   replacing.value = false
   tested.value = null
 }
 
-const save = useAsync(async () => {
-  const body: AiSettingsRequest = {
-    enabled: ai.settings?.enabled ?? false,
-    model: form.value.model,
+/** What the router makes of an address, for telling a change from a respelling. */
+function normalEndpoint(raw: string) {
+  const m = /^(https?):\/\/([^/?#]*)(.*)$/i.exec(raw.trim())
+  if (!m) return raw.trim()
+  const [, scheme = '', authority = '', rest = ''] = m
+  const kind = scheme.toLowerCase()
+  const host = authority.toLowerCase().replace(kind === 'http' ? /:80$/ : /:443$/, '')
+  const bare = rest.replace(/\/+$/, '')
+  // The router refuses an empty segment, so it is no respelling of any saved address.
+  if (bare.includes('//')) return raw.trim()
+  const path = bare.replace(/\/chat\/completions$/, '').replace(/\/+$/, '')
+  return `${kind}://${host}${path}`
+}
+
+const keySet = computed(() => ai.settings?.keySet === true)
+const typedKey = computed(() => keyInput.value.trim())
+const typedEndpoint = computed(() => normalEndpoint(endpointInput.value))
+
+const endpointDirty = computed(() => typedEndpoint.value !== savedEndpoint.value)
+const keyDirty = computed(() => typedKey.value !== '')
+const modelDirty = computed(() => model.value.trim() !== savedModel.value)
+const dirty = computed(() => endpointDirty.value || keyDirty.value || modelDirty.value)
+
+// A key saved for the endpoint that is saved goes with the save only while the endpoint stays.
+const keyEditing = computed(() => !keySet.value || replacing.value || endpointDirty.value)
+const dropsKey = computed(
+  () => keySet.value && endpointDirty.value && typedEndpoint.value !== '' && !keyDirty.value,
+)
+const turnsOff = computed(
+  () => ai.settings?.enabled === true && endpointDirty.value && typedEndpoint.value !== '',
+)
+
+const typedHttp = computed(() => /^http:\/\//i.test(endpointInput.value.trim()))
+const plainHttp = computed(() => typedHttp.value || ai.settings?.plainHttp === true)
+const httpLead = computed(() =>
+  typedHttp.value ? 'This endpoint uses plain http.' : 'The saved endpoint uses plain http.',
+)
+
+// The list is the saved endpoint's; with another address typed it belongs to no endpoint.
+const modelsState = computed(() => (endpointDirty.value ? 'none' : (ai.models?.state ?? 'none')))
+const listed = computed(
+  () => modelsState.value === 'listed' && (ai.models?.models ?? []).length > 0,
+)
+const choosing = computed(() => listed.value && !typingModel.value)
+// A model the list lacks stays chosen, and says so, so it is not taken for one the endpoint offers.
+const options = computed(() => {
+  const ids = (ai.models?.models ?? []).map((m) => m.id)
+  const lacking = model.value && !ids.includes(model.value)
+  return [
+    ...(lacking ? [{ id: model.value, label: `${model.value} (not in the list)` }] : []),
+    ...ids.map((id) => ({ id, label: id })),
+  ]
+})
+const skipped = computed(() => {
+  const n = endpointDirty.value ? 0 : (ai.models?.skipped ?? 0)
+  if (n === 0) return ''
+  return n === 1
+    ? '1 entry had a name Ostiole cannot use.'
+    : `${n} entries had names Ostiole cannot use.`
+})
+const cutShort = computed(() => !endpointDirty.value && ai.models?.truncated === true)
+const modelHint = computed(() => {
+  switch (modelsState.value) {
+    case 'listed':
+      return (ai.models?.models ?? []).length > 0
+        ? `Loaded ${formatWhen(ai.models?.fetchedAt)}.`
+        : "The endpoint listed no models. Type the model's name."
+    case 'unlisted':
+      return "This endpoint does not list its models. Type the model's name."
+    default:
+      return 'Models are not loaded.'
   }
-  if (typedKey.value) body.key = typedKey.value
-  await ai.save(body)
-  form.value.model = ai.settings?.model ?? form.value.model
-  settled()
 })
 
-const toggle = useAsync(async () => {
-  await ai.save({ enabled: form.value.enabled, model: ai.settings?.model ?? '' })
-  return true
+const keyHint = computed(() => {
+  if (!keySet.value) return 'Leave empty for a server that needs none. It is never shown again.'
+  if (keyEditing.value) return 'The new key is saved here and never shown again.'
+  return 'Removing it does not revoke the key at its provider. Older backups, remote and local, still hold it.'
 })
+
+// Only a save that leaves the endpoint alone and the assistant on asks the endpoint anything.
+const saveHint = computed(() =>
+  ai.settings?.enabled && dirty.value && !endpointDirty.value
+    ? 'Sends a short test request to the endpoint.'
+    : '',
+)
+
+/** No key went with a call that the endpoint answered 401. */
+const keyless = computed(() => !keySet.value)
+const saveKeyless = computed(() => !keyDirty.value && (!keySet.value || endpointDirty.value))
+
+/**
+ * Each action's failure as the one sentence the card shows, in place of an
+ * earlier one. A stale form is read again.
+ */
+function told<A extends unknown[], T>(
+  fn: (...args: A) => Promise<T>,
+  { saves = false, noKey = () => keyless.value } = {},
+) {
+  return async (...args: A) => {
+    failure.value = ''
+    try {
+      return await fn(...args)
+    } catch (e) {
+      if (staleSettings(e)) reseed()
+      const text = settingsText(e, { saved: saves, keyless: noKey() })
+      failure.value = text
+      throw new Error(text, { cause: e })
+    }
+  }
+}
+
+const load = useAsync(
+  told(async () => {
+    await Promise.all([ai.loadSettings(), ai.loadModels()])
+  }),
+)
+onMounted(load.run)
+
+const save = useAsync(
+  told(
+    async () => {
+      const reply = await ai.save({
+        enabled: ai.settings?.enabled ?? false,
+        endpoint: endpointInput.value.trim(),
+        model: model.value.trim(),
+        ...(typedKey.value ? { key: typedKey.value } : {}),
+      })
+      keyCleared.value = reply.keyCleared === true
+      reseed()
+    },
+    { saves: true, noKey: () => saveKeyless.value },
+  ),
+)
+
+const toggle = useAsync(
+  told(
+    async () => {
+      await ai.save({
+        enabled: enabled.value,
+        model: enabled.value ? pickedModel.value : savedModel.value,
+      })
+      keyCleared.value = false
+      tested.value = null
+      return true
+    },
+    { saves: true },
+  ),
+)
 
 async function setEnabled(on: boolean) {
-  form.value.enabled = on
-  if (!(await toggle.run())) form.value.enabled = ai.settings?.enabled ?? false
+  enabled.value = on
+  if (!(await toggle.run())) enabled.value = ai.settings?.enabled ?? false
 }
 
-const remove = useAsync(async () => {
-  await ai.save({ enabled: false, model: ai.settings?.model ?? '', clearKey: true })
-  settled()
-})
+const remove = useAsync(
+  told(
+    async () => {
+      await ai.save({ enabled: false, model: savedModel.value, clearKey: true })
+      keyCleared.value = false
+      keyInput.value = ''
+      replacing.value = false
+      tested.value = null
+    },
+    { saves: true },
+  ),
+)
 
-const refresh = useAsync(() => ai.refreshModels())
+const removeEndpoint = useAsync(
+  told(
+    async () => {
+      await ai.save({ enabled: false, endpoint: '', model: '' })
+      keyCleared.value = false
+      reseed()
+    },
+    { saves: true },
+  ),
+)
 
-const TEST_TEXT: Record<string, string> = {
-  format: 'This is not the shape of a DeepInfra key.',
-  no_key: 'No key is saved to test.',
-  auth: 'DeepInfra refused this key.',
-  quota: 'DeepInfra says this account is out of credit.',
-  upstream: 'DeepInfra could not be reached.',
-  timeout: 'DeepInfra did not answer in time.',
-  canceled: 'The check was cancelled.',
+const refresh = useAsync(told(() => ai.refreshModels()))
+
+const MODE_WORDS: Record<Mode, string> = {
+  'schema-effort': 'JSON schema, low reasoning effort',
+  schema: 'JSON schema',
+  object: 'JSON object',
+  prompt: 'none',
 }
+const NO_FORMAT =
+  'This endpoint accepts no reply format. Answers rely on the model following instructions and fail more often.'
 
-const test = useAsync(async () => {
+const test = useAsync(
+  told(async () => {
+    tested.value = null
+    const r = await ai.test()
+    tested.value = r.ok
+      ? {
+          ok: true,
+          mode: r.mode,
+          text: `The endpoint answered.${r.mode ? ` Reply format: ${MODE_WORDS[r.mode]}.` : ''}`,
+        }
+      : {
+          ok: false,
+          text: failureText(r.reason ?? '', keyless.value) ?? 'The endpoint could not be tested.',
+        }
+  }),
+)
+
+// A result is about the settings as they were tested.
+watch([endpointInput, model, keyInput], () => {
   tested.value = null
-  const r = await api.ai.testKey(typedKey.value)
-  tested.value = r.ok
-    ? { ok: true, text: 'DeepInfra accepts this key.' }
-    : { ok: false, text: TEST_TEXT[r.reason ?? ''] ?? 'The key could not be checked.' }
 })
+
+const shownMode = computed(() => (tested.value ? tested.value.mode : ai.settings?.mode))
+const formatLine = computed(() =>
+  !tested.value && shownMode.value ? `Reply format: ${MODE_WORDS[shownMode.value]}.` : '',
+)
 
 async function replace() {
   replacing.value = true
@@ -146,15 +273,15 @@ async function replace() {
   document.getElementById('ai-key')?.focus()
 }
 
+// Typing a key over a saved one replaces it, whichever way the field came to take it.
 function typeKey(e: Event) {
   keyInput.value = (e.target as HTMLInputElement).value
-  tested.value = null
+  if (keySet.value) replacing.value = true
 }
 
 function keepKey() {
   replacing.value = false
   keyInput.value = ''
-  tested.value = null
 }
 
 const busy = computed(
@@ -162,63 +289,157 @@ const busy = computed(
     save.busy.value ||
     toggle.busy.value ||
     remove.busy.value ||
+    removeEndpoint.busy.value ||
     refresh.busy.value ||
     test.busy.value,
 )
-const error = computed(
-  () =>
-    save.error.value ||
-    toggle.error.value ||
-    remove.error.value ||
-    refresh.error.value ||
-    test.error.value ||
-    load.error.value,
+
+const savedUsable = computed(() => savedEndpoint.value !== '' && savedModel.value !== '')
+const canLoad = computed(
+  () => savedEndpoint.value !== '' && !endpointDirty.value && !keyDirty.value,
 )
-const canSwitch = computed(() => ai.settings !== null && keySet.value)
+// An emptied field is no edit to save: Save stays off for it, so the other hints must not send there.
+const cleared = computed(() => typedEndpoint.value === '' && savedEndpoint.value !== '')
+const TYPE_BACK = 'Type the saved endpoint back first.'
+const loadHint = computed(() => {
+  if (canLoad.value) return "Asks the endpoint for its models. It sees this router's address."
+  if (cleared.value) return TYPE_BACK
+  return savedEndpoint.value === '' || endpointDirty.value
+    ? 'Save the endpoint first.'
+    : 'Save the changes first.'
+})
+const canTest = computed(() => savedUsable.value && !dirty.value)
+
+// Turning on saves the model that is picked and asks the endpoint, so the endpoint and the key must be the saved ones.
+const pickedModel = computed(() => model.value.trim())
+const canSwitchOn = computed(
+  () =>
+    savedEndpoint.value !== '' &&
+    pickedModel.value !== '' &&
+    !endpointDirty.value &&
+    !keyDirty.value,
+)
+const switchHint = computed(() => {
+  if (enabled.value) return ''
+  if (cleared.value) return TYPE_BACK
+  if (endpointDirty.value || keyDirty.value) return 'Save the changes first.'
+  if (savedEndpoint.value === '') return 'Save an endpoint first.'
+  if (pickedModel.value === '') return 'Pick a model first.'
+  if (modelDirty.value)
+    return 'Saves the model picked here and sends a short test request to the endpoint.'
+  return 'Sends a short test request to the endpoint.'
+})
+const testHint = computed(() => {
+  if (canTest.value) return 'Sends a short test request to the endpoint.'
+  if (cleared.value) return TYPE_BACK
+  return dirty.value ? 'Save the changes first.' : 'Save an endpoint and a model first.'
+})
+// The file is there and cannot be read, so the card shows it as not set up and nothing else clears it.
+const damaged = computed(() => ai.settings?.damaged === true)
+const clearsFile = computed(() => damaged.value && savedEndpoint.value === '')
+const removeEndpointText = computed(() => {
+  if (clearsFile.value) {
+    return 'The unreadable settings file is cleared. If it held a key, older backups may still hold it, so revoke it at its provider.'
+  }
+  const model = savedModel.value !== ''
+  const goes =
+    model && keySet.value ? 'the model and key go' : model ? 'the model goes' : 'the key goes'
+  const lead =
+    model || keySet.value
+      ? `The AI assistant turns off, and ${goes} with it.`
+      : 'The AI assistant turns off.'
+  return keySet.value
+    ? `${lead} Older backups still hold the key, so revoke it at its provider too.`
+    : lead
+})
 </script>
 
 <template>
   <SectionCard
-    title="AI assistant"
+    title="AI Assistant"
     intro="Drafts firewall entries from a question, and keeps the saved key when switched off."
   >
     <template #actions>
       <ToggleRow
         id="ai-enabled"
-        :model-value="form.enabled"
+        :model-value="enabled"
         variant="switch"
         label="Enabled"
-        aria-label="AI assistant enabled"
-        :disabled="!canSwitch || busy"
+        :hint="switchHint"
+        aria-label="AI Assistant enabled"
+        :disabled="!ai.settings || busy || (!enabled && !canSwitchOn)"
         @update:model-value="setEnabled($event as boolean)"
       />
     </template>
 
     <div class="space-y-4">
       <p class="max-w-3xl">
-        When this is on, each question is sent to DeepInfra with a list of this router's zones,
-        devices, aliases and rules. Names and addresses are replaced with stand-ins first. Of the
-        words you type, only common English words, firewall terms and product names are sent. Every
-        other word is replaced with a stand-in, and so is any word that is part of a name on this
-        router. Questions in other languages are mostly withheld and get poor answers. “Show what
-        will be sent” shows the exact text first. DeepInfra sees this router's public address and
-        bills your key.
+        When this is on, each question is sent to the endpoint below with a list of this router's
+        zones, devices, aliases and rules. Names and addresses are replaced with stand-ins first. Of
+        the words you type, only common English words, firewall terms and product names are sent.
+        Every other word is replaced with a stand-in, and so is any word that is part of a name on
+        this router. Questions in other languages are mostly withheld and get poor answers. “Show
+        what will be sent” shows the exact text first. Ostiole cannot know what the endpoint keeps:
+        whoever runs it can store and read what is sent. The endpoint sees this router's address,
+        and a key is billed by its provider.
       </p>
-      <p class="max-w-3xl text-sm text-ink-muted">
-        Turning the assistant on checks the key and the model with DeepInfra.
-      </p>
-      <ErrorLine v-if="error">{{ error }}</ErrorLine>
+      <ErrorLine v-if="failure">{{ failure }}</ErrorLine>
       <p v-if="!ai.settings && !load.error.value" class="text-ink-muted">Reading…</p>
 
       <template v-if="ai.settings">
         <div class="fields fields-card">
-          <FormField id="ai-key" label="DeepInfra key">
+          <FormField id="ai-endpoint" label="Endpoint" class="sm:col-span-2">
+            <input
+              id="ai-endpoint"
+              v-model="endpointInput"
+              type="text"
+              class="input font-mono"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              :disabled="busy"
+            />
+            <p class="text-sm text-ink-muted">
+              Up to and including /v1, as in https://api.example.com/v1.
+            </p>
+            <p class="text-sm text-ink-muted">{{ SELF_SIGNED }}</p>
+            <p v-if="typedEndpoint === '' && savedEndpoint" class="text-sm text-ink-muted">
+              Use Remove endpoint to clear it.
+            </p>
+            <AppNotice v-if="plainHttp" kind="warn">
+              {{ httpLead }} The key and every question travel unencrypted, to whatever answers at
+              this address or on this name. Ostiole allows this only for a private address. Prefer
+              the server's address or a host override to a name a device can claim.
+            </AppNotice>
+            <AppNotice v-if="damaged" kind="warn">
+              The settings file could not be read. Remove endpoint clears it, and saving an endpoint
+              replaces it.
+            </AppNotice>
+            <AppNotice v-if="turnsOff" kind="warn">
+              Saving a new endpoint turns the assistant off. Then load its models, pick one and turn
+              it on.
+            </AppNotice>
+            <div v-if="savedEndpoint || damaged" class="pt-1">
+              <ConfirmButton
+                label="Remove endpoint"
+                :question="clearsFile ? 'Clear the unreadable settings?' : 'Remove the endpoint?'"
+                :description="removeEndpointText"
+                :confirm-label="clearsFile ? 'Clear' : 'Remove'"
+                :busy="removeEndpoint.busy.value"
+                :disabled="busy"
+                @confirm="removeEndpoint.run"
+              />
+            </div>
+          </FormField>
+
+          <FormField id="ai-key" label="Key">
             <input
               id="ai-key"
               :type="keyEditing ? 'password' : 'text'"
               class="input font-mono"
               :value="keyEditing ? keyInput : 'A key is saved'"
               :readonly="!keyEditing"
+              :disabled="busy"
               autocomplete="new-password"
               spellcheck="false"
               @input="typeKey"
@@ -226,14 +447,14 @@ const canSwitch = computed(() => ai.settings !== null && keySet.value)
             <p class="text-sm text-ink-muted">{{ keyHint }}</p>
             <div v-if="keySet" class="flex flex-wrap items-center gap-3">
               <ActionButton
-                v-if="!replacing"
+                v-if="!keyEditing"
                 kind="link"
                 label="Replace"
                 :disabled="busy"
                 @click="replace"
               />
               <ActionButton
-                v-else
+                v-else-if="!endpointDirty"
                 kind="link"
                 label="Keep the saved key"
                 :disabled="busy"
@@ -242,73 +463,104 @@ const canSwitch = computed(() => ai.settings !== null && keySet.value)
               <ConfirmButton
                 label="Remove key"
                 question="Remove the key?"
-                description="The AI assistant turns off. Older backups still hold the key, so revoke it at DeepInfra too."
+                description="The AI assistant turns off. Older backups still hold the key, so revoke it at its provider too."
                 confirm-label="Remove"
                 :busy="remove.busy.value"
                 :disabled="busy"
                 @confirm="remove.run"
               />
             </div>
-            <div class="space-y-1 pt-2">
-              <ActionButton
-                label="Test key"
-                busy-label="Testing…"
-                :busy="test.busy.value"
-                :disabled="busy || (!keySet && typedKey === '')"
-                @click="test.run"
-              />
-              <p class="text-sm text-ink-muted">Checks the key with DeepInfra.</p>
-              <p
-                v-if="tested"
-                role="status"
-                class="text-sm"
-                :class="tested.ok ? 'text-ok' : 'text-bad'"
-              >
-                {{ tested.text }}
-              </p>
-            </div>
+            <AppNotice v-if="dropsKey" kind="warn">
+              Saving a new endpoint removes the saved key. Type its key here if it needs one.
+            </AppNotice>
+            <AppNotice v-if="keyCleared" kind="info" role="status">
+              The saved key was removed because the endpoint changed.
+            </AppNotice>
           </FormField>
 
           <FormField id="ai-model" label="Model">
-            <select id="ai-model" v-model="form.model" class="input" :disabled="!loaded || busy">
-              <option v-for="o in options" :key="o.id" :value="o.id">{{ o.label }}</option>
+            <select v-if="choosing" id="ai-model" v-model="model" class="input" :disabled="busy">
+              <option v-if="!model" value="" disabled>Choose a model</option>
+              <option v-for="o in options" :key="o.id" :value="o.id">
+                {{ o.label }}
+              </option>
             </select>
+            <input
+              v-else
+              id="ai-model"
+              v-model="model"
+              type="text"
+              class="input font-mono"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              :disabled="busy"
+            />
             <p class="text-sm text-ink-muted">{{ modelHint }}</p>
-            <ErrorLine v-if="modelRefused">{{ modelRefused }}</ErrorLine>
-            <p
-              v-else-if="ai.settings.inPerM !== undefined || ai.settings.outPerM !== undefined"
-              class="text-sm text-ink-muted"
-            >
-              {{ price(ai.settings.inPerM ?? 0) }} in, {{ price(ai.settings.outPerM ?? 0) }} out per
-              million tokens.
+            <p v-if="skipped" class="text-sm text-ink-muted">{{ skipped }}</p>
+            <p v-if="cutShort" class="text-sm text-ink-muted">
+              The list was cut short. Type the name of a model that is not shown.
             </p>
+            <ActionButton
+              v-if="listed && !typingModel"
+              kind="link"
+              label="Type a name instead"
+              :disabled="busy"
+              @click="typingModel = true"
+            />
+            <ActionButton
+              v-else-if="listed"
+              kind="link"
+              label="Choose from the list"
+              :disabled="busy"
+              @click="typingModel = false"
+            />
             <div class="space-y-1 pt-2">
               <ActionButton
                 label="Load models"
                 busy-label="Loading…"
                 :busy="refresh.busy.value"
-                :disabled="busy || !keySet"
+                :disabled="busy || !canLoad"
                 @click="refresh.run"
               />
-              <p class="text-sm text-ink-muted">
-                {{
-                  keySet
-                    ? "Asks DeepInfra for its model list. DeepInfra sees this router's public address."
-                    : 'Save a key first.'
-                }}
-              </p>
+              <p class="text-sm text-ink-muted">{{ loadHint }}</p>
             </div>
           </FormField>
         </div>
 
+        <div class="max-w-2xl space-y-1">
+          <ActionButton
+            label="Test"
+            busy-label="Testing…"
+            :busy="test.busy.value"
+            :disabled="busy || !canTest"
+            @click="test.run"
+          />
+          <p class="text-sm text-ink-muted">{{ testHint }}</p>
+          <p
+            v-if="tested"
+            role="status"
+            class="text-sm"
+            :class="tested.ok ? 'text-ok' : 'text-bad'"
+          >
+            {{ tested.text }}
+          </p>
+          <p v-else-if="formatLine" class="text-sm text-ink-muted">
+            {{ formatLine }}
+          </p>
+          <p v-if="shownMode === 'prompt'" class="text-sm text-ink-muted">
+            {{ NO_FORMAT }}
+          </p>
+        </div>
+
         <div class="flex max-w-2xl flex-wrap items-center justify-end gap-3 pt-2">
-          <p v-if="saveCalls" class="text-sm text-ink-muted">{{ saveCalls }}</p>
+          <p v-if="saveHint" class="text-sm text-ink-muted">{{ saveHint }}</p>
           <ActionButton
             kind="primary"
             label="Save"
             busy-label="Saving…"
             :busy="save.busy.value"
-            :disabled="busy || !dirty"
+            :disabled="busy || !dirty || typedEndpoint === ''"
             @click="save.run"
           />
         </div>

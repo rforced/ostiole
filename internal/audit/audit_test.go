@@ -312,18 +312,24 @@ func countLines(raw []byte) int {
 }
 
 func TestAIEventsNeverCarryAKey(t *testing.T) {
-	detail := AIDetail("", true, "example-org/model-1", AIKeySet)
-	if detail != "on, model example-org/model-1, key set" {
+	detail := AIDetail("", true, "api.example.com", "example-org/model-1", AIKeySet)
+	if detail != "on, endpoint api.example.com, model example-org/model-1, key set" {
 		t.Errorf("detail = %q", detail)
 	}
-	if got := AIDetail("restored from a backup", false, "m", AINoKey); got != "restored from a backup, off, model m, no key" {
+	if got := AIDetail("restored from a backup", false, "192.0.2.7:11434", "m", AINoKey); got != "restored from a backup, off, endpoint 192.0.2.7:11434, model m, no key" {
 		t.Errorf("restore detail = %q", got)
+	}
+	if got := AIDetail("", false, "api.example.com", "", AIKeyRemoved); got != "off, endpoint api.example.com, no model, key removed" {
+		t.Errorf("detail without a model = %q", got)
+	}
+	if got := AIDetail("unreadable settings cleared", false, "", "", ""); got != "unreadable settings cleared, off, no model" {
+		t.Errorf("detail with no word on the key = %q", got)
 	}
 	for _, c := range []struct {
 		ev   Event
 		want string
 	}{
-		{Event{Action: AISettings, Detail: detail}, "Changed the AI assistant settings: on, model example-org/model-1, key set"},
+		{Event{Action: AISettings, Detail: detail}, "Changed the AI assistant settings: on, endpoint api.example.com, model example-org/model-1, key set"},
 		{Event{Action: AISettings}, "Changed the AI assistant settings"},
 		{Event{Action: AIAsk}, "Asked the AI assistant"},
 	} {

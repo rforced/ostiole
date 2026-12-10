@@ -122,8 +122,10 @@ func TestLimiterOneInFlight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w := waitOf(t, func() error { _, err := l.hold("user:a"); return err }()); w < time.Second {
-		t.Errorf("wait = %v", w)
+	_, err = l.hold("user:a")
+	rl, ok := errors.AsType[*rateLimited](err)
+	if !ok || rl.code != "ask_busy" || rl.wait != 5*time.Second || rl.seconds() != 5 {
+		t.Errorf("a second ask by the same caller: %v", err)
 	}
 	if _, err := l.hold("user:b"); err != nil {
 		t.Errorf("another caller: %v", err)
@@ -135,6 +137,38 @@ func TestLimiterOneInFlight(t *testing.T) {
 		t.Fatalf("after the release: %v", err)
 	}
 	again()
+}
+
+// The daemon holds four asks whoever asks. A release, however often it is
+// called, gives back exactly one place.
+func TestLimiterHoldsFourAsksInTheDaemon(t *testing.T) {
+	t.Parallel()
+	l, _ := newClock()
+	var releases []func()
+	for i := range aiAsksInFlight {
+		release, err := l.hold(fmt.Sprintf("user:%d", i))
+		if err != nil {
+			t.Fatalf("ask %d: %v", i+1, err)
+		}
+		releases = append(releases, release)
+	}
+	_, err := l.hold("user:fifth")
+	rl, ok := errors.AsType[*rateLimited](err)
+	if !ok || rl.code != "ask_busy_router" || rl.wait != 5*time.Second {
+		t.Fatalf("the fifth ask: %v", err)
+	}
+	// The caller's own slot is the first answer when both hold.
+	if _, err := l.hold("user:0"); err == nil || func() string { rl, _ := errors.AsType[*rateLimited](err); return rl.code }() != "ask_busy" {
+		t.Errorf("a caller with an ask waiting: %v", err)
+	}
+	releases[0]()
+	releases[0]()
+	if _, err := l.hold("user:fifth"); err != nil {
+		t.Errorf("after one release: %v", err)
+	}
+	if _, err := l.hold("user:sixth"); err == nil {
+		t.Error("a double release gave back two places")
+	}
 }
 
 func TestLimiterForgetsCallersThatWentQuiet(t *testing.T) {

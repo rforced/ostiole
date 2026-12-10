@@ -104,8 +104,8 @@ describe('RemoteBackupSection', () => {
       enabled: false,
       ready: false,
       model: 'acme/model-a',
+      host: 'api.example.com',
       keySet: false,
-      modelState: 'unknown',
     })
   })
 
@@ -208,8 +208,14 @@ describe('RemoteBackupSection', () => {
       enabled: true,
       ready: true,
       model: 'acme/model-a',
+      host: 'api.example.com',
     })
-    vi.mocked(api.ai.models).mockResolvedValue({ models: [] })
+    vi.mocked(api.ai.models).mockResolvedValue({
+      models: [],
+      state: 'none',
+      skipped: 0,
+      truncated: false,
+    })
     const { wrapper } = await open()
     await must(wrapper.findAll('tbody tr')[0]).get('button').trigger('click')
     await flushPromises()

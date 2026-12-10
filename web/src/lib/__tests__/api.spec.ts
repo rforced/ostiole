@@ -207,24 +207,40 @@ function mockEachFetch(body: unknown) {
 describe('api ai', () => {
   afterEach(() => vi.unstubAllGlobals())
 
-  it('saves with PUT and tests the stored key with an empty body', async () => {
-    const fetch = mockFetch(200, { enabled: false, ready: false, model: 'acme/m' })
-    await api.ai.saveSettings({ enabled: false, model: 'acme/m', clearKey: true })
+  it('saves with PUT, and tests the saved settings, naming the stamp or sending nothing', async () => {
+    const fetch = mockFetch(200, { enabled: false, ready: false, model: 'acme/m', host: '' })
+    const body = {
+      enabled: false,
+      endpoint: 'https://api.example.com/v1',
+      model: 'acme/m',
+      basedOn: '',
+      clearKey: true,
+    }
+    await api.ai.saveSettings(body)
     const [url, init] = must(fetch.mock.calls[0])
     expect(url).toBe('/api/v1/ai/settings')
     expect(init.method).toBe('PUT')
     expect(init.headers['X-Requested-With']).toBe('ostiole')
-    expect(JSON.parse(must(init.body))).toEqual({ enabled: false, model: 'acme/m', clearKey: true })
+    expect(JSON.parse(must(init.body))).toEqual(body)
 
-    const stored = mockEachFetch({ ok: true })
-    await api.ai.testKey()
-    expect(JSON.parse(must(must(stored.mock.calls[0])[1].body))).toEqual({})
-    await api.ai.testKey('typed-key')
-    expect(JSON.parse(must(must(stored.mock.calls[1])[1].body))).toEqual({ key: 'typed-key' })
+    const stored = mockEachFetch({ ok: true, mode: 'object' })
+    await api.ai.test()
+    const [testUrl, testInit] = must(stored.mock.calls[0])
+    expect(testUrl).toBe('/api/v1/ai/test')
+    expect(testInit.method).toBe('POST')
+    expect(testInit.body).toBeUndefined()
+
+    await api.ai.test({ basedOn: 'T1' })
+    expect(JSON.parse(must(must(stored.mock.calls[1])[1].body))).toEqual({ basedOn: 'T1' })
   })
 
   it('sends an uploaded backup as base64, or the name of a copy', async () => {
-    const fetch = mockEachFetch({ enabled: true, ready: true, model: 'acme/m' })
+    const fetch = mockEachFetch({
+      enabled: true,
+      ready: true,
+      model: 'acme/m',
+      host: 'api.example.com',
+    })
     await api.ai.restore({ file: new File(['{"a":1}'], 'b.json'), passphrase: 'pw' })
     const [url, init] = must(fetch.mock.calls[0])
     expect(url).toBe('/api/v1/ai/settings/restore')
@@ -248,5 +264,8 @@ describe('api ai', () => {
     ])
     await api.ai.refreshModels()
     expect(must(fetch.mock.calls[2])[0]).toBe('/api/v1/ai/models/refresh')
+    expect(must(fetch.mock.calls[2])[1].body).toBeUndefined()
+    await api.ai.refreshModels({ basedOn: 'T1' })
+    expect(JSON.parse(must(must(fetch.mock.calls[3])[1].body))).toEqual({ basedOn: 'T1' })
   })
 })

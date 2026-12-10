@@ -41,7 +41,7 @@ func aiAuditEvents(t *testing.T, dir string) []audit.Event {
 // restore that leaves them alone logs nothing of them.
 func TestRestoreWithAIIsAudited(t *testing.T) {
 	t.Parallel()
-	file := aiBackupFile(t, `{"enabled":true,"model":"example-org/model-1","key":"`+aiTestKey+`"}`)
+	file := aiBackupFile(t, aiSection)
 	g := aiRouter(t)
 	g.eng = engine.New(g.store(), &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
 
@@ -58,7 +58,7 @@ func TestRestoreWithAIIsAudited(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("events = %+v, want one", got)
 	}
-	if want := "restored from a backup, on, model example-org/model-1, key set"; got[0].Detail != want || got[0].By.Kind != audit.Shell {
+	if want := "restored from a backup, on, endpoint api.example.com, model example-org/model-1, key set"; got[0].Detail != want || got[0].By.Kind != audit.Shell {
 		t.Errorf("event = %+v, want detail %q", got[0], want)
 	}
 	raw, err := os.ReadFile(filepath.Join(g.configDir, audit.FileName))
@@ -74,7 +74,7 @@ func TestRestoreWithAIIsAudited(t *testing.T) {
 // it cannot ask for confirmation, and not when the configuration is refused.
 func TestRestoreWithAIWritesNothingUntilTheRestoreSucceeds(t *testing.T) {
 	t.Parallel()
-	file := aiBackupFile(t, `{"enabled":true,"model":"example-org/model-1","key":"`+aiTestKey+`"}`)
+	file := aiBackupFile(t, aiSection)
 	settings := func(g *globals) string { return filepath.Join(g.configDir, "ai.json") }
 	quiet := func(t *testing.T, g *globals) {
 		t.Helper()

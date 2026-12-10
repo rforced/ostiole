@@ -12,12 +12,18 @@ import (
 	"github.com/spf13/cobra"
 
 	"ostiole/internal/ai"
+	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/backup"
 	"ostiole/internal/engine"
 	"ostiole/internal/model"
 	"ostiole/internal/nft/nfttest"
 	"ostiole/internal/store"
 )
+
+const aiTestEndpoint = "https://api.example.com/v1"
+
+// aiSection is an archived assistant section that is on.
+const aiSection = `{"enabled":true,"endpoint":"` + aiTestEndpoint + `","model":"example-org/model-1","mode":"schema","key":"` + aiTestKey + `"}`
 
 func aiRouter(t *testing.T) *globals {
 	t.Helper()
@@ -46,11 +52,11 @@ func TestBackupCarriesTheAISettings(t *testing.T) {
 	if _, err := runCmd(t, newBackupCmd(g), "-o", file); err != nil {
 		t.Fatal(err)
 	}
-	if raw, _ := os.ReadFile(file); strings.Contains(string(raw), `"ai"`) {
-		t.Error("a router that never used the assistant writes an ai section")
+	if raw, _ := os.ReadFile(file); strings.Contains(string(raw), `"assistant"`) {
+		t.Error("a router that never used the assistant writes an assistant section")
 	}
 
-	if err := g.aiStore().Set(ai.Settings{Enabled: true, Model: "example-org/model-1", Key: aiTestKey}); err != nil {
+	if err := g.aiStore().Set(ai.Settings{Enabled: true, Endpoint: aiTestEndpoint, Model: "example-org/model-1", Mode: endpoint.ModeObject, Key: aiTestKey}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := runCmd(t, newBackupCmd(g), "-o", file); err != nil {
@@ -64,7 +70,7 @@ func TestBackupCarriesTheAISettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.AI == nil || !a.AI.Enabled || a.AI.Model != "example-org/model-1" || a.AI.Key != aiTestKey {
+	if a.AI == nil || !a.AI.Enabled || a.AI.Endpoint != aiTestEndpoint || a.AI.Model != "example-org/model-1" || a.AI.Mode != endpoint.ModeObject || a.AI.Key != aiTestKey {
 		t.Errorf("AI = %+v", a.AI)
 	}
 
@@ -73,7 +79,7 @@ func TestBackupCarriesTheAISettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ = os.ReadFile(redacted)
-	if strings.Contains(string(raw), aiTestKey) || strings.Contains(string(raw), `"ai"`) {
+	if strings.Contains(string(raw), aiTestKey) || strings.Contains(string(raw), `"assistant"`) {
 		t.Error("a redacted backup carries the assistant's settings")
 	}
 }
@@ -94,7 +100,7 @@ func aiBackupFile(t *testing.T, section string) string {
 		if err := json.Unmarshal(raw, &file); err != nil {
 			t.Fatal(err)
 		}
-		file["ai"] = json.RawMessage(section)
+		file["assistant"] = json.RawMessage(section)
 		if raw, err = json.Marshal(file); err != nil {
 			t.Fatal(err)
 		}
@@ -108,7 +114,7 @@ func aiBackupFile(t *testing.T, section string) string {
 
 func TestRestoreWithAIWritesTheSettingsOnlyWhenAsked(t *testing.T) {
 	t.Parallel()
-	file := aiBackupFile(t, `{"enabled":true,"model":"example-org/model-1","key":"`+aiTestKey+`"}`)
+	file := aiBackupFile(t, aiSection)
 	g := aiRouter(t)
 	fake := &nfttest.Fake{}
 	g.eng = engine.New(g.store(), fake, nil, slog.New(slog.DiscardHandler))
@@ -118,7 +124,7 @@ func TestRestoreWithAIWritesTheSettingsOnlyWhenAsked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "AI assistant settings: on, example-org/model-1, key set\n") || strings.Contains(out, aiTestKey) {
+	if !strings.Contains(out, "AI assistant settings: on, example-org/model-1 at api.example.com, with a key\n") || strings.Contains(out, aiTestKey) {
 		t.Errorf("the report was\n%s", out)
 	}
 	if _, err := os.Stat(settings); err == nil {
@@ -140,11 +146,11 @@ func TestRestoreWithAIWritesTheSettingsOnlyWhenAsked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "restored the AI assistant settings; no call was made to DeepInfra") || strings.Contains(out, aiTestKey) {
+	if !strings.Contains(out, "restored the AI assistant settings; no call was made to the endpoint") || strings.Contains(out, aiTestKey) {
 		t.Errorf("the restore said\n%s", out)
 	}
 	got := g.aiStore().Get()
-	if !got.Enabled || got.Model != "example-org/model-1" || got.Key != aiTestKey {
+	if !got.Enabled || got.Endpoint != aiTestEndpoint || got.Model != "example-org/model-1" || got.Mode != endpoint.ModeSchema || got.Key != aiTestKey {
 		t.Errorf("settings = %+v", got)
 	}
 	info, err := os.Stat(settings)
@@ -159,11 +165,13 @@ func TestRestoreWithAIRefusesWhatItCannotRestoreBeforeChangingAnything(t *testin
 		section string
 		want    string
 	}{
-		"no section":        {``, "this backup holds no AI assistant settings"},
-		"an empty section":  {`{}`, "this backup holds no AI assistant settings"},
-		"an unreadable one": {`[]`, "the AI assistant settings in this backup cannot be read"},
-		"a forbidden model": {`{"model":"anthropic/claude-example","key":"k"}`, "the AI assistant settings in this backup cannot be read"},
-		"on without a key":  {`{"enabled":true}`, "the AI assistant settings in this backup cannot be read"},
+		"no section":             {``, "this backup holds no AI assistant settings"},
+		"an empty section":       {`{}`, "the AI assistant settings in this backup cannot be read"},
+		"an unreadable one":      {`[]`, "the AI assistant settings in this backup cannot be read"},
+		"a bad model":            {`{"endpoint":"` + aiTestEndpoint + `","model":"not a model"}`, "the AI assistant settings in this backup cannot be read"},
+		"a key and no endpoint":  {`{"model":"example-org/model-1","key":"k"}`, "the AI assistant settings in this backup cannot be read"},
+		"an endpoint not normal": {`{"endpoint":"HTTPS://API.example.com/v1/"}`, "the AI assistant settings in this backup cannot be read"},
+		"on without a mode":      {`{"enabled":true,"endpoint":"` + aiTestEndpoint + `","model":"example-org/model-1"}`, "the AI assistant settings in this backup cannot be read"},
 	} {
 		g := aiRouter(t)
 		fake := &nfttest.Fake{}
@@ -187,5 +195,26 @@ func TestRestoreReportsABadAISectionWithoutFailing(t *testing.T) {
 	out, err := runCmd(t, newRestoreCmd(g), aiBackupFile(t, `{"enabled":"yes"}`))
 	if err != nil || !strings.Contains(out, "the AI assistant settings in this backup cannot be read") {
 		t.Errorf("err = %v\n%s", err, out)
+	}
+}
+
+// The summary says it in the words of the restore preview in the web.
+func TestAISummaryLineWords(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		in   *backup.AISummary
+		want string
+	}{
+		{nil, ""},
+		{&backup.AISummary{Invalid: true}, "the AI assistant settings in this backup cannot be read"},
+		{&backup.AISummary{Enabled: true, Model: "example-org/model-1", Host: "api.example.com", KeySet: true}, "AI assistant settings: on, example-org/model-1 at api.example.com, with a key"},
+		{&backup.AISummary{Model: "example-org/model-1", Host: "api.example.com"}, "AI assistant settings: off, example-org/model-1 at api.example.com, without a key"},
+		{&backup.AISummary{Host: "api.example.com"}, "AI assistant settings: off, api.example.com, without a key"},
+		{&backup.AISummary{Model: "example-org/model-1"}, "AI assistant settings: off, example-org/model-1, without a key"},
+		{&backup.AISummary{}, "AI assistant settings: off, without a key"},
+	} {
+		if got := aiSummaryLine(tc.in); got != tc.want {
+			t.Errorf("%+v = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

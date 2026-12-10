@@ -46,7 +46,7 @@ watch(
 const restoreAi = useAsync(async () => {
   if (!props.aiSource) return
   await ai.loadSettings()
-  if (ai.settings?.keySet && !(await confirm.ask(overwrite()))) return
+  if ((ai.settings?.endpoint || ai.settings?.damaged) && !(await confirm.ask(overwrite()))) return
   await ai.restore(props.aiSource)
   restored.value = true
   emit('release')
@@ -67,12 +67,27 @@ watch(
 )
 
 function overwrite() {
-  const key = heldAi.value?.keySet
-    ? 'The key saved now is replaced by the one in this backup.'
-    : 'The key saved now is removed, because this backup holds none.'
+  const now = ai.settings?.keySet === true
+  const there = heldAi.value?.keySet === true
+  let key = ''
+  if (now) {
+    key = there
+      ? 'The key saved now is replaced by the one in this backup.'
+      : 'The key saved now is removed, because this backup holds none.'
+  } else if (there) {
+    key = "This backup's key is saved."
+  }
+  const unreadable = !ai.settings?.endpoint
   return {
     question: 'Replace the AI assistant settings?',
-    description: `${key} The assistant turns ${heldAi.value?.enabled ? 'on' : 'off'}.`,
+    description: [
+      unreadable ? 'The settings file could not be read. This restore replaces it.' : '',
+      key,
+      unreadable ? '' : `The endpoint and model are replaced${key ? ' too' : ''}.`,
+      `The assistant turns ${heldAi.value?.enabled ? 'on' : 'off'}.`,
+    ]
+      .filter(Boolean)
+      .join(' '),
     confirmLabel: 'Restore',
   }
 }
@@ -80,7 +95,8 @@ const heldLine = computed(() => {
   const held = heldAi.value
   if (!held || held.invalid) return ''
   const model = held.model ? `, ${held.model}` : ''
-  return `${held.enabled ? 'on' : 'off'}${model}, ${held.keySet ? 'with a key' : 'without a key'}`
+  const at = held.host ? `${held.model ? ' at' : ','} ${held.host}` : ''
+  return `${held.enabled ? 'on' : 'off'}${model}${at}, ${held.keySet ? 'with a key' : 'without a key'}`
 })
 
 /** "1 rule" or "3 rules"; pass the plural where an -s will not do. */

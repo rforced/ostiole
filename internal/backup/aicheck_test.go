@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"ostiole/internal/ai/endpoint"
 )
 
 func TestCheckAIKey(t *testing.T) {
@@ -41,26 +43,26 @@ func TestCheckAIKeyErrorHoldsNoKey(t *testing.T) {
 func TestCheckAIModel(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		id   string
-		want error
+		id string
+		ok bool
 	}{
-		{"deepseek-ai/DeepSeek-V4.1-Flash-1017", nil},
-		{"example-org/Model_3:8b+x", nil},
-		{"", ErrAIModelShape},
-		{strings.Repeat("a", 129), ErrAIModelShape},
-		{"a b", ErrAIModelShape},
-		{"a\"b", ErrAIModelShape},
-		{"model\n", ErrAIModelShape},
-		{"mödel", ErrAIModelShape},
-		{"anthropic/claude-example", ErrAIModelForbidden},
-		{"Anthropic/Claude-Example", ErrAIModelForbidden},
-		{"GOOGLE/gemma-example", ErrAIModelForbidden},
-		{"google/gemma-example", ErrAIModelForbidden},
-		{"notgoogle/model", nil},
-		{"google-ish/model", nil},
+		{"example-org/Model_3:8b+x", true},
+		{"llama3.1:8b-instruct-q4_K_M", true},
+		{"Qwen2.5-7B-Instruct-Q4_K_M.gguf", true},
+		{"/models/example-7b.Q4_K_M.gguf", true},
+		{"example-model@2026", true},
+		{"anthropic/claude-example", true},
+		{"google/gemma-example", true},
+		{strings.Repeat("a", 200), true},
+		{"", false},
+		{strings.Repeat("a", 201), false},
+		{"a b", false},
+		{"a\"b", false},
+		{"model\n", false},
+		{"mödel", false},
 	} {
-		if err := CheckAIModel(tc.id); !errors.Is(err, tc.want) {
-			t.Errorf("CheckAIModel(%q) = %v, want %v", tc.id, err, tc.want)
+		if err := CheckAIModel(tc.id); (err == nil) != tc.ok || err != nil && !errors.Is(err, endpoint.ErrModelShape) {
+			t.Errorf("CheckAIModel(%q) = %v, want ok=%v", tc.id, err, tc.ok)
 		}
 	}
 }

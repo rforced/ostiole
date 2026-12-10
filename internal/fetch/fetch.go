@@ -160,12 +160,6 @@ func (g *Getter) check(r rule, address string) error {
 	return g.allow(r, ip)
 }
 
-// PublicClient is the client that reaches the internet only, for a caller
-// that sends something a redirect must not carry along, an API key. It
-// checks each address when it dials and follows no redirect and no proxy,
-// where Get follows a redirect hop by hop.
-func PublicClient() *http.Client { return std.clients[public] }
-
 // KeyedClient is for a URL an administrator names that is sent a key. It
 // connects as a configured list does: an https URL to any address but this
 // router's own, loopback and link-local, an http one to this network only.

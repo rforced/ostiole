@@ -1,27 +1,33 @@
 #!/usr/bin/env bash
-# Live smoke test of the AI assistant against DeepInfra. By hand only: no CI
-# job and no gate runs it, since it spends a few cents of the key's credit.
+# Live smoke test of the AI assistant against an OpenAI-compatible endpoint you
+# name. By hand only: no CI job and no gate runs it, since it sends real
+# questions to a real endpoint and may spend credit.
 #
+#   OSTIOLE_AI_LIVE_URL=https://api.example.com/v1 OSTIOLE_AI_LIVE_MODEL=some-model \
 #   OSTIOLE_AI_LIVE_KEY=... scripts/ai-smoke.sh
 #
-# It starts a throwaway daemon in a scratch directory, saves the key there,
-# sends one invented configuration and five questions through the real
-# preview and ask endpoints, and prints pass or fail for each, with tokens
-# and latency. It also says whether DeepInfra took the strict schema with
-# its nullable objects. Every name and address in it is made up. The key
-# comes from the environment, is never printed or passed on a command line,
-# and goes with the scratch directory when the script ends.
+# It starts a throwaway daemon in a scratch directory, saves the endpoint, the
+# model and the key there (the save probes the endpoint, which prints the reply
+# format it settled on), lists the endpoint's models, sends one invented
+# configuration and five questions through the real preview and ask endpoints,
+# and prints pass or fail for each, with tokens and latency. Every name and
+# address in it is made up. The key comes from the environment, is never
+# printed or passed on a command line, and goes with the scratch directory when
+# the script ends.
 #
-# Optional: OSTIOLE_AI_LIVE_MODEL (default: the router's default model),
-# OSTIOLE_BIN (default bin/ostiole, built when missing) and
-# OSTIOLE_SMOKE_PORT (default 18197).
+# Required: OSTIOLE_AI_LIVE_URL, the endpoint up to and including /v1, and
+# OSTIOLE_AI_LIVE_MODEL.
+# Optional: OSTIOLE_AI_LIVE_KEY (a server on the LAN may need none),
+# OSTIOLE_AI_LIVE_LOOPBACK=1 (lets the daemon reach a model server on this
+# machine, which it refuses otherwise), OSTIOLE_BIN (default bin/ostiole, built
+# when missing) and OSTIOLE_SMOKE_PORT (default 18197).
 set -euo pipefail
 # The last command of a pipeline runs here, so call can set what its caller reads.
 shopt -s lastpipe
 cd "$(dirname "$0")/.."
 
-if [ -z "${OSTIOLE_AI_LIVE_KEY:-}" ]; then
-  echo "Set OSTIOLE_AI_LIVE_KEY to a DeepInfra key." >&2
+if [ -z "${OSTIOLE_AI_LIVE_URL:-}" ] || [ -z "${OSTIOLE_AI_LIVE_MODEL:-}" ]; then
+  echo "Set OSTIOLE_AI_LIVE_URL and OSTIOLE_AI_LIVE_MODEL." >&2
   exit 2
 fi
 if [ "$(id -u)" -eq 0 ]; then
@@ -52,7 +58,7 @@ trap 'exit 130' INT TERM
 
 # The configuration the questions are asked of. It is posted as a draft and
 # never applied. Names the closed list of kind words does not hold (lobelia,
-# quartz, example.net) and the documentation ranges must not reach DeepInfra.
+# quartz, example.net) and the documentation ranges must not reach the endpoint.
 FIXTURE="$(
   jq -c . <<'JSON'
 {
@@ -118,9 +124,11 @@ CHECKS=(
 # The daemon gets neither the key nor the host's network: a stub for each
 # tool it would run as root, no network backend, and the stand-in flags
 # web/e2e/serve.sh passes. Releases and dynamic DNS go to a loopback port
-# nothing listens on, so only the AI assistant can reach DeepInfra, and only
-# once the key is saved.
-env -u OSTIOLE_AI_LIVE_KEY "$BIN" --config-dir "$DIR" \
+# nothing listens on, so only the AI assistant can reach the endpoint, and only
+# once it is saved.
+LOOPBACK=()
+[ "${OSTIOLE_AI_LIVE_LOOPBACK:-}" = 1 ] && LOOPBACK=(--ai-on-loopback)
+env -u OSTIOLE_AI_LIVE_KEY "$BIN" --config-dir "$DIR" "${LOOPBACK[@]}" \
   --nft "$PWD/web/e2e/nft-stub.sh" --tc "$PWD/web/e2e/tc-stub.sh" \
   --smartctl "$PWD/web/e2e/smartctl-stub.sh" --network-backend none \
   --package-manager dnf \
@@ -168,14 +176,59 @@ ok || refused "could not set up the scratch daemon"
 jq -n --arg password "$PASSWORD" '{username: "smoke", password: $password}' | call POST /auth/login
 ok || refused "could not sign in to the scratch daemon"
 
+# A save names the stamp of the settings it was built from, empty for settings
+# never saved.
 call GET /ai/settings
-MODEL="${OSTIOLE_AI_LIVE_MODEL:-$(jq -r .model "$OUT")}"
+ok || refused "could not read the AI assistant settings"
+BASED_ON="$(jq -r '.updated // ""' "$OUT")"
+MODEL="$OSTIOLE_AI_LIVE_MODEL"
+# Only the host is printed: no userinfo, path or query, and the scheme and host in lower case.
+# An address that is no URL prints none of itself.
+HOST="$(printf '%s' "$OSTIOLE_AI_LIVE_URL" |
+  sed -nE 's|^[A-Za-z][A-Za-z0-9+.-]*://([^/?#@]*@)?([^/?#]+).*|\2|p' | tr '[:upper:]' '[:lower:]')"
+echo "endpoint host: ${HOST:-not a URL}"
 echo "model: $MODEL"
 
-# Saving turns it on, which asks DeepInfra about the key and the model.
-jq -n --arg model "$MODEL" '{enabled: true, model: $model, key: env.OSTIOLE_AI_LIVE_KEY}' |
+# A save that changes the endpoint leaves the assistant off and asks it nothing,
+# so the address, the model and the key go first. The second save turns it on,
+# which probes the endpoint in up to four request formats and stores the first
+# it accepts.
+save_refused() {
+  local code
+  code="$(jq -r '.code // ""' "$OUT")"
+  if [ "$code" = endpoint_refused ] && [ "${OSTIOLE_AI_LIVE_LOOPBACK:-}" != 1 ]; then
+    echo "For a model server on this machine, set OSTIOLE_AI_LIVE_LOOPBACK=1." >&2
+  fi
+  refused "$1"
+}
+
+jq -n --arg endpoint "$OSTIOLE_AI_LIVE_URL" --arg model "$MODEL" --arg based "$BASED_ON" \
+  '(env.OSTIOLE_AI_LIVE_KEY // "") as $key
+   | {enabled: false, endpoint: $endpoint, model: $model, basedOn: $based}
+     + (if $key != "" then {key: $key} else {} end)' |
   call PUT /ai/settings
-ok || refused "DeepInfra did not accept the key or the model"
+ok || save_refused "the endpoint, the model or the key was refused"
+jq -n --arg model "$MODEL" --slurpfile saved "$OUT" \
+  '{enabled: true, endpoint: $saved[0].endpoint, model: $model, basedOn: $saved[0].updated}' |
+  call PUT /ai/settings
+ok || save_refused "the endpoint did not accept the model or the key"
+MODE="$(jq -r '.mode // "none"' "$OUT")"
+case "$MODE" in
+  schema-effort) WORDS="JSON schema, low reasoning effort" ;;
+  schema) WORDS="JSON schema" ;;
+  object) WORDS="JSON object" ;;
+  prompt) WORDS="none, the model follows the instructions in the text" ;;
+  *) WORDS="$MODE" ;;
+esac
+echo "reply format: $MODE ($WORDS)"
+
+# The list is a convenience, so a refusal here is only reported.
+call POST /ai/models/refresh </dev/null
+if ok; then
+  echo "models: $(jq -r '.state + ", " + (.models | length | tostring) + " listed, " + (.skipped | tostring) + " left out"' "$OUT")"
+else
+  echo "models: not loaded ($(jq -r '.code // .error // "no reason given"' "$OUT"))"
+fi
 
 failed=0
 accepted=0
@@ -232,9 +285,9 @@ for i in "${!QUESTIONS[@]}"; do
 done
 
 if [ "$accepted" = 1 ]; then
-  echo "strict schema with nullable objects: accepted"
+  echo "the endpoint answered in reply format $MODE"
 else
-  echo "strict schema with nullable objects: not shown to be accepted (no ask got an answer)"
+  echo "no ask got an answer in reply format $MODE"
   failed=$((failed + 1))
 fi
 echo "tokens: $tokens_in in, $tokens_out out"

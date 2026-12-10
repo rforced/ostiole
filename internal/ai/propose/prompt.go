@@ -1,5 +1,12 @@
 package propose
 
+import (
+	"bytes"
+	"encoding/json"
+
+	"ostiole/internal/ai/endpoint"
+)
+
 const systemText = `You turn a request about a router's firewall into a proposal of new items for Ostiole, a Linux firewall managed from a web interface. A person reviews every item before anything changes. Answer only with the JSON the schema describes.
 
 Stand-ins
@@ -26,8 +33,25 @@ Scope
 - When the request is ambiguous, or a stand-in you would need is missing, return no items and ask one question in explanation.
 - Descriptions are short plain text. Warnings are short plain sentences about risks the person should weigh.`
 
-// Prompt builds the two messages of one ask. The system text is fixed. The
-// user message is the context, then the scanned question, both data.
-func Prompt(context, question string) (system, user string) {
-	return systemText, context + "\n\nRequest:\n" + question
+// schemaText is appended to the system text when the endpoint was not given
+// the schema as a reply format, so the model still sees what to answer with.
+const schemaText = `
+
+Reply format
+- Answer with one JSON object and nothing else: no text before or after it.
+- The object must follow this JSON Schema exactly:
+`
+
+// Prompt builds the two messages of one ask. The system text is fixed for a
+// mode that sends the schema as a reply format; for the two that cannot
+// (endpoint.Mode.SchemaInText) it ends with the schema. The user message is
+// the context, then the scanned question, both data.
+func Prompt(context, question string, mode endpoint.Mode) (system, user string) {
+	system = systemText
+	if mode.SchemaInText() {
+		var compact bytes.Buffer
+		_ = json.Compact(&compact, Schema()) // a constant that its own test parses
+		system += schemaText + compact.String()
+	}
+	return system, context + "\n\nRequest:\n" + question
 }

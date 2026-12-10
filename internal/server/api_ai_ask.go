@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"ostiole/internal/ai"
+	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/ai/propose"
 	"ostiole/internal/ai/pseudo"
 	"ostiole/internal/audit"
@@ -103,10 +103,12 @@ func (a *api) aiPrivateNames() []string {
 }
 
 // planAI builds the stand-ins for the draft and the question and the text
-// that would go out. The same draft, devices and question give the same
-// text, which is what the hash relies on. A question the scanner will not
-// send is a 400 with its message.
-func (a *api) planAI(cfg *model.Config, question string) (*aiPlan, error) {
+// that would go out in the request shape mode. The same draft, devices,
+// question and mode give the same text, which is what the hash relies on. A
+// question the scanner will not send is a 400 with its message. It never
+// reads the settings, so the text and the request shape of one ask come from
+// one snapshot.
+func (a *api) planAI(cfg *model.Config, question string, mode endpoint.Mode) (*aiPlan, error) {
 	m := pseudo.Build(cfg, a.aiDevices())
 	m.AddPrivate(a.aiPrivateNames()...)
 	text, ambiguous, err := m.Question(question)
@@ -117,7 +119,7 @@ func (a *api) planAI(cfg *model.Config, question string) (*aiPlan, error) {
 		return nil, err
 	}
 	background, truncated := m.Context()
-	system, user := propose.Prompt(background, text)
+	system, user := propose.Prompt(background, text, mode)
 	outgoing := "System:\n" + system + "\n\nUser:\n" + user
 	sum := sha256.Sum256([]byte(outgoing))
 	if ambiguous == nil {
@@ -149,7 +151,7 @@ func (a *api) aiPreview(w http.ResponseWriter, r *http.Request) error {
 	if err := a.limits.take("preview", a.limiterKey(r)); err != nil {
 		return err
 	}
-	plan, err := a.planAI(cfg, question)
+	plan, err := a.planAI(cfg, question, a.assistant.Store.Get().Mode)
 	if err != nil {
 		return err
 	}
@@ -158,8 +160,10 @@ func (a *api) aiPreview(w http.ResponseWriter, r *http.Request) error {
 }
 
 // aiAsk sends the pseudonymised question to the model and answers with the
-// proposal the server checked, or why there is none. It calls DeepInfra only
-// for the feature that is on with a key saved, after every local check.
+// proposal the server checked, or why there is none. It calls the endpoint
+// only for the feature that is on with an endpoint, a model and a probed mode
+// saved, after every local check, and makes one call in the stored mode: a
+// refusal of that shape fails the ask and changes nothing.
 func (a *api) aiAsk(w http.ResponseWriter, r *http.Request) error {
 	var req aiAskRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -173,8 +177,8 @@ func (a *api) aiAsk(w http.ResponseWriter, r *http.Request) error {
 	switch {
 	case !s.Enabled:
 		return &aiRefusal{status: http.StatusConflict, code: "ai_off", msg: "the AI assistant is off"}
-	case s.Key == "":
-		return &aiRefusal{status: http.StatusConflict, code: "no_key", msg: "the AI assistant has no key saved"}
+	case s.Endpoint == "" || s.Model == "" || s.Mode == "":
+		return &aiRefusal{status: http.StatusConflict, code: "not_set_up", msg: "the AI assistant has no endpoint, model or tested request format saved"}
 	}
 	who := a.limiterKey(r)
 	release, err := a.limits.hold(who)
@@ -182,7 +186,7 @@ func (a *api) aiAsk(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	defer release()
-	plan, err := a.planAI(cfg, question)
+	plan, err := a.planAI(cfg, question, s.Mode)
 	if err != nil {
 		return err
 	}
@@ -199,26 +203,18 @@ func (a *api) aiAsk(w http.ResponseWriter, r *http.Request) error {
 	}
 	a.record(r, audit.AIAsk, "", "")
 
-	log := askLog{user: a.actor(r).Name, model: s.Model, start: time.Now()}
+	log := askLog{user: a.actor(r).Name, host: s.Host(), model: s.Model, start: time.Now()}
 	defer func() { log.write(r.Context(), a.assistant.Log) }()
-	ctx, cancel := context.WithTimeout(r.Context(), ai.ChatTimeout)
+	ctx, cancel := a.aiContext(r, "ask")
 	defer cancel()
-	state, err := a.assistant.Catalog.Allowed(ctx, s.Model)
-	if err != nil {
-		return log.fail(err)
-	}
-	if state != ai.StateOK {
-		log.outcome, log.reason = "failed", "model_unavailable"
-		return &aiRefusal{status: http.StatusBadGateway, code: "model_unavailable", msg: "this model is not available for the assistant any more"}
-	}
-	reply, err := a.assistant.Client.Chat(ctx, s.Key, ai.ChatRequest{
-		Model: s.Model, System: plan.system, User: plan.user, Schema: propose.Schema(),
+	reply, err := a.aiClient(s.Endpoint).Chat(ctx, s.Key, endpoint.ChatRequest{
+		Model: s.Model, System: plan.system, User: plan.user, Schema: propose.Schema(), Mode: s.Mode,
 	})
 	if err != nil {
 		return log.fail(err)
 	}
 	log.in, log.out = reply.Usage.In, reply.Usage.Out
-	out := aiAskReply{Model: s.Model, Truncated: plan.preview.Truncated, Masked: plan.preview.Masked, Usage: &aiUsage{In: reply.Usage.In, Out: reply.Usage.Out, CostUSD: reply.Usage.CostUSD}}
+	out := aiAskReply{Model: s.Model, Truncated: plan.preview.Truncated, Masked: plan.preview.Masked, Usage: &aiUsage{In: reply.Usage.In, Out: reply.Usage.Out}}
 	finish := func(status aiAskStatus, reason string) error {
 		out.Status, out.Reason = status, reason
 		log.outcome, log.reason = string(status), reason
@@ -264,42 +260,50 @@ func (a *api) aiAsk(w http.ResponseWriter, r *http.Request) error {
 	return finish(aiAskProposal, "")
 }
 
-// askLog is the daemon's line for one ask: who, which model, what it cost
-// and how it ended. It never holds the question, the outgoing text, the
-// reply or the map.
+// askLog is the daemon's line for one ask: who, which endpoint host and model,
+// how many tokens it counted and how it ended. It never holds the question,
+// the outgoing text, the reply, the map or the endpoint's path.
 type askLog struct {
-	user, model string
-	start       time.Time
-	in, out     int64
-	outcome     string
-	reason      string
-	status      int
-	requestID   string
+	user, host, model string
+	start             time.Time
+	in, out           int64
+	outcome           string
+	reason            string
+	status            int
+	requestID         string
 }
 
 func (l *askLog) fail(err error) error {
 	l.outcome = "failed"
-	e, ok := errors.AsType[*ai.Error](err)
+	e, ok := errors.AsType[*endpoint.Error](err)
 	if !ok {
-		l.reason = string(ai.ReasonUpstream)
-		return &aiRefusal{status: http.StatusBadGateway, code: "upstream", msg: "DeepInfra did not answer properly"}
+		l.reason = string(endpoint.ReasonUpstream)
+		return &aiRefusal{status: http.StatusBadGateway, code: "upstream", msg: "the endpoint did not answer properly"}
 	}
 	l.reason, l.status, l.requestID = string(e.Reason), e.Status, e.RequestID
+	refuse := func(code, msg string) error { return &aiRefusal{status: http.StatusBadGateway, code: code, msg: msg} }
 	switch e.Reason {
-	case ai.ReasonAuth:
-		return &aiRefusal{status: http.StatusBadGateway, code: "auth", msg: "DeepInfra refused the API key"}
-	case ai.ReasonQuota:
-		return &aiRefusal{status: http.StatusBadGateway, code: "quota", msg: "DeepInfra says the account is out of credit"}
-	case ai.ReasonTimeout:
-		return &aiRefusal{status: http.StatusBadGateway, code: "timeout", msg: "DeepInfra did not answer in time"}
-	case ai.ReasonConfig:
-		return &aiRefusal{status: http.StatusBadGateway, code: "model_unavailable", msg: "DeepInfra does not accept this model or request"}
-	case ai.ReasonTooLarge:
-		return &aiRefusal{status: http.StatusBadGateway, code: "too_large", msg: "the request is larger than this model accepts"}
-	case ai.ReasonCanceled:
-		return &aiRefusal{status: http.StatusBadGateway, code: "canceled", msg: "the request was cancelled"}
+	case endpoint.ReasonAuth:
+		return refuse("auth", "the endpoint refused the API key")
+	case endpoint.ReasonQuota:
+		return refuse("quota", "the endpoint says the account is out of credit")
+	case endpoint.ReasonTimeout:
+		return refuse("timeout", "the endpoint did not answer within three minutes")
+	case endpoint.ReasonModel:
+		return refuse("model_unavailable", "the endpoint does not know this model")
+	case endpoint.ReasonTooLarge:
+		return refuse("too_large", "the request is larger than this model accepts")
+	case endpoint.ReasonRequest:
+		return refuse("request_refused", "the endpoint refused the request")
+	case endpoint.ReasonEndpoint:
+		return refuse("endpoint_refused", endpointRefusedText(e.Cause))
+	case endpoint.ReasonCanceled:
+		return refuse("canceled", "the request was cancelled")
 	}
-	return &aiRefusal{status: http.StatusBadGateway, code: "upstream", msg: "DeepInfra did not answer properly"}
+	if e.UnknownHost {
+		return refuse("unknown_host", unknownHostText)
+	}
+	return refuse("upstream", "the endpoint did not answer properly")
 }
 
 // write logs the ask at every level, like a sign-in, since it is the record
@@ -312,7 +316,7 @@ func (l *askLog) write(ctx context.Context, lg *slog.Logger) {
 		l.outcome = "failed"
 	}
 	attrs := []any{
-		"user", l.user, "model", l.model, "in", l.in, "out", l.out,
+		"user", l.user, "host", l.host, "model", l.model, "in", l.in, "out", l.out,
 		"latency_ms", time.Since(l.start).Milliseconds(), "outcome", l.outcome,
 	}
 	if l.reason != "" {

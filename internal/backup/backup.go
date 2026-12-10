@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/auth"
 	"ostiole/internal/model"
 )
@@ -55,12 +56,14 @@ type Archive struct {
 	Users []auth.User `json:"users,omitempty"`
 	// AI carries the AI assistant's settings and key, which live in their
 	// own file and not in the configuration. It is left out of a redacted
-	// backup, and of one from a router that never used the feature.
-	AI *AISettings `json:"ai,omitempty"`
+	// backup, and of one from a router that never set the feature up. Its
+	// key in the file is not "ai": a build that read the section an earlier
+	// build wrote under that name must see none here.
+	AI *AISettings `json:"assistant,omitempty"`
 	// Redacted says every secret was blanked before the file was written,
 	// so restoring it loads a draft that needs them typed back in.
 	Redacted bool `json:"redacted,omitempty"`
-	// AIInvalid says the file had an ai section that could not be read, so
+	// AIInvalid says the file had an assistant section that could not be read, so
 	// Parse dropped it. It is never written.
 	AIInvalid bool `json:"-"`
 
@@ -70,44 +73,65 @@ type Archive struct {
 }
 
 // AISettings is the AI assistant's section of an archive: the switch, the
-// model and the key, as the settings file holds them. It is defined here so
-// this package does not import the assistant's.
+// endpoint, the model, the request mode and the key, as the settings file
+// holds them. It is defined here so this package does not import the
+// assistant's.
 type AISettings struct {
-	Enabled bool   `json:"enabled"`
-	Model   string `json:"model,omitempty"`
-	Key     string `json:"key,omitempty"`
+	Enabled  bool          `json:"enabled"`
+	Endpoint string        `json:"endpoint"`
+	Model    string        `json:"model,omitempty"`
+	Mode     endpoint.Mode `json:"mode,omitempty"`
+	Key      string        `json:"key,omitempty"`
 }
 
-// String hides the key, so a log line or an error that formats the section
-// cannot carry it.
+// String hides the key and the path of the endpoint, so a log line or an
+// error that formats the section cannot carry either.
 func (s AISettings) String() string {
 	key := "unset"
 	if s.Key != "" {
 		key = "set"
 	}
-	return fmt.Sprintf("{enabled:%t model:%s key:%s}", s.Enabled, s.Model, key)
+	return fmt.Sprintf("{enabled:%t host:%s model:%s mode:%s key:%s}", s.Enabled, aiHost(s.Endpoint), s.Model, s.Mode, key)
+}
+
+// aiHost is the host of an endpoint that is in its normal form, and
+// "invalid" for any other that is not empty, since only a normal form is
+// known to hold no credential.
+func aiHost(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if n, err := endpoint.Parse(raw); err != nil || n != raw {
+		return "invalid"
+	}
+	return endpoint.Host(raw)
 }
 
 // GoString is String for %#v.
 func (s AISettings) GoString() string { return s.String() }
 
-// OrNil is the section as an archive carries it: nil when the feature is
-// off and holds no key, whatever the model says, so a router that never used
-// it writes the archive it always did.
+// OrNil is the section as an archive carries it: nil when there is no
+// endpoint, so a router that never set the feature up writes the archive it
+// always did.
 func (s *AISettings) OrNil() *AISettings {
-	if s == nil || !s.Enabled && s.Key == "" {
+	if s == nil || s.Endpoint == "" {
 		return nil
 	}
 	c := *s
 	return &c
 }
 
-// valid says the section is one a restore may write: the key and the model
-// have the right shape, and the feature is not on without a key.
+// valid says the section is one a restore may write: the endpoint is a
+// normal form, the key, the model and the mode have the right shape, and the
+// feature is not on without a model and a mode.
 func (s *AISettings) valid() bool {
+	if n, err := endpoint.Parse(s.Endpoint); err != nil || n != s.Endpoint {
+		return false
+	}
 	return (s.Key == "" || CheckAIKey(s.Key) == nil) &&
 		(s.Model == "" || CheckAIModel(s.Model) == nil) &&
-		(!s.Enabled || s.Key != "")
+		(s.Mode == "" || s.Mode.Valid()) &&
+		(!s.Enabled || s.Model != "" && s.Mode != "")
 }
 
 // Options tune what Create puts in the archive.
@@ -192,12 +216,13 @@ func (a *Archive) Encrypted() bool { return a.passphrase != "" }
 func Parse(raw []byte) (*Archive, error) {
 	// The configuration is read on its own, so one an older Ostiole wrote
 	// is brought up to date and restores like one saved today.
-	// The ai section is read on its own too: a wrong type in it must not
-	// fail a restore of the configuration, which an operator may press.
+	// The assistant section is read on its own too: a wrong type in it must
+	// not fail a restore of the configuration, which an operator may press.
+	// An "ai" section, the key an earlier build wrote, is not read.
 	var file struct {
 		Archive
 		Config json.RawMessage `json:"config"`
-		AI     json.RawMessage `json:"ai"`
+		AI     json.RawMessage `json:"assistant"`
 	}
 	if err := json.Unmarshal(raw, &file); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrNotABackup, err)
@@ -296,9 +321,11 @@ type Summary struct {
 
 // AISummary describes the AI assistant section of a backup.
 type AISummary struct {
-	Enabled bool   `json:"enabled"`
-	Model   string `json:"model,omitempty"`
-	KeySet  bool   `json:"keySet"`
+	Enabled bool `json:"enabled"`
+	// Host is where the endpoint is, without its path.
+	Host   string `json:"host,omitempty"`
+	Model  string `json:"model,omitempty"`
+	KeySet bool   `json:"keySet"`
 	// Invalid says the file had a section that could not be read.
 	Invalid bool `json:"invalid,omitempty"`
 }
@@ -322,7 +349,7 @@ func (a *Archive) Summary() Summary {
 	}
 	switch {
 	case a.AI != nil:
-		s.AI = &AISummary{Enabled: a.AI.Enabled, Model: a.AI.Model, KeySet: a.AI.Key != ""}
+		s.AI = &AISummary{Enabled: a.AI.Enabled, Host: aiHost(a.AI.Endpoint), Model: a.AI.Model, KeySet: a.AI.Key != ""}
 	case a.AIInvalid:
 		s.AI = &AISummary{Invalid: true}
 	}
