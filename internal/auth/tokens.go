@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"ostiole/internal/atomicfile"
@@ -106,6 +107,9 @@ type Tokens struct {
 	path string
 	now  func() time.Time
 
+	// Lock order: the file lock, then mu, and nothing takes a file lock while
+	// holding mu. Across stores, tokens come before users: Adopt calls into
+	// the accounts under mu, and nothing in Service may call Tokens.
 	mu     sync.RWMutex
 	tokens map[string]Token
 	loaded stamp
@@ -219,6 +223,34 @@ func (t *Tokens) refresh() {
 	_ = t.reloadLocked(false)
 }
 
+// tokensLockFile is the lock the writers of the tokens file take, beside it.
+// It is not the users file's lock, so the two have no order between them.
+const tokensLockFile = ".tokens.lock"
+
+// exclusive runs fn with the tokens file locked against other processes and
+// read fresh, and the tokens locked against this one, so what fn checks is
+// still true when it writes.
+func (t *Tokens) exclusive(fn func() error) error {
+	dir := filepath.Dir(t.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, tokensLockFile), os.O_CREATE|os.O_RDONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("lock %s: %w", t.path, err)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	// Read every time, whatever the stamp says: what fn checks must be what
+	// is in the file at this moment, and the stamp cannot promise that.
+	_ = t.reloadLocked(true)
+	return fn()
+}
+
 func (t *Tokens) save() error {
 	t.sweep(t.now())
 	f := tokensFile{Version: 1}
@@ -320,17 +352,20 @@ func (t *Tokens) Create(name string, role Role, ttl time.Duration, createdBy, ow
 		expires := tok.CreatedAt.Add(ttl)
 		tok.ExpiresAt = &expires
 	}
-	t.refresh()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for _, existing := range t.tokens {
-		if strings.EqualFold(existing.Name, name) {
-			return Token{}, "", fmt.Errorf("a token called %q already exists", name)
+	err = t.exclusive(func() error {
+		for _, existing := range t.tokens {
+			if strings.EqualFold(existing.Name, name) {
+				return fmt.Errorf("a token called %q already exists", name)
+			}
 		}
-	}
-	t.tokens[tok.ID] = tok
-	if err := t.save(); err != nil {
-		delete(t.tokens, tok.ID)
+		t.tokens[tok.ID] = tok
+		if err := t.save(); err != nil {
+			delete(t.tokens, tok.ID)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
 		return Token{}, "", err
 	}
 	shown := tok
@@ -340,16 +375,15 @@ func (t *Tokens) Create(name string, role Role, ttl time.Duration, createdBy, ow
 
 // Delete removes a token by id or by name.
 func (t *Tokens) Delete(ref string) error {
-	t.refresh()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for id, tok := range t.tokens {
-		if id == ref || strings.EqualFold(tok.Name, ref) {
-			delete(t.tokens, id)
-			return t.save()
+	return t.exclusive(func() error {
+		for id, tok := range t.tokens {
+			if id == ref || strings.EqualFold(tok.Name, ref) {
+				delete(t.tokens, id)
+				return t.save()
+			}
 		}
-	}
-	return ErrTokenNotFound
+		return ErrTokenNotFound
+	})
 }
 
 // ListOwned reports the owner's tokens as List does.
@@ -365,21 +399,20 @@ func (t *Tokens) ListOwned(owner string) []Token {
 
 // DeleteOf removes a token by id or by name when owner owns it.
 func (t *Tokens) DeleteOf(owner, ref string) error {
-	t.refresh()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for id, tok := range t.tokens {
-		if owner != "" && tok.Owner == owner && (id == ref || strings.EqualFold(tok.Name, ref)) {
-			delete(t.tokens, id)
-			return t.save()
+	return t.exclusive(func() error {
+		for id, tok := range t.tokens {
+			if owner != "" && tok.Owner == owner && (id == ref || strings.EqualFold(tok.Name, ref)) {
+				delete(t.tokens, id)
+				return t.save()
+			}
 		}
-	}
-	return ErrTokenNotFound
+		return ErrTokenNotFound
+	})
 }
 
 // DeleteOwned removes every token the owner has.
 func (t *Tokens) DeleteOwned(owner string) error {
-	return t.change(func(tok *Token) bool { return owner != "" && tok.Owner == owner }, nil)
+	return t.change(false, func(tok *Token) bool { return owner != "" && tok.Owner == owner }, nil)
 }
 
 // Rename moves the owner's tokens to the account's new name.
@@ -387,7 +420,7 @@ func (t *Tokens) Rename(owner, next string) error {
 	if owner == next {
 		return nil
 	}
-	return t.change(nil, func(tok *Token) bool {
+	return t.change(false, nil, func(tok *Token) bool {
 		if owner == "" || tok.Owner != owner {
 			return false
 		}
@@ -399,7 +432,7 @@ func (t *Tokens) Rename(owner, next string) error {
 // Adopt gives a token made before owners existed to the account that made
 // it, when that account is still there.
 func (t *Tokens) Adopt(exists func(username string) bool) error {
-	return t.change(nil, func(tok *Token) bool {
+	return t.change(true, nil, func(tok *Token) bool {
 		if tok.Owner != "" || tok.CreatedBy == "" || tok.CreatedBy == "cli" || !exists(tok.CreatedBy) {
 			return false
 		}
@@ -409,27 +442,46 @@ func (t *Tokens) Adopt(exists func(username string) bool) error {
 }
 
 // change drops the tokens drop reports and edits the rest with edit, and
-// saves only when either did something.
-func (t *Tokens) change(drop, edit func(tok *Token) bool) error {
-	t.refresh()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	changed := false
-	for id, tok := range t.tokens {
-		if drop != nil && drop(&tok) {
-			delete(t.tokens, id)
-			changed = true
-			continue
+// saves only when either did something. With lookFirst it looks before it
+// takes the file lock and does nothing when there is nothing to do, so a call
+// that almost never has anything (Adopt, at every start) never waits on
+// another process; both callbacks then run twice, and only touch the copy of
+// the token they are given. The others always take the lock: memory may be
+// older than the file, and what another process just added is theirs to act on.
+func (t *Tokens) change(lookFirst bool, drop, edit func(tok *Token) bool) error {
+	if lookFirst {
+		t.refresh()
+		t.mu.RLock()
+		due := false
+		for _, tok := range t.tokens {
+			if (drop != nil && drop(&tok)) || (edit != nil && edit(&tok)) {
+				due = true
+				break
+			}
 		}
-		if edit != nil && edit(&tok) {
-			t.tokens[id] = tok
-			changed = true
+		t.mu.RUnlock()
+		if !due {
+			return nil
 		}
 	}
-	if !changed {
-		return nil
-	}
-	return t.save()
+	return t.exclusive(func() error {
+		changed := false
+		for id, tok := range t.tokens {
+			if drop != nil && drop(&tok) {
+				delete(t.tokens, id)
+				changed = true
+				continue
+			}
+			if edit != nil && edit(&tok) {
+				t.tokens[id] = tok
+				changed = true
+			}
+		}
+		if !changed {
+			return nil
+		}
+		return t.save()
+	})
 }
 
 // Authenticate checks a presented token and returns it. A token that is
@@ -443,30 +495,73 @@ func (t *Tokens) Authenticate(presented string) (Token, error) {
 	id := tokenID(presented)
 	sum := hashToken(presented)
 	t.refresh()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	tok, ok := t.tokens[id]
-	if !ok {
-		return Token{}, ErrInvalidToken
-	}
-	if subtle.ConstantTimeCompare([]byte(tok.Hash), []byte(sum)) != 1 {
-		return Token{}, ErrInvalidToken
-	}
-	now := t.now().UTC()
-	if tok.Expired(now) {
-		return Token{}, ErrTokenExpired
+	t.mu.RLock()
+	tok, now, err := t.check(id, sum)
+	t.mu.RUnlock()
+	if err != nil {
+		return Token{}, err
 	}
 	// Recording every request would write the file constantly; a minute's
 	// resolution is enough to answer "is this still used".
-	if tok.LastUsedAt == nil || now.Sub(*tok.LastUsedAt) > time.Minute {
-		stamp := now.Truncate(time.Second)
-		tok.LastUsedAt = &stamp
+	if !lastUsedDue(tok, now) {
+		return withoutHash(tok), nil
+	}
+	return t.recordUse(id, sum, tok)
+}
+
+// check finds the presented token and tests it, with t.mu held.
+func (t *Tokens) check(id, sum string) (Token, time.Time, error) {
+	tok, ok := t.tokens[id]
+	if !ok || subtle.ConstantTimeCompare([]byte(tok.Hash), []byte(sum)) != 1 {
+		return Token{}, time.Time{}, ErrInvalidToken
+	}
+	now := t.now().UTC()
+	if tok.Expired(now) {
+		return Token{}, time.Time{}, ErrTokenExpired
+	}
+	return tok, now, nil
+}
+
+func lastUsedDue(tok Token, now time.Time) bool {
+	return tok.LastUsedAt == nil || now.Sub(*tok.LastUsedAt) > time.Minute
+}
+
+func withoutHash(tok Token) Token {
+	tok.Hash = ""
+	return tok
+}
+
+// recordUse writes the time of a token's use. A request never waits for it: if
+// another process holds the file lock, or the file cannot be read as it is, the
+// write is skipped and a later request tries again, and the token seen before
+// is returned. A token revoked since then is refused, and nothing is saved.
+func (t *Tokens) recordUse(id, sum string, seen Token) (Token, error) {
+	f, err := os.OpenFile(filepath.Join(filepath.Dir(t.path), tokensLockFile), os.O_CREATE|os.O_RDONLY, 0o600)
+	if err != nil {
+		return withoutHash(seen), nil
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return withoutHash(seen), nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	// A file that will not parse is a hand edit in progress: saving from
+	// memory would overwrite it.
+	if err := t.reloadLocked(true); err != nil {
+		return withoutHash(seen), nil
+	}
+	tok, now, err := t.check(id, sum)
+	if err != nil {
+		return Token{}, err
+	}
+	if lastUsedDue(tok, now) {
+		used := now.Truncate(time.Second)
+		tok.LastUsedAt = &used
 		t.tokens[id] = tok
 		_ = t.save()
 	}
-	out := tok
-	out.Hash = ""
-	return out, nil
+	return withoutHash(tok), nil
 }
 
 // tokenID pulls the visible id out of a presented token. It is only a
