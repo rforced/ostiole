@@ -331,13 +331,13 @@ func (s *Service) Restore(users []User) error {
 			return fmt.Errorf("account %q has no password", u.Username)
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.users = make(map[string]User, len(users))
-	for _, u := range users {
-		s.users[u.Username] = u
-	}
-	return s.save()
+	return s.exclusive(func() error {
+		s.users = make(map[string]User, len(users))
+		for _, u := range users {
+			s.users[u.Username] = u
+		}
+		return s.save()
+	})
 }
 
 // turn waits for a hashing slot; the caller gives it back.
@@ -477,28 +477,27 @@ func (s *Service) Rename(username, next string) error {
 	if !usernameRe.MatchString(next) {
 		return ErrInvalidUsername
 	}
-	s.refresh()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	u, ok := s.users[username]
-	if !ok {
-		return fmt.Errorf("%w %q", ErrNoSuchUser, username)
-	}
-	if next == username {
+	return s.exclusive(func() error {
+		u, ok := s.users[username]
+		if !ok {
+			return fmt.Errorf("%w %q", ErrNoSuchUser, username)
+		}
+		if next == username {
+			return nil
+		}
+		if _, taken := s.users[next]; taken {
+			return ErrUserExists
+		}
+		delete(s.users, username)
+		u.Username = next
+		u.UpdatedAt = s.now()
+		s.users[next] = u
+		if err := s.save(); err != nil {
+			return err
+		}
+		s.sessions.rename(username, next)
 		return nil
-	}
-	if _, taken := s.users[next]; taken {
-		return ErrUserExists
-	}
-	delete(s.users, username)
-	u.Username = next
-	u.UpdatedAt = s.now()
-	s.users[next] = u
-	if err := s.save(); err != nil {
-		return err
-	}
-	s.sessions.rename(username, next)
-	return nil
+	})
 }
 
 // SetRole changes what an account may do. The last administrator keeps
@@ -508,20 +507,19 @@ func (s *Service) SetRole(username string, role Role) error {
 	if !role.Valid() {
 		return fmt.Errorf("%w %q", ErrUnknownRole, role)
 	}
-	s.refresh()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	u, ok := s.users[username]
-	if !ok {
-		return fmt.Errorf("%w %q", ErrNoSuchUser, username)
-	}
-	if u.RoleOf() == RoleAdmin && role != RoleAdmin && s.countAdmins() == 1 {
-		return ErrLastAdmin
-	}
-	u.Role = role
-	u.UpdatedAt = s.now()
-	s.users[username] = u
-	return s.save()
+	return s.exclusive(func() error {
+		u, ok := s.users[username]
+		if !ok {
+			return fmt.Errorf("%w %q", ErrNoSuchUser, username)
+		}
+		if u.RoleOf() == RoleAdmin && role != RoleAdmin && s.countAdmins() == 1 {
+			return ErrLastAdmin
+		}
+		u.Role = role
+		u.UpdatedAt = s.now()
+		s.users[username] = u
+		return s.save()
+	})
 }
 
 // countAdmins is called with the lock held.
@@ -538,24 +536,23 @@ func (s *Service) countAdmins() int {
 // DeleteUser removes an account and its sessions. The last account cannot
 // be removed.
 func (s *Service) DeleteUser(username string) error {
-	s.refresh()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.users[username]; !ok {
-		return fmt.Errorf("%w %q", ErrNoSuchUser, username)
-	}
-	if len(s.users) == 1 {
-		return ErrLastAccount
-	}
-	if s.users[username].RoleOf() == RoleAdmin && s.countAdmins() == 1 {
-		return ErrLastAdmin
-	}
-	delete(s.users, username)
-	if err := s.save(); err != nil {
-		return err
-	}
-	s.sessions.deleteUser(username)
-	return nil
+	return s.exclusive(func() error {
+		if _, ok := s.users[username]; !ok {
+			return fmt.Errorf("%w %q", ErrNoSuchUser, username)
+		}
+		if len(s.users) == 1 {
+			return ErrLastAccount
+		}
+		if s.users[username].RoleOf() == RoleAdmin && s.countAdmins() == 1 {
+			return ErrLastAdmin
+		}
+		delete(s.users, username)
+		if err := s.save(); err != nil {
+			return err
+		}
+		s.sessions.deleteUser(username)
+		return nil
+	})
 }
 
 // dummyHash keeps unknown-user logins as slow as wrong-password logins.
