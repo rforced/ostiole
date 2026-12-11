@@ -24,8 +24,10 @@ import (
 // A stream open when the daemon stops ends with it. Shutdown waits for
 // every request, so a page left open held a restart on the router for the
 // whole timeout, and the daemon then exited with an error.
+//
+// It does not run in parallel: the address is freed before Run binds it, and
+// a server another test starts in between can be given that port.
 func TestRunEndsStreamsWhenItStops(t *testing.T) {
-	t.Parallel()
 	dir := t.TempDir()
 	eng := engine.New(store.New(dir), &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
 	as, err := auth.NewService(dir)
