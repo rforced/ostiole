@@ -107,9 +107,10 @@ type Tokens struct {
 	path string
 	now  func() time.Time
 
-	// Lock order: the file lock, then mu, and nothing takes a file lock while
-	// holding mu. Across stores, tokens come before users: Adopt calls into
-	// the accounts under mu, and nothing in Service may call Tokens.
+	// Lock order: every file lock before any mutex, and tokens before users in
+	// each, so both file locks, then mu, then the accounts' mutex (lockBoth).
+	// Nothing takes a file lock while holding mu. Adopt calls into the
+	// accounts under mu, and nothing in Service may call Tokens.
 	mu     sync.RWMutex
 	tokens map[string]Token
 	loaded stamp
@@ -120,6 +121,8 @@ type Tokens struct {
 	// beforeApply is a test seam: reloadLocked calls it after it has read the
 	// file and before it applies it.
 	beforeApply func()
+	// beforeSave is a test seam: save calls it before it writes the file.
+	beforeSave func()
 }
 
 var tokenNameRe = regexp.MustCompile(`^[\w][\w .-]{0,63}$`)
@@ -224,25 +227,23 @@ func (t *Tokens) refresh() {
 }
 
 // tokensLockFile is the lock the writers of the tokens file take, beside it.
-// It is not the users file's lock, so the two have no order between them.
+// A writer that needs both takes it before the users file's lock.
 const tokensLockFile = ".tokens.lock"
 
 // exclusive runs fn with the tokens file locked against other processes and
 // read fresh, and the tokens locked against this one, so what fn checks is
 // still true when it writes.
 func (t *Tokens) exclusive(fn func() error) error {
-	dir := filepath.Dir(t.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(filepath.Join(dir, tokensLockFile), os.O_CREATE|os.O_RDONLY, 0o600)
+	release, err := lockFile(filepath.Dir(t.path), tokensLockFile)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("lock %s: %w", t.path, err)
-	}
+	defer release()
+	return t.exclusiveHeld(fn)
+}
+
+// exclusiveHeld is exclusive for a caller that holds the file lock already.
+func (t *Tokens) exclusiveHeld(fn func() error) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	// Read every time, whatever the stamp says: what fn checks must be what
@@ -256,6 +257,9 @@ func (t *Tokens) exclusive(fn func() error) error {
 }
 
 func (t *Tokens) save() error {
+	if t.beforeSave != nil {
+		t.beforeSave()
+	}
 	t.sweep(t.now())
 	f := tokensFile{Version: 1}
 	for _, tok := range t.tokens {
@@ -310,7 +314,22 @@ func earlier(a, b Token) bool {
 // the only time the secret exists outside the caller's hands. A token
 // given certificates fetches those and can do nothing else, whatever its
 // role says, and one limited to the metrics reads them and nothing else.
+// An owned token goes through CreateOwnedToken, which checks the owner under
+// both stores' locks.
 func (t *Tokens) Create(name string, role Role, ttl time.Duration, createdBy, owner string, limits Limits) (Token, string, error) {
+	tok, full, err := t.mint(name, role, ttl, createdBy, owner, limits)
+	if err != nil {
+		return Token{}, "", err
+	}
+	if err := t.exclusive(func() error { return t.insertLocked(tok) }); err != nil {
+		return Token{}, "", err
+	}
+	return withoutHash(tok), full, nil
+}
+
+// mint checks what a token is asked to be and makes it, with its secret, ready
+// to insert.
+func (t *Tokens) mint(name string, role Role, ttl time.Duration, createdBy, owner string, limits Limits) (Token, string, error) {
 	certificates := limits.Certificates
 	if !tokenNameRe.MatchString(name) {
 		return Token{}, "", errors.New("a token name is 1-64 characters of letters, digits, spaces, dots, or dashes")
@@ -356,25 +375,18 @@ func (t *Tokens) Create(name string, role Role, ttl time.Duration, createdBy, ow
 		expires := tok.CreatedAt.Add(ttl)
 		tok.ExpiresAt = &expires
 	}
-	err = t.exclusive(func() error {
-		for _, existing := range t.tokens {
-			if strings.EqualFold(existing.Name, name) {
-				return fmt.Errorf("a token called %q already exists", name)
-			}
+	return tok, full, nil
+}
+
+// insertLocked adds a minted token and saves, with t.mu held and the file read
+// fresh. A name already taken, in any case, refuses it.
+func (t *Tokens) insertLocked(tok Token) error {
+	for _, existing := range t.tokens {
+		if strings.EqualFold(existing.Name, tok.Name) {
+			return fmt.Errorf("a token called %q already exists", tok.Name)
 		}
-		t.tokens[tok.ID] = tok
-		if err := t.save(); err != nil {
-			delete(t.tokens, tok.ID)
-			return err
-		}
-		return nil
-	})
-	if err != nil {
-		return Token{}, "", err
 	}
-	shown := tok
-	shown.Hash = ""
-	return shown, full, nil
+	return t.patchLocked(nil, map[string]Token{tok.ID: tok})
 }
 
 // Delete removes a token by id or by name.
@@ -414,12 +426,15 @@ func (t *Tokens) DeleteOf(owner, ref string) error {
 	})
 }
 
-// DeleteOwned removes every token the owner has.
+// DeleteOwned removes every token the owner has. Deleting an account goes
+// through DeleteAccount, which keeps the account and its tokens together.
 func (t *Tokens) DeleteOwned(owner string) error {
 	return t.change(false, func(tok *Token) bool { return owner != "" && tok.Owner == owner }, nil)
 }
 
-// Rename moves the owner's tokens to the account's new name.
+// Rename moves the owner's tokens to the account's new name. Renaming an
+// account goes through RenameAccount, which keeps the account and its tokens
+// together.
 func (t *Tokens) Rename(owner, next string) error {
 	if owner == next {
 		return nil

@@ -38,6 +38,9 @@ var (
 	// ErrStoreUnreadable is a write refused because the stored file it would
 	// save over cannot be read or parsed.
 	ErrStoreUnreadable = errors.New("a stored file cannot be read, so nothing was saved")
+	// ErrUndoFailed is joined to the error of a change that failed and then
+	// could not be taken back.
+	ErrUndoFailed = errors.New("the change could not be undone")
 
 	errChangeLost = errors.New("the account changed during a password change")
 )
@@ -95,11 +98,13 @@ type Service struct {
 	// they could not. Everyone logs in again; nothing else breaks.
 	SessionLoadError error
 
-	// Lock order: the file lock, then mu. The sessions' and the pending steps'
-	// mutexes are taken under mu, never one inside the other, and nothing takes
-	// mu under either. Code that holds mu.RLock (verify's grant, a resolve)
-	// calls nothing that takes mu again: a second read lock behind a waiting
-	// writer hangs.
+	// Lock order, for both stores: every file lock, then the mutexes, and the
+	// tokens before the users in each. A mutex is never held while a file lock
+	// is waited for, and nothing in Service calls Tokens. The sessions' and the
+	// pending steps' mutexes are taken under mu, never one inside the other,
+	// and nothing takes mu under either. Code that holds mu.RLock (verify's
+	// grant, a resolve) calls nothing that takes mu again: a second read lock
+	// behind a waiting writer hangs.
 	mu     sync.RWMutex
 	users  map[string]User
 	loaded stamp
@@ -112,6 +117,8 @@ type Service struct {
 	// beforeApply is a test seam: reloadLocked calls it after it has read the
 	// file and before it applies it.
 	beforeApply func()
+	// beforeSave is a test seam: save calls it before it writes the file.
+	beforeSave func()
 	// afterHash is a test seam: verify calls it when the hash of the password
 	// being checked returns.
 	afterHash func()
@@ -238,6 +245,9 @@ func (s *Service) refresh() {
 }
 
 func (s *Service) save() error {
+	if s.beforeSave != nil {
+		s.beforeSave()
+	}
 	f := usersFile{Version: 1}
 	for _, u := range s.users {
 		f.Users = append(f.Users, u)
@@ -421,18 +431,17 @@ func (s *Service) Setup(username, password string) error {
 // read fresh, and the accounts locked against this one, so what fn checks
 // is still true when it writes.
 func (s *Service) exclusive(fn func() error) error {
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(filepath.Join(dir, ".users.lock"), os.O_CREATE|os.O_RDONLY, 0o600)
+	release, err := lockFile(filepath.Dir(s.path), usersLockFile)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("lock %s: %w", s.path, err)
-	}
+	defer release()
+	return s.exclusiveHeld(fn)
+}
+
+// exclusiveHeld is the part of exclusive after the file lock, which the caller
+// holds. It takes the mutex and reads the file fresh.
+func (s *Service) exclusiveHeld(fn func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Read every time, whatever the stamp says: what fn checks must be what
@@ -443,6 +452,27 @@ func (s *Service) exclusive(fn func() error) error {
 		return fmt.Errorf("%w: %w", ErrStoreUnreadable, err)
 	}
 	return fn()
+}
+
+// usersLockFile is the lock the writers of the users file take, beside it.
+const usersLockFile = ".users.lock"
+
+// lockFile takes the exclusive lock of the file called name in dir, waiting
+// for it, and returns what releases it.
+func lockFile(dir, name string) (release func(), err error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, name)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("lock %s: %w", path, err)
+	}
+	return func() { _ = f.Close() }, nil
 }
 
 // CreateUser adds an account. It is separate from SetPassword so that
@@ -537,28 +567,64 @@ func (s *Service) Rename(username, next string) error {
 	if !usernameRe.MatchString(next) {
 		return ErrInvalidUsername
 	}
-	return s.exclusive(func() error {
-		u, ok := s.users[username]
-		if !ok {
-			return fmt.Errorf("%w %q", ErrNoSuchUser, username)
-		}
-		if next == username {
-			return nil
-		}
-		if _, taken := s.users[next]; taken {
-			return ErrUserExists
-		}
-		delete(s.users, username)
-		u.Username = next
-		u.UpdatedAt = s.now()
-		s.users[next] = u
-		if err := s.save(); err != nil {
-			return err
-		}
-		s.sessions.rename(username, next)
-		s.mfa.dropFor(username)
+	return s.exclusive(func() error { return s.renameLocked(username, next, nil) })
+}
+
+// carry changes what belongs to an account (its tokens) along with the
+// account, with the locks of both stores held. It returns what puts that
+// back, or nil when it changed nothing.
+type carry func() (undo func() error, err error)
+
+// renameLocked renames the account with s.mu held. carry runs after every
+// check has passed and before the save, so a rename that is refused moves
+// nothing; when the save then fails, what it returned runs, and if that fails
+// too the error joins ErrUndoFailed.
+func (s *Service) renameLocked(username, next string, carry carry) error {
+	was, ok := s.users[username]
+	if !ok {
+		return fmt.Errorf("%w %q", ErrNoSuchUser, username)
+	}
+	if next == username {
 		return nil
-	})
+	}
+	if _, taken := s.users[next]; taken {
+		return ErrUserExists
+	}
+	undo, err := runCarry(carry)
+	if err != nil {
+		return err
+	}
+	renamed := was
+	renamed.Username = next
+	renamed.UpdatedAt = s.now()
+	delete(s.users, username)
+	s.users[next] = renamed
+	if err := s.save(); err != nil {
+		delete(s.users, next)
+		s.users[username] = was
+		return undone(err, undo)
+	}
+	s.sessions.rename(username, next)
+	s.mfa.dropFor(username)
+	return nil
+}
+
+func runCarry(c carry) (undo func() error, err error) {
+	if c == nil {
+		return nil, nil
+	}
+	return c()
+}
+
+// undone is err, joined with ErrUndoFailed when undo is set and fails.
+func undone(err error, undo func() error) error {
+	if undo == nil {
+		return err
+	}
+	if uerr := undo(); uerr != nil {
+		return errors.Join(err, fmt.Errorf("%w: %w", ErrUndoFailed, uerr))
+	}
+	return err
 }
 
 // SetRole changes what an account may do. The last administrator keeps
@@ -601,24 +667,34 @@ func (s *Service) countAdmins() int {
 // DeleteUser removes an account and its sessions. The last account cannot
 // be removed.
 func (s *Service) DeleteUser(username string) error {
-	return s.exclusive(func() error {
-		if _, ok := s.users[username]; !ok {
-			return fmt.Errorf("%w %q", ErrNoSuchUser, username)
-		}
-		if len(s.users) == 1 {
-			return ErrLastAccount
-		}
-		if s.users[username].RoleOf() == RoleAdmin && s.countAdmins() == 1 {
-			return ErrLastAdmin
-		}
-		delete(s.users, username)
-		if err := s.save(); err != nil {
-			return err
-		}
-		s.sessions.deleteUser(username)
-		s.mfa.dropFor(username)
-		return nil
-	})
+	return s.exclusive(func() error { return s.deleteLocked(username, nil) })
+}
+
+// deleteLocked deletes the account with s.mu held. carry is as for
+// renameLocked.
+func (s *Service) deleteLocked(username string, carry carry) error {
+	gone, ok := s.users[username]
+	if !ok {
+		return fmt.Errorf("%w %q", ErrNoSuchUser, username)
+	}
+	if len(s.users) == 1 {
+		return ErrLastAccount
+	}
+	if gone.RoleOf() == RoleAdmin && s.countAdmins() == 1 {
+		return ErrLastAdmin
+	}
+	undo, err := runCarry(carry)
+	if err != nil {
+		return err
+	}
+	delete(s.users, username)
+	if err := s.save(); err != nil {
+		s.users[username] = gone
+		return undone(err, undo)
+	}
+	s.sessions.deleteUser(username)
+	s.mfa.dropFor(username)
+	return nil
 }
 
 // dummyHash keeps unknown-user logins as slow as wrong-password logins.

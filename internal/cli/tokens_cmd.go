@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"text/tabwriter"
@@ -12,6 +11,10 @@ import (
 	"ostiole/internal/audit"
 	"ostiole/internal/auth"
 )
+
+// createOwnedToken is a variable so that a test can change the owner after the
+// command starts and before the token is saved.
+var createOwnedToken = auth.CreateOwnedToken
 
 func newTokensCmd(g *globals) *cobra.Command {
 	cmd := &cobra.Command{
@@ -64,22 +67,6 @@ A token limited to certificates fetches those and can do nothing else.`,
 		Short: "Mint a token and print it once",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if owner != "" {
-				svc, err := auth.NewService(g.configDir)
-				if err != nil {
-					return err
-				}
-				u, ok := svc.Account(owner)
-				if !ok {
-					return fmt.Errorf("%w %q", auth.ErrNoSuchUser, owner)
-				}
-				if !u.Role.Allows(auth.Role(role)) {
-					return errors.New("a token cannot have more than its owner's role")
-				}
-				if len(certificates) > 0 && !u.Role.Allows(auth.RoleAdmin) {
-					return errors.New("a certificate token hands out private keys, so only an administrator can own one")
-				}
-			}
 			tk, err := auth.NewTokens(g.configDir)
 			if err != nil {
 				return err
@@ -88,7 +75,18 @@ A token limited to certificates fetches those and can do nothing else.`,
 			if days > 0 {
 				ttl = time.Duration(days) * 24 * time.Hour
 			}
-			tok, secret, err := tk.Create(args[0], auth.Role(role), ttl, "cli", owner, auth.Limits{Certificates: certificates, Metrics: metrics})
+			limits := auth.Limits{Certificates: certificates, Metrics: metrics}
+			var tok auth.Token
+			var secret string
+			if owner == "" {
+				tok, secret, err = tk.Create(args[0], auth.Role(role), ttl, "cli", "", limits)
+			} else {
+				var svc *auth.Service
+				if svc, err = auth.NewService(g.configDir); err != nil {
+					return err
+				}
+				tok, secret, err = createOwnedToken(svc, tk, args[0], auth.Role(role), ttl, "cli", owner, limits)
+			}
 			if err != nil {
 				return err
 			}

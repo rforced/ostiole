@@ -82,6 +82,13 @@ func readPassword(fromStdin bool, prompt io.Writer) (string, error) {
 	return string(first), nil
 }
 
+// The account changes the commands make, as variables so that a test can fail
+// them after the tokens have changed, which a real store does not do on cue.
+var (
+	deleteAccount = auth.DeleteAccount
+	renameAccount = auth.RenameAccount
+)
+
 func newUsersCmd(g *globals) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "users",
@@ -142,13 +149,16 @@ reset-password to change an existing account's password.`,
 			if err != nil {
 				return err
 			}
-			if err := svc.Rename(args[0], args[1]); err != nil {
+			if err := renameAccount(svc, tk, args[0], args[1]); err != nil {
+				if errors.Is(err, auth.ErrUndoFailed) {
+					g.audit().Add(audit.Event{Action: audit.TokensMoved, By: audit.ShellActor(), Target: args[0], Detail: args[1]})
+					return fmt.Errorf("renaming %s failed, and its tokens could not be moved back: the account keeps its name, and its tokens are owned by %s: %w", args[0], args[1], err)
+				}
 				return err
 			}
-			if err := tk.Rename(args[0], args[1]); err != nil {
-				return err
+			if args[0] != args[1] {
+				g.audit().Add(audit.Event{Action: audit.AccountRename, By: audit.ShellActor(), Target: args[0], Detail: args[1]})
 			}
-			g.audit().Add(audit.Event{Action: audit.AccountRename, By: audit.ShellActor(), Target: args[0], Detail: args[1]})
 			fmt.Fprintf(cmd.OutOrStdout(), "%s is now %s\n", args[0], args[1])
 			return nil
 		},
@@ -167,10 +177,11 @@ reset-password to change an existing account's password.`,
 			if err != nil {
 				return err
 			}
-			if err := svc.DeleteUser(args[0]); err != nil {
-				return err
-			}
-			if err := tk.DeleteOwned(args[0]); err != nil {
+			if err := deleteAccount(svc, tk, args[0]); err != nil {
+				if errors.Is(err, auth.ErrUndoFailed) {
+					g.audit().Add(audit.Event{Action: audit.TokensRevoked, By: audit.ShellActor(), Target: args[0]})
+					return fmt.Errorf("deleting %s failed, and its tokens could not be put back: the account is still there, and its tokens are revoked: %w", args[0], err)
+				}
 				return err
 			}
 			g.audit().Add(audit.Event{Action: audit.AccountDelete, By: audit.ShellActor(), Target: args[0]})

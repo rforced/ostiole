@@ -65,6 +65,17 @@ type createTokenRequest struct {
 	Metrics bool `json:"metrics,omitempty"`
 }
 
+// Refusals of a token the signed-in account may not have, checked before the
+// token is made and again under the locks of its save.
+var (
+	errTokenAboveYou       = errors.New("a token cannot have more than your role")
+	errCertificateNotAdmin = errors.New("only an admin can make a certificate token")
+)
+
+// createOwnedToken is a variable so that a test can change the account after
+// the handler's checks and before the token is saved.
+var createOwnedToken = auth.CreateOwnedToken
+
 // createToken mints a token for the signed-in account, with no more than
 // its role.
 func (a *api) createToken(w http.ResponseWriter, r *http.Request) error {
@@ -86,12 +97,18 @@ func (a *api) createToken(w http.ResponseWriter, r *http.Request) error {
 	if !role.Valid() {
 		return &badRequest{fmt.Errorf("unknown role %q", req.Role)}
 	}
-	mine := a.auth.Role(sess.Username)
+	// An account deleted or renamed since its session was checked answers 401,
+	// here as at the save.
+	me, ok := a.auth.Account(sess.Username)
+	if !ok {
+		return errUnauthorized
+	}
+	mine := me.Role
 	if !mine.Allows(role) {
-		return &badRequest{errors.New("a token cannot have more than your role")}
+		return &badRequest{errTokenAboveYou}
 	}
 	if len(req.Certificates) > 0 && !mine.Allows(auth.RoleAdmin) {
-		return &badRequest{errors.New("only an admin can make a certificate token")}
+		return &badRequest{errCertificateNotAdmin}
 	}
 	if req.ExpiresInDays < 0 || req.ExpiresInDays > 3650 {
 		return &badRequest{errors.New("expiresInDays must be 0-3650")}
@@ -100,10 +117,17 @@ func (a *api) createToken(w http.ResponseWriter, r *http.Request) error {
 	if req.ExpiresInDays > 0 {
 		ttl = time.Duration(req.ExpiresInDays) * 24 * time.Hour
 	}
-	tok, secret, err := a.tokens.Create(req.Name, role, ttl, sess.Username, sess.Username, auth.Limits{Certificates: req.Certificates, Metrics: req.Metrics})
+	tok, secret, err := createOwnedToken(a.auth, a.tokens, req.Name, role, ttl, sess.Username, sess.Username, auth.Limits{Certificates: req.Certificates, Metrics: req.Metrics})
 	if err != nil {
-		if storeUnreadable(w, err) {
+		switch {
+		case storeUnreadable(w, err):
 			return nil
+		case errors.Is(err, auth.ErrNoSuchUser):
+			return errUnauthorized
+		case errors.Is(err, auth.ErrTokenAboveOwner):
+			return &badRequest{errTokenAboveYou}
+		case errors.Is(err, auth.ErrCertificateOwner):
+			return &badRequest{errCertificateNotAdmin}
 		}
 		return &badRequest{err}
 	}

@@ -53,3 +53,30 @@ func TestTokenWriteAnswers503WhileTheFileCannotBeRead(t *testing.T) {
 		t.Errorf("the token stopped working: %d %s", resp.StatusCode, raw)
 	}
 }
+
+// A token is checked against its owner as users.json holds it, so a create
+// while that file cannot be read is refused with 503 naming it, and no token
+// is saved.
+func TestTokenCreateAnswers503WhileTheUsersFileCannotBeRead(t *testing.T) {
+	t.Parallel()
+	srv, as, tokens := roleServer(t)
+	path := filepath.Join(as.Dir(), auth.UsersFile)
+	if err := os.WriteFile(path, brokenUsers, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/auth/tokens", map[string]any{"name": "made", "role": "viewer"})
+	unreadableAnswer(t, resp, raw, as.Dir(), auth.UsersFile)
+	if now, _ := os.ReadFile(path); string(now) != string(brokenUsers) {
+		t.Errorf("the broken file was written over: %q", now)
+	}
+	fresh, err := auth.NewTokens(as.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for where, list := range map[string][]auth.Token{"memory": tokens.List(), "disk": fresh.List()} {
+		if len(list) != 0 {
+			t.Errorf("%s: tokens %+v, want none", where, list)
+		}
+	}
+}

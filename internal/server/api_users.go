@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -127,6 +128,13 @@ func (a *api) createUser(w http.ResponseWriter, r *http.Request) error {
 	return a.users(w, http.StatusCreated)
 }
 
+// The account changes the handlers make, as variables so that a test can fail
+// them after the tokens have changed, which a real store does not do on cue.
+var (
+	deleteAccount = auth.DeleteAccount
+	renameAccount = auth.RenameAccount
+)
+
 func (a *api) deleteUser(w http.ResponseWriter, r *http.Request) error {
 	if err := a.requireAuth(); err != nil {
 		return err
@@ -135,18 +143,20 @@ func (a *api) deleteUser(w http.ResponseWriter, r *http.Request) error {
 	if a.self(r, name) {
 		return fmt.Errorf("%w: %w", errForbidden, errSelfAccount)
 	}
-	if err := a.auth.DeleteUser(name); err != nil {
+	// Its tokens go with it, or neither does.
+	switch err := deleteAccount(a.auth, a.tokens, name); {
+	case err == nil:
+		a.record(r, audit.AccountDelete, name, "")
+	case errors.Is(err, auth.ErrUndoFailed):
+		slog.ErrorContext(r.Context(), "an account delete failed after its tokens were revoked, and they could not be put back", "account", name, "error", err)
+		a.record(r, audit.TokensRevoked, name, "")
+		return fmt.Errorf("deleting %q failed, and its tokens could not be put back: the account is still there, and its tokens are revoked", name)
+	default:
 		if storeUnreadable(w, err) {
 			return nil
 		}
 		return err
 	}
-	if a.tokens != nil {
-		if err := a.tokens.DeleteOwned(name); err != nil {
-			return err
-		}
-	}
-	a.record(r, audit.AccountDelete, name, "")
 	return a.users(w, http.StatusOK)
 }
 
@@ -221,16 +231,17 @@ func (a *api) renameUser(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	name := r.PathValue("name")
-	if err := a.auth.Rename(name, req.Username); err != nil {
+	// Its tokens move with it, or neither does.
+	if err := renameAccount(a.auth, a.tokens, name, req.Username); err != nil {
+		if errors.Is(err, auth.ErrUndoFailed) {
+			slog.ErrorContext(r.Context(), "an account rename failed after its tokens moved, and they could not be moved back", "account", name, "to", req.Username, "error", err)
+			a.record(r, audit.TokensMoved, name, req.Username)
+			return fmt.Errorf("renaming %q failed, and its tokens could not be moved back: the account keeps its name, and its tokens are owned by %q", name, req.Username)
+		}
 		if storeUnreadable(w, err) {
 			return nil
 		}
 		return err
-	}
-	if a.tokens != nil {
-		if err := a.tokens.Rename(name, req.Username); err != nil {
-			return err
-		}
 	}
 	if req.Username != name {
 		a.record(r, audit.AccountRename, name, req.Username)

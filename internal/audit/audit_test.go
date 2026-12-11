@@ -338,3 +338,21 @@ func TestAIEventsNeverCarryAKey(t *testing.T) {
 		}
 	}
 }
+
+// A delete or rename that failed after its tokens changed must not read as
+// done.
+func TestAccountSentencesNeverReadAFailureAsDone(t *testing.T) {
+	for _, c := range []struct {
+		ev   Event
+		want string
+	}{
+		{Event{Action: AccountDelete, Target: "bob"}, "Deleted the account bob"},
+		{Event{Action: AccountRename, Target: "bob", Detail: "carol"}, "Renamed the account bob to carol"},
+		{Event{Action: TokensRevoked, Target: "bob"}, "Revoked the tokens of the account bob, which could not be deleted"},
+		{Event{Action: TokensMoved, Target: "bob", Detail: "carol"}, "Moved the tokens of the account bob to carol, but could not rename the account"},
+	} {
+		if got := c.ev.Sentence(); got != c.want {
+			t.Errorf("%s: %q, want %q", c.ev.Action, got, c.want)
+		}
+	}
+}

@@ -85,6 +85,8 @@ const (
 	AccountDelete     = "account-delete" // Target: the account
 	AccountRole       = "account-role"   // Target: the account; Detail: the new role
 	AccountRename     = "account-rename" // Target: the old name; Detail: the new one
+	TokensRevoked     = "tokens-revoked" // Target: the account, whose delete failed after this
+	TokensMoved       = "tokens-moved"   // Target: the old name, whose rename failed after this; Detail: the name the tokens went to
 	AccountPassword   = "account-password"
 	TokenCreate       = "token-create" // Target: the token; Detail: its role, "metrics" or "certificates"
 	TokenDelete       = "token-delete"
@@ -230,6 +232,10 @@ func (e *Event) Sentence() string {
 		return "Changed " + t + "'s role to " + d
 	case AccountRename:
 		return "Renamed the account " + t + " to " + d
+	case TokensRevoked:
+		return "Revoked the tokens of the account " + t + ", which could not be deleted"
+	case TokensMoved:
+		return "Moved the tokens of the account " + t + " to " + d + ", but could not rename the account"
 	case AccountPassword:
 		return "Set a new password for " + t
 	case TokenCreate:
