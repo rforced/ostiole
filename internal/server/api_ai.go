@@ -232,6 +232,9 @@ func (a *api) savedFor(r *http.Request) (ai.Settings, error) {
 		return ai.Settings{}, &badRequest{fmt.Errorf("invalid JSON body: %w", err)}
 	default:
 		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+			if tooLarge := (*http.MaxBytesError)(nil); errors.As(err, &tooLarge) {
+				return ai.Settings{}, &badRequest{fmt.Errorf("invalid JSON body: %w", err)}
+			}
 			return ai.Settings{}, &badRequest{errors.New("invalid JSON body: trailing data")}
 		}
 	}

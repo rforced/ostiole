@@ -891,7 +891,12 @@ func decodeJSON(r *http.Request, v any) error {
 	if err := dec.Decode(v); err != nil {
 		return &badRequest{fmt.Errorf("invalid JSON body: %w", err)}
 	}
-	if dec.More() {
+	// More reports false before a stray '}' or ']', so only reading on to the
+	// end tells a body with trailing data from one without.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if tooLarge := (*http.MaxBytesError)(nil); errors.As(err, &tooLarge) {
+			return &badRequest{fmt.Errorf("invalid JSON body: %w", err)}
+		}
 		return &badRequest{errors.New("invalid JSON body: trailing data")}
 	}
 	return nil
