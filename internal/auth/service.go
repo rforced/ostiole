@@ -89,10 +89,9 @@ type Service struct {
 	// they could not. Everyone logs in again; nothing else breaks.
 	SessionLoadError error
 
-	mu       sync.RWMutex
-	users    map[string]User
-	loadedAt time.Time // mtime of the file when last read
-	loadedSz int64
+	mu     sync.RWMutex
+	users  map[string]User
+	loaded stamp
 
 	mfa *mfa
 }
@@ -141,14 +140,14 @@ func (s *Service) load() error {
 			s.sessions.deleteUser(name)
 		}
 		s.users = map[string]User{}
-		s.loadedAt, s.loadedSz = time.Time{}, 0
+		s.loaded = stamp{}
 		return nil
 	}
 	if err != nil {
 		return err
 	}
 	s.mu.RLock()
-	fresh := info.ModTime().Equal(s.loadedAt) && info.Size() == s.loadedSz && !s.loadedAt.IsZero()
+	fresh := stampOf(info) == s.loaded
 	s.mu.RUnlock()
 	if fresh {
 		return nil
@@ -173,7 +172,7 @@ func (s *Service) load() error {
 		}
 	}
 	s.users = next
-	s.loadedAt, s.loadedSz = info.ModTime(), info.Size()
+	s.loaded = stampOf(info)
 	return nil
 }
 
@@ -200,7 +199,7 @@ func (s *Service) save() error {
 		return err
 	}
 	if info, err := os.Stat(s.path); err == nil {
-		s.loadedAt, s.loadedSz = info.ModTime(), info.Size()
+		s.loaded = stampOf(info)
 	}
 	return nil
 }
