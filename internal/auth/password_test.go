@@ -200,6 +200,22 @@ func TestChangePassword(t *testing.T) {
 	}
 }
 
+// A new password that is too weak is refused before the current one is
+// looked at: the answer must not tell a right guess from a wrong one, and
+// neither costs a counted failure.
+func TestChangePasswordChecksTheNewPasswordFirst(t *testing.T) {
+	t.Parallel()
+	s := signInFixture(t)
+	for _, current := range []string{goodPassword, "not the password"} {
+		if _, err := changeBobs(s, current, "short"); !errors.Is(err, ErrWeakPassword) {
+			t.Errorf("current %q: %v, want ErrWeakPassword", current, err)
+		}
+	}
+	if got := failuresOf(s); got != 0 {
+		t.Errorf("counted failures = %d, want none", got)
+	}
+}
+
 // A password change is a write like any other: while users.json cannot be
 // read it refuses and saves nothing.
 func TestChangePasswordRefusesWhileTheFileCannotBeRead(t *testing.T) {

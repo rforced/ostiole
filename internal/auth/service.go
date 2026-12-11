@@ -736,6 +736,11 @@ func (s *Service) PasswordSignIn(username, password string, from Client) (sess *
 // password compares hash and role, so one during that first hash does, as it
 // does for any sign-in.
 func (s *Service) ChangePassword(username, current, next string, from Client) (*Session, error) {
+	// First, so the answer for a new password that is too weak never depends
+	// on whether the current one was right.
+	if err := checkPassword(next); err != nil {
+		return nil, err
+	}
 	matched, err := s.verify(username, current, from.Address, nil, nil)
 	if err != nil {
 		return nil, err
