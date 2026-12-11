@@ -246,8 +246,12 @@ func (t *Tokens) exclusive(fn func() error) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	// Read every time, whatever the stamp says: what fn checks must be what
-	// is in the file at this moment, and the stamp cannot promise that.
-	_ = t.reloadLocked(true)
+	// is in the file at this moment, and the stamp cannot promise that. A file
+	// that cannot be read stops the write: the map in memory may be older than
+	// the file, and saving it would bring back what an outside write removed.
+	if err := t.reloadLocked(true); err != nil {
+		return fmt.Errorf("%w: %w", ErrStoreUnreadable, err)
+	}
 	return fn()
 }
 

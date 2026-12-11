@@ -102,6 +102,9 @@ func (a *api) createToken(w http.ResponseWriter, r *http.Request) error {
 	}
 	tok, secret, err := a.tokens.Create(req.Name, role, ttl, sess.Username, sess.Username, auth.Limits{Certificates: req.Certificates, Metrics: req.Metrics})
 	if err != nil {
+		if storeUnreadable(w, err) {
+			return nil
+		}
 		return &badRequest{err}
 	}
 	detail := string(tok.Role)
@@ -134,6 +137,9 @@ func (a *api) deleteOwnToken(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	if err := a.tokens.DeleteOf(sess.Username, ref); err != nil {
+		if storeUnreadable(w, err) {
+			return nil
+		}
 		return err
 	}
 	a.record(r, audit.TokenDelete, name, "")
@@ -154,6 +160,9 @@ func (a *api) deleteToken(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	if err := a.tokens.Delete(ref); err != nil {
+		if storeUnreadable(w, err) {
+			return nil
+		}
 		return err
 	}
 	a.record(r, audit.TokenDelete, name, "")

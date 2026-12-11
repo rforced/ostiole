@@ -1,0 +1,55 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"ostiole/internal/auth"
+)
+
+// A token write that is refused because tokens.json cannot be read answers
+// 503 with its own code, naming the file, and the tokens already made go on
+// working.
+func TestTokenWriteAnswers503WhileTheFileCannotBeRead(t *testing.T) {
+	t.Parallel()
+	srv, as, _ := roleServer(t)
+	secret := mintToken(t, srv, "watcher", "viewer")
+	path := filepath.Join(as.Dir(), auth.TokensFile)
+	broken := []byte("{\"tokens\": [oops")
+	if err := os.WriteFile(path, broken, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name, method, path string
+		body               any
+	}{
+		{"create", http.MethodPost, "/api/v1/auth/tokens", map[string]any{"name": "another", "role": "viewer"}},
+		{"delete own", http.MethodDelete, "/api/v1/auth/tokens/watcher", nil},
+		{"delete any", http.MethodDelete, "/api/v1/tokens/watcher", nil},
+	}
+	for _, tc := range cases {
+		resp, raw := do(t, srv, tc.method, tc.path, tc.body)
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Errorf("%s: %d %s, want 503", tc.name, resp.StatusCode, raw)
+			continue
+		}
+		var got errorResponse
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Code != "store_unreadable" || !strings.Contains(got.Error, auth.TokensFile) {
+			t.Errorf("%s: answer = %+v, want code store_unreadable and a message naming %s", tc.name, got, auth.TokensFile)
+		}
+	}
+	if now, _ := os.ReadFile(path); string(now) != string(broken) {
+		t.Errorf("the broken file was written over: %q", now)
+	}
+	if resp, raw := withToken(t, srv, http.MethodGet, "/api/v1/status", secret); resp.StatusCode != http.StatusOK {
+		t.Errorf("the token stopped working: %d %s", resp.StatusCode, raw)
+	}
+}
