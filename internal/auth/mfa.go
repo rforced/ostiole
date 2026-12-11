@@ -47,6 +47,7 @@ var (
 	ErrNoMFA         = errors.New("this account has no multi-factor authentication")
 	ErrPasskeyExists = errors.New("that passkey is already registered")
 	ErrPendingGone   = errors.New("that sign-in timed out; enter the password again")
+	errNoPending     = errors.New("could not start the second step of the sign-in")
 )
 
 var (
@@ -80,6 +81,10 @@ type mfa struct {
 
 type pendingSignIn struct {
 	username string
+	// hash and role are the account's when the step opened. A step that got
+	// past the password only finishes while the account is still so.
+	hash     string
+	role     Role
 	expires  time.Time
 	failures int
 	// passwordless is a sign-in a passkey finishes on its own, opened with
@@ -396,11 +401,31 @@ func (s *Service) ClearMFA(username string) error {
 	})
 }
 
-// PendingLogin opens a pending sign-in for an account whose password was
-// right and returns its token (32 random bytes, base64url). It lasts 5
-// minutes.
-func (s *Service) PendingLogin(username string) string {
-	return s.openPending(pendingSignIn{username: username})
+// pendingFor opens a pending sign-in for an account whose password was right
+// and returns its token (32 random bytes, base64url), or "" when none could
+// be made. It lasts 5 minutes. It runs under the lock PasswordSignIn holds, so
+// it looks nothing up.
+func (s *Service) pendingFor(cur User) string {
+	return s.openPending(pendingSignIn{username: cur.Username, hash: cur.Hash, role: cur.RoleOf()})
+}
+
+// dropFor ends the account's pending sign-ins that got past the password.
+func (f *mfa) dropFor(username string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for token, p := range f.pending {
+		if !p.passwordless && p.username == username {
+			delete(f.pending, token)
+			delete(f.challenges, token)
+		}
+	}
+}
+
+// pendingHolds reports whether the account behind a step that got past the
+// password is as it was when the step opened; called with s.mu held.
+func (s *Service) pendingHolds(p *pendingSignIn) bool {
+	cur, ok := s.users[p.username]
+	return ok && cur.Hash == p.hash && cur.RoleOf() == p.role
 }
 
 // StartPasskeyLogin opens a pending sign-in that a passkey finishes without
@@ -452,12 +477,15 @@ func (f *mfa) evictPasswordless(keep int, match func(*pendingSignIn) bool) {
 // PendingUser names the account behind a live token, and says whether its
 // sign-in got past the password.
 func (s *Service) PendingUser(token string) (username string, passwordChecked bool, ok bool) {
+	s.refresh()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	f := s.mfa
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sweep(s.now())
 	p, ok := f.pending[token]
-	if !ok {
+	if !ok || (!p.passwordless && !s.pendingHolds(p)) {
 		return "", false, false
 	}
 	return p.username, !p.passwordless, true
@@ -469,26 +497,44 @@ func (s *Service) ResolvePending(token, remote string) (*Session, error) {
 }
 
 // ResolvePendingFrom ends a pending sign-in that got past the password with
-// a session and forgives the address its failures. The token works once.
+// a session and forgives the address its failures. The token works once. A
+// step whose account changed since it opened is gone.
 func (s *Service) ResolvePendingFrom(token string, from Client) (*Session, error) {
-	p, ok := s.mfa.take(token, false, s.now())
-	if !ok {
+	// Before any lock, so a change by another process counts at once.
+	s.refresh()
+	var sess *Session
+	s.mu.RLock()
+	if p, ok := s.mfa.take(token, false, s.now()); ok && s.pendingHolds(p) {
+		sess = s.sessions.createFrom(p.username, from)
+	}
+	s.mu.RUnlock()
+	if sess == nil {
 		return nil, ErrPendingGone
 	}
-	return s.resolve(p.username, from)
+	s.limiter.success(from.Address)
+	return sess, nil
 }
 
 // ResolvePasskeyFrom ends a sign-in from StartPasskeyLogin as the account
-// whose passkey answered it, as ResolvePendingFrom does.
-func (s *Service) ResolvePasskeyFrom(token, username string, from Client) (*Session, error) {
+// whose passkey answered it, as ResolvePendingFrom does. The step names no
+// account, so the account the passkey named must still be the one that held
+// it: same name, same user handle, the passkey still on it. A name that was
+// deleted and made again is another account.
+func (s *Service) ResolvePasskeyFrom(token, username, handle, keyID string, from Client) (*Session, error) {
+	s.refresh()
+	var sess *Session
+	var err error
+	s.mu.RLock()
 	if _, ok := s.mfa.take(token, true, s.now()); !ok {
-		return nil, ErrPendingGone
+		err = ErrPendingGone
+	} else if cur, ok := s.users[username]; !ok {
+		err = fmt.Errorf("%w %q", ErrNoSuchUser, username)
+	} else if cur.ID != handle || !slices.ContainsFunc(cur.Passkeys, func(k Passkey) bool { return k.ID == keyID }) {
+		err = ErrPendingGone
+	} else {
+		sess = s.sessions.createFrom(username, from)
 	}
-	return s.resolve(username, from)
-}
-
-func (s *Service) resolve(username string, from Client) (*Session, error) {
-	sess, err := s.SignInFrom(username, from)
+	s.mu.RUnlock()
 	if err != nil {
 		return nil, err
 	}

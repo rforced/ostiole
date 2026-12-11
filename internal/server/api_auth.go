@@ -202,15 +202,12 @@ func (a *api) login(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(r, &c); err != nil {
 		return err
 	}
-	if err := a.auth.Authenticate(c.Username, c.Password, remoteIP(r)); err != nil {
+	sess, pending, err := a.auth.PasswordSignIn(c.Username, c.Password, clientOf(r))
+	if err != nil {
 		return a.refused(r, c.Username, err)
 	}
-	if a.mfaDue(c.Username) {
-		return a.askForMFA(w, r, c.Username)
-	}
-	sess, err := a.auth.SignInFrom(c.Username, clientOf(r))
-	if err != nil {
-		return err
+	if sess == nil {
+		return a.askForMFA(w, r, c.Username, pending)
 	}
 	a.startSession(w, r, sess, "")
 	return nil
@@ -242,16 +239,6 @@ func (a *api) startSession(w http.ResponseWriter, r *http.Request, sess *auth.Se
 	writeJSON(w, http.StatusOK, a.describe(sess))
 }
 
-// mfaDue reports whether signing in as username still takes a
-// second step: the account has one and no bypass is running.
-func (a *api) mfaDue(username string) bool {
-	if !a.auth.HasMFA(username) {
-		return false
-	}
-	_, bypassed := a.auth.Bypass()
-	return !bypassed
-}
-
 // pendingSignIn is what a sign-in that passed the password answers with: the
 // token for the second step and what the account can answer it with.
 type pendingSignIn struct {
@@ -267,13 +254,9 @@ type pendingSignInReply struct {
 	Pending pendingSignIn `json:"pending"`
 }
 
-func (a *api) askForMFA(w http.ResponseWriter, r *http.Request, username string) error {
+func (a *api) askForMFA(w http.ResponseWriter, r *http.Request, username, token string) error {
 	app, keys := a.auth.MFAOf(username)
 	rp := relyingParty(r)
-	token := a.auth.PendingLogin(username)
-	if token == "" {
-		return errors.New("could not start the second step of the sign-in")
-	}
 	slog.InfoContext(logging.Always(r.Context()), "MFA due", "user", username, "address", remoteIP(r))
 	writeJSON(w, http.StatusOK, pendingSignInReply{Pending: pendingSignIn{
 		Token: token, TOTP: app != nil, Passkeys: len(passkeysOn(keys, rp.ID)) > 0, RPID: rp.ID,
@@ -521,7 +504,7 @@ func (a *api) loginTOTP(w http.ResponseWriter, r *http.Request) error {
 	case errors.Is(err, auth.ErrCodeUsed):
 		a.auth.FailPending(req.Pending, remoteIP(r))
 		return a.refused(r, user, &refusal{err})
-	case errors.Is(err, auth.ErrNoMFA):
+	case errors.Is(err, auth.ErrNoMFA), errors.Is(err, auth.ErrNoSuchUser):
 		return errUnauthorized
 	case err != nil:
 		if storeUnreadable(w, err) {
@@ -621,7 +604,7 @@ func (a *api) loginPasskey(w http.ResponseWriter, r *http.Request) error {
 		return a.refused(r, user, &refusal{fmt.Errorf("passkey refused: %w", err)})
 	}
 	if err := a.auth.PasskeyUsed(user, key.ID, got.SignCount, time.Now()); err != nil {
-		if errors.Is(err, auth.ErrNoSuchPasskey) {
+		if errors.Is(err, auth.ErrNoSuchPasskey) || errors.Is(err, auth.ErrNoSuchUser) {
 			return errUnauthorized
 		}
 		if storeUnreadable(w, err) {
@@ -669,7 +652,7 @@ func (a *api) passkeyAlone(w http.ResponseWriter, r *http.Request, pending, id s
 		}
 		return err
 	}
-	sess, err := a.auth.ResolvePasskeyFrom(pending, user, clientOf(r))
+	sess, err := a.auth.ResolvePasskeyFrom(pending, user, handle, key.ID, clientOf(r))
 	if err != nil {
 		if errors.Is(err, auth.ErrPendingGone) || errors.Is(err, auth.ErrNoSuchUser) {
 			return errUnauthorized

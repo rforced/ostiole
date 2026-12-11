@@ -30,6 +30,16 @@ func withAccounts(t *testing.T, names ...string) (*Service, *time.Time) {
 	return s, now
 }
 
+// openPending opens the step PasswordSignIn would after a right password.
+func openPending(t *testing.T, s *Service, username string) string {
+	t.Helper()
+	u, ok := s.lookup(username)
+	if !ok {
+		t.Fatalf("no account %q", username)
+	}
+	return s.pendingFor(u)
+}
+
 func testPasskey(name string) Passkey {
 	return Passkey{
 		ID: "id-" + name, Name: name, PublicKey: "key-" + name,
@@ -486,11 +496,11 @@ func TestTwoProcessesAgreeOnTheUserID(t *testing.T) {
 func TestPendingSignInResolvesOnce(t *testing.T) {
 	t.Parallel()
 	s, _ := withAccounts(t, "admin", "temp")
-	token := s.PendingLogin("admin")
+	token := openPending(t, s, "admin")
 	if raw, err := base64.RawURLEncoding.DecodeString(token); err != nil || len(raw) != 32 {
 		t.Fatalf("token %q is not 32 bytes of base64url (%v)", token, err)
 	}
-	if other := s.PendingLogin("admin"); other == token {
+	if other := openPending(t, s, "admin"); other == token {
 		t.Error("two sign-ins share a token")
 	}
 	if user, checked, ok := s.PendingUser(token); !ok || user != "admin" || !checked {
@@ -520,21 +530,21 @@ func TestPendingSignInResolvesOnce(t *testing.T) {
 	}
 
 	// An account deleted while its owner was typing the code gets no session.
-	gone := s.PendingLogin("temp")
+	gone := openPending(t, s, "temp")
 	if err := s.DeleteUser("temp"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ResolvePending(gone, "192.0.2.1"); !errors.Is(err, ErrNoSuchUser) {
-		t.Errorf("resolving for a deleted account: %v, want ErrNoSuchUser", err)
+	if _, err := s.ResolvePending(gone, "192.0.2.1"); !errors.Is(err, ErrPendingGone) {
+		t.Errorf("resolving for a deleted account: %v, want ErrPendingGone", err)
 	}
 }
 
 func TestPendingSignInsExpire(t *testing.T) {
 	t.Parallel()
 	s, now := withAccounts(t, "admin")
-	late, early := s.PendingLogin("admin"), ""
+	late, early := openPending(t, s, "admin"), ""
 	*now = now.Add(time.Minute)
-	early = s.PendingLogin("admin")
+	early = openPending(t, s, "admin")
 
 	*now = now.Add(pendingLife - time.Minute - time.Second)
 	if _, _, ok := s.PendingUser(late); !ok {
@@ -558,7 +568,7 @@ func TestFiveWrongCodesEndASignIn(t *testing.T) {
 	t.Parallel()
 	s, _ := withAccounts(t, "admin")
 
-	many := s.PendingLogin("admin")
+	many := openPending(t, s, "admin")
 	for i := range pendingFailures {
 		if _, _, ok := s.PendingUser(many); !ok {
 			t.Fatalf("sign-in ended after %d wrong codes", i)
@@ -576,7 +586,7 @@ func TestFiveWrongCodesEndASignIn(t *testing.T) {
 	}
 
 	const addr = "192.0.2.5"
-	one := s.PendingLogin("admin")
+	one := openPending(t, s, "admin")
 	for i := range pendingFailures {
 		if _, _, ok := s.PendingUser(one); !ok {
 			t.Fatalf("sign-in ended after %d wrong codes", i)
@@ -601,8 +611,8 @@ func TestAShutOutAddressEndsTheAccountsSignIns(t *testing.T) {
 	t.Parallel()
 	s, _ := withAccounts(t, "admin", "watcher")
 	const addr = "192.0.2.5"
-	open := []string{s.PendingLogin("admin"), s.PendingLogin("admin"), s.PendingLogin("admin")}
-	bystander := s.PendingLogin("watcher")
+	open := []string{openPending(t, s, "admin"), openPending(t, s, "admin"), openPending(t, s, "admin")}
+	bystander := openPending(t, s, "watcher")
 
 	for i := range MaxFailures - 1 {
 		s.FailPending(open[i%len(open)], addr)
@@ -640,7 +650,7 @@ func TestAPasswordCheckDoesNotForgiveWrongCodes(t *testing.T) {
 		if err := s.Authenticate("admin", goodPassword, addr); err != nil {
 			t.Fatal(err)
 		}
-		s.FailPending(s.PendingLogin("admin"), addr)
+		s.FailPending(openPending(t, s, "admin"), addr)
 	}
 	if err := s.Authenticate("admin", goodPassword, addr); !errors.Is(err, ErrRateLimited) {
 		t.Errorf("password after %d wrong codes: %v, want ErrRateLimited", MaxFailures, err)
@@ -945,7 +955,18 @@ func TestThePasskeyNamesItsAccount(t *testing.T) {
 // and has not passed the password: the routes that finish one need to tell.
 func TestPasswordlessSignIns(t *testing.T) {
 	t.Parallel()
-	s, _ := withAccounts(t, "admin")
+	s, now := withAccounts(t, "admin")
+	if err := s.EnableTOTP("admin", testSecret, *now); err != nil {
+		t.Fatal(err)
+	}
+	phone := testPasskey("phone")
+	if err := s.AddPasskey("admin", phone); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := s.UserID("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
 	token := s.StartPasskeyLogin("192.0.2.9")
 	if raw, err := base64.RawURLEncoding.DecodeString(token); err != nil || len(raw) != 32 {
 		t.Fatalf("token %q is not 32 bytes of base64url (%v)", token, err)
@@ -955,28 +976,28 @@ func TestPasswordlessSignIns(t *testing.T) {
 	}
 
 	// Neither kind of sign-in finishes as the other.
-	afterPassword := s.PendingLogin("admin")
+	afterPassword := openPending(t, s, "admin")
 	if _, err := s.ResolvePendingFrom(token, Client{}); !errors.Is(err, ErrPendingGone) {
 		t.Errorf("resolving it as a step after the password: %v, want ErrPendingGone", err)
 	}
-	if _, err := s.ResolvePasskeyFrom(afterPassword, "admin", Client{}); !errors.Is(err, ErrPendingGone) {
+	if _, err := s.ResolvePasskeyFrom(afterPassword, "admin", handle, phone.ID, Client{}); !errors.Is(err, ErrPendingGone) {
 		t.Errorf("resolving a step after the password as a passkey alone: %v, want ErrPendingGone", err)
 	}
 	if _, _, ok := s.PendingUser(afterPassword); !ok {
 		t.Error("resolving it as the wrong kind ended the sign-in")
 	}
 
-	sess, err := s.ResolvePasskeyFrom(token, "admin", Client{Address: "192.0.2.9", Agent: "Testbrowser/1.0"})
+	sess, err := s.ResolvePasskeyFrom(token, "admin", handle, phone.ID, Client{Address: "192.0.2.9", Agent: "Testbrowser/1.0"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if sess.Username != "admin" || sess.Address != "192.0.2.9" || sess.Agent != "Testbrowser/1.0" {
 		t.Errorf("the session is %q from %q, %q", sess.Username, sess.Address, sess.Agent)
 	}
-	if _, err := s.ResolvePasskeyFrom(token, "admin", Client{}); !errors.Is(err, ErrPendingGone) {
+	if _, err := s.ResolvePasskeyFrom(token, "admin", handle, phone.ID, Client{}); !errors.Is(err, ErrPendingGone) {
 		t.Errorf("resolving twice: %v, want ErrPendingGone", err)
 	}
-	if _, err := s.ResolvePasskeyFrom(s.StartPasskeyLogin("192.0.2.9"), "ghost", Client{}); !errors.Is(err, ErrNoSuchUser) {
+	if _, err := s.ResolvePasskeyFrom(s.StartPasskeyLogin("192.0.2.9"), "ghost", handle, phone.ID, Client{}); !errors.Is(err, ErrNoSuchUser) {
 		t.Errorf("resolving for an account that is gone: %v, want ErrNoSuchUser", err)
 	}
 }
@@ -988,7 +1009,7 @@ func TestAPasswordlessSignInEndsAtItsFirstFailure(t *testing.T) {
 	s, _ := withAccounts(t, "admin")
 	const addr = "192.0.2.7"
 	failed, beside, elsewhere := s.StartPasskeyLogin(addr), s.StartPasskeyLogin(addr), s.StartPasskeyLogin("192.0.2.8")
-	afterPassword := s.PendingLogin("admin")
+	afterPassword := openPending(t, s, "admin")
 
 	s.FailPending(failed, addr)
 	if _, _, ok := s.PendingUser(failed); ok {
@@ -1043,7 +1064,7 @@ func TestPasswordlessSignInsAreCapped(t *testing.T) {
 	t.Parallel()
 	s, now := withAccounts(t, "admin")
 	from := func(i int) string { return fmt.Sprintf("2001:db8:%x::1", i) }
-	afterPassword := s.PendingLogin("admin")
+	afterPassword := openPending(t, s, "admin")
 	first := s.StartPasskeyLogin(from(0))
 	*now = now.Add(time.Second)
 	second := s.StartPasskeyLogin(from(1))
@@ -1083,7 +1104,7 @@ func TestResolvingASignInForgivesTheAddress(t *testing.T) {
 	for range MaxFailures - 1 {
 		s.limiter.failure(addr)
 	}
-	if _, err := s.ResolvePending(s.PendingLogin("admin"), addr); err != nil {
+	if _, err := s.ResolvePending(openPending(t, s, "admin"), addr); err != nil {
 		t.Fatal(err)
 	}
 	for range MaxFailures - 1 {

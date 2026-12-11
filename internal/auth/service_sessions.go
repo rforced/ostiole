@@ -19,7 +19,16 @@ func (s *Service) accountExists(username string) bool {
 // SignInFrom is SignIn for a client whose address and user agent the
 // session keeps.
 func (s *Service) SignInFrom(username string, from Client) (*Session, error) {
-	if !s.accountExists(username) {
+	s.refresh()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.signInLocked(username, from)
+}
+
+// signInLocked checks the account and makes the session in the one hold of
+// s.mu, so a delete cannot land between them; called with s.mu held.
+func (s *Service) signInLocked(username string, from Client) (*Session, error) {
+	if _, ok := s.users[username]; !ok {
 		return nil, fmt.Errorf("%w %q", ErrNoSuchUser, username)
 	}
 	return s.sessions.createFrom(username, from), nil

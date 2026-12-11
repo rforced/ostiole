@@ -93,6 +93,11 @@ type Service struct {
 	// they could not. Everyone logs in again; nothing else breaks.
 	SessionLoadError error
 
+	// Lock order: the file lock, then mu. The sessions' and the pending steps'
+	// mutexes are taken under mu, never one inside the other, and nothing takes
+	// mu under either. Code that holds mu.RLock (verify's grant, a resolve)
+	// calls nothing that takes mu again: a second read lock behind a waiting
+	// writer hangs.
 	mu     sync.RWMutex
 	users  map[string]User
 	loaded stamp
@@ -105,6 +110,9 @@ type Service struct {
 	// beforeApply is a test seam: reloadLocked calls it after it has read the
 	// file and before it applies it.
 	beforeApply func()
+	// afterHash is a test seam: verify calls it when the hash of the password
+	// being checked returns.
+	afterHash func()
 }
 
 // NewService loads (or lazily creates) the users file in dir.
@@ -152,6 +160,7 @@ func (s *Service) reloadLocked(force bool) error {
 	if errors.Is(err, os.ErrNotExist) {
 		for name := range s.users {
 			s.sessions.deleteUser(name)
+			s.mfa.dropFor(name)
 		}
 		s.users = map[string]User{}
 		s.loaded, s.failed = stamp{}, stamp{}
@@ -188,8 +197,12 @@ func (s *Service) reloadLocked(force bool) error {
 		next[u.Username] = u
 	}
 	for name, old := range s.users {
-		if nu, ok := next[name]; !ok || nu.Hash != old.Hash {
+		nu, ok := next[name]
+		if !ok || nu.Hash != old.Hash {
 			s.sessions.deleteUser(name)
+		}
+		if !ok || nu.Hash != old.Hash || nu.RoleOf() != old.RoleOf() {
+			s.mfa.dropFor(name)
 		}
 	}
 	s.users = next
@@ -472,6 +485,7 @@ func (s *Service) SetPassword(username, password string) error {
 			return err
 		}
 		s.sessions.deleteUser(username)
+		s.mfa.dropFor(username)
 		return nil
 	})
 }
@@ -503,6 +517,7 @@ func (s *Service) Rename(username, next string) error {
 			return err
 		}
 		s.sessions.rename(username, next)
+		s.mfa.dropFor(username)
 		return nil
 	})
 }
@@ -525,7 +540,11 @@ func (s *Service) SetRole(username string, role Role) error {
 		u.Role = role
 		u.UpdatedAt = s.now()
 		s.users[username] = u
-		return s.save()
+		if err := s.save(); err != nil {
+			return err
+		}
+		s.mfa.dropFor(username)
+		return nil
 	})
 }
 
@@ -558,6 +577,7 @@ func (s *Service) DeleteUser(username string) error {
 			return err
 		}
 		s.sessions.deleteUser(username)
+		s.mfa.dropFor(username)
 		return nil
 	})
 }
@@ -571,7 +591,17 @@ var dummyHash = sync.OnceValue(func() string {
 // verify checks a password under the sign-in limiter. It counts a failure
 // against remote and leaves a success to the caller, which knows whether the
 // sign-in is done.
-func (s *Service) verify(username, password, remote string) (User, error) {
+//
+// When the hash returns it refreshes on every path, so a wrong guess and an
+// unknown name cost what a match does, and runs afterRefresh (when there is
+// one) outside any lock, for what a caller must read at that moment and
+// cannot read under the lock. After a match it takes s.mu.RLock and
+// runs grant (when there is one) under it, only if the account still has the
+// hash and role the check began with. Every writer and every reload changes
+// the accounts under the write lock, so a change lands wholly before this
+// look or wholly after the grant, and the writer's own drop ends what grant
+// made. An account that changed during the hash reads as a wrong password.
+func (s *Service) verify(username, password, remote string, afterRefresh func(), grant func(cur User)) (User, error) {
 	if s.limiter.blocked(remote) {
 		return User{}, ErrRateLimited
 	}
@@ -596,11 +626,27 @@ func (s *Service) verify(username, password, remote string) (User, error) {
 		hash = u.Hash
 	}
 	match, err := VerifyPassword(hash, password)
-	if err != nil || !match || !ok {
-		s.limiter.failure(remote)
-		return User{}, ErrInvalidCredentials
+	if s.afterHash != nil {
+		s.afterHash()
 	}
-	return u, nil
+	s.refresh()
+	if afterRefresh != nil {
+		afterRefresh()
+	}
+	if err == nil && match && ok {
+		s.mu.RLock()
+		cur, still := s.users[username]
+		if still && cur.Hash == u.Hash && cur.RoleOf() == u.RoleOf() {
+			if grant != nil {
+				grant(cur)
+			}
+			s.mu.RUnlock()
+			return cur, nil
+		}
+		s.mu.RUnlock()
+	}
+	s.limiter.failure(remote)
+	return User{}, ErrInvalidCredentials
 }
 
 // Authenticate checks the password under the sign-in limiter and makes no
@@ -608,7 +654,7 @@ func (s *Service) verify(username, password, remote string) (User, error) {
 // forgiven its earlier failures: a stolen password would otherwise buy fresh
 // tries at the code each time it was entered.
 func (s *Service) Authenticate(username, password, remote string) error {
-	u, err := s.verify(username, password, remote)
+	u, err := s.verify(username, password, remote, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -624,14 +670,46 @@ func (s *Service) Login(username, password, remote string) (*Session, error) {
 	return s.LoginFrom(username, password, Client{Address: remote})
 }
 
-// LoginFrom is Login for a client whose address and user agent the session
-// keeps.
+// LoginFrom is Login for a client whose address and user agent the
+// session keeps.
 func (s *Service) LoginFrom(username, password string, from Client) (*Session, error) {
-	if _, err := s.verify(username, password, from.Address); err != nil {
+	var sess *Session
+	_, err := s.verify(username, password, from.Address, nil, func(cur User) {
+		sess = s.sessions.createFrom(cur.Username, from)
+	})
+	if err != nil {
 		return nil, err
 	}
 	s.limiter.success(from.Address)
-	return s.sessions.createFrom(username, from), nil
+	return sess, nil
+}
+
+// PasswordSignIn ends the first step of a sign-in: a session, or the token of
+// a pending MFA step when the account owes one and no bypass is running.
+// Exactly one of the two comes back with a nil error. The address is forgiven
+// its failures only when no MFA is due, as Authenticate does.
+func (s *Service) PasswordSignIn(username, password string, from Client) (sess *Session, pending string, err error) {
+	// Read when the hash has returned, so a bypass that ends meanwhile counts,
+	// and outside the lock, which a grant must not take a file under.
+	var bypassed bool
+	readBypass := func() { _, bypassed = s.Bypass() }
+	_, err = s.verify(username, password, from.Address, readBypass, func(cur User) {
+		if hasMFA(cur) && !bypassed {
+			pending = s.pendingFor(cur)
+			return
+		}
+		sess = s.sessions.createFrom(cur.Username, from)
+	})
+	switch {
+	case err != nil:
+		return nil, "", err
+	case sess != nil:
+		s.limiter.success(from.Address)
+		return sess, "", nil
+	case pending == "":
+		return nil, "", errNoPending
+	}
+	return nil, pending, nil
 }
 
 // Blocked reports whether the address is shut out of signing in for now.
@@ -643,21 +721,43 @@ func (s *Service) Session(id string) (*Session, bool) {
 		return nil, false
 	}
 	s.refresh()
-	return s.sessions.get(id)
+	sess, ok := s.sessions.get(id)
+	if !ok {
+		return nil, false
+	}
+	return s.withAccount(sess)
 }
 
-// SignIn starts a session for an account the caller has just created or
-// given a new password. Checking the password again would cost a second
-// hash, and could be refused for want of a slot after the change was made.
-func (s *Service) SignIn(username string) (*Session, error) {
-	s.refresh()
+// withAccount passes a live session whose account exists. A session of no
+// account is ended, so nothing reaches the viewer fallback a missing account
+// gets. The cheap look comes first; only on a miss are the session and the
+// account looked at again in one hold of the lock, because a rename that
+// landed between the two looks has moved the session to a name that exists.
+func (s *Service) withAccount(sess *Session) (*Session, bool) {
 	s.mu.RLock()
-	_, ok := s.users[username]
+	_, ok := s.users[sess.Username]
 	s.mu.RUnlock()
-	if !ok {
-		return nil, fmt.Errorf("%w %q", ErrNoSuchUser, username)
+	if ok {
+		return sess, true
 	}
-	return s.sessions.create(username), nil
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cur, ok := s.sessions.peek(sess.ID)
+	if !ok {
+		return nil, false
+	}
+	if _, known := s.users[cur.Username]; known {
+		return cur, true
+	}
+	s.sessions.delete(sess.ID)
+	return nil, false
+}
+
+// SignIn starts a session for an account the caller has just created.
+// Checking the password again would cost a second hash, and could be
+// refused for want of a slot after the account was made.
+func (s *Service) SignIn(username string) (*Session, error) {
+	return s.SignInFrom(username, Client{})
 }
 
 // Peek resolves a session ID without counting as use of it: a response
@@ -668,7 +768,11 @@ func (s *Service) Peek(id string) (*Session, bool) {
 		return nil, false
 	}
 	s.refresh()
-	return s.sessions.peek(id)
+	sess, ok := s.sessions.peek(id)
+	if !ok {
+		return nil, false
+	}
+	return s.withAccount(sess)
 }
 
 // Logout ends a session.
