@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -105,10 +106,16 @@ type Tokens struct {
 	path string
 	now  func() time.Time
 
-	mu       sync.RWMutex
-	tokens   map[string]Token
-	loadedAt time.Time
-	loadedSz int64
+	mu     sync.RWMutex
+	tokens map[string]Token
+	loaded stamp
+	// failed is the stamp of a file that would not parse, so a broken file is
+	// read once and not on every request.
+	failed stamp
+
+	// beforeApply is a test seam: reloadLocked calls it after it has read the
+	// file and before it applies it.
+	beforeApply func()
 }
 
 var tokenNameRe = regexp.MustCompile(`^[\w][\w .-]{0,63}$`)
@@ -124,31 +131,54 @@ const MaxTokenCertificates = 32
 // NewTokens opens (or lazily creates) the tokens file in dir.
 func NewTokens(dir string) (*Tokens, error) {
 	t := &Tokens{path: filepath.Join(dir, TokensFile), now: time.Now, tokens: map[string]Token{}}
-	if err := t.load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.reloadLocked(true); err != nil {
 		return nil, err
 	}
 	return t, nil
 }
 
-func (t *Tokens) load() error {
-	raw, err := os.ReadFile(t.path)
+// reloadLocked reads the tokens file and applies it, with t.mu held, so a
+// save cannot land between the read and the apply and be undone by it. Unless
+// force is set it does nothing when the file is the one last read.
+func (t *Tokens) reloadLocked(force bool) error {
+	f, err := os.Open(t.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	var f tokensFile
-	if err := json.Unmarshal(raw, &f); err != nil {
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	// The stamp comes from the descriptor the content is read from, so the two
+	// belong to one file.
+	st := stampOf(info)
+	if !force && (st == t.loaded || st == t.failed) {
+		return nil
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return err
+	}
+	var tf tokensFile
+	if err := json.Unmarshal(raw, &tf); err != nil {
+		t.failed = st
 		return fmt.Errorf("%s: %w", t.path, err)
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.tokens = make(map[string]Token, len(f.Tokens))
-	for _, tok := range f.Tokens {
+	if t.beforeApply != nil {
+		t.beforeApply()
+	}
+	t.tokens = make(map[string]Token, len(tf.Tokens))
+	for _, tok := range tf.Tokens {
 		t.tokens[tok.ID] = tok
 	}
 	t.sweep(t.now())
-	if info, err := os.Stat(t.path); err == nil {
-		t.loadedAt, t.loadedSz = info.ModTime(), info.Size()
-	}
+	t.loaded, t.failed = st, stamp{}
 	return nil
 }
 
@@ -165,18 +195,24 @@ func (t *Tokens) sweep(now time.Time) {
 }
 
 // refresh re-reads the file when something else has changed it, so the
-// CLI and the daemon agree without talking to each other.
+// CLI and the daemon agree without talking to each other. The check for
+// "unchanged" is a stat and a read lock: the read and the apply happen
+// together under the write lock.
 func (t *Tokens) refresh() {
 	info, err := os.Stat(t.path)
 	if err != nil {
 		return
 	}
+	st := stampOf(info)
 	t.mu.RLock()
-	same := info.ModTime().Equal(t.loadedAt) && info.Size() == t.loadedSz
+	same := st == t.loaded || st == t.failed
 	t.mu.RUnlock()
-	if !same {
-		_ = t.load()
+	if same {
+		return
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_ = t.reloadLocked(false)
 }
 
 func (t *Tokens) save() error {
@@ -200,7 +236,7 @@ func (t *Tokens) save() error {
 		return err
 	}
 	if info, err := os.Stat(t.path); err == nil {
-		t.loadedAt, t.loadedSz = info.ModTime(), info.Size()
+		t.loaded = stampOf(info)
 	}
 	return nil
 }
