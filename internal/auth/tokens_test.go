@@ -419,3 +419,34 @@ func TestAdoptGivesTokensToTheirMakers(t *testing.T) {
 		t.Errorf("after reload = %+v", got)
 	}
 }
+
+// A token the caller's own test refuses is invalid and its use is not
+// recorded, so a blocked token does not look like one in use.
+func TestAuthenticateIfRecordsOnlyWhatIsAccepted(t *testing.T) {
+	t.Parallel()
+	tk := tokens(t)
+	_, secret, err := tk.Create("scraper", RoleViewer, 0, "", "", Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	written := bytesOf(t, tk.path)
+
+	var offered Token
+	refuse := func(tok Token) bool { offered = tok; return false }
+	if _, err := tk.AuthenticateIf(secret, refuse); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("a refused token gives %v, want %v", err, ErrInvalidToken)
+	}
+	if offered.Name != "scraper" || offered.Hash != "" {
+		t.Errorf("the test was offered %+v, want the token without its hash", offered)
+	}
+	if got := tk.List(); got[0].LastUsedAt != nil || string(bytesOf(t, tk.path)) != string(written) {
+		t.Error("a refused token had its use recorded")
+	}
+
+	if _, err := tk.AuthenticateIf(secret, func(Token) bool { return true }); err != nil {
+		t.Errorf("an accepted token gives %v", err)
+	}
+	if got := tk.List(); got[0].LastUsedAt == nil {
+		t.Error("an accepted token had no use recorded")
+	}
+}

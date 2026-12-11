@@ -76,6 +76,9 @@ A token limited to certificates fetches those and can do nothing else.`,
 				if !u.Role.Allows(auth.Role(role)) {
 					return errors.New("a token cannot have more than its owner's role")
 				}
+				if len(certificates) > 0 && !u.Role.Allows(auth.RoleAdmin) {
+					return errors.New("a certificate token hands out private keys, so only an administrator can own one")
+				}
 			}
 			tk, err := auth.NewTokens(g.configDir)
 			if err != nil {

@@ -50,19 +50,22 @@ func (a *api) principal(r *http.Request, touch bool) (Principal, bool) {
 		if a.tokens == nil {
 			return Principal{}, false
 		}
-		tok, err := a.tokens.Authenticate(raw)
+		// Whether the owner still allows the token is asked before its use is
+		// recorded, so a refused token does not look like one in use.
+		tok, err := a.tokens.AuthenticateIf(raw, func(tok auth.Token) bool {
+			_, ok := a.ownerRole(tok)
+			return ok
+		})
 		if err != nil {
 			return Principal{}, false
 		}
 		role := tok.Role
 		if tok.Owner != "" {
-			if a.auth == nil {
+			owner, ok := a.ownerRole(tok)
+			if !ok {
 				return Principal{}, false
 			}
-			if _, ok := a.auth.Account(tok.Owner); !ok {
-				return Principal{}, false
-			}
-			if owner := a.auth.Role(tok.Owner); !owner.Allows(role) {
+			if !owner.Allows(role) {
 				role = owner
 			}
 		}
@@ -84,6 +87,26 @@ func (a *api) principal(r *http.Request, touch bool) (Principal, bool) {
 		return Principal{}, false
 	}
 	return Principal{Name: sess.Username, Role: a.auth.Role(sess.Username)}, true
+}
+
+// ownerRole is the role of the account a token belongs to, and false when the
+// token no longer holds for it: the account is gone, or the token fetches
+// certificates and the account is no longer an administrator. A certificate
+// token hands out private keys, which only an administrator makes it do, so it
+// ends with that role. Stripping the certificates instead would leave a
+// general token. A router token has no owner and no role to cap it.
+func (a *api) ownerRole(tok auth.Token) (auth.Role, bool) {
+	if tok.Owner == "" {
+		return "", true
+	}
+	if a.auth == nil {
+		return "", false
+	}
+	u, ok := a.auth.Account(tok.Owner)
+	if !ok || (len(tok.Certificates) > 0 && !u.Role.Allows(auth.RoleAdmin)) {
+		return "", false
+	}
+	return u.Role, true
 }
 
 // routeRole is the context key for the role a route was let in with.

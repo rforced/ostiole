@@ -492,6 +492,14 @@ func (t *Tokens) change(lookFirst bool, drop, edit func(tok *Token) bool) error 
 // recognised has its last use recorded, which is how an unused one is
 // spotted and removed.
 func (t *Tokens) Authenticate(presented string) (Token, error) {
+	return t.AuthenticateIf(presented, nil)
+}
+
+// AuthenticateIf is Authenticate for a caller with a further test of its own
+// (does the owner still have the role the token needs?). A token that accept
+// refuses is not valid and its use is not recorded, so a blocked token does not
+// look like one in use. A nil accept takes every token.
+func (t *Tokens) AuthenticateIf(presented string, accept func(Token) bool) (Token, error) {
 	presented = strings.TrimSpace(presented)
 	if !strings.HasPrefix(presented, TokenPrefix) {
 		return Token{}, ErrInvalidToken
@@ -504,6 +512,9 @@ func (t *Tokens) Authenticate(presented string) (Token, error) {
 	t.mu.RUnlock()
 	if err != nil {
 		return Token{}, err
+	}
+	if accept != nil && !accept(withoutHash(tok)) {
+		return Token{}, ErrInvalidToken
 	}
 	// Recording every request would write the file constantly; a minute's
 	// resolution is enough to answer "is this still used".
