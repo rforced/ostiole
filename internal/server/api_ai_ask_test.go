@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -437,10 +438,13 @@ func TestAIAskSendsOnlyStandInsAndAnswersWithRealValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range append([]string{askQuestion, aiKeyGood, "631", aiModelA, h.fake.URL()}, askPrivate...) {
+	for _, s := range append([]string{askQuestion, aiKeyGood, aiModelA, h.fake.URL()}, askPrivate...) {
 		if bytes.Contains(file, []byte(s)) {
 			t.Errorf("the audit log holds %q", s)
 		}
+	}
+	if askPort.Match(file) {
+		t.Errorf("the audit log holds the port:\n%s", file)
 	}
 
 	// The daemon log has one line per ask with the host and none of the text.
@@ -454,12 +458,19 @@ func TestAIAskSendsOnlyStandInsAndAnswersWithRealValues(t *testing.T) {
 			t.Errorf("log line %q lacks %q", lines[0], want)
 		}
 	}
-	for _, s := range append([]string{askQuestion, aiKeyGood, "ZONE_", "HOST_", "Request", "631", "reason=", "status=", "/v1", "cost"}, askPrivate...) {
+	for _, s := range append([]string{askQuestion, aiKeyGood, "ZONE_", "HOST_", "Request", "reason=", "status=", "/v1", "cost"}, askPrivate...) {
 		if strings.Contains(h.log.String(), s) {
 			t.Errorf("the log holds %q:\n%s", s, h.log.String())
 		}
 	}
+	if askPort.MatchString(h.log.String()) {
+		t.Errorf("the log holds the port:\n%s", h.log.String())
+	}
 }
+
+// askPort finds the port as a value of its own, as in "port 631", "=631" or
+// "\"631\"", never as digits of a timestamp or a "631ms" latency.
+var askPort = regexp.MustCompile(`(^|[^0-9.])631([^0-9a-z.]|$)`)
 
 func TestAIAskAnswers(t *testing.T) {
 	t.Parallel()
