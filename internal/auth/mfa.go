@@ -226,6 +226,17 @@ func (s *Service) UserID(username string) (string, error) {
 // EnableTOTP sets up an authenticator app for the account, replacing any
 // it had.
 func (s *Service) EnableTOTP(username, secret string, at time.Time) error {
+	return s.setTOTP(username, secret, 0, at)
+}
+
+// ConfirmTOTP turns on an authenticator app that has just shown the code of
+// step, and marks that step spent in the same write. Two writes would leave
+// the app on, with a code that still signs in, when the second one fails.
+func (s *Service) ConfirmTOTP(username, secret string, step int64, at time.Time) error {
+	return s.setTOTP(username, secret, step, at)
+}
+
+func (s *Service) setTOTP(username, secret string, step int64, at time.Time) error {
 	secret = strings.ToUpper(strings.TrimRight(secret, "="))
 	if raw, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(secret); err != nil || len(raw) == 0 {
 		return errBadSecret
@@ -234,7 +245,7 @@ func (s *Service) EnableTOTP(username, secret string, at time.Time) error {
 		at = s.now()
 	}
 	return s.edit(username, func(u *User) error {
-		u.TOTP = &TOTP{Secret: secret, EnabledAt: at}
+		u.TOTP = &TOTP{Secret: secret, EnabledAt: at, LastStep: step}
 		u.UpdatedAt = s.now()
 		return nil
 	})

@@ -151,6 +151,9 @@ func (a *api) setup(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if err := a.auth.Setup(c.Username, c.Password); err != nil {
+		if storeUnreadable(w, err) {
+			return nil
+		}
 		return err
 	}
 	sess, err := a.auth.SignInFrom(c.Username, clientOf(r))
@@ -327,6 +330,9 @@ func (a *api) changePassword(w http.ResponseWriter, r *http.Request) error {
 	}
 	a.auth.Logout(check.ID)
 	if err := a.auth.SetPassword(sess.Username, req.New); err != nil {
+		if storeUnreadable(w, err) {
+			return nil
+		}
 		return err
 	}
 	fresh, err := a.auth.SignInFrom(sess.Username, clientOf(r))
@@ -518,6 +524,9 @@ func (a *api) loginTOTP(w http.ResponseWriter, r *http.Request) error {
 	case errors.Is(err, auth.ErrNoMFA):
 		return errUnauthorized
 	case err != nil:
+		if storeUnreadable(w, err) {
+			return nil
+		}
 		return err
 	}
 	return a.finishSignIn(w, r, req.Pending, "")
@@ -615,6 +624,9 @@ func (a *api) loginPasskey(w http.ResponseWriter, r *http.Request) error {
 		if errors.Is(err, auth.ErrNoSuchPasskey) {
 			return errUnauthorized
 		}
+		if storeUnreadable(w, err) {
+			return nil
+		}
 		return err
 	}
 	return a.finishSignIn(w, r, req.Pending, "")
@@ -651,6 +663,9 @@ func (a *api) passkeyAlone(w http.ResponseWriter, r *http.Request, pending, id s
 	if err := a.auth.PasskeyUsed(user, key.ID, got.SignCount, time.Now()); err != nil {
 		if errors.Is(err, auth.ErrNoSuchPasskey) || errors.Is(err, auth.ErrNoSuchUser) {
 			return errUnauthorized
+		}
+		if storeUnreadable(w, err) {
+			return nil
 		}
 		return err
 	}
@@ -748,6 +763,9 @@ func (a *api) clearMFA(w http.ResponseWriter, r *http.Request) error {
 	}
 	had := a.auth.HasMFA(sess.Username)
 	if err := a.auth.ClearMFA(sess.Username); err != nil {
+		if storeUnreadable(w, err) {
+			return nil
+		}
 		return err
 	}
 	if had {
@@ -816,11 +834,14 @@ func (a *api) totpConfirm(w http.ResponseWriter, r *http.Request) error {
 		a.auth.SetChallenge(key, kept)
 		return &badRequest{errInvalidCode}
 	}
-	if err := a.auth.EnableTOTP(sess.Username, secret, time.Now()); err != nil {
-		return err
-	}
-	// The code that proved the setup is spent, so it cannot also sign in.
-	if err := a.auth.UseTOTPStep(sess.Username, step); err != nil {
+	// One write turns the app on and spends the code that proved the setup,
+	// so it cannot also sign in.
+	if err := a.auth.ConfirmTOTP(sess.Username, secret, step, time.Now()); err != nil {
+		if storeUnreadable(w, err) {
+			// Kept for another try once the file can be read, as for a wrong code.
+			a.auth.SetChallenge(key, kept)
+			return nil
+		}
 		return err
 	}
 	a.record(r, audit.MFATOTP, "", "")
@@ -854,6 +875,9 @@ func (a *api) passkeyOptions(w http.ResponseWriter, r *http.Request) error {
 	}
 	handle, err := a.auth.UserID(sess.Username)
 	if err != nil {
+		if storeUnreadable(w, err) {
+			return nil
+		}
 		return err
 	}
 	challenge, err := webauthn.NewChallenge()
@@ -920,6 +944,9 @@ func (a *api) addPasskey(w http.ResponseWriter, r *http.Request) error {
 		if errors.Is(err, auth.ErrTOTPFirst) || errors.Is(err, auth.ErrPasskeyExists) {
 			return &badRequest{err}
 		}
+		if storeUnreadable(w, err) {
+			return nil
+		}
 		return err
 	}
 	a.record(r, audit.PasskeyAdd, name, "")
@@ -942,6 +969,9 @@ func (a *api) removePasskey(w http.ResponseWriter, r *http.Request) error {
 	if err := a.auth.RemovePasskey(sess.Username, id); err != nil {
 		if errors.Is(err, auth.ErrNoSuchPasskey) {
 			return &notFound{err}
+		}
+		if storeUnreadable(w, err) {
+			return nil
 		}
 		return err
 	}
@@ -989,6 +1019,9 @@ func (a *api) renamePasskey(w http.ResponseWriter, r *http.Request) error {
 	if err := a.auth.RenamePasskey(sess.Username, id, name); err != nil {
 		if errors.Is(err, auth.ErrNoSuchPasskey) {
 			return &notFound{err}
+		}
+		if storeUnreadable(w, err) {
+			return nil
 		}
 		return err
 	}

@@ -118,6 +118,9 @@ func (a *api) createUser(w http.ResponseWriter, r *http.Request) error {
 		return &badRequest{fmt.Errorf("unknown role %q", req.Role)}
 	}
 	if err := a.auth.CreateUser(req.Username, req.Password, role); err != nil {
+		if storeUnreadable(w, err) {
+			return nil
+		}
 		return err
 	}
 	a.record(r, audit.AccountCreate, req.Username, string(role))
@@ -133,6 +136,9 @@ func (a *api) deleteUser(w http.ResponseWriter, r *http.Request) error {
 		return fmt.Errorf("%w: %w", errForbidden, errSelfAccount)
 	}
 	if err := a.auth.DeleteUser(name); err != nil {
+		if storeUnreadable(w, err) {
+			return nil
+		}
 		return err
 	}
 	if a.tokens != nil {
@@ -162,6 +168,9 @@ func (a *api) setUserRole(w http.ResponseWriter, r *http.Request) error {
 	}
 	was := a.auth.Role(name)
 	if err := a.auth.SetRole(name, role); err != nil {
+		if storeUnreadable(w, err) {
+			return nil
+		}
 		return err
 	}
 	if role != was {
@@ -191,6 +200,9 @@ func (a *api) setUserPassword(w http.ResponseWriter, r *http.Request) error {
 		return fmt.Errorf("%w %q", auth.ErrNoSuchUser, name)
 	}
 	if err := a.auth.SetPassword(name, req.Password); err != nil {
+		if storeUnreadable(w, err) {
+			return nil
+		}
 		return err
 	}
 	a.record(r, audit.AccountPassword, name, "")
@@ -210,6 +222,9 @@ func (a *api) renameUser(w http.ResponseWriter, r *http.Request) error {
 	}
 	name := r.PathValue("name")
 	if err := a.auth.Rename(name, req.Username); err != nil {
+		if storeUnreadable(w, err) {
+			return nil
+		}
 		return err
 	}
 	if a.tokens != nil {
@@ -236,6 +251,9 @@ func (a *api) clearUserMFA(w http.ResponseWriter, r *http.Request) error {
 	}
 	had := a.auth.HasMFA(name)
 	if err := a.auth.ClearMFA(name); err != nil {
+		if storeUnreadable(w, err) {
+			return nil
+		}
 		return err
 	}
 	if had {

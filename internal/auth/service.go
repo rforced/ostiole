@@ -35,6 +35,9 @@ var (
 	ErrLastAccount        = errors.New("cannot delete the last account")
 	ErrUnknownRole        = errors.New("unknown role")
 	ErrBusy               = errors.New("too many sign-ins at once; try again in a moment")
+	// ErrStoreUnreadable is a write refused because the stored file it would
+	// save over cannot be read or parsed.
+	ErrStoreUnreadable = errors.New("a stored file cannot be read, so nothing was saved")
 )
 
 // hashSlots is how many passwords are hashed or checked at once. Each
@@ -411,8 +414,12 @@ func (s *Service) exclusive(fn func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Read every time, whatever the stamp says: what fn checks must be what
-	// is in the file at this moment, and the stamp cannot promise that.
-	_ = s.reloadLocked(true)
+	// is in the file at this moment, and the stamp cannot promise that. A file
+	// that cannot be read stops the write: the map in memory may be older than
+	// the file, and saving it would bring back what an outside write removed.
+	if err := s.reloadLocked(true); err != nil {
+		return fmt.Errorf("%w: %w", ErrStoreUnreadable, err)
+	}
 	return fn()
 }
 
