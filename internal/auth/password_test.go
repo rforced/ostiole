@@ -1,0 +1,227 @@
+package auth
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+const nextPassword = "the password after the change"
+
+// duringNewHash runs change once, from inside the next hash of a new
+// password, when it has returned.
+func duringNewHash(s *Service, change func()) {
+	var fired atomic.Bool
+	s.afterNewHash = func() {
+		if fired.CompareAndSwap(false, true) {
+			change()
+		}
+	}
+}
+
+// changeBobs is bob's password change from the test address.
+func changeBobs(s *Service, current, next string) (*Session, error) {
+	return s.ChangePassword("bob", current, next, Client{Address: signInAddr})
+}
+
+// A password change whose account was deleted while the new password hashed
+// must not bring the account back.
+func TestChangePasswordDeletedDuringTheNewHash(t *testing.T) {
+	t.Parallel()
+	s := signInFixture(t)
+	duringNewHash(s, func() {
+		if err := s.DeleteUser("bob"); err != nil {
+			t.Errorf("delete: %v", err)
+		}
+	})
+	var sess *Session
+	var err error
+	finishes(t, func() { sess, err = changeBobs(s, goodPassword, nextPassword) })
+	if !errors.Is(err, ErrInvalidCredentials) {
+		t.Errorf("change = %v, %v; want ErrInvalidCredentials", sess, err)
+	}
+	if _, ok := s.Account("bob"); ok {
+		t.Error("bob is back")
+	}
+	if n := len(s.sessions.list("bob")); n != 0 {
+		t.Errorf("%d sessions for bob", n)
+	}
+	if got := failuresOf(s); got != 1 {
+		t.Errorf("counted failures = %d, want 1", got)
+	}
+}
+
+func TestChangePasswordRenamedDuringTheNewHash(t *testing.T) {
+	t.Parallel()
+	s := signInFixture(t)
+	duringNewHash(s, func() {
+		if err := s.Rename("bob", "robert"); err != nil {
+			t.Errorf("rename: %v", err)
+		}
+	})
+	var sess *Session
+	var err error
+	finishes(t, func() { sess, err = changeBobs(s, goodPassword, nextPassword) })
+	if !errors.Is(err, ErrInvalidCredentials) {
+		t.Errorf("change = %v, %v; want ErrInvalidCredentials", sess, err)
+	}
+	if _, ok := s.Account("bob"); ok {
+		t.Error("bob is back")
+	}
+	if _, err := s.Login("robert", nextPassword, "192.0.2.77"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Errorf("robert with the new password: %v", err)
+	}
+	if _, err := s.Login("robert", goodPassword, "192.0.2.77"); err != nil {
+		t.Errorf("robert with the old password: %v", err)
+	}
+	if got := failuresOf(s); got != 1 {
+		t.Errorf("counted failures = %d, want 1", got)
+	}
+}
+
+func TestChangePasswordResetDuringTheNewHash(t *testing.T) {
+	t.Parallel()
+	s := signInFixture(t)
+	other, err := NewService(s.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const reset = "reset by an administrator"
+	duringNewHash(s, func() {
+		if err := other.SetPassword("bob", reset); err != nil {
+			t.Errorf("reset: %v", err)
+		}
+	})
+	var sess *Session
+	finishes(t, func() { sess, err = changeBobs(s, goodPassword, nextPassword) })
+	if !errors.Is(err, ErrInvalidCredentials) {
+		t.Errorf("change = %v, %v; want ErrInvalidCredentials", sess, err)
+	}
+	if n := len(s.sessions.list("bob")); n != 0 {
+		t.Errorf("%d sessions for bob from the change", n)
+	}
+	if _, err := s.Login("bob", nextPassword, "192.0.2.77"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Errorf("bob with the new password: %v", err)
+	}
+	if _, err := s.Login("bob", reset, "192.0.2.77"); err != nil {
+		t.Errorf("bob with the reset password: %v", err)
+	}
+	if got := failuresOf(s); got != 1 {
+		t.Errorf("counted failures = %d, want 1", got)
+	}
+}
+
+// A demotion made while the new password hashes stays: the change writes
+// the account as it is then, not as it was when the current password was
+// checked.
+func TestChangePasswordKeepsADemotionMadeDuringTheNewHash(t *testing.T) {
+	t.Parallel()
+	s := signInFixture(t)
+	duringNewHash(s, func() {
+		if err := s.SetRole("bob", RoleViewer); err != nil {
+			t.Errorf("set role: %v", err)
+		}
+	})
+	var sess *Session
+	var err error
+	finishes(t, func() { sess, err = changeBobs(s, goodPassword, nextPassword) })
+	if err != nil {
+		t.Fatalf("change = %v, %v", sess, err)
+	}
+	s.mu.RLock()
+	role := s.users["bob"].RoleOf()
+	s.mu.RUnlock()
+	if role != RoleViewer {
+		t.Errorf("role = %q after the change, want %q", role, RoleViewer)
+	}
+	if _, err := s.Login("bob", nextPassword, "192.0.2.77"); err != nil {
+		t.Errorf("new password: %v", err)
+	}
+}
+
+func TestChangePassword(t *testing.T) {
+	t.Parallel()
+	s := signInFixture(t)
+	if err := s.EnableTOTP("bob", testSecret, s.now()); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := s.PasswordSignIn("bob", goodPassword, Client{Address: signInAddr})
+	if err != nil || token == "" {
+		t.Fatalf("first step: %q, %v", token, err)
+	}
+	old, err := s.SignIn("bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := s.SignIn("bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := changeBobs(s, "not the password", "another new password"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Errorf("wrong current password: %v", err)
+	}
+	if got := failuresOf(s); got != 1 {
+		t.Fatalf("counted failures = %d after a wrong current password, want 1", got)
+	}
+
+	sess, err := s.ChangePassword("bob", goodPassword, nextPassword, Client{Address: signInAddr, Agent: "Testbrowser/1.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := failuresOf(s); got != 0 {
+		t.Errorf("counted failures = %d after the change, want it to forgive them", got)
+	}
+	if sess.Username != "bob" || sess.Agent != "Testbrowser/1.0" {
+		t.Errorf("session = %+v", sess)
+	}
+	if _, ok := s.Session(sess.ID); !ok {
+		t.Error("the fresh session is refused")
+	}
+	for name, id := range map[string]string{"first": old.ID, "second": other.ID} {
+		if _, ok := s.Session(id); ok {
+			t.Errorf("the %s session survived the change", name)
+		}
+	}
+	if n := len(s.sessions.list("bob")); n != 1 {
+		t.Errorf("%d sessions for bob, want only the fresh one", n)
+	}
+	if _, _, ok := s.PendingUser(token); ok {
+		t.Error("the pending step survived the change")
+	}
+	if _, err := s.Login("bob", goodPassword, "192.0.2.77"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Errorf("old password: %v", err)
+	}
+	if _, err := s.Login("bob", nextPassword, "192.0.2.77"); err != nil {
+		t.Errorf("new password: %v", err)
+	}
+}
+
+// A password change is a write like any other: while users.json cannot be
+// read it refuses and saves nothing.
+func TestChangePasswordRefusesWhileTheFileCannotBeRead(t *testing.T) {
+	t.Parallel()
+	for _, way := range brokenFile {
+		t.Run(way.name, func(t *testing.T) {
+			t.Parallel()
+			s := signInFixture(t)
+			path := filepath.Join(s.Dir(), UsersFile)
+			way.mangle(t, path)
+			raw, _ := os.ReadFile(path)
+			_, err := changeBobs(s, goodPassword, nextPassword)
+			if !errors.Is(err, ErrStoreUnreadable) || !strings.Contains(err.Error(), UsersFile) {
+				t.Fatalf("= %v, want ErrStoreUnreadable naming the file", err)
+			}
+			way.intact(t, path, raw)
+			if n := len(s.sessions.list("bob")); n != 0 {
+				t.Errorf("%d sessions for bob", n)
+			}
+			if _, err := s.Login("bob", goodPassword, "192.0.2.77"); err != nil {
+				t.Errorf("the old password from memory: %v", err)
+			}
+		})
+	}
+}

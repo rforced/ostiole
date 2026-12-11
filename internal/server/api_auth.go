@@ -307,19 +307,11 @@ func (a *api) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(r, &req); err != nil {
 		return err
 	}
-	check, err := a.auth.LoginFrom(sess.Username, req.Current, clientOf(r))
+	fresh, err := a.auth.ChangePassword(sess.Username, req.Current, req.New, clientOf(r))
 	if err != nil {
-		return err
-	}
-	a.auth.Logout(check.ID)
-	if err := a.auth.SetPassword(sess.Username, req.New); err != nil {
 		if storeUnreadable(w, err) {
 			return nil
 		}
-		return err
-	}
-	fresh, err := a.auth.SignInFrom(sess.Username, clientOf(r))
-	if err != nil {
 		return err
 	}
 	a.recordAs(r, fresh, audit.Password, "")

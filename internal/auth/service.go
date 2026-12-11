@@ -38,6 +38,8 @@ var (
 	// ErrStoreUnreadable is a write refused because the stored file it would
 	// save over cannot be read or parsed.
 	ErrStoreUnreadable = errors.New("a stored file cannot be read, so nothing was saved")
+
+	errChangeLost = errors.New("the account changed during a password change")
 )
 
 // hashSlots is how many passwords are hashed or checked at once. Each
@@ -113,6 +115,9 @@ type Service struct {
 	// afterHash is a test seam: verify calls it when the hash of the password
 	// being checked returns.
 	afterHash func()
+	// afterNewHash is a test seam: hash calls it when the hash of a new
+	// password returns.
+	afterNewHash func()
 }
 
 // NewService loads (or lazily creates) the users file in dir.
@@ -378,7 +383,11 @@ func (s *Service) hash(password string) (string, error) {
 		return "", err
 	}
 	defer done()
-	return HashPassword(password)
+	h, err := HashPassword(password)
+	if s.afterNewHash != nil {
+		s.afterNewHash()
+	}
+	return h, err
 }
 
 // Setup creates the first account, as an administrator: the operator
@@ -460,6 +469,20 @@ func (s *Service) CreateUser(username, password string, role Role) error {
 	})
 }
 
+// setHashLocked gives the account a new password hash, saves, and ends its
+// sessions and pending steps; called inside exclusive.
+func (s *Service) setHashLocked(u User, hash string) error {
+	u.Hash = hash
+	u.UpdatedAt = s.now()
+	s.users[u.Username] = u
+	if err := s.save(); err != nil {
+		return err
+	}
+	s.sessions.deleteUser(u.Username)
+	s.mfa.dropFor(u.Username)
+	return nil
+}
+
 // SetPassword creates or updates an account and invalidates its sessions.
 // An account it has to create becomes an administrator, because the one
 // caller that reaches this with an unknown name is `ostiole
@@ -473,20 +496,11 @@ func (s *Service) SetPassword(username, password string) error {
 		return err
 	}
 	return s.exclusive(func() error {
-		now := s.now()
 		u, ok := s.users[username]
 		if !ok {
-			u = User{Username: username, Role: RoleAdmin, CreatedAt: now}
+			u = User{Username: username, Role: RoleAdmin, CreatedAt: s.now()}
 		}
-		u.Hash = hash
-		u.UpdatedAt = now
-		s.users[username] = u
-		if err := s.save(); err != nil {
-			return err
-		}
-		s.sessions.deleteUser(username)
-		s.mfa.dropFor(username)
-		return nil
+		return s.setHashLocked(u, hash)
 	})
 }
 
@@ -710,6 +724,47 @@ func (s *Service) PasswordSignIn(username, password string, from Client) (sess *
 		return nil, "", errNoPending
 	}
 	return nil, pending, nil
+}
+
+// ChangePassword sets the account's password on its current one and returns a
+// fresh session, the account's other sessions and pending steps ended. The
+// new password is hashed before the lock is taken, so the account is looked
+// at again inside it: it must still exist with the hash the current password
+// matched, or the change lost to a rename, a reset or a delete and reads as a
+// wrong current password. The second look compares no role, so a demotion
+// during the new hash does not stop the change; the check of the current
+// password compares hash and role, so one during that first hash does, as it
+// does for any sign-in.
+func (s *Service) ChangePassword(username, current, next string, from Client) (*Session, error) {
+	matched, err := s.verify(username, current, from.Address, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	hash, err := s.hash(next)
+	if err != nil {
+		return nil, err
+	}
+	var sess *Session
+	err = s.exclusive(func() error {
+		u, ok := s.users[username]
+		if !ok || u.Hash != matched.Hash {
+			return errChangeLost
+		}
+		if err := s.setHashLocked(u, hash); err != nil {
+			return err
+		}
+		sess = s.sessions.createFrom(username, from)
+		return nil
+	})
+	switch {
+	case errors.Is(err, errChangeLost):
+		s.limiter.failure(from.Address)
+		return nil, ErrInvalidCredentials
+	case err != nil:
+		return nil, err
+	}
+	s.limiter.success(from.Address)
+	return sess, nil
 }
 
 // Blocked reports whether the address is shut out of signing in for now.
