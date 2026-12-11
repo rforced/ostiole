@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -92,8 +93,15 @@ type Service struct {
 	mu     sync.RWMutex
 	users  map[string]User
 	loaded stamp
+	// failed is the stamp of a file that would not parse, so a broken file is
+	// read once and not on every request.
+	failed stamp
 
 	mfa *mfa
+
+	// beforeApply is a test seam: reloadLocked calls it after it has read the
+	// file and before it applies it.
+	beforeApply func()
 }
 
 // NewService loads (or lazily creates) the users file in dir.
@@ -105,7 +113,10 @@ func NewService(dir string) (*Service, error) {
 	}
 	s.sessions = newSessionStore(dir, func() time.Time { return s.now() })
 	s.limiter = newLimiter(dir, func() time.Time { return s.now() })
-	if err := s.load(); err != nil {
+	s.mu.Lock()
+	err := s.reloadLocked(true)
+	s.mu.Unlock()
+	if err != nil {
 		return nil, err
 	}
 	// Sessions outlive a restart so an update does not log everybody out.
@@ -128,42 +139,49 @@ func NewService(dir string) (*Service, error) {
 	return s, nil
 }
 
-// load reads the users file. It is a no-op when the file is unchanged
-// since the last read; when users changed on disk (e.g. `ostiole
-// reset-password` while the daemon runs) their sessions are dropped.
-func (s *Service) load() error {
-	info, err := os.Stat(s.path)
+// reloadLocked reads the users file and applies it, with s.mu held, so a save
+// cannot land between the read and the apply and be undone by it. Unless
+// force is set it does nothing when the file is the one last read. When users
+// changed on disk (e.g. `ostiole reset-password` while the daemon runs) their
+// sessions are dropped.
+func (s *Service) reloadLocked(force bool) error {
+	f, err := os.Open(s.path)
 	if errors.Is(err, os.ErrNotExist) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		for name := range s.users {
 			s.sessions.deleteUser(name)
 		}
 		s.users = map[string]User{}
-		s.loaded = stamp{}
+		s.loaded, s.failed = stamp{}, stamp{}
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	s.mu.RLock()
-	fresh := stampOf(info) == s.loaded
-	s.mu.RUnlock()
-	if fresh {
-		return nil
-	}
-	raw, err := os.ReadFile(s.path)
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return err
 	}
-	var f usersFile
-	if err := json.Unmarshal(raw, &f); err != nil {
+	// The stamp comes from the descriptor the content is read from, so the two
+	// belong to one file.
+	st := stampOf(info)
+	if !force && (st == s.loaded || st == s.failed) {
+		return nil
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return err
+	}
+	var uf usersFile
+	if err := json.Unmarshal(raw, &uf); err != nil {
+		s.failed = st
 		return fmt.Errorf("parse %s: %w", s.path, err)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.beforeApply != nil {
+		s.beforeApply()
+	}
 	next := map[string]User{}
-	for _, u := range f.Users {
+	for _, u := range uf.Users {
 		next[u.Username] = u
 	}
 	for name, old := range s.users {
@@ -172,14 +190,30 @@ func (s *Service) load() error {
 		}
 	}
 	s.users = next
-	s.loaded = stampOf(info)
+	s.loaded, s.failed = st, stamp{}
 	return nil
 }
 
 // refresh reloads the file if it changed, logging nothing on failure so a
-// transient error never locks admins out of a working in-memory state.
+// transient error never locks admins out of a working in-memory state. The
+// check for "unchanged" is a stat and a read lock: the read and the apply
+// happen together under the write lock.
 func (s *Service) refresh() {
-	_ = s.load()
+	var st stamp
+	if info, err := os.Stat(s.path); err == nil {
+		st = stampOf(info)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	s.mu.RLock()
+	same := st == s.loaded || (st != stamp{} && st == s.failed)
+	s.mu.RUnlock()
+	if same {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.reloadLocked(false)
 }
 
 func (s *Service) save() error {
@@ -374,9 +408,11 @@ func (s *Service) exclusive(fn func() error) error {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		return fmt.Errorf("lock %s: %w", s.path, err)
 	}
-	s.refresh()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Read every time, whatever the stamp says: what fn checks must be what
+	// is in the file at this moment, and the stamp cannot promise that.
+	_ = s.reloadLocked(true)
 	return fn()
 }
 
