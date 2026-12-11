@@ -247,7 +247,7 @@ func TestRestartDropsSessionsOfDeletedAccounts(t *testing.T) {
 	if err := s.Setup("admin", goodPassword); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetPassword("temp", goodPassword); err != nil {
+	if err := s.CreateUser("temp", goodPassword, RoleAdmin); err != nil {
 		t.Fatal(err)
 	}
 	sess, err := s.Login("temp", goodPassword, "1.2.3.4")
@@ -361,7 +361,7 @@ func TestDeleteUser(t *testing.T) {
 	if err := s.DeleteUser("admin"); err == nil {
 		t.Error("deleted last account")
 	}
-	_ = s.SetPassword("second", goodPassword)
+	_ = s.CreateUser("second", goodPassword, RoleAdmin)
 	if err := s.DeleteUser("admin"); err != nil {
 		t.Fatal(err)
 	}

@@ -60,10 +60,7 @@ func checkedUpdater(dir string) *update.Manager {
 func TestUpdateStatusServesTheCachedCheck(t *testing.T) {
 	t.Parallel()
 	srv, as := updaterServer(t, checkedUpdater)
-	if err := as.SetPassword("watcher", testPassword); err != nil {
-		t.Fatal(err)
-	}
-	if err := as.SetRole("watcher", auth.RoleViewer); err != nil {
+	if err := as.CreateUser("watcher", testPassword, auth.RoleViewer); err != nil {
 		t.Fatal(err)
 	}
 	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/auth/login", credentials{Username: "watcher", Password: testPassword}); resp.StatusCode != http.StatusOK {

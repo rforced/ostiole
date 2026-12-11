@@ -198,10 +198,7 @@ func TestSystemUpdateEndpointsNeedTheirRoles(t *testing.T) {
 	srv, _, as := updateServer(t, true)
 	// Sign in as somebody who may only look, which replaces the admin's
 	// cookie in the jar.
-	if err := as.SetPassword("watcher", testPassword); err != nil {
-		t.Fatal(err)
-	}
-	if err := as.SetRole("watcher", auth.RoleViewer); err != nil {
+	if err := as.CreateUser("watcher", testPassword, auth.RoleViewer); err != nil {
 		t.Fatal(err)
 	}
 	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/auth/login", credentials{Username: "watcher", Password: testPassword}); resp.StatusCode != http.StatusOK {

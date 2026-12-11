@@ -241,3 +241,103 @@ func TestChangePasswordRefusesWhileTheFileCannotBeRead(t *testing.T) {
 		})
 	}
 }
+
+// SetPassword changes an account's password and makes no account.
+func TestSetPasswordNeverMakesAnAccount(t *testing.T) {
+	t.Parallel()
+	t.Run("no such account", func(t *testing.T) {
+		t.Parallel()
+		s := signInFixture(t)
+		if err := s.SetPassword("ghost", goodPassword); !errors.Is(err, ErrNoSuchUser) {
+			t.Errorf("= %v, want ErrNoSuchUser", err)
+		}
+		if _, ok := s.Account("ghost"); ok {
+			t.Error("ghost was made")
+		}
+	})
+	t.Run("deleted during the hash", func(t *testing.T) {
+		t.Parallel()
+		s := signInFixture(t)
+		duringNewHash(s, func() {
+			if err := s.DeleteUser("bob"); err != nil {
+				t.Errorf("delete: %v", err)
+			}
+		})
+		var err error
+		finishes(t, func() { err = s.SetPassword("bob", nextPassword) })
+		if !errors.Is(err, ErrNoSuchUser) {
+			t.Errorf("= %v, want ErrNoSuchUser", err)
+		}
+		if _, ok := s.Account("bob"); ok {
+			t.Error("bob is back")
+		}
+	})
+}
+
+// The console's recovery makes an administrator when there is no account,
+// and sets the password of one that exists, leaving its role.
+func TestResetOrCreateAdmin(t *testing.T) {
+	t.Parallel()
+	t.Run("empty directory", func(t *testing.T) {
+		t.Parallel()
+		s, _ := newService(t)
+		created, err := s.ResetOrCreateAdmin("admin", goodPassword)
+		if err != nil || !created {
+			t.Fatalf("= %v, %v; want created", created, err)
+		}
+		if got := s.Role("admin"); got != RoleAdmin {
+			t.Errorf("role = %q, want %q", got, RoleAdmin)
+		}
+		if _, err := s.Login("admin", goodPassword, "192.0.2.77"); err != nil {
+			t.Errorf("sign-in: %v", err)
+		}
+	})
+	t.Run("existing viewer", func(t *testing.T) {
+		t.Parallel()
+		s := signInFixture(t)
+		if err := s.SetRole("bob", RoleViewer); err != nil {
+			t.Fatal(err)
+		}
+		sess, err := s.SignIn("bob")
+		if err != nil {
+			t.Fatal(err)
+		}
+		created, err := s.ResetOrCreateAdmin("bob", nextPassword)
+		if err != nil || created {
+			t.Fatalf("= %v, %v; want not created", created, err)
+		}
+		if got := s.Role("bob"); got != RoleViewer {
+			t.Errorf("role = %q, want %q", got, RoleViewer)
+		}
+		if _, ok := s.Session(sess.ID); ok {
+			t.Error("the old session survived")
+		}
+		if _, err := s.Login("bob", goodPassword, "192.0.2.77"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Errorf("old password: %v", err)
+		}
+		if _, err := s.Login("bob", nextPassword, "192.0.2.77"); err != nil {
+			t.Errorf("new password: %v", err)
+		}
+	})
+}
+
+// The console's recovery refuses to write over a users file it cannot read,
+// too: making an administrator from a stale map would undo whatever the file
+// holds.
+func TestResetOrCreateAdminRefusesWhileTheFileCannotBeRead(t *testing.T) {
+	t.Parallel()
+	for _, way := range brokenFile {
+		t.Run(way.name, func(t *testing.T) {
+			t.Parallel()
+			s := signInFixture(t)
+			path := filepath.Join(s.Dir(), UsersFile)
+			way.mangle(t, path)
+			raw, _ := os.ReadFile(path)
+			created, err := s.ResetOrCreateAdmin("bob", nextPassword)
+			if !errors.Is(err, ErrStoreUnreadable) || !strings.Contains(err.Error(), UsersFile) || created {
+				t.Fatalf("= %v, %v; want ErrStoreUnreadable naming the file", created, err)
+			}
+			way.intact(t, path, raw)
+		})
+	}
+}

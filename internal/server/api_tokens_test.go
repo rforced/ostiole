@@ -182,10 +182,7 @@ func TestTokensAreListedAndDeleted(t *testing.T) {
 func TestRolesAreEnforcedForSessionsToo(t *testing.T) {
 	t.Parallel()
 	srv, as, _ := roleServer(t)
-	if err := as.SetPassword("watcher", testPassword); err != nil {
-		t.Fatal(err)
-	}
-	if err := as.SetRole("watcher", auth.RoleViewer); err != nil {
+	if err := as.CreateUser("watcher", testPassword, auth.RoleViewer); err != nil {
 		t.Fatal(err)
 	}
 
@@ -384,10 +381,7 @@ func sendAs(t *testing.T, srv *httptest.Server, path, token string, body any) (*
 // signedInAs makes an account with the role and answers its session cookie.
 func signedInAs(t *testing.T, as *auth.Service, name string, role auth.Role) *http.Cookie {
 	t.Helper()
-	if err := as.SetPassword(name, testPassword); err != nil {
-		t.Fatal(err)
-	}
-	if err := as.SetRole(name, role); err != nil {
+	if err := as.CreateUser(name, testPassword, role); err != nil {
 		t.Fatal(err)
 	}
 	sess, err := as.SignIn(name)

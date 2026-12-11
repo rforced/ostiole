@@ -14,7 +14,7 @@ func TestBuildAdoptsTokensForTheirMakers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := as.SetPassword("mira", testPassword); err != nil {
+	if err := as.CreateUser("mira", testPassword, auth.RoleAdmin); err != nil {
 		t.Fatal(err)
 	}
 	tokens, err := auth.NewTokens(dir)

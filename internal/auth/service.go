@@ -483,10 +483,9 @@ func (s *Service) setHashLocked(u User, hash string) error {
 	return nil
 }
 
-// SetPassword creates or updates an account and invalidates its sessions.
-// An account it has to create becomes an administrator, because the one
-// caller that reaches this with an unknown name is `ostiole
-// reset-password` at the console, recovering a router nobody can log in to.
+// SetPassword sets an existing account's password and ends its sessions. It
+// never makes an account: a reset that lost to a delete must not bring the
+// account back.
 func (s *Service) SetPassword(username, password string) error {
 	if !usernameRe.MatchString(username) {
 		return ErrInvalidUsername
@@ -498,10 +497,36 @@ func (s *Service) SetPassword(username, password string) error {
 	return s.exclusive(func() error {
 		u, ok := s.users[username]
 		if !ok {
-			u = User{Username: username, Role: RoleAdmin, CreatedAt: s.now()}
+			return fmt.Errorf("%w %q", ErrNoSuchUser, username)
 		}
 		return s.setHashLocked(u, hash)
 	})
+}
+
+// ResetOrCreateAdmin is the console's recovery, for a router nobody can sign
+// in to: it sets the password of an account that exists and leaves its role,
+// or makes the account as an administrator when there is none. It says which.
+func (s *Service) ResetOrCreateAdmin(username, password string) (created bool, err error) {
+	if !usernameRe.MatchString(username) {
+		return false, ErrInvalidUsername
+	}
+	hash, err := s.hash(password)
+	if err != nil {
+		return false, err
+	}
+	err = s.exclusive(func() error {
+		u, ok := s.users[username]
+		if !ok {
+			now := s.now()
+			u = User{Username: username, Role: RoleAdmin, CreatedAt: now}
+		}
+		if err := s.setHashLocked(u, hash); err != nil {
+			return err
+		}
+		created = !ok
+		return nil
+	})
+	return created && err == nil, err
 }
 
 // Rename changes an account's username, keeping its password, its role,

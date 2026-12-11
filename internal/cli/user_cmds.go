@@ -35,17 +35,12 @@ stdin with --password-stdin.`,
 			if err != nil {
 				return err
 			}
-			existed := false
-			for _, u := range svc.Accounts() {
-				if u.Username == username {
-					existed = true
-				}
-			}
-			if err := svc.SetPassword(username, password); err != nil {
+			created, err := svc.ResetOrCreateAdmin(username, password)
+			if err != nil {
 				return err
 			}
 			ev := audit.Event{Action: audit.AccountPassword, By: audit.ShellActor(), Target: username}
-			if !existed {
+			if created {
 				ev.Action, ev.Detail = audit.AccountCreate, string(auth.RoleAdmin)
 			}
 			g.audit().Add(ev)
