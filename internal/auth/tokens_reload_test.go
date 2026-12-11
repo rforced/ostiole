@@ -234,3 +234,93 @@ func TestTokensSeeAnOutsideWriteOfTheSameSize(t *testing.T) {
 		t.Errorf("the first store does not see the rename: miri has %+v", got)
 	}
 }
+
+// A file that is gone revokes every token, and nothing writes the old ones
+// back. Only a new token makes the file again, and it holds that token alone.
+func TestARemovedTokensFileStaysRemoved(t *testing.T) {
+	t.Parallel()
+	type fixture struct {
+		tk      *Tokens
+		dir     string
+		secrets []string
+		at      *time.Time
+	}
+	setup := func(t *testing.T) fixture {
+		t.Helper()
+		tk := tokens(t)
+		at := time.Now()
+		tk.now = func() time.Time { return at }
+		var secrets []string
+		for _, c := range []struct{ name, by, owner string }{{"owned", "mira", "mira"}, {"orphan", "otto", ""}} {
+			_, secret, err := tk.Create(c.name, RoleViewer, 0, c.by, c.owner, Limits{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			secrets = append(secrets, secret)
+		}
+		if _, err := tk.Authenticate(secrets[0]); err != nil {
+			t.Fatal(err)
+		}
+		at = at.Add(2 * time.Minute)
+		if err := os.Remove(tk.path); err != nil {
+			t.Fatal(err)
+		}
+		return fixture{tk: tk, dir: filepath.Dir(tk.path), secrets: secrets, at: &at}
+	}
+
+	cases := []struct {
+		name string
+		call func(f fixture) error
+		want error
+	}{
+		{"Authenticate", func(f fixture) error { _, err := f.tk.Authenticate(f.secrets[0]); return err }, ErrInvalidToken},
+		{"Delete", func(f fixture) error { return f.tk.Delete("owned") }, ErrTokenNotFound},
+		{"DeleteOf", func(f fixture) error { return f.tk.DeleteOf("mira", "owned") }, ErrTokenNotFound},
+		{"DeleteOwned", func(f fixture) error { return f.tk.DeleteOwned("mira") }, nil},
+		{"Rename", func(f fixture) error { return f.tk.Rename("mira", "miri") }, nil},
+		{"Adopt", func(f fixture) error { return f.tk.Adopt(func(name string) bool { return name == "otto" }) }, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			if err := tc.call(f); !errors.Is(err, tc.want) {
+				t.Errorf("the call gave %v, want %v", err, tc.want)
+			}
+			if _, err := os.Stat(f.tk.path); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the tokens file is back after the call (stat: %v)", err)
+			}
+			for _, secret := range f.secrets {
+				if _, err := f.tk.Authenticate(secret); !errors.Is(err, ErrInvalidToken) {
+					t.Errorf("a token of the removed file gives %v, want %v", err, ErrInvalidToken)
+				}
+			}
+			if got := f.tk.List(); len(got) != 0 {
+				t.Errorf("the list after the removal is %+v", got)
+			}
+			if _, err := os.Stat(f.tk.path); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the tokens file is back after the checks (stat: %v)", err)
+			}
+		})
+	}
+
+	t.Run("Create", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		if _, _, err := f.tk.Create("after", RoleViewer, 0, "", "", Limits{}); err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := NewTokens(f.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fresh.List(); len(got) != 1 || got[0].Name != "after" {
+			t.Errorf("the new file lists %+v, want the new token alone", got)
+		}
+		for _, secret := range f.secrets {
+			if _, err := fresh.Authenticate(secret); !errors.Is(err, ErrInvalidToken) {
+				t.Errorf("a token of the removed file gives %v on disk, want %v", err, ErrInvalidToken)
+			}
+		}
+	})
+}

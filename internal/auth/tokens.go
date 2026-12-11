@@ -141,10 +141,13 @@ func NewTokens(dir string) (*Tokens, error) {
 
 // reloadLocked reads the tokens file and applies it, with t.mu held, so a
 // save cannot land between the read and the apply and be undone by it. Unless
-// force is set it does nothing when the file is the one last read.
+// force is set it does nothing when the file is the one last read. A file
+// that is gone has no tokens: nothing saves the ones in memory back.
 func (t *Tokens) reloadLocked(force bool) error {
 	f, err := os.Open(t.path)
 	if errors.Is(err, os.ErrNotExist) {
+		t.tokens = map[string]Token{}
+		t.loaded, t.failed = stamp{}, stamp{}
 		return nil
 	}
 	if err != nil {
@@ -199,13 +202,14 @@ func (t *Tokens) sweep(now time.Time) {
 // "unchanged" is a stat and a read lock: the read and the apply happen
 // together under the write lock.
 func (t *Tokens) refresh() {
-	info, err := os.Stat(t.path)
-	if err != nil {
+	var st stamp
+	if info, err := os.Stat(t.path); err == nil {
+		st = stampOf(info)
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	st := stampOf(info)
 	t.mu.RLock()
-	same := st == t.loaded || st == t.failed
+	same := st == t.loaded || (st != stamp{} && st == t.failed)
 	t.mu.RUnlock()
 	if same {
 		return
