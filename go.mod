@@ -5,7 +5,8 @@ go 1.27.5
 require (
 	filippo.io/age v1.4.0
 	github.com/caddyserver/caddy/v2 v2.11.9
-	github.com/corazawaf/coraza-caddy/v2 v2.6.2
+	github.com/corazawaf/coraza-caddy/v2 v2.7.0
+	github.com/corazawaf/coraza-coreruleset/crs/v4 v4.31.0
 	github.com/corazawaf/coraza/v3 v3.8.1
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/crypto v0.61.0
@@ -46,7 +47,7 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/chzyer/readline v1.5.1 // indirect
 	github.com/cloudflare/circl v1.6.5 // indirect
-	github.com/corazawaf/coraza-coreruleset/v4 v4.25.0 // indirect
+	github.com/corazawaf/coraza-coreruleset/coraza/v3 v3.8.1 // indirect
 	github.com/corazawaf/libinjection-go v0.3.7 // indirect
 	github.com/coreos/go-oidc/v3 v3.22.0 // indirect
 	github.com/cpuguy83/go-md2man/v2 v2.0.7 // indirect
@@ -194,7 +195,7 @@ require (
 )
 
 // The Core Rule Set ships in-tree, refreshed by scripts/update-crs.sh.
-replace github.com/corazawaf/coraza-coreruleset/v4 => ./third_party/coreruleset
+replace github.com/corazawaf/coraza-coreruleset/crs/v4 => ./third_party/coreruleset
 
 // Coraza ships in-tree too, from upstream main with fixes upstream has not
 // merged yet on top, by scripts/update-coraza.sh; third_party/coraza/VERSION
