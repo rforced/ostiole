@@ -16,6 +16,7 @@ import (
 	"ostiole/internal/audit"
 	"ostiole/internal/engine"
 	"ostiole/internal/model"
+	"ostiole/internal/nft"
 	"ostiole/internal/services"
 	"ostiole/internal/store"
 	"ostiole/internal/sysupdate"
@@ -27,8 +28,13 @@ type fakeEngine struct {
 	mu   sync.Mutex
 	st   *store.Store
 	idle engine.Idle
+	// busy is an apply being made, which a glance answers at once and
+	// WhileIdle would wait for.
+	busy bool
 	cfg  *model.Config
 	runs int
+	// calls counts every WhileIdle, whether or not it ran its function.
+	calls int
 }
 
 func (f *fakeEngine) set(idle engine.Idle) {
@@ -40,6 +46,7 @@ func (f *fakeEngine) set(idle engine.Idle) {
 func (f *fakeEngine) WhileIdle(fn func() error) (engine.Idle, error) {
 	f.mu.Lock()
 	idle := f.idle
+	f.calls++
 	f.mu.Unlock()
 	if idle != engine.IdleRan {
 		return idle, nil
@@ -55,10 +62,19 @@ func (f *fakeEngine) WhileIdle(fn func() error) (engine.Idle, error) {
 	return idle, fn()
 }
 
-func (f *fakeEngine) Effective() *model.Config {
+func (f *fakeEngine) Glance() engine.Glance {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.cfg
+	if f.busy {
+		return engine.Glance{Busy: true}
+	}
+	return engine.Glance{Idle: f.idle, Config: f.cfg}
+}
+
+func (f *fakeEngine) whileIdleCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
 }
 
 type fakeBackend struct {
@@ -1047,5 +1063,137 @@ func TestOrdersFileIsWhatTheServicesWrite(t *testing.T) {
 	g.pass()
 	if got := g.jobs.units(); !slices.Equal(got, []string{InstallUnit}) {
 		t.Errorf("units started = %v", got)
+	}
+}
+
+// statusWithin runs Status and fails if it takes longer than a second, as one
+// that waited for an apply would.
+func (g *rig) statusWithin() Status {
+	g.t.Helper()
+	done := make(chan Status, 1)
+	go func() { done <- g.r.Status(g.ctx) }()
+	select {
+	case st := <-done:
+		return st
+	case <-time.After(time.Second):
+		g.t.Fatal("Status waited")
+		return Status{}
+	}
+}
+
+// While an apply is being made, nothing of the engine can be asked, and the
+// page that polls Status must not wait for it. An order waits for that apply
+// like for one awaiting its confirm; without an order the saved configuration
+// says what the router is.
+func TestStatusDuringAnApplyAnswersAtOnce(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name  string
+		setup func(g *rig)
+		want  string
+	}{
+		{"a removal waits", func(g *rig) { g.write(services.TailscaleOrders{Remove: g.order("a")}) }, StateWaitingApply},
+		{"an install waits", func(g *rig) { g.write(services.TailscaleOrders{Install: g.order("a")}) }, StateWaitingApply},
+		{"no order, saved on and installed", func(g *rig) { g.turnOn(); g.be.installed = true }, StateInstalled},
+		{"no order, saved off and installed", func(g *rig) { g.be.installed = true }, StateUnused},
+		{"no order, saved on, package missing", func(g *rig) { g.turnOn(); g.be.applied = true }, StateMissing},
+		{"no order, nothing here", func(*rig) {}, StateAbsent},
+		{"a job runs", func(g *rig) {
+			g.write(services.TailscaleOrders{Remove: g.order("a")})
+			g.eng.set(engine.IdleRan)
+			g.pass()
+			g.eng.busy = true
+		}, StateRemoving},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			g := newRig(t)
+			c.setup(g)
+			g.eng.busy = true
+			before := g.eng.whileIdleCalls()
+			if st := g.statusWithin(); st.State != c.want {
+				t.Errorf("state = %s, want %s", st.State, c.want)
+			}
+			if g.eng.whileIdleCalls() != before {
+				t.Error("Status asked the engine to run something")
+			}
+		})
+	}
+}
+
+// The configuration an apply under way is making cannot be seen: a pending
+// look that said turn-on must not leak into a busy one.
+func TestStatusDuringAnApplyTakesTheSavedConfiguration(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.eng.cfg = tailscaleConfig(true)
+	g.eng.busy = true
+	if st := g.statusWithin(); st.State != StateAbsent {
+		t.Errorf("state = %s, want absent", st.State)
+	}
+}
+
+// blockingNft loads rulesets only when told to, so that an apply can be held
+// halfway.
+type blockingNft struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingNft) Check(context.Context, string) error { return nil }
+
+func (b *blockingNft) Apply(context.Context, string) error {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+	return nil
+}
+
+func (*blockingNft) ListTableJSON(context.Context) ([]byte, error)      { return nil, nft.ErrNoTable }
+func (*blockingNft) ListTableTerseJSON(context.Context) ([]byte, error) { return nil, nft.ErrNoTable }
+func (*blockingNft) ListChainJSON(context.Context, string) ([]byte, error) {
+	return nil, nft.ErrNoTable
+}
+func (*blockingNft) HasTable(context.Context) (bool, error) { return false, nil }
+
+// With the real engine held inside an apply, Status does not wait for it,
+// and says again what it said before once the apply is over.
+func TestStatusDoesNotWaitForARealApply(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	runner := &blockingNft{entered: make(chan struct{}), release: make(chan struct{})}
+	eng := engine.New(g.st, runner, nil, slog.New(slog.DiscardHandler))
+	g.r.Engine = eng
+	g.write(services.TailscaleOrders{Install: g.order("alice")})
+
+	if st := g.statusWithin(); st.State != StateInstalling {
+		t.Fatalf("state before the apply = %s, want installing", st.State)
+	}
+	applied := make(chan error, 1)
+	go func() {
+		_, err := eng.Apply(g.ctx, tailscaleConfig(true), engine.ApplyOptions{ConfirmTimeout: time.Hour})
+		applied <- err
+	}()
+	select {
+	case <-runner.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the apply never loaded its ruleset")
+	}
+	if st := g.statusWithin(); st.State != StateWaitingApply {
+		t.Errorf("state during the apply = %s, want waiting-apply", st.State)
+	}
+	g.write(services.TailscaleOrders{})
+	if st := g.statusWithin(); st.State != StateAbsent {
+		t.Errorf("state during the apply with no order = %s, want absent", st.State)
+	}
+	close(runner.release)
+	if err := <-applied; err != nil {
+		t.Fatal(err)
+	}
+	if st := g.statusWithin(); st.State != StateWaitingConfirmOn {
+		t.Errorf("state once the apply awaits its confirm = %s, want waiting-confirm-on", st.State)
+	}
+	if err := eng.Revert(g.ctx, audit.Actor{Name: "alice", Kind: audit.Account}); err != nil {
+		t.Fatal(err)
 	}
 }

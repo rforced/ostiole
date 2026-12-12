@@ -371,6 +371,56 @@ func (e *Engine) WhileIdle(fn func() error) (Idle, error) {
 	return IdleRan, fn()
 }
 
+// Glance is a look at the engine that never waits.
+type Glance struct {
+	// Busy says an apply is being made right now. Nothing else was read.
+	Busy bool
+	// Idle is what WhileIdle would answer, except that a committed record
+	// left behind reads as idle: the next WhileIdle settles it, a look does
+	// not.
+	Idle Idle
+	// Config is the configuration in force: the pending one while an apply
+	// awaits its confirm, otherwise the saved one, nil when there is none.
+	Config *model.Config
+}
+
+// Glance reads what a status page needs in one look, and writes nothing. It
+// only tries the engine's lock, for the few file reads of a look, and never
+// takes the store's, so an apply that runs for minutes does not hold it up:
+// it answers Busy instead.
+func (e *Engine) Glance() Glance {
+	if !e.mu.TryLock() {
+		return Glance{Busy: true}
+	}
+	defer e.mu.Unlock()
+	if p := e.pending; p != nil {
+		return Glance{Idle: IdlePending, Config: p.cfg}
+	}
+	var g Glance
+	if cfg, err := e.store.Load(); err == nil {
+		g.Config = cfg
+	}
+	raw, err := e.store.ReadState(store.PendingFile)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+	case err != nil:
+		g.Idle = IdleUnfinished
+	default:
+		var r record
+		if json.Unmarshal(raw, &r) != nil {
+			// Damaged: the next read drops it, as WhileIdle's does.
+			break
+		}
+		switch {
+		case e.elsewhere(&r):
+			g.Idle = IdlePending
+		case !e.committed(&r):
+			g.Idle = IdleUnfinished
+		}
+	}
+	return g
+}
+
 // undo puts back what p recorded, on a context of its own: the one the
 // apply ran on may be what ran out. The record goes once it has worked.
 func (e *Engine) undo(ctx context.Context, p *pendingApply) error {

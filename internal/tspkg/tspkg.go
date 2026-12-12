@@ -15,7 +15,6 @@ import (
 	"ostiole/internal/audit"
 	"ostiole/internal/engine"
 	"ostiole/internal/install"
-	"ostiole/internal/model"
 	"ostiole/internal/services"
 	"ostiole/internal/store"
 	"ostiole/internal/sysupdate"
@@ -87,9 +86,8 @@ type Status struct {
 // Engine is the part of the engine the runner works through.
 type Engine interface {
 	WhileIdle(fn func() error) (engine.Idle, error)
-	// Effective is the pending configuration while an apply awaits its
-	// confirm, otherwise the saved one.
-	Effective() *model.Config
+	// Glance is a look that never waits for an apply, for Status.
+	Glance() engine.Glance
 }
 
 // Backend is the Tailscale services backend as the runner uses it.

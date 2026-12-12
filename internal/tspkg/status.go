@@ -101,15 +101,23 @@ func (r *Runner) state(installed bool, st *Status) string {
 		return StateInstalling
 	}
 
+	// One look at the engine, which never waits: a status that stalled for
+	// the length of an apply would stall the page that polls it.
+	g := r.Engine.Glance()
 	saved, err := r.Store.Load()
 	configured := err == nil
 	if configured {
 		if orders, err := services.LoadTailscaleOrders(r.dir()); err == nil && (orders.Remove != nil || orders.Install != nil) {
-			return r.orderState(&orders, st)
+			return r.orderState(&orders, g, st)
 		}
 	}
 
-	next := r.Engine.Effective()
+	next := g.Config
+	if g.Busy {
+		// What the apply under way applies is not to be seen, and nothing
+		// of it is committed yet: the saved configuration stands.
+		next = saved
+	}
 	on := next != nil && next.TailscaleEnabled()
 	was := configured && saved.TailscaleEnabled()
 	switch {
@@ -127,14 +135,18 @@ func (r *Runner) state(installed bool, st *Status) string {
 	return StateAbsent
 }
 
-// orderState is the state while an order waits.
-func (r *Runner) orderState(orders *services.TailscaleOrders, st *Status) string {
+// orderState is the state while an order waits. An apply being made is an
+// apply in the way, like one awaiting its confirm: the order waits for it.
+func (r *Runner) orderState(orders *services.TailscaleOrders, g engine.Glance, st *Status) string {
 	k, failed, active := kindInstall, StateInstallFailed, StateInstalling
 	order := orders.Install
 	if orders.Remove != nil {
 		k, failed, active, order = kindRemove, StateRemoveFailed, StateRemoving, orders.Remove
 	}
-	switch idle, _ := r.Engine.WhileIdle(func() error { return nil }); idle {
+	if g.Busy {
+		return StateWaitingApply
+	}
+	switch g.Idle {
 	case engine.IdlePending:
 		return StateWaitingApply
 	case engine.IdleUnfinished:

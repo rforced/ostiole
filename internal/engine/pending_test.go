@@ -1003,3 +1003,173 @@ func TestWhileIdleSettlesACommittedRecordFirst(t *testing.T) {
 		t.Errorf("the record stayed: %v", err)
 	}
 }
+
+// glanceWithin takes a glance and fails if it takes longer than a second, as
+// one that waited for a lock would.
+func glanceWithin(t *testing.T, e *Engine) Glance {
+	t.Helper()
+	done := make(chan Glance, 1)
+	go func() { done <- e.Glance() }()
+	select {
+	case g := <-done:
+		return g
+	case <-time.After(time.Second):
+		t.Fatal("Glance waited")
+		return Glance{}
+	}
+}
+
+func recordFile(t *testing.T, st *store.Store) []byte {
+	t.Helper()
+	raw, err := st.ReadState(store.PendingFile)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// While an apply is being made the engine's lock is held for as long as it
+// takes, and a glance says so instead of waiting.
+func TestGlanceAnswersBusyWhileAnApplyIsBeingMade(t *testing.T) {
+	t.Parallel()
+	st := store.New(t.TempDir())
+	fr := &fakeRunner{}
+	entered, release := make(chan struct{}), make(chan struct{})
+	fr.onApply = func() {
+		close(entered)
+		<-release
+	}
+	e := New(st, fr, nil, slog.New(slog.DiscardHandler))
+	applied := make(chan error, 1)
+	go func() {
+		_, err := e.Apply(context.Background(), cfg("one"), ApplyOptions{})
+		applied <- err
+	}()
+	<-entered
+	if g := glanceWithin(t, e); !g.Busy || g.Config != nil || g.Idle != IdleRan {
+		t.Errorf("glance during the apply = %+v, want busy and nothing else", g)
+	}
+	// Nor does the store's lock, which a CLI apply holds, hold it up.
+	unlock, err := st.Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := glanceWithin(t, e); !g.Busy {
+		t.Errorf("glance with the store locked = %+v", g)
+	}
+	unlock()
+	close(release)
+	if err := <-applied; err != nil {
+		t.Fatal(err)
+	}
+	if g := glanceWithin(t, e); g.Busy || g.Idle != IdleRan || g.Config == nil || g.Config.System.Hostname != "one" {
+		t.Errorf("glance after the apply = %+v, want idle with the saved configuration", g)
+	}
+}
+
+func TestGlanceIsBusyUnderAHeldLockAndDoesNotWaitOnTheStoresEither(t *testing.T) {
+	t.Parallel()
+	e, _, st := committingEngine(t)
+	if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	if g := glanceWithin(t, e); !g.Busy {
+		t.Errorf("glance = %+v with the engine's lock held", g)
+	}
+	e.mu.Unlock()
+	unlock, err := st.Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if g := glanceWithin(t, e); g.Busy || g.Idle != IdleRan || g.Config == nil {
+		t.Errorf("glance with the store's lock held = %+v, want a look all the same", g)
+	}
+	// The engine's lock is let go again.
+	if !e.mu.TryLock() {
+		t.Fatal("a glance kept the engine's lock")
+	}
+	e.mu.Unlock()
+}
+
+func TestGlanceSaysWhatTheRouterRunsAndWhetherItIsIdle(t *testing.T) {
+	t.Parallel()
+	e, _, st := committingEngine(t)
+	if g := glanceWithin(t, e); g.Busy || g.Idle != IdleRan || g.Config != nil {
+		t.Errorf("with nothing saved: %+v", g)
+	}
+	if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if g := glanceWithin(t, e); g.Idle != IdleRan || g.Config == nil || g.Config.System.Hostname != "saved" {
+		t.Errorf("with one saved: %+v", g)
+	}
+	if _, err := e.Apply(context.Background(), cfg("pending"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if g := glanceWithin(t, e); g.Idle != IdlePending || g.Config == nil || g.Config.System.Hostname != "pending" {
+		t.Errorf("with an apply awaiting its confirm: %+v, want the pending configuration", g)
+	}
+	if err := e.Revert(context.Background(), tester); err != nil {
+		t.Fatal(err)
+	}
+
+	e.alive = func(int) bool { return true }
+	raw, _ := json.Marshal(record{ID: "x", PID: os.Getpid() + 1, Boot: bootID(), Config: "other"})
+	if err := st.WriteState(store.PendingFile, raw); err != nil {
+		t.Fatal(err)
+	}
+	if g := glanceWithin(t, e); g.Idle != IdlePending {
+		t.Errorf("with a live process's record: %+v", g)
+	}
+	e.alive = func(int) bool { return false }
+	if g := glanceWithin(t, e); g.Idle != IdleUnfinished {
+		t.Errorf("with a dead process's record: %+v", g)
+	}
+	raw, _ = json.Marshal(record{ID: "x", PID: os.Getpid(), Boot: bootID(), Config: "other"})
+	if err := st.WriteState(store.PendingFile, raw); err != nil {
+		t.Fatal(err)
+	}
+	if g := glanceWithin(t, e); g.Idle != IdleUnfinished {
+		t.Errorf("with the daemon's own record: %+v", g)
+	}
+}
+
+// A look is not a settle: a committed record left behind reads as idle and is
+// still there, and a damaged one is not dropped either.
+func TestGlanceWritesNothing(t *testing.T) {
+	t.Parallel()
+	e, svc, st := committingEngine(t)
+	e.alive = func(int) bool { return false }
+	if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	woken := 0
+	e.OnCommit(func() { woken++ })
+
+	committedRecord(t, st, os.Getpid()+1, network.Files{"host": "older"})
+	before := recordFile(t, st)
+	if g := glanceWithin(t, e); g.Idle != IdleRan || g.Config == nil {
+		t.Errorf("with a committed record: %+v, want idle", g)
+	}
+	if got := recordFile(t, st); string(got) != string(before) {
+		t.Errorf("the record changed: %q", got)
+	}
+	if len(svc.calls()) != 1 || woken != 0 {
+		t.Errorf("a look settled: %d calls to the services, %d wakes", len(svc.calls()), woken)
+	}
+
+	if err := st.WriteState(store.PendingFile, []byte("{not json")); err != nil {
+		t.Fatal(err)
+	}
+	if g := glanceWithin(t, e); g.Idle != IdleRan {
+		t.Errorf("with a damaged record: %+v, want what WhileIdle would find once it drops it", g)
+	}
+	if got := recordFile(t, st); string(got) != "{not json" {
+		t.Errorf("the damaged record was changed or dropped: %q", got)
+	}
+}
