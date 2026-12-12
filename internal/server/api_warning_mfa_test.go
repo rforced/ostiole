@@ -116,6 +116,21 @@ func TestPublicNoSecondStepWarningGoesWhenTheZoneIsNotOpen(t *testing.T) {
 	}
 }
 
+// With the web port at 0 anti-lockout opens SSH alone, and the web UI is not
+// what faces the internet.
+func TestPublicNoSecondStepWarningNeedsAWebPort(t *testing.T) {
+	t.Parallel()
+	s := newPublicSite(t)
+	s.cfg.System.Management.WebPort = 0
+	if w := s.warning(); w != nil {
+		t.Errorf("no web port, warned: %+v", w)
+	}
+	s.cfg.System.Management.WebPort = 9443
+	if w := s.warning(); w == nil {
+		t.Error("the web port is open and the warning is gone")
+	}
+}
+
 func TestPublicNoSecondStepWarningNeedsAccounts(t *testing.T) {
 	t.Parallel()
 	s := newPublicSite(t)

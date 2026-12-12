@@ -762,9 +762,10 @@ func unitState(s string) string {
 // publicWithoutSecondStep reports whether any address on the internet can
 // reach the web UI's sign-in, through an external zone with anti-lockout on
 // and no list of sources, while an administrator has neither an
-// authenticator app nor a passkey.
+// authenticator app nor a passkey. A web port of 0 is one anti-lockout does
+// not open, so the zone leaves the sign-in out of reach.
 func (a *api) publicWithoutSecondStep(cfg *model.Config) bool {
-	if a.auth == nil {
+	if a.auth == nil || cfg.System.Management.WebPort == 0 {
 		return false
 	}
 	open := slices.ContainsFunc(cfg.Zones, func(z model.Zone) bool {
