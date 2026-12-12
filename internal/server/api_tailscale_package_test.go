@@ -249,6 +249,37 @@ func TestTailscaleLoginRefusals(t *testing.T) {
 			t.Errorf("error = %s", got)
 		}
 	})
+	t.Run("a removal waiting for an apply, with the package there", func(t *testing.T) {
+		t.Parallel()
+		rig := newPkgRig(t, pkgOptions{cfg: tailscaleConfig(), cli: cli, unit: tsUnit{installed: true, active: true}})
+		rig.order(t, services.TailscaleOrders{Remove: orderByAlice()})
+		pendingApply(t, rig)
+		if got := rig.status(t, "192.0.2.1").Package.State; got != tspkg.StateWaitingApply {
+			t.Fatalf("state = %s, want waiting-apply", got)
+		}
+		if got := login(t, rig); !strings.Contains(got, "Tailscale is waiting to be removed") {
+			t.Errorf("error = %s", got)
+		}
+	})
+	t.Run("a removal waiting for an apply, with the package gone", func(t *testing.T) {
+		t.Parallel()
+		rig := newPkgRig(t, pkgOptions{cfg: tailscaleConfig(), cli: cli})
+		rig.order(t, services.TailscaleOrders{Remove: orderByAlice()})
+		pendingApply(t, rig)
+		got := login(t, rig)
+		if !strings.Contains(got, "Tailscale is waiting to be removed") || strings.Contains(got, "installed") {
+			t.Errorf("error = %s", got)
+		}
+	})
+	t.Run("an install waiting for an apply", func(t *testing.T) {
+		t.Parallel()
+		rig := newPkgRig(t, pkgOptions{cfg: tailscaleConfig(), cli: cli})
+		rig.order(t, services.TailscaleOrders{Install: orderByAlice()})
+		pendingApply(t, rig)
+		if got := login(t, rig); !strings.Contains(got, "Tailscale is still being installed") {
+			t.Errorf("error = %s", got)
+		}
+	})
 	t.Run("an install that failed", func(t *testing.T) {
 		t.Parallel()
 		rig := newPkgRig(t, pkgOptions{cfg: tailscaleConfig(), cli: cli, jobs: pkgJobs{err: errors.New("the repository could not be read")}})

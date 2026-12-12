@@ -252,6 +252,7 @@ var (
 	errTailscaleInstalling = errors.New("Tailscale is still being installed")
 	errTailscaleRemoving   = errors.New("Tailscale is being removed; try again in a minute")
 	errTailscaleWaitOn     = errors.New("Tailscale is installed once the apply is confirmed")
+	errTailscaleWaitOff    = errors.New("Tailscale is waiting to be removed")
 	errTailscaleMissing    = errors.New("Tailscale is on in the configuration, and its package is not on this router")
 	errTailscaleCannot     = errors.New("This router cannot install Tailscale from here")
 	errTailscaleNotHere    = errors.New("Tailscale is not on this router")
@@ -268,6 +269,11 @@ func (a *api) tailscaleLoginRefusal(ctx context.Context) error {
 		return &badRequest{errTailscaleRemoving}
 	case tspkg.StateRemoveFailed:
 		return &badRequest{errors.New(withReason("Tailscale could not be removed", st.Error))}
+	case tspkg.StateWaitingApply, tspkg.StateWaitingUpdates, tspkg.StateBlocked:
+		// A login now would be logged out as soon as the removal goes on.
+		if a.tailscaleOrders().Remove != nil {
+			return &badRequest{errTailscaleWaitOff}
+		}
 	}
 	if a.tailscale != nil && a.tailscale.Installed(ctx) && a.tsClient != nil {
 		return nil
@@ -285,6 +291,16 @@ func (a *api) tailscaleLoginRefusal(ctx context.Context) error {
 		return &badRequest{errTailscaleCannot}
 	}
 	return &badRequest{errTailscaleNotHere}
+}
+
+// tailscaleOrders is what the package jobs have waiting. A file that cannot
+// be read is none, as the runner takes it.
+func (a *api) tailscaleOrders() services.TailscaleOrders {
+	if a.tailscale == nil {
+		return services.TailscaleOrders{}
+	}
+	orders, _ := services.LoadTailscaleOrders(a.tailscale.Dir)
+	return orders
 }
 
 // withReason puts a job's error after what it did not do.
