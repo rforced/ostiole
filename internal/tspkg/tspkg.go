@@ -639,10 +639,16 @@ func (r *Runner) track(ctx context.Context, run *running) {
 // orders, and a commit takes the same lock.
 func (r *Runner) finish(run *running, out string, jerr error) {
 	k := run.kind
+	key := run.order
 	if unlock, err := r.Store.Lock(); err != nil {
 		r.log().Warn("could not settle the order of a Tailscale package job", "err", err)
 	} else {
 		r.settle(run, jerr == nil)
+		if jerr != nil && key == (orderKey{}) {
+			// A job taken over with no order to go by fails for the order
+			// there is now, so that its backoff holds.
+			key = r.currentKey(k)
+		}
 		unlock()
 	}
 	why := ""
@@ -650,7 +656,7 @@ func (r *Runner) finish(run *running, out string, jerr error) {
 		if why = lastLine(out); why == "" {
 			why = jerr.Error()
 		}
-		r.failed(k, run.order, why)
+		r.failed(k, key, why)
 	}
 	r.mu.Lock()
 	if jerr == nil {
@@ -667,6 +673,19 @@ func (r *Runner) finish(run *running, out string, jerr error) {
 	delete(r.running, k.unit)
 	r.mu.Unlock()
 	r.Wake()
+}
+
+// currentKey is the key of the order of k on disk now, the zero key when
+// there is none. The caller holds the store's lock.
+func (r *Runner) currentKey(k kind) orderKey {
+	orders, err := services.LoadTailscaleOrders(r.dir())
+	if err != nil {
+		return orderKey{}
+	}
+	if s := slot(&orders, k); s != nil {
+		return keyOf(*s)
+	}
+	return orderKey{}
 }
 
 // settle drops the order of a job that succeeded, or clears its stamp when

@@ -800,6 +800,35 @@ func TestAUnitAttachedAtStartIsFinishedAsOurs(t *testing.T) {
 	})
 }
 
+// A job taken over with no order to go by that fails counts its failure for the
+// order there is by then, or the order's own first try would come at once.
+func TestAnAttachedJobWithoutAnOrderHoldsTheOrderThatCameLater(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	job := newJob()
+	g.jobs.attach[RemoveUnit] = job
+	g.r.init()
+	g.r.attach(g.ctx)
+	g.tracked(RemoveUnit)
+	g.write(services.TailscaleOrders{Remove: g.order("alice")})
+	job.end("the package manager refused", errors.New("exit status 1"))
+	g.ended(RemoveUnit)
+
+	st := g.r.Status(g.ctx)
+	if st.State != StateRemoveFailed || st.NextTry == nil {
+		t.Fatalf("status = %+v, want the failure held for the order", st)
+	}
+	g.pass()
+	if got := g.jobs.calls(); len(got) != 0 {
+		t.Errorf("jobs started inside the backoff: %v", got)
+	}
+	g.advance(time.Minute)
+	g.pass()
+	if got := g.jobs.units(); !slices.Equal(got, []string{RemoveUnit}) {
+		t.Errorf("units started after the backoff = %v, want the removal", got)
+	}
+}
+
 func TestTheThreeUnitsAttachedAreFinishedEachAsItsOwnAction(t *testing.T) {
 	t.Parallel()
 	g := newRig(t)
