@@ -287,6 +287,12 @@ TS_OSTIOLE_FILES="/etc/yum.repos.d/ostiole-tailscale.repo /etc/pki/rpm-gpg/RPM-G
 /etc/apt/sources.list.d/ostiole-tailscale.sources /usr/share/keyrings/ostiole-tailscale.asc
 /etc/apt/preferences.d/ostiole-tailscale"
 
+# only_key_value_lines says a file holds nothing but the key=value lines the
+# daemon reads, which is what a mode must print on stdout.
+only_key_value_lines() {
+	! grep -qvE '^(source|version|repo)=' "$1"
+}
+
 # tailscale_script runs one of install.sh's Tailscale modes straight from a
 # copy of the script, as `ostiole tailscale-package` runs the one built into
 # the binary. It is how a changed copy is run.
@@ -886,9 +892,14 @@ bystander_kept "the removal"
 assert_router "remove"
 
 step "a removal on a router with no Ostiole repository file still succeeds"
-# The shape of a router that got its package some other way.
-ostiole tailscale-package install >/tmp/ts-install3.log 2>&1 ||
-	{ cat /tmp/ts-install3.log; fail "ostiole tailscale-package install failed"; }
+# The shape of a router that got its package some other way. The install is
+# the script's own, to hold what the package manager says to stderr.
+OSTIOLE_TAILSCALE=install OSTIOLE_IGNORE_KERNEL=1 OSTIOLE_NO_DOWNLOAD=1 \
+	sh /tmp/install.sh </dev/null >/tmp/ts-install3.out 2>/tmp/ts-install3.err ||
+	{ cat /tmp/ts-install3.err; fail "the script's install failed"; }
+only_key_value_lines /tmp/ts-install3.out ||
+	{ cat /tmp/ts-install3.out; fail "an install printed something other than source= and version= on stdout"; }
+grep -q '^version=' /tmp/ts-install3.out || { cat /tmp/ts-install3.out; fail "the install printed no version="; }
 for f in /etc/yum.repos.d/ostiole-tailscale.repo /etc/apt/sources.list.d/ostiole-tailscale.sources; do
 	rm -f "$f"
 done
@@ -930,6 +941,7 @@ legacy_before=$(ls /etc/yum.repos.d/tailscale.repo /etc/apt/sources.list.d/tails
 OSTIOLE_TAILSCALE=install OSTIOLE_IGNORE_KERNEL=1 OSTIOLE_NO_DOWNLOAD=1 \
 	sh /tmp/install.sh </dev/null >/tmp/ts-existing.out 2>/tmp/ts-existing.err ||
 	{ cat /tmp/ts-existing.err; fail "the install failed on a router that has Tailscale from elsewhere"; }
+only_key_value_lines /tmp/ts-existing.out || { cat /tmp/ts-existing.out; fail "stdout held more than key=value lines"; }
 if [ "$(manager)" = pacman ]; then
 	grep -qx 'source=distribution' /tmp/ts-existing.out || { cat /tmp/ts-existing.out; fail "want source=distribution"; }
 else
@@ -941,6 +953,12 @@ done
 ! grep -qxF ostiole-tailscale /etc/ostiole/added-repos 2>/dev/null || fail "the install recorded a repository it did not add"
 [ "$legacy_before" = "$(ls /etc/yum.repos.d/tailscale.repo /etc/apt/sources.list.d/tailscale.list 2>/dev/null || true)" ] ||
 	fail "the install touched the source the package came from"
+# What removing it takes with it, whatever its origin; the script's own
+# output is held to the same two-key rule.
+OSTIOLE_TAILSCALE=remove OSTIOLE_IGNORE_KERNEL=1 OSTIOLE_NO_DOWNLOAD=1 \
+	sh /tmp/install.sh </dev/null >/tmp/ts-existing-remove.out 2>/tmp/ts-existing-remove.err ||
+	{ cat /tmp/ts-existing-remove.err; fail "the script's removal failed"; }
+only_key_value_lines /tmp/ts-existing-remove.out || { cat /tmp/ts-existing-remove.out; fail "a removal printed something other than repo=removed on stdout"; }
 ostiole tailscale-package remove >/tmp/ts-remove4.log 2>&1 ||
 	{ cat /tmp/ts-remove4.log; fail "ostiole tailscale-package remove failed"; }
 assert_no_tailscale "remove of a package from elsewhere"

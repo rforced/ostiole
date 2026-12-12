@@ -977,6 +977,8 @@ tailscale_apt_settle() {
 # Debian, Ubuntu, Fedora and Enterprise Linux and from Arch's own package
 # on Arch. A tailscaled that is here already is left as it is, whatever it
 # came from. A failure is an exit status; nothing here relies on set -e.
+# What the package managers say goes to stderr, so that stdout holds only
+# the key=value lines the daemon reads.
 tailscale_install() {
 	tailscale_mask || { echo "could not mask tailscaled.service" >&2; return 1; }
 	if tailscale_here; then
@@ -993,21 +995,21 @@ tailscale_install() {
 		return 1
 	fi
 	if [ "$MANAGER" = apt-get ] && tailscale_known tailscale-archive-keyring; then
-		tailscale_apt remove --purge -y -q tailscale-archive-keyring || { tailscale_unmask; return 1; }
+		tailscale_apt remove --purge -y -q tailscale-archive-keyring >&2 || { tailscale_unmask; return 1; }
 	fi
 	tailscale_legacy_files
 	tailscale_repo_write || { tailscale_install_failed; return 1; }
 	case "$MANAGER" in
 	apt-get)
-		{ tailscale_apt update -qq && tailscale_apt install -y -q tailscale; } ||
+		{ tailscale_apt update -qq && tailscale_apt install -y -q tailscale; } >&2 ||
 			{ tailscale_install_failed; return 1; }
 		;;
 	dnf)
-		pkg_dnf -y --setopt=ostiole-tailscale.skip_if_unavailable=0 install tailscale ||
+		pkg_dnf -y --setopt=ostiole-tailscale.skip_if_unavailable=0 install tailscale >&2 ||
 			{ tailscale_install_failed; return 1; }
 		;;
 	pacman)
-		pacman -S --noconfirm --needed tailscale || {
+		pacman -S --noconfirm --needed tailscale >&2 || {
 			echo "install the waiting updates under System › Updates, then try again" >&2
 			tailscale_install_failed
 			return 1
@@ -1036,13 +1038,13 @@ tailscale_install() {
 tailscale_remove() {
 	if tailscale_known tailscale; then
 		case "$MANAGER" in
-		apt-get) tailscale_apt remove --purge -y -q tailscale || return 1 ;;
-		dnf) pkg_dnf -y remove tailscale || return 1 ;;
-		pacman) pacman -Rns --noconfirm tailscale || return 1 ;;
+		apt-get) tailscale_apt remove --purge -y -q tailscale >&2 || return 1 ;;
+		dnf) pkg_dnf -y remove tailscale >&2 || return 1 ;;
+		pacman) pacman -Rns --noconfirm tailscale >&2 || return 1 ;;
 		esac
 	fi
 	if [ "$MANAGER" = apt-get ] && tailscale_known tailscale-archive-keyring; then
-		tailscale_apt remove --purge -y -q tailscale-archive-keyring || return 1
+		tailscale_apt remove --purge -y -q tailscale-archive-keyring >&2 || return 1
 	fi
 	if tailscale_known tailscale; then
 		echo "tailscale is still installed" >&2
