@@ -1490,6 +1490,9 @@ func (r *renderer) endpointAddr(dir string, e model.Endpoint) famExpr {
 			s := fmt.Sprintf("ip6 %s%s@%s", dir, op, aliasSet(a.Name, 6))
 			f.v6 = &s
 		}
+		if f.v4 == nil && f.v6 == nil && e.NotAddresses {
+			return famExpr{any: true}
+		}
 		return coverBothFamilies(f, e.NotAddresses)
 	}
 	addrs := e.Addresses

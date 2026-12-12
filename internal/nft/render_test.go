@@ -720,6 +720,33 @@ func TestEmptyPortsAliasMatchesNothing(t *testing.T) {
 	}
 }
 
+func TestInvertedEmptyAddressAliasMatchesEveryAddress(t *testing.T) {
+	t.Parallel()
+	cfg := loadConfig(t, "testdata/proxy.json")
+	cfg.Aliases = append(cfg.Aliases, model.Alias{Name: "trusted", Type: model.AliasHosts})
+	cfg.Rules = append(cfg.Rules,
+		model.Rule{ID: "drop-untrusted", Enabled: true, Zone: "wan", Action: model.ActionDrop, Protocol: model.ProtocolTCP,
+			Source: model.Endpoint{Alias: "trusted", NotAddresses: true}},
+		model.Rule{ID: "open-trusted", Enabled: true, Zone: "wan", Action: model.ActionAccept, Protocol: model.ProtocolTCP,
+			Source: model.Endpoint{Alias: "trusted"}})
+	got, err := Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for line := range strings.Lines(got) {
+		if strings.Contains(line, `comment "id:drop-untrusted"`) {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) != 1 || strings.Contains(lines[0], "saddr") || strings.Contains(lines[0], "nfproto") {
+		t.Errorf("a rule on addresses not in an empty alias should match every address in one rule: %q", lines)
+	}
+	if strings.Contains(got, `comment "id:open-trusted"`) {
+		t.Errorf("a rule on addresses in an empty alias should match none:\n%s", got)
+	}
+}
+
 // sectionOf returns the lines of one chain block.
 func sectionOf(ruleset, header string) string {
 	_, rest, ok := strings.Cut(ruleset, header+" {")
