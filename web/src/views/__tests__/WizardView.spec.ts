@@ -198,6 +198,23 @@ describe('WizardView single interface', () => {
     expect(w.text()).toContain("Empty means Quad9. The router's own lookups go there, unencrypted.")
   })
 
+  // A tunnel or the bundled proxy arrives from the router itself, and no source can match that.
+  it.each(['127.0.0.1', '127.0.0.53', '::1', '::ffff:127.0.0.1', ''])(
+    'does not offer %j as the address of the admin, and says the router cannot see it',
+    async (address) => {
+      const w = await page([eth0], address)
+      expect(w.text()).toContain(
+        'Empty means any address. The router cannot see your address on this connection, so it cannot check that a list keeps you in.',
+      )
+      expect(w.text()).not.toContain('Yours is')
+    },
+  )
+
+  it("still names a private address as the admin's own", async () => {
+    const w = await page([eth0], '10.0.0.7')
+    expect(w.text()).toContain('Yours is 10.0.0.7')
+  })
+
   it('previews one zone, the DNS servers and where management stays open', async () => {
     const w = await page([eth0])
     await preview(w)

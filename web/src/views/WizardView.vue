@@ -58,11 +58,14 @@ const canPreview = computed(() =>
     ? iface.value !== ''
     : lan.value !== '' && lanAddress.value.trim() !== '' && lan.value !== wan.value,
 )
-const sourcesHint = computed(() =>
-  auth.user?.address
-    ? `Empty means any address. Yours is ${auth.user.address}, and a list needs one that does not change.`
-    : 'Empty means any address. A list needs an address that does not change.',
-)
+/** An SSH tunnel or the bundled proxy reaches the UI from the router itself, so no source can match it. */
+const isLoopback = (address: string) => /^(::ffff:)?127\./i.test(address) || address === '::1'
+const sourcesHint = computed(() => {
+  const address = auth.user?.address ?? ''
+  if (address === '' || isLoopback(address))
+    return 'Empty means any address. The router cannot see your address on this connection, so it cannot check that a list keeps you in.'
+  return `Empty means any address. Yours is ${address}, and a list needs one that does not change.`
+})
 
 onMounted(async () => {
   // The notice is a courtesy: a host that will not say who has the addresses shows none.

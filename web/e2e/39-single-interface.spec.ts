@@ -27,10 +27,14 @@ test('the wizard sets up a server with one interface, and only that', async ({ p
   await expect(page.getByRole('checkbox', { name: /Allow management from the WAN/ })).toHaveCount(0)
   await expect(page.getByRole('checkbox', { name: /Run DHCP and DNS/ })).toHaveCount(0)
   await expect(page.getByText('The web UI and SSH stay open on this interface.')).toBeVisible()
-  // The hint names the address the router sees this browser at.
+  // The browser reaches the server on the loopback, as through a tunnel, where no source can
+  // match it: the hint says so rather than offering that address.
   const me = await getJSON<SessionResponse>(page.request, '/api/v1/auth/me')
-  expect(me.address).not.toBe('')
-  await expect(page.getByText(`Yours is ${me.address}`)).toBeVisible()
+  expect(me.address).toMatch(/^(127\.|::1$)/)
+  await expect(
+    page.getByText('The router cannot see your address on this connection'),
+  ).toBeVisible()
+  await expect(page.getByText('Yours is')).toHaveCount(0)
   // The server runs with no network backend, so there is no handover to report.
   await expect(page.getByText(handover)).toHaveCount(0)
 
