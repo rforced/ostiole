@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -48,6 +49,12 @@ func TestValidateNotifications(t *testing.T) {
 		{"an unknown format", func(n *Notifications) { n.Webhook.Format = "teams" }, "notifications.webhook.format"},
 		{"a token with a space", func(n *Notifications) { n.Webhook.Token = "Bearer x" }, "notifications.webhook.token"},
 		{"a mute that is no kind", func(n *Notifications) { n.Mute = []string{"Gateway Down"} }, "notifications.mute[0]"},
+		{"a report time with no colon", func(n *Notifications) { n.Report.Time = "0700" }, "notifications.report.time"},
+		{"a report time past 23", func(n *Notifications) { n.Report.Time = "24:00" }, "notifications.report.time"},
+		{"a report time past 59", func(n *Notifications) { n.Report.Time = "07:60" }, "notifications.report.time"},
+		{"a report time with one digit", func(n *Notifications) { n.Report.Time = "7:05" }, "notifications.report.time"},
+		{"a report time with a sign", func(n *Notifications) { n.Report.Time = "+7:05" }, "notifications.report.time"},
+		{"a report time with seconds", func(n *Notifications) { n.Report.Time = "07:00:00" }, "notifications.report.time"},
 	} {
 		cfg := notifyConfig(t)
 		tc.edit(&cfg.Notifications)
@@ -118,6 +125,75 @@ func TestNotificationsAreAnAdminChange(t *testing.T) {
 	old := notifyConfig(t)
 	next := notifyConfig(t)
 	next.Notifications.Webhook.URL = "https://elsewhere.example.net/"
+	if got := AdminChanges(old, next); len(got) != 1 || got[0] != "notifications" {
+		t.Errorf("AdminChanges = %q", got)
+	}
+}
+
+func TestValidateAcceptsReportTimes(t *testing.T) {
+	t.Parallel()
+	for _, at := range []string{"", "00:00", "07:00", "23:59", "12:05"} {
+		cfg := notifyConfig(t)
+		cfg.Notifications.Report = NotifyReport{Enabled: true, Time: at}
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("report time %q refused: %v", at, err)
+		}
+	}
+}
+
+func TestDerivedReportCronFollowsTheSettings(t *testing.T) {
+	t.Parallel()
+	derived := func(n Notifications) Cron {
+		t.Helper()
+		cfg := &Config{Notifications: n}
+		c, ok := cfg.Cron(CronIDStatusReport)
+		if !ok {
+			t.Fatalf("%s is not derived", CronIDStatusReport)
+		}
+		return *c
+	}
+	email := NotifyEmail{Enabled: true}
+	hook := NotifyWebhook{Enabled: true}
+	for _, tc := range []struct {
+		name     string
+		n        Notifications
+		schedule string
+		enabled  bool
+	}{
+		{"default time, by mail", Notifications{Enabled: true, Email: email, Report: NotifyReport{Enabled: true}}, "0 7 * * *", true},
+		{"a time, by webhook", Notifications{Enabled: true, Webhook: hook, Report: NotifyReport{Enabled: true, Time: "18:05"}}, "5 18 * * *", true},
+		{"midnight", Notifications{Enabled: true, Email: email, Report: NotifyReport{Enabled: true, Time: "00:00"}}, "0 0 * * *", true},
+		{"no target on", Notifications{Enabled: true, Report: NotifyReport{Enabled: true}}, "0 7 * * *", false},
+		{"report off", Notifications{Enabled: true, Email: email}, "0 7 * * *", false},
+		{"notifications off", Notifications{Email: email, Report: NotifyReport{Enabled: true}}, "0 7 * * *", false},
+		{"an unread time falls back", Notifications{Enabled: true, Email: email, Report: NotifyReport{Enabled: true, Time: "soon"}}, "0 7 * * *", true},
+	} {
+		c := derived(tc.n)
+		if c.Kind != CronStatusReport || c.Schedule != tc.schedule || c.Enabled != tc.enabled {
+			t.Errorf("%s: %+v, want kind %q, schedule %q, enabled %v", tc.name, c, CronStatusReport, tc.schedule, tc.enabled)
+		}
+		if err := checkCronSchedule(c.Schedule); err != nil {
+			t.Errorf("%s: schedule %q is refused: %v", tc.name, c.Schedule, err)
+		}
+	}
+}
+
+func TestReportBlockIsOmittedWhenUnset(t *testing.T) {
+	t.Parallel()
+	b, err := json.Marshal(Notifications{Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "report") {
+		t.Errorf("an unset report is written out: %s", b)
+	}
+}
+
+func TestReportSettingsAreAnAdminChange(t *testing.T) {
+	t.Parallel()
+	old := notifyConfig(t)
+	next := notifyConfig(t)
+	next.Notifications.Report = NotifyReport{Enabled: true, Time: "06:30"}
 	if got := AdminChanges(old, next); len(got) != 1 || got[0] != "notifications" {
 		t.Errorf("AdminChanges = %q", got)
 	}

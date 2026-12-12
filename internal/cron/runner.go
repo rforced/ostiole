@@ -350,14 +350,17 @@ func onSchedule(ctx context.Context) context.Context {
 	return context.WithValue(ctx, scheduledKey{}, true)
 }
 
-func bySchedule(ctx context.Context) bool {
+// BySchedule reports whether the schedule started the run in ctx, as opposed
+// to someone asking for it.
+func BySchedule(ctx context.Context) bool {
 	on, _ := ctx.Value(scheduledKey{}).(bool)
 	return on
 }
 
-// errSkipped is a scheduled run declining to start: it leaves the last
-// run's result, error included, standing.
-var errSkipped = errors.New("skipped")
+// ErrSkipped is a scheduled run declining to start: it leaves the last
+// run's result, error included, standing. An action returns it, wrapped or
+// not.
+var ErrSkipped = errors.New("skipped")
 
 // start runs a cron in the background, skipping it if the previous run is
 // still going: a backup that takes longer than its period should not pile
@@ -391,7 +394,7 @@ func (r *Runner) run(ctx context.Context, c model.Cron) error {
 
 	started := time.Now()
 	output, err := r.exec(ctx, c)
-	if errors.Is(err, errSkipped) {
+	if errors.Is(err, ErrSkipped) {
 		r.mu.Lock()
 		res.running = false
 		r.mu.Unlock()

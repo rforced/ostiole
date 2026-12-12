@@ -72,6 +72,10 @@ type Actions struct {
 	Now func() time.Time
 	// Certificates renews what is due and issues what is missing.
 	Certificates func(ctx context.Context) (string, error)
+	// Report builds the status report and queues it as a notice. nil says
+	// this router cannot: the report reads what only the daemon holds, which
+	// the command line does not.
+	Report func(ctx context.Context) (string, error)
 	// Wake sends the magic packet for a machine onto one interface.
 	Wake func(iface string, mac net.HardwareAddr) error
 	// Version is recorded in the backups this takes.
@@ -133,6 +137,11 @@ func (a *Actions) Run(ctx context.Context, c model.Cron) (string, error) {
 			return "", errors.New("nothing on this router issues certificates")
 		}
 		return a.Certificates(ctx)
+	case model.CronStatusReport:
+		if a.Report == nil {
+			return "", errors.New("nothing on this router builds reports")
+		}
+		return a.Report(ctx)
 	}
 	return "", fmt.Errorf("unknown cron kind %q", c.Kind)
 }
@@ -224,8 +233,8 @@ func (a *Actions) remoteBackup(ctx context.Context, c model.Cron) (string, error
 		// Switched on by an apply still in its confirm window: the schedule
 		// runs from that one already, and the copy waits for it to be
 		// confirmed rather than failing.
-		if bySchedule(ctx) && a.pendingOn() {
-			return "", errSkipped
+		if BySchedule(ctx) && a.pendingOn() {
+			return "", ErrSkipped
 		}
 		if a.pendingOn() {
 			return "", errors.New("remote backup is switched on by an apply that is not confirmed yet")
@@ -256,13 +265,13 @@ func (a *Actions) remoteBackup(ctx context.Context, c model.Cron) (string, error
 	if a.State != nil {
 		var ok bool
 		last, ok = backup.ReadLast(a.State)
-		rests = ok && !a.unforgotten && bySchedule(ctx) && last.Sum == sum && !a.expiring(cfg, c, last)
+		rests = ok && !a.unforgotten && BySchedule(ctx) && last.Sum == sum && !a.expiring(cfg, c, last)
 	}
 	if rests && !last.Untidy {
 		return fmt.Sprintf("nothing changed since %s; nothing uploaded", path.Base(last.Key)), nil
 	}
-	if bySchedule(ctx) && a.failures > 0 && sum == a.failedSum && a.now().Before(a.retryAt()) {
-		return "", errSkipped
+	if BySchedule(ctx) && a.failures > 0 && sum == a.failedSum && a.now().Before(a.retryAt()) {
+		return "", ErrSkipped
 	}
 	// Deferred, so a client that panics on a reply counts as a failure. A
 	// copy that went up but could not be recorded counts too: the next run

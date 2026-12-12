@@ -736,7 +736,7 @@ export interface Cron {
   timeoutSeconds?: number
 }
 
-export type CronKind = 'backup' | 'refresh-aliases' | 'refresh-blocklists' | 'restart-service' | 'wake' | 'command' | 'system-update' | 'ostiole-update' | 'system-update-check' | 'ostiole-update-check' | 'remote-backup' | 'certificates'
+export type CronKind = 'backup' | 'refresh-aliases' | 'refresh-blocklists' | 'restart-service' | 'wake' | 'command' | 'system-update' | 'ostiole-update' | 'system-update-check' | 'ostiole-update-check' | 'remote-backup' | 'certificates' | 'status-report'
 
 export interface Updates {
   system: PackageUpdates
@@ -862,6 +862,7 @@ export interface Notifications {
   email?: NotifyEmail
   webhook?: NotifyWebhook
   mute?: string[]
+  report?: NotifyReport
 }
 
 export interface NotifyEmail {
@@ -879,6 +880,11 @@ export interface NotifyWebhook {
   url?: string
   format?: string
   token?: string
+}
+
+export interface NotifyReport {
+  enabled?: boolean
+  time?: string
 }
 
 export interface HealthResponse {

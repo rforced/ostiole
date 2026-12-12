@@ -431,7 +431,7 @@ func TestASkippedRunLeavesTheLastResultStanding(t *testing.T) {
 	}
 	before := statusOf(r, "copy")
 	ex.mu.Lock()
-	ex.err = errSkipped
+	ex.err = ErrSkipped
 	ex.mu.Unlock()
 	r.Tick(context.Background(), at(t, "2026-09-16 03:01"))
 	waitFor(t, func() bool { return len(ex.calls()) == 2 && !statusOf(r, "copy").Running })

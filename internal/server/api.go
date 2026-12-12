@@ -166,9 +166,9 @@ type api struct {
 	seen *DevicesSeen
 	// reports keeps the status reports, in memory. began is when this api was
 	// built, from which the logs only in memory have known the router.
-	reports *report.Store
-	began   time.Time
-	// wafNotice is the day's WAF count, sent as a notice once a day.
+	// wafNotice is the day's WAF count, which a scheduled report marks as sent.
+	reports   *report.Store
+	began     time.Time
 	wafNotice *wafNoticer
 	// requests keeps what the proxy answered; nil answers 503.
 	requests *requestlog.Log
@@ -260,6 +260,7 @@ func (a *api) register(mux *router) {
 	a.registerHost(mux)
 	a.registerNotify(mux)
 	a.registerReports(mux)
+	a.registerReportRun(mux)
 	a.registerAIAsk(mux)
 	a.registerMetrics(mux)
 	a.registerOpenAPI(mux)

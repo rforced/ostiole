@@ -2203,8 +2203,8 @@ func TestDerivedCronsFollowTheSettings(t *testing.T) {
 		Ostiole: SelfUpdates{Mode: UpdateManual},
 	}}
 	derived := cfg.DerivedCrons()
-	if len(derived) != 6 {
-		t.Fatalf("derived %d crons, want 6", len(derived))
+	if len(derived) != 7 {
+		t.Fatalf("derived %d crons, want 7", len(derived))
 	}
 	byID := map[string]Cron{}
 	for _, c := range derived {
@@ -2228,6 +2228,8 @@ func TestDerivedCronsFollowTheSettings(t *testing.T) {
 		// Nothing asks a CA for anything until a certificate is written
 		// out, and the minute is this router's own.
 		{CronIDCertificates, CronCertificates, cfg.CertificateSchedule(), false},
+		// The daily report is off until it and a target are on.
+		{CronIDStatusReport, CronStatusReport, "0 7 * * *", false},
 	} {
 		c, ok := byID[want.id]
 		if !ok {
@@ -2344,6 +2346,22 @@ func TestValidateCrons(t *testing.T) {
 	// The refusal names the kinds that do exist.
 	if msg := got["crons[0].kind"]; !strings.Contains(msg, string(CronRefreshBlocklists)) {
 		t.Errorf("unknown kind message = %q, want the known kinds listed", msg)
+	}
+}
+
+// The status report is scheduled from the notification settings, so nobody
+// writes one out by hand.
+func TestValidateRefusesAStatusReportCron(t *testing.T) {
+	t.Parallel()
+	cfg := policyConfig()
+	cfg.Crons = []Cron{{ID: "daily", Enabled: true, Schedule: "@daily", Kind: CronStatusReport}}
+	err := cfg.Validate()
+	var ve *ValidationError
+	if !errors.As(err, &ve) || !hasPath(ve, "crons[0].kind") {
+		t.Fatalf("error = %v, want a refusal at crons[0].kind", err)
+	}
+	if slices.Contains(CronKinds, CronStatusReport) {
+		t.Error("the UI offers the status report as a cron kind")
 	}
 }
 

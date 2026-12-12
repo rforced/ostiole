@@ -257,6 +257,9 @@ at your own.`,
 			// re-reads its file, so `restore --with-ai` shows without a
 			// restart.
 			aiStore := g.aiStore()
+			// The daily report's cron starts before the server exists, so it
+			// holds this and the server attaches itself to it.
+			reports := server.NewReports()
 			actions := &cron.Actions{
 				Config: eng.Effective,
 				Saved: func() *model.Config {
@@ -294,6 +297,7 @@ at your own.`,
 				State:        eng.Store(),
 				Certificates: renewer.Pass,
 				Wake:         wol.Send,
+				Report:       reports.Run,
 			}
 			// The crons the operator asked for, plus the work Ostiole does
 			// on its own account, reported together.
@@ -306,6 +310,7 @@ at your own.`,
 			dyn.OnPass = func() { crons.Note("system:ddns") }
 			deps := server.Deps{
 				Engine:     eng,
+				Reports:    reports,
 				Audit:      g.audit(),
 				AI:         server.AIDeps{Store: aiStore, Egress: g.aiEgress(), Models: ai.NewModelCache()},
 				Auth:       as,

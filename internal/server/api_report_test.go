@@ -32,25 +32,58 @@ type reportHarness struct {
 	*aiHarness
 	box      *outbox
 	notifier *notify.Notifier
+	holder   *Reports
 	log      *safeBuffer
+	runner   *cron.Runner
+	// ran has what each run of the daily report's cron answered.
+	ran chan runResult
 }
+
+// runResult is what one run of the cron's action answered.
+type runResult struct {
+	line string
+	err  error
+}
+
+// runsTheReport is the cron's executor: the holder's action, with its answer
+// copied where a test can read it.
+type runsTheReport struct {
+	holder *Reports
+	ran    chan runResult
+}
+
+func (e runsTheReport) Run(ctx context.Context, _ model.Cron) (string, error) {
+	line, err := e.holder.Run(ctx)
+	e.ran <- runResult{line, err}
+	return line, err
+}
+
+// reportTime is the daily report's time in the harness's configuration.
+const reportTime = "07:30"
 
 func newReportHarness(t *testing.T, edit ...func(*Deps)) *reportHarness {
 	t.Helper()
 	var buf safeBuffer
 	box := &outbox{}
+	holder := NewReports()
 	n := &notify.Notifier{Sender: box, Gather: time.Millisecond, Retries: []time.Duration{}}
+	ran := make(chan runResult, 16)
+	var runner *cron.Runner
 	h := newAIHarness(t, append([]func(*Deps){func(d *Deps) {
 		d.Notify = n
+		d.Reports = holder
+		runner = cron.NewRunner(d.Engine.Effective, runsTheReport{holder, ran}, slog.New(slog.DiscardHandler), "")
+		d.Crons = runner
 		d.AI.Log = slog.New(slog.NewTextHandler(&buf, nil))
 		n.Config = d.Engine.Effective
 	}}, edit...)...)
 	go n.Run(t.Context())
 	cfg := notifying()
+	cfg.Notifications.Report = model.NotifyReport{Enabled: true, Time: reportTime}
 	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/apply", applyRequest{BaseRevision: revision(t, h.srv), Config: (*draftConfig)(cfg)}); resp.StatusCode != http.StatusOK {
 		t.Fatalf("apply: %d %s", resp.StatusCode, raw)
 	}
-	return &reportHarness{aiHarness: h, box: box, notifier: n, log: &buf}
+	return &reportHarness{aiHarness: h, box: box, notifier: n, holder: holder, log: &buf, runner: runner, ran: ran}
 }
 
 func (h *reportHarness) build(t *testing.T, window string) report.Report {

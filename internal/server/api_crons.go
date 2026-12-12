@@ -49,7 +49,8 @@ func (a *api) runCron(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	// Checked again on the cron that starts, which may have changed since.
-	err := a.crons.RunNow(r.Context(), id, func(c model.Cron) error { return a.mayRunCron(r, c) })
+	ctx := context.WithValue(r.Context(), runCallerKey{}, runCaller{actor: a.actor(r), key: a.limiterKey(r)})
+	err := a.crons.RunNow(ctx, id, func(c model.Cron) error { return a.mayRunCron(r, c) })
 	if errors.Is(err, errForbidden) {
 		return err
 	}
@@ -73,8 +74,24 @@ func (a *api) runCron(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// mayRun keeps the crons that run a command, or that install updates, to
-// administrators: an operator may run the rest now rather than wait.
+// runCaller is who pressed Run now: the action charges what it does to them.
+type runCaller struct {
+	actor audit.Actor
+	// key is the limiter's name for them.
+	key string
+}
+
+type runCallerKey struct{}
+
+// runCallerOf is who pressed Run now in ctx; false for a scheduled run.
+func runCallerOf(ctx context.Context) (runCaller, bool) {
+	c, ok := ctx.Value(runCallerKey{}).(runCaller)
+	return c, ok
+}
+
+// mayRun keeps the crons that run a command, or that install updates, or that
+// send the status report, to administrators: an operator may run the rest now
+// rather than wait.
 func (a *api) mayRun(r *http.Request, id string) error {
 	cfg := a.engine.Effective()
 	if cfg == nil {
@@ -88,7 +105,7 @@ func (a *api) mayRun(r *http.Request, id string) error {
 }
 
 func (a *api) mayRunCron(r *http.Request, c model.Cron) error {
-	if c.Kind != model.CronCommand && c.Kind != model.CronSystemUpdate && c.Kind != model.CronOstioleUpdate {
+	if c.Kind != model.CronCommand && c.Kind != model.CronSystemUpdate && c.Kind != model.CronOstioleUpdate && c.Kind != model.CronStatusReport {
 		return nil
 	}
 	if p, ok := a.authenticate(r); ok && p.Role.Allows(auth.RoleAdmin) {

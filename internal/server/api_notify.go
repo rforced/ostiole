@@ -240,7 +240,8 @@ func (a *api) watchWAF(ctx context.Context) {
 
 // wafNoticer decides when the day's count goes out and what it holds: the
 // whole hours from where the last one stopped, since the tally counts by the
-// hour and the next count starts where this one ends.
+// hour and the next count starts where this one ends. While the daily report
+// is on, that carries the count and this sends none.
 type wafNoticer struct {
 	tally *wafTally
 
@@ -270,9 +271,25 @@ func (n *wafNoticer) step(cfg *model.Config, now time.Time) (notify.Event, bool)
 	}
 	n.sentOn = day
 	to := now.Truncate(time.Hour)
+	if cfg.Notifications.Report.Enabled {
+		n.from = to
+		return notify.Event{}, false
+	}
 	w := n.tally.window(n.from, to)
 	n.from = to
 	return wafCount{from: w.Since, sites: w.Blocked, capped: w.Capped}.notice(loc)
+}
+
+// markSent notes that the day's report carried the count, so switching the
+// report off later that day does not send one late, and the next count starts
+// at the hour the report's ended.
+func (n *wafNoticer) markSent(now time.Time, loc *time.Location) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.sentOn = now.In(loc).Format(time.DateOnly)
+	if !n.from.IsZero() {
+		n.from = now.Truncate(time.Hour)
+	}
 }
 
 // wafCount is what the WAF blocked from one moment on, by site.

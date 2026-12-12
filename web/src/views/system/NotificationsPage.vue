@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { Send } from '@lucide/vue'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 
 import ActionButton from '@/components/ActionButton.vue'
+import AppNotice from '@/components/AppNotice.vue'
 import ErrorLine from '@/components/ErrorLine.vue'
 import FormField from '@/components/FormField.vue'
 import RefreshButton from '@/components/RefreshButton.vue'
@@ -12,11 +13,13 @@ import { api } from '@/lib/api'
 import { emptyText, useAsync } from '@/lib/async'
 import { formatWhen } from '@/lib/format'
 import { parseList } from '@/lib/lists'
+import { formatDay, type ReportTimeCheck } from '@/lib/report'
 import { ADMIN_ONLY, useAuthStore } from '@/stores/auth'
 import type {
   Notifications,
   NotifyEmail,
   NotifyEvent,
+  NotifyReport,
   NotifyStatus,
   NotifyWebhook,
   ServerTestResult,
@@ -30,6 +33,7 @@ const config = useConfigStore()
 const settings = computed<Notifications>(() => config.notifications)
 const email = computed<NotifyEmail>(() => settings.value.email ?? {})
 const webhook = computed<NotifyWebhook>(() => settings.value.webhook ?? {})
+const report = computed<NotifyReport>(() => settings.value.report ?? {})
 // Where the router's news goes is an admin's to say, as the apply enforces.
 const locked = computed(() => !auth.isAdmin)
 
@@ -37,6 +41,66 @@ const set = (
   patch: Partial<Notifications & NotifyEmail & NotifyWebhook>,
   part?: 'email' | 'webhook',
 ) => config.setNotifications(patch, part)
+
+/** Sets a field of the daily report; an emptied one and an emptied block leave the draft. */
+function setReport(patch: Partial<NotifyReport>) {
+  const next: Record<string, unknown> = { ...report.value, ...patch }
+  for (const [k, v] of Object.entries(next)) {
+    if (v === '' || v === false || v == null) delete next[k]
+  }
+  config.setNotifications({ report: Object.keys(next).length ? next : null })
+}
+
+const REPORT_TIME = /^([01]\d|2[0-3]):[0-5]\d$/
+const REPORT_DEFAULT_TIME = '07:00'
+/** What the field shows, which a typo keeps until it is mended. */
+const timeText = ref(report.value.time ?? '')
+watch(
+  () => report.value.time,
+  (t) => {
+    timeText.value = t ?? ''
+  },
+)
+const timeBad = computed(
+  () => timeText.value.trim() !== '' && !REPORT_TIME.test(timeText.value.trim()),
+)
+
+// A time that is not HH:MM goes into the draft as typed, so it shows as unsaved and the router refuses it at Apply.
+function setTime() {
+  setReport({ time: timeText.value.trim() })
+}
+
+const reportNeeds = computed(() =>
+  settings.value.enabled && (email.value.enabled || webhook.value.enabled)
+    ? ''
+    : 'Needs Notifications on, with Mail or Webhook switched on.',
+)
+
+/** The days the router's clock skips or repeats the chosen time, which only matter while it sends. */
+const timeCheck = ref<ReportTimeCheck>({})
+let checking = 0
+async function checkTime(time: string) {
+  const mine = ++checking
+  let found: ReportTimeCheck = {}
+  try {
+    found = await api.reports.timeCheck(time)
+  } catch {
+    /* no note is better than a wrong one */
+  }
+  if (mine === checking) timeCheck.value = found
+}
+watch(
+  [() => report.value.enabled === true, () => report.value.time || REPORT_DEFAULT_TIME],
+  ([on, time]) => {
+    if (on && REPORT_TIME.test(time)) {
+      void checkTime(time)
+      return
+    }
+    checking++
+    timeCheck.value = {}
+  },
+  { immediate: true },
+)
 
 /**
  * What a notice can be about, grouped the way the sidebar is. The values
@@ -292,6 +356,46 @@ const targetStates = computed(() =>
               />
             </FormField>
           </div>
+        </fieldset>
+
+        <fieldset class="field-group" :disabled="locked">
+          <legend>Daily report</legend>
+          <ToggleRow
+            id="nt-report"
+            :model-value="report.enabled === true"
+            label="Send a daily report"
+            :hint="reportNeeds"
+            @update:model-value="setReport({ enabled: $event as boolean })"
+          />
+          <div class="fields fields-card">
+            <FormField id="nt-report-time" label="Time">
+              <input
+                id="nt-report-time"
+                v-model="timeText"
+                class="input w-32 font-mono max-sm:w-full"
+                inputmode="numeric"
+                autocomplete="off"
+                spellcheck="false"
+                :placeholder="REPORT_DEFAULT_TIME"
+                :aria-invalid="timeBad || undefined"
+                @change="setTime"
+              />
+              <p class="text-sm text-ink-muted">HH:MM on the router's clock, 07:00 when empty.</p>
+              <ErrorLine v-if="timeBad">Write the time as HH:MM, from 00:00 to 23:59.</ErrorLine>
+              <AppNotice v-if="timeCheck.skipped" kind="warn" role="status">
+                On {{ formatDay(timeCheck.skipped) }} the clocks skip this time. No report is sent
+                that day.
+              </AppNotice>
+              <AppNotice v-if="timeCheck.repeated" kind="info" role="status">
+                On {{ formatDay(timeCheck.repeated) }} this time comes twice. One report is sent.
+              </AppNotice>
+            </FormField>
+          </div>
+          <p class="max-w-3xl text-sm text-ink-muted">
+            While it is on, the report replaces the daily count of what the web application firewall
+            blocked. It carries counts, the names of gateways, sites, certificates and drives, and
+            the address of this web UI. It never carries client addresses or device names.
+          </p>
         </fieldset>
       </div>
       <template v-if="auth.isOperator" #footer>{{ ADMIN_ONLY }}</template>

@@ -148,6 +148,9 @@ type Deps struct {
 	// DevicesSeen remembers when each device was first seen on the leases;
 	// nil leaves devices out of a status report.
 	DevicesSeen *DevicesSeen
+	// Reports is how the daily report cron reaches the status report before
+	// the server exists; nil leaves the cron to say so.
+	Reports *Reports
 	// Requests keeps what the proxy answered; nil hides the requests.
 	Requests *requestlog.Log
 	// DHCPLog keeps what the DHCP server says of its clients; nil hides
@@ -315,6 +318,10 @@ func build(d Deps) (http.Handler, *api) {
 	api.register(mux)
 	mux.HandleFunc("/api/", mux.notFound)
 	mux.Handle("/", web.Handler())
+	// Last, so that a run the cron fires at once sees every field.
+	if d.Reports != nil {
+		d.Reports.api.Store(api)
+	}
 	return securityHeaders(requestLog(csrfGuard(mux.mux))), api
 }
 

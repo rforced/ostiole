@@ -21,6 +21,52 @@ type Notifications struct {
 	// Mute lists the kinds of notice not to send. A kind this build does
 	// not know mutes nothing, so a list written by a newer one still loads.
 	Mute []string `json:"mute,omitempty"`
+	// Report is the daily status report.
+	Report NotifyReport `json:"report,omitzero"`
+}
+
+// DefaultReportTime is when the daily report goes out if nobody says otherwise.
+const DefaultReportTime = "07:00"
+
+// NotifyReport sends the status report once a day through the targets above.
+type NotifyReport struct {
+	Enabled bool `json:"enabled,omitempty"`
+	// Time is HH:MM on the router's clock; empty means DefaultReportTime.
+	Time string `json:"time,omitempty"`
+}
+
+// TimeOr is the time of day the report goes out, 07:00 when unset.
+func (r NotifyReport) TimeOr() string {
+	if r.Time == "" {
+		return DefaultReportTime
+	}
+	return r.Time
+}
+
+// Schedule is the report's time as a cron expression. A time that does not
+// read as HH:MM falls back to the default, so a derived cron never carries
+// one the runner cannot parse.
+func (r NotifyReport) Schedule() string {
+	h, m, ok := parseClock(r.TimeOr())
+	if !ok {
+		h, m, _ = parseClock(DefaultReportTime)
+	}
+	return strconv.Itoa(m) + " " + strconv.Itoa(h) + " * * *"
+}
+
+// parseClock reads "HH:MM", two digits each, 00:00 to 23:59.
+func parseClock(s string) (hour, minute int, ok bool) {
+	if len(s) != 5 || s[2] != ':' {
+		return 0, 0, false
+	}
+	for _, i := range []int{0, 1, 3, 4} {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, 0, false
+		}
+	}
+	hour = int(s[0]-'0')*10 + int(s[1]-'0')
+	minute = int(s[3]-'0')*10 + int(s[4]-'0')
+	return hour, minute, hour < 24 && minute < 60
 }
 
 // NotifyEmail sends each notice as a mail through an SMTP server.
@@ -140,6 +186,12 @@ func (v *validator) notifications(n *Notifications) {
 	for i, kind := range n.Mute {
 		if !noticeKindRe.MatchString(kind) {
 			v.add("notifications.mute["+strconv.Itoa(i)+"]", "%q is not a kind of notice", kind)
+		}
+	}
+
+	if n.Report.Time != "" {
+		if _, _, ok := parseClock(n.Report.Time); !ok {
+			v.add("notifications.report.time", "%q is not a time of day; write it as HH:MM, from 00:00 to 23:59", n.Report.Time)
 		}
 	}
 

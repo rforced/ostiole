@@ -576,7 +576,7 @@ func TestCopiesSwitchedOnInAConfirmWindowWaitForIt(t *testing.T) {
 		c := newCopier(t)
 		pending := c.cfg
 		c.actions.Saved = func() *model.Config { return confirmed }
-		if _, err := c.scheduled(t); !errors.Is(err, errSkipped) {
+		if _, err := c.scheduled(t); !errors.Is(err, ErrSkipped) {
 			t.Errorf("confirmed %v: the scheduled run = %v, want it skipped", confirmed != nil, err)
 		}
 		if _, err := c.asked(t); err == nil || !strings.Contains(err.Error(), "not confirmed") {
@@ -586,7 +586,7 @@ func TestCopiesSwitchedOnInAConfirmWindowWaitForIt(t *testing.T) {
 			t.Errorf("confirmed %v: %d runs reached the bucket, want none", confirmed != nil, n)
 		}
 		pending.Backup.Remote.Enabled = false
-		if _, err := c.scheduled(t); err == nil || errors.Is(err, errSkipped) {
+		if _, err := c.scheduled(t); err == nil || errors.Is(err, ErrSkipped) {
 			t.Errorf("confirmed %v: with the copies off in both the scheduled run = %v, want it refused", confirmed != nil, err)
 		}
 	}
@@ -613,7 +613,7 @@ func TestAFailedCopyWaitsBeforeTheScheduleTriesAgain(t *testing.T) {
 		switch {
 		case c.attempts() > before:
 			tried = append(tried, m)
-		case !errors.Is(err, errSkipped):
+		case !errors.Is(err, ErrSkipped):
 			t.Fatalf("minute %d: a run that reached no bucket returned %v, want it skipped", m, err)
 		}
 	}
@@ -627,7 +627,7 @@ func TestAFailedCopyWaitsBeforeTheScheduleTriesAgain(t *testing.T) {
 		minute(m)
 		before := c.attempts()
 		_, err := c.scheduled(t)
-		if c.attempts() == before && !errors.Is(err, errSkipped) {
+		if c.attempts() == before && !errors.Is(err, ErrSkipped) {
 			t.Fatalf("minute %d: a run that reached no bucket returned %v, want it skipped", m, err)
 		}
 		return c.attempts() > before
@@ -636,7 +636,7 @@ func TestAFailedCopyWaitsBeforeTheScheduleTriesAgain(t *testing.T) {
 	if got := []bool{tries(92), tries(93), tries(94)}; fmt.Sprint(got) != "[true true false]" {
 		t.Errorf("after a change the schedule tried the bucket at minutes 92 to 94: %v, want [true true false]", got)
 	}
-	if _, err := c.asked(t); errors.Is(err, errSkipped) {
+	if _, err := c.asked(t); errors.Is(err, ErrSkipped) {
 		t.Error("a copy somebody asked for waited behind the failures")
 	}
 
@@ -673,10 +673,10 @@ func TestACopyThatWentUpIsNotSentAgainForItsPrune(t *testing.T) {
 	if _, err := run(0); err == nil {
 		t.Fatal("a refused prune reported success")
 	}
-	if _, err := run(1); err == nil || errors.Is(err, errSkipped) {
+	if _, err := run(1); err == nil || errors.Is(err, ErrSkipped) {
 		t.Errorf("the prune tried again at minute 1 = %v, want it refused again", err)
 	}
-	if _, err := run(2); !errors.Is(err, errSkipped) {
+	if _, err := run(2); !errors.Is(err, ErrSkipped) {
 		t.Errorf("minute 2 = %v, want it to wait", err)
 	}
 	c.after = nil
@@ -825,7 +825,7 @@ func TestATidyThatCannotBeRecordedWaitsLikeAFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.set(at(t, "2026-09-16 03:02"))
-	if _, err := c.scheduled(t); !errors.Is(err, errSkipped) {
+	if _, err := c.scheduled(t); !errors.Is(err, ErrSkipped) {
 		t.Errorf("the minute after a tidy that could not be marked = %v, want it to wait", err)
 	}
 	if len(c.tidied) != 1 {
@@ -846,7 +846,7 @@ func TestTheWaitCountsInTicks(t *testing.T) {
 	for m := 0; m <= 31; m++ {
 		c.set(start.Add(time.Duration(m)*time.Minute + 5*time.Millisecond))
 		before := c.attempts()
-		if _, err := c.scheduled(t); c.attempts() == before && !errors.Is(err, errSkipped) {
+		if _, err := c.scheduled(t); c.attempts() == before && !errors.Is(err, ErrSkipped) {
 			t.Fatalf("minute %d: %v", m, err)
 		}
 		if c.attempts() > before {
@@ -871,7 +871,7 @@ func TestACopyThatCannotBeRecordedWaitsLikeAFailure(t *testing.T) {
 		for m := range 4 {
 			c.set(start.Add(time.Duration(m) * time.Minute))
 			before := c.attempts()
-			if _, err := c.scheduled(t); err != nil && !errors.Is(err, errSkipped) {
+			if _, err := c.scheduled(t); err != nil && !errors.Is(err, ErrSkipped) {
 				t.Fatalf("%s: minute %d: %v", name, m, err)
 			}
 			if c.attempts() > before {
@@ -896,7 +896,7 @@ func TestACopyThatPanickedWaitsLikeAFailure(t *testing.T) {
 		_, _ = c.scheduled(t)
 	}()
 	c.crash = false
-	if _, err := c.scheduled(t); !errors.Is(err, errSkipped) {
+	if _, err := c.scheduled(t); !errors.Is(err, ErrSkipped) {
 		t.Errorf("the run in the same minute as a copy that panicked = %v, want it skipped", err)
 	}
 }

@@ -2736,6 +2736,8 @@ func (v *validator) crons(c *Config) {
 			// These are scheduled from the update, backup and certificate
 			// settings; a cron written out by hand is allowed to name them
 			// as well.
+		case CronStatusReport:
+			v.add(path+".kind", "the status report is scheduled from the notification settings, not as a cron")
 		default:
 			v.add(path+".kind", "unknown cron kind %q (%s)", cr.Kind, joinCronKinds())
 		}

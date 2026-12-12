@@ -207,6 +207,10 @@ const (
 	// CronCertificates renews the certificates that are due. It runs
 	// hourly because a six-day certificate does not wait for a night.
 	CronCertificates CronKind = "certificates"
+	// CronStatusReport builds the daily status report and queues it as a
+	// notice. It is scheduled from the notification settings and no cron
+	// written out by hand can have it.
+	CronStatusReport CronKind = "status-report"
 )
 
 // CronKinds lists them in the order the UI offers them.
@@ -304,6 +308,8 @@ const (
 	CronIDOstioleUpdate      = "system:ostiole-updates"
 	CronIDSystemUpdateCheck  = "system:os-update-check"
 	CronIDOstioleUpdateCheck = "system:ostiole-update-check"
+	// CronIDStatusReport is the derived cron that sends the daily report.
+	CronIDStatusReport = "system:status-report"
 )
 
 // Update channels for Ostiole's own releases.
@@ -416,6 +422,7 @@ func checkScheduleOr(s string) string {
 // manual.
 func (c *Config) DerivedCrons() []Cron {
 	sys, own := c.Updates.SystemMode(), c.Updates.OstioleMode()
+	n := c.Notifications
 	return []Cron{
 		{
 			ID:          CronIDSystemUpdateCheck,
@@ -458,6 +465,13 @@ func (c *Config) DerivedCrons() []Cron {
 			Enabled:     c.IssuesCertificates(),
 			Schedule:    c.CertificateSchedule(),
 			Kind:        CronCertificates,
+		},
+		{
+			ID:          CronIDStatusReport,
+			Description: "Send the daily status report",
+			Enabled:     n.Enabled && n.Report.Enabled && (n.Email.Enabled || n.Webhook.Enabled),
+			Schedule:    n.Report.Schedule(),
+			Kind:        CronStatusReport,
 		},
 	}
 }
