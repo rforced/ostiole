@@ -86,3 +86,54 @@ func TestChangeFirstSave(t *testing.T) {
 		t.Errorf("next = %+v, cleared %t", next, cleared)
 	}
 }
+
+// The report switch is the assistant's own kind of consent: the recipient is
+// the endpoint, so a new endpoint, a removed key or no endpoint takes it
+// away, and a model or a key typed in place keeps it.
+func TestChangeCarriesTheReportSwitch(t *testing.T) {
+	t.Parallel()
+	on, off := true, false
+	cur := ready()
+	cur.Report = true
+	same := ChangeRequest{Enabled: true, Endpoint: cur.Endpoint, Model: cur.Model}
+	with := func(f func(*ChangeRequest)) ChangeRequest {
+		r := same
+		f(&r)
+		return r
+	}
+	for name, tc := range map[string]struct {
+		cur  Settings
+		req  ChangeRequest
+		want bool
+	}{
+		"nil keeps it":                     {cur, same, true},
+		"nil keeps it off":                 {ready(), same, false},
+		"set on":                           {ready(), with(func(r *ChangeRequest) { r.Report = &on }), true},
+		"set off":                          {cur, with(func(r *ChangeRequest) { r.Report = &off }), false},
+		"the assistant off keeps it":       {cur, with(func(r *ChangeRequest) { r.Enabled = false }), true},
+		"another model keeps it":           {cur, with(func(r *ChangeRequest) { r.Model = "example-org/model-2" }), true},
+		"a key typed in place keeps it":    {cur, with(func(r *ChangeRequest) { r.Key = "typed-key-1" }), true},
+		"the same key typed keeps it":      {cur, with(func(r *ChangeRequest) { r.Key = testKey }), true},
+		"another host clears it":           {cur, with(func(r *ChangeRequest) { r.Endpoint = "https://api.example.org/v1" }), false},
+		"another path clears it":           {cur, with(func(r *ChangeRequest) { r.Endpoint = "https://api.example.com/v2" }), false},
+		"another port clears it":           {cur, with(func(r *ChangeRequest) { r.Endpoint = "https://api.example.com:8443/v1" }), false},
+		"a new endpoint with a new key":    {cur, with(func(r *ChangeRequest) { r.Endpoint = "https://llm.example.org/v1"; r.Key = "typed-key-2" }), false},
+		"a new endpoint asked to set it":   {cur, with(func(r *ChangeRequest) { r.Endpoint = "https://llm.example.org/v1"; r.Report = &on }), false},
+		"a first endpoint asked to set it": {Settings{}, ChangeRequest{Endpoint: testEndpoint, Report: &on}, false},
+		"remove the key clears it":         {cur, with(func(r *ChangeRequest) { r.ClearKey = true }), false},
+		"remove the key asked to set it":   {cur, with(func(r *ChangeRequest) { r.ClearKey = true; r.Report = &on }), false},
+		"an empty endpoint clears it":      {cur, ChangeRequest{Report: &on}, false},
+	} {
+		next, _ := Change(tc.cur, tc.req)
+		if next.Report != tc.want {
+			t.Errorf("%s: report %t, want %t (next %v)", name, next.Report, tc.want, next)
+		}
+		if next.Endpoint == "" && next != (Settings{}) {
+			t.Errorf("%s: an empty endpoint kept %v", name, next)
+		}
+	}
+	// Removing the key turns both switches off together.
+	if next, _ := Change(cur, with(func(r *ChangeRequest) { r.ClearKey = true })); next.Enabled || next.Report {
+		t.Errorf("removing the key left %v", next)
+	}
+}

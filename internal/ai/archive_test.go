@@ -55,6 +55,45 @@ func TestStoreArchive(t *testing.T) {
 	if got := s.Archive(); got == nil || *got != want {
 		t.Errorf("on: %+v, want %+v", got, want)
 	}
+	withReport := ready()
+	withReport.Report = true
+	if err := s.Set(withReport); err != nil {
+		t.Fatal(err)
+	}
+	want.Report = true
+	if got := s.Archive(); got == nil || *got != want {
+		t.Errorf("with the report switch: %+v, want %+v", got, want)
+	}
+}
+
+// A restore puts the report switch back as the backup had it, whether the
+// assistant is on or off.
+func TestStoreRestoreCarriesTheReportSwitch(t *testing.T) {
+	t.Parallel()
+	for _, enabled := range []bool{true, false} {
+		in := backup.AISettings{Enabled: enabled, Report: true, Endpoint: testEndpoint, Model: testModel, Mode: endpoint.ModeSchema, Key: testKey}
+		s := NewStore(t.TempDir())
+		if err := s.Restore(&in); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.Get(); !got.Report || got.Enabled != enabled {
+			t.Errorf("enabled %t: restored %+v", enabled, got)
+		}
+		if got := s.Archive(); got == nil || *got != in {
+			t.Errorf("enabled %t: archive %+v, want %+v", enabled, got, in)
+		}
+	}
+	// A backup taken with it off puts it off over a router that had it on.
+	s := NewStore(t.TempDir())
+	if err := s.Set(Settings{Endpoint: testEndpoint, Report: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restore(&backup.AISettings{Endpoint: testEndpoint}); err != nil {
+		t.Fatal(err)
+	}
+	if s.Get().Report {
+		t.Error("a restore of a section with the switch off left it on")
+	}
 }
 
 func TestStoreRestore(t *testing.T) {

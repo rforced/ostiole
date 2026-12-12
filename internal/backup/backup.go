@@ -72,12 +72,14 @@ type Archive struct {
 	passphrase string
 }
 
-// AISettings is the AI assistant's section of an archive: the switch, the
+// AISettings is the AI assistant's section of an archive: the switches, the
 // endpoint, the model, the request mode and the key, as the settings file
 // holds them. It is defined here so this package does not import the
 // assistant's.
 type AISettings struct {
-	Enabled  bool          `json:"enabled"`
+	Enabled bool `json:"enabled"`
+	// Report is the switch for sending status report data to the endpoint.
+	Report   bool          `json:"report,omitempty"`
 	Endpoint string        `json:"endpoint"`
 	Model    string        `json:"model,omitempty"`
 	Mode     endpoint.Mode `json:"mode,omitempty"`
@@ -91,7 +93,8 @@ func (s AISettings) String() string {
 	if s.Key != "" {
 		key = "set"
 	}
-	return fmt.Sprintf("{enabled:%t host:%s model:%s mode:%s key:%s}", s.Enabled, aiHost(s.Endpoint), s.Model, s.Mode, key)
+	return fmt.Sprintf("{enabled:%t report:%t host:%s model:%s mode:%s key:%s}",
+		s.Enabled, s.Report, aiHost(s.Endpoint), s.Model, s.Mode, key)
 }
 
 // aiHost is the host of an endpoint that is in its normal form, and
@@ -322,6 +325,8 @@ type Summary struct {
 // AISummary describes the AI assistant section of a backup.
 type AISummary struct {
 	Enabled bool `json:"enabled"`
+	// Report is the switch for status report data, as stored.
+	Report bool `json:"report,omitempty"`
 	// Host is where the endpoint is, without its path.
 	Host   string `json:"host,omitempty"`
 	Model  string `json:"model,omitempty"`
@@ -349,7 +354,7 @@ func (a *Archive) Summary() Summary {
 	}
 	switch {
 	case a.AI != nil:
-		s.AI = &AISummary{Enabled: a.AI.Enabled, Host: aiHost(a.AI.Endpoint), Model: a.AI.Model, KeySet: a.AI.Key != ""}
+		s.AI = &AISummary{Enabled: a.AI.Enabled, Report: a.AI.Report, Host: aiHost(a.AI.Endpoint), Model: a.AI.Model, KeySet: a.AI.Key != ""}
 	case a.AIInvalid:
 		s.AI = &AISummary{Invalid: true}
 	}

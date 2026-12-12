@@ -85,18 +85,31 @@ function overwrite() {
       key,
       unreadable ? '' : `The endpoint and model are replaced${key ? ' too' : ''}.`,
       `The assistant turns ${heldAi.value?.enabled ? 'on' : 'off'}.`,
+      reportWords(),
     ]
       .filter(Boolean)
       .join(' '),
     confirmLabel: 'Restore',
   }
 }
+/** The report switch a backup holds, which takes effect only while the assistant is on. */
+function reportWords() {
+  if (!heldAi.value?.report) return ''
+  return heldAi.value.enabled
+    ? 'Status report summaries turn on with it.'
+    : 'The status report summaries switch is restored on and takes effect only while the assistant is on.'
+}
 const heldLine = computed(() => {
   const held = heldAi.value
   if (!held || held.invalid) return ''
   const model = held.model ? `, ${held.model}` : ''
   const at = held.host ? `${held.model ? ' at' : ','} ${held.host}` : ''
-  return `${held.enabled ? 'on' : 'off'}${model}${at}, ${held.keySet ? 'with a key' : 'without a key'}`
+  const reports = !held.report
+    ? ''
+    : held.enabled
+      ? ', with status report summaries on'
+      : ', with the status report summaries switch on, which takes effect only while the assistant is on'
+  return `${held.enabled ? 'on' : 'off'}${model}${at}, ${held.keySet ? 'with a key' : 'without a key'}${reports}`
 })
 
 /** "1 rule" or "3 rules"; pass the plural where an -s will not do. */

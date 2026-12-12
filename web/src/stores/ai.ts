@@ -221,6 +221,8 @@ export const useAiStore = defineStore('ai', () => {
 
   /** On, with an endpoint, a model and a reply format that worked. */
   const ready = computed(() => settings.value?.ready === true)
+  /** Ready, with summaries of status reports switched on as well. */
+  const reportReady = computed(() => settings.value?.reportReady === true)
 
   async function loadSettings() {
     settings.value = await api.ai.settings()
@@ -569,6 +571,7 @@ export const useAiStore = defineStore('ai', () => {
     items,
     masked,
     ready,
+    reportReady,
     loadSettings,
     loadModels,
     save,

@@ -28,6 +28,9 @@ const SettingsFile = "ai.json"
 // no endpoint, key, model or mode.
 type Settings struct {
 	Enabled bool `json:"enabled"`
+	// Report is the second switch: status report data may go to Endpoint. It
+	// is stored as set and takes effect only while Enabled is on.
+	Report bool `json:"report,omitempty"`
 	// Endpoint is the base URL of an OpenAI-compatible API, in the normal
 	// form endpoint.Parse gives; empty until one is saved.
 	Endpoint string `json:"endpoint"`
@@ -63,19 +66,19 @@ func (s Settings) String() string {
 	if s.Key != "" {
 		key = "set"
 	}
-	return fmt.Sprintf("{enabled:%t host:%s model:%s mode:%s key:%s}", s.Enabled, s.Host(), s.Model, s.Mode, key)
+	return fmt.Sprintf("{enabled:%t report:%t host:%s model:%s mode:%s key:%s}", s.Enabled, s.Report, s.Host(), s.Model, s.Mode, key)
 }
 
 // GoString is String for %#v.
 func (s Settings) GoString() string { return s.String() }
 
 // check is the invariants of a stored file: the endpoint is a normal form or
-// empty, a key, a model or a mode needs an endpoint, the shapes hold, and
-// the feature is not on without a model and a mode. The error never holds
-// a value.
+// empty, a key, a model, a mode or the report switch needs an endpoint, the
+// shapes hold, and the feature is not on without a model and a mode. The
+// error never holds a value.
 func (s Settings) check() error {
 	if s.Endpoint == "" {
-		if s.Key != "" || s.Model != "" || s.Mode != "" || s.Enabled {
+		if s.Key != "" || s.Model != "" || s.Mode != "" || s.Enabled || s.Report {
 			return errors.New("settings without an endpoint")
 		}
 		return nil
@@ -245,6 +248,8 @@ type ChangeRequest struct {
 	Enabled  bool
 	Endpoint string
 	Model    string
+	// Report sets the report switch; nil keeps the saved one.
+	Report *bool
 	// Key is the key typed in this save, trimmed; empty keeps the saved one.
 	Key string
 	// ClearKey removes the key and turns the assistant off.
@@ -261,11 +266,19 @@ type ChangeRequest struct {
 // same endpoint the stored key stays unless one is typed, and the mode stays
 // only while the key and the model do. ClearKey empties the key and turns the
 // assistant off. An empty endpoint is not set up: nothing is kept.
+//
+// The report switch is carried as it was unless Report sets it, and goes off
+// with the key and Enabled when the endpoint changes, on ClearKey and with an
+// empty endpoint: a new endpoint is a new recipient. A key typed in place of
+// the old one and a model change keep it, as they keep Enabled.
 func Change(cur Settings, req ChangeRequest) (next Settings, keyCleared bool) {
 	if req.Endpoint == "" {
 		return Settings{}, false
 	}
-	next = Settings{Enabled: req.Enabled, Endpoint: req.Endpoint, Model: req.Model, Key: req.Key}
+	next = Settings{Enabled: req.Enabled, Report: cur.Report, Endpoint: req.Endpoint, Model: req.Model, Key: req.Key}
+	if req.Report != nil {
+		next.Report = *req.Report
+	}
 	if req.Endpoint == cur.Endpoint {
 		next.Mode = cur.Mode
 		if req.Key == "" {
@@ -273,10 +286,10 @@ func Change(cur Settings, req ChangeRequest) (next Settings, keyCleared bool) {
 		}
 	} else {
 		keyCleared = cur.Key != "" && req.Key == ""
-		next.Enabled = false
+		next.Enabled, next.Report = false, false
 	}
 	if req.ClearKey {
-		next.Key, next.Enabled, keyCleared = "", false, false
+		next.Key, next.Enabled, next.Report, keyCleared = "", false, false, false
 	}
 	if next.Key != cur.Key || next.Model != cur.Model {
 		next.Mode = ""

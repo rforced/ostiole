@@ -272,6 +272,7 @@ func TestFingerprintCoversTheAISettings(t *testing.T) {
 	for name, change := range map[string]func(*AISettings){
 		"another key":      func(s *AISettings) { s.Key = "key-two" },
 		"the feature on":   func(s *AISettings) { s.Enabled = true },
+		"the report on":    func(s *AISettings) { s.Report = true },
 		"another model":    func(s *AISettings) { s.Model = "example-org/model-2" },
 		"another endpoint": func(s *AISettings) { s.Endpoint = "https://api.example.com/v2" },
 		"another host":     func(s *AISettings) { s.Endpoint = "https://llm.example.com/v1" },

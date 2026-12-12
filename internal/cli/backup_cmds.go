@@ -293,7 +293,7 @@ func restoreAI(g *globals, out io.Writer, archive *backup.Archive, with bool) er
 		got := store.Get()
 		g.audit().Add(audit.Event{
 			Action: audit.AISettings, By: audit.ShellActor(),
-			Detail: audit.AIDetail("restored from a backup", got.Enabled, got.Host(), got.Model, audit.AIKeyState(got.Key != "")),
+			Detail: audit.AIDetail("restored from a backup", got.Enabled, got.Report, got.Host(), got.Model, audit.AIKeyState(got.Key != "")),
 		})
 		fmt.Fprintln(out, "restored the AI assistant settings; no call was made to the endpoint")
 	case archive.AI != nil:
@@ -328,6 +328,12 @@ func aiSummaryLine(s *backup.AISummary) string {
 		} else {
 			line += ", " + s.Host
 		}
+	}
+	switch {
+	case s.Report && s.Enabled:
+		key += ", status report summaries on"
+	case s.Report:
+		key += ", status report summaries on, effective only while the assistant is on"
 	}
 	return fmt.Sprintf("AI assistant settings: %s, %s", line, key)
 }

@@ -29,6 +29,12 @@ type aiSettingsReply struct {
 	Model string `json:"model"`
 	// Host is the endpoint's host and port, without its path.
 	Host string `json:"host"`
+	// ReportReady says status reports are summarised: the assistant is on and
+	// so is the report switch. Everyone this answers.
+	ReportReady bool `json:"reportReady,omitempty"`
+	// Report is the report switch as saved, which counts only while the
+	// assistant is on. Administrators only.
+	Report *bool `json:"report,omitempty"`
 	// Endpoint is the saved base URL, in its normal form; empty before one
 	// is saved. Administrators only.
 	Endpoint *string `json:"endpoint,omitempty"`
@@ -65,6 +71,9 @@ type aiSettingsRequest struct {
 	BasedOn  *string `json:"basedOn"`
 	Key      string  `json:"key,omitempty"`
 	ClearKey bool    `json:"clearKey,omitempty"`
+	// Report switches the summary of status reports; absent keeps the saved
+	// one. It needs an endpoint, and works while the assistant is off.
+	Report *bool `json:"report,omitempty"`
 }
 
 // aiBasedOnRequest is the optional body of a Test and of a model refresh:

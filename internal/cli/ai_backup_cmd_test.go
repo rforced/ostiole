@@ -212,6 +212,8 @@ func TestAISummaryLineWords(t *testing.T) {
 		{&backup.AISummary{Host: "api.example.com"}, "AI assistant settings: off, api.example.com, without a key"},
 		{&backup.AISummary{Model: "example-org/model-1"}, "AI assistant settings: off, example-org/model-1, without a key"},
 		{&backup.AISummary{}, "AI assistant settings: off, without a key"},
+		{&backup.AISummary{Enabled: true, Report: true, Model: "example-org/model-1", Host: "api.example.com", KeySet: true}, "AI assistant settings: on, example-org/model-1 at api.example.com, with a key, status report summaries on"},
+		{&backup.AISummary{Report: true, Host: "api.example.com"}, "AI assistant settings: off, api.example.com, without a key, status report summaries on, effective only while the assistant is on"},
 	} {
 		if got := aiSummaryLine(tc.in); got != tc.want {
 			t.Errorf("%+v = %q, want %q", tc.in, got, tc.want)

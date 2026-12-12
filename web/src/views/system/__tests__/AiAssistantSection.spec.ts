@@ -575,6 +575,164 @@ describe('AiAssistantSection', () => {
     })
   })
 
+  describe('the status report switch', () => {
+    const reportSwitch = (wrapper: Wrapper) => wrapper.get<HTMLInputElement>('#ai-report')
+    const reportHint = (wrapper: Wrapper) =>
+      wrapper.get('label[for=ai-report]').text().replace('Summarise status reports', '').trim()
+
+    it('is its own switch, off by default, with the assistant not required to set it', async () => {
+      const wrapper = await open(saved({ keySet: true, report: false, reportReady: false }))
+      expect(reportSwitch(wrapper).element.checked).toBe(false)
+      expect(reportSwitch(wrapper).element.disabled).toBe(false)
+      expect(wrapper.get('legend').text()).toBeTruthy()
+      expect(wrapper.text()).toContain('Status reports')
+      expect(switchOf(wrapper).element.checked).toBe(false)
+    })
+
+    it('is off, and says to save an endpoint first, until one is saved', async () => {
+      const wrapper = await open()
+      expect(reportSwitch(wrapper).element.disabled).toBe(true)
+      expect(reportHint(wrapper)).toBe('Save an endpoint first.')
+    })
+
+    it('says it takes effect only while the assistant is on', async () => {
+      const off = await open(saved({ report: true, reportReady: false }))
+      expect(reportSwitch(off).element.checked).toBe(true)
+      expect(reportHint(off)).toBe('Takes effect while the AI assistant is on.')
+      const on = await open(saved({ enabled: true, ready: true, report: true, reportReady: true }))
+      expect(reportHint(on)).toBe('')
+    })
+
+    it('says what is sent, what never is, and that the endpoint keeps what it likes', async () => {
+      const text = (await open(saved())).text()
+      expect(text).toContain(
+        'sends the endpoint counts, times, kinds of event and stand-ins for names, such as GW_1 for a gateway.',
+      )
+      expect(text).toContain('each daily status report and each summary asked for on the Dashboard')
+      expect(text).toContain(
+        "Never sent: addresses, MAC addresses, device and host names, this router's name, drive models, account names, error messages, log text and version numbers.",
+      )
+      expect(text).toContain(
+        'Ostiole cannot know what the endpoint keeps: whoever runs it can store and read what is sent.',
+      )
+      expect(text).toContain('the report goes out without a summary')
+    })
+
+    it('turns on by the saved settings alone, keeping the assistant as it is', async () => {
+      const wrapper = await open(saved({ keySet: true }))
+      vi.mocked(api.ai.saveSettings).mockResolvedValue(saved({ keySet: true, report: true }))
+      await reportSwitch(wrapper).setValue(true)
+      await flushPromises()
+      expect(api.ai.saveSettings).toHaveBeenCalledWith({
+        enabled: false,
+        endpoint: ENDPOINT,
+        model: MODEL,
+        basedOn: STAMP,
+        report: true,
+      })
+      expect(api.ai.test).not.toHaveBeenCalled()
+      expect(reportSwitch(wrapper).element.checked).toBe(true)
+    })
+
+    it('turns off without touching the assistant or the key', async () => {
+      const wrapper = await open(
+        saved({ keySet: true, enabled: true, ready: true, report: true, reportReady: true }),
+      )
+      vi.mocked(api.ai.saveSettings).mockResolvedValue(
+        saved({ keySet: true, enabled: true, ready: true }),
+      )
+      await reportSwitch(wrapper).setValue(false)
+      await flushPromises()
+      expect(api.ai.saveSettings).toHaveBeenCalledWith({
+        enabled: true,
+        endpoint: ENDPOINT,
+        model: MODEL,
+        basedOn: STAMP,
+        report: false,
+      })
+      expect(switchOf(wrapper).element.checked).toBe(true)
+    })
+
+    it('sends the report switch with the assistant switch, which leaves it as it is', async () => {
+      const wrapper = await open(saved({ keySet: true, enabled: true, ready: true, report: true }))
+      vi.mocked(api.ai.saveSettings).mockResolvedValue(saved({ keySet: true, report: true }))
+      await switchOf(wrapper).setValue(false)
+      await flushPromises()
+      expect(vi.mocked(api.ai.saveSettings).mock.calls[0]?.[0]).not.toHaveProperty('report')
+      expect(reportSwitch(wrapper).element.checked).toBe(true)
+    })
+
+    it('cannot turn on while the endpoint holds an edit that is not saved, but can turn off', async () => {
+      const wrapper = await open(saved())
+      await field(wrapper, 'ai-endpoint').setValue(OTHER_ENDPOINT)
+      expect(reportSwitch(wrapper).element.disabled).toBe(true)
+      expect(reportHint(wrapper)).toBe('Save the changes first.')
+      const on = await open(saved({ report: true }))
+      await field(on, 'ai-endpoint').setValue(OTHER_ENDPOINT)
+      expect(reportSwitch(on).element.disabled).toBe(false)
+    })
+
+    it('shows why it was refused and puts the switch back', async () => {
+      const wrapper = await open(saved())
+      vi.mocked(api.ai.saveSettings).mockRejectedValue(
+        new ApiError(409, 'changed', [], 'settings_changed'),
+      )
+      await reportSwitch(wrapper).setValue(true)
+      await flushPromises()
+      expect(wrapper.get('[role=alert]').text()).toBe(
+        'These settings changed elsewhere. Check them and try again.',
+      )
+      expect(reportSwitch(wrapper).element.checked).toBe(false)
+    })
+
+    it('is said to turn off with the key, and with a new endpoint', async () => {
+      const ask = vi.spyOn(useConfirmStore(), 'ask').mockResolvedValue(false)
+      const wrapper = await open(saved({ keySet: true, report: true }))
+      await button(wrapper, 'Remove key').trigger('click')
+      expect(ask).toHaveBeenCalledWith(
+        expect.objectContaining({
+          description:
+            'The AI assistant and status report summaries turn off. Older backups still hold the key, so revoke it at its provider too.',
+        }),
+      )
+      await field(wrapper, 'ai-endpoint').setValue(OTHER_ENDPOINT)
+      expect(wrapper.text()).toContain('Saving a new endpoint turns status report summaries off.')
+    })
+
+    it('is said to turn off with the assistant when both are on', async () => {
+      const wrapper = await open(saved({ enabled: true, ready: true, report: true }))
+      await field(wrapper, 'ai-endpoint').setValue(OTHER_ENDPOINT)
+      expect(wrapper.text()).toContain(
+        'Saving a new endpoint turns the assistant and status report summaries off. Then load its models, pick one and turn the assistant on.',
+      )
+    })
+
+    it('is named when the endpoint is removed', async () => {
+      const ask = vi.spyOn(useConfirmStore(), 'ask').mockResolvedValue(false)
+      const wrapper = await open(saved({ keySet: true, report: true }))
+      await button(wrapper, 'Remove endpoint').trigger('click')
+      expect(ask).toHaveBeenCalledWith(
+        expect.objectContaining({
+          description: expect.stringContaining(
+            'The AI assistant and status report summaries turn off, and the model and key go with it.',
+          ) as string,
+        }),
+      )
+    })
+
+    it('leaves the old words alone while the switch is off', async () => {
+      const ask = vi.spyOn(useConfirmStore(), 'ask').mockResolvedValue(false)
+      const wrapper = await open(saved({ keySet: true }))
+      await button(wrapper, 'Remove key').trigger('click')
+      expect(ask).toHaveBeenCalledWith(
+        expect.objectContaining({
+          description:
+            'The AI assistant turns off. Older backups still hold the key, so revoke it at its provider too.',
+        }),
+      )
+    })
+  })
+
   describe('the model', () => {
     it('is chosen from the list once one is loaded, and the list can be put aside', async () => {
       const wrapper = await open(saved({ keySet: true }), loaded)

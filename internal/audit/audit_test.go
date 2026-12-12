@@ -312,17 +312,20 @@ func countLines(raw []byte) int {
 }
 
 func TestAIEventsNeverCarryAKey(t *testing.T) {
-	detail := AIDetail("", true, "api.example.com", "example-org/model-1", AIKeySet)
+	detail := AIDetail("", true, false, "api.example.com", "example-org/model-1", AIKeySet)
 	if detail != "on, endpoint api.example.com, model example-org/model-1, key set" {
 		t.Errorf("detail = %q", detail)
 	}
-	if got := AIDetail("restored from a backup", false, "192.0.2.7:11434", "m", AINoKey); got != "restored from a backup, off, endpoint 192.0.2.7:11434, model m, no key" {
+	if got := AIDetail("", true, true, "api.example.com", "example-org/model-1", AIKeySet); got != "on, report summaries on, endpoint api.example.com, model example-org/model-1, key set" {
+		t.Errorf("detail with the report switch = %q", got)
+	}
+	if got := AIDetail("restored from a backup", false, true, "192.0.2.7:11434", "m", AINoKey); got != "restored from a backup, off, report summaries on, endpoint 192.0.2.7:11434, model m, no key" {
 		t.Errorf("restore detail = %q", got)
 	}
-	if got := AIDetail("", false, "api.example.com", "", AIKeyRemoved); got != "off, endpoint api.example.com, no model, key removed" {
+	if got := AIDetail("", false, false, "api.example.com", "", AIKeyRemoved); got != "off, endpoint api.example.com, no model, key removed" {
 		t.Errorf("detail without a model = %q", got)
 	}
-	if got := AIDetail("unreadable settings cleared", false, "", "", ""); got != "unreadable settings cleared, off, no model" {
+	if got := AIDetail("unreadable settings cleared", false, false, "", "", ""); got != "unreadable settings cleared, off, no model" {
 		t.Errorf("detail with no word on the key = %q", got)
 	}
 	for _, c := range []struct {

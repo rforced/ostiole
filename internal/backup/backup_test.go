@@ -521,3 +521,47 @@ func TestSummaryAIHoldsNoKey(t *testing.T) {
 		t.Error("an archive without the section has an AI summary")
 	}
 }
+
+// The report switch travels with the section, shows in the preview's
+// summary, and is not written while it is off, so the archive of a router
+// that never set it is the one it always was.
+func TestAISectionCarriesTheReportSwitch(t *testing.T) {
+	t.Parallel()
+	for _, enabled := range []bool{true, false} {
+		ai := &AISettings{Enabled: enabled, Report: true, Endpoint: aiEndpoint, Model: aiModel, Mode: endpoint.ModeSchema, Key: "key-one"}
+		a, err := Create(cfg(), Options{AI: ai, Now: at("2026-09-16T10:11:12Z")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := a.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		back, err := Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if back.AI == nil || *back.AI != *ai {
+			t.Fatalf("enabled %t: AI = %+v, want %+v", enabled, back.AI, ai)
+		}
+		want := AISummary{Enabled: enabled, Report: true, Host: "api.example.com", Model: aiModel, KeySet: true}
+		if s := back.Summary(); s.AI == nil || *s.AI != want {
+			t.Errorf("enabled %t: summary AI = %+v, want %+v", enabled, s.AI, want)
+		}
+	}
+
+	plain, err := json.Marshal(AISettings{Endpoint: aiEndpoint})
+	if err != nil || bytes.Contains(plain, []byte("report")) {
+		t.Errorf("an unset switch is written: %s, %v", plain, err)
+	}
+	if got := (AISettings{Enabled: true, Report: true, Endpoint: aiEndpoint, Key: "key-one"}).String(); !strings.Contains(got, "report:true") || strings.Contains(got, "key-one") {
+		t.Errorf("String = %q", got)
+	}
+
+	// An archive from before the switch reads with it off.
+	old := []byte(`{"enabled":true,"endpoint":"` + aiEndpoint + `","model":"` + aiModel + `","mode":"schema"}`)
+	var section AISettings
+	if err := json.Unmarshal(old, &section); err != nil || section.Report || !section.valid() {
+		t.Errorf("an older section reads as %+v, %v", section, err)
+	}
+}

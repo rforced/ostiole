@@ -16,6 +16,7 @@ import { SELF_SIGNED, failureText, settingsText, staleSettings, useAiStore } fro
 const ai = useAiStore()
 
 const enabled = ref(false)
+const reportOn = ref(false)
 const endpointInput = ref('')
 const model = ref('')
 const typingModel = ref(false)
@@ -34,6 +35,7 @@ watch(
   (s, was) => {
     if (!s) return
     enabled.value = s.enabled
+    reportOn.value = s.report === true
     if (!was || endpointInput.value === (was.endpoint ?? '')) endpointInput.value = s.endpoint ?? ''
     if (!was || model.value === was.model) model.value = s.model
   },
@@ -78,8 +80,25 @@ const keyEditing = computed(() => !keySet.value || replacing.value || endpointDi
 const dropsKey = computed(
   () => keySet.value && endpointDirty.value && typedEndpoint.value !== '' && !keyDirty.value,
 )
+const reportSaved = computed(() => ai.settings?.report === true)
 const turnsOff = computed(
-  () => ai.settings?.enabled === true && endpointDirty.value && typedEndpoint.value !== '',
+  () =>
+    (ai.settings?.enabled === true || reportSaved.value) &&
+    endpointDirty.value &&
+    typedEndpoint.value !== '',
+)
+const turnsOffText = computed(() => {
+  if (ai.settings?.enabled !== true)
+    return 'Saving a new endpoint turns status report summaries off.'
+  return reportSaved.value
+    ? 'Saving a new endpoint turns the assistant and status report summaries off. Then load its models, pick one and turn the assistant on.'
+    : 'Saving a new endpoint turns the assistant off. Then load its models, pick one and turn it on.'
+})
+/** What turns off with the assistant: the summaries, when they are switched on. */
+const offLead = computed(() =>
+  reportSaved.value
+    ? 'The AI assistant and status report summaries turn off'
+    : 'The AI assistant turns off',
 )
 
 const typedHttp = computed(() => /^http:\/\//i.test(endpointInput.value.trim()))
@@ -205,6 +224,26 @@ async function setEnabled(on: boolean) {
   if (!(await toggle.run())) enabled.value = ai.settings?.enabled ?? false
 }
 
+const toggleReport = useAsync(
+  told(
+    async () => {
+      await ai.save({
+        enabled: ai.settings?.enabled ?? false,
+        model: savedModel.value,
+        report: reportOn.value,
+      })
+      keyCleared.value = false
+      return true
+    },
+    { saves: true },
+  ),
+)
+
+async function setReport(on: boolean) {
+  reportOn.value = on
+  if (!(await toggleReport.run())) reportOn.value = ai.settings?.report === true
+}
+
 const remove = useAsync(
   told(
     async () => {
@@ -290,6 +329,7 @@ const busy = computed(
     toggle.busy.value ||
     remove.busy.value ||
     removeEndpoint.busy.value ||
+    toggleReport.busy.value ||
     refresh.busy.value ||
     test.busy.value,
 )
@@ -329,6 +369,15 @@ const switchHint = computed(() => {
     return 'Saves the model picked here and sends a short test request to the endpoint.'
   return 'Sends a short test request to the endpoint.'
 })
+const canSetReport = computed(
+  () => reportOn.value || (savedEndpoint.value !== '' && !endpointDirty.value),
+)
+const reportHint = computed(() => {
+  if (!reportOn.value && savedEndpoint.value === '') return 'Save an endpoint first.'
+  if (!reportOn.value && endpointDirty.value)
+    return cleared.value ? TYPE_BACK : 'Save the changes first.'
+  return ai.settings?.enabled ? '' : 'Takes effect while the AI assistant is on.'
+})
 const testHint = computed(() => {
   if (canTest.value) return 'Sends a short test request to the endpoint.'
   if (cleared.value) return TYPE_BACK
@@ -337,6 +386,9 @@ const testHint = computed(() => {
 // The file is there and cannot be read, so the card shows it as not set up and nothing else clears it.
 const damaged = computed(() => ai.settings?.damaged === true)
 const clearsFile = computed(() => damaged.value && savedEndpoint.value === '')
+const removeKeyText = computed(
+  () => `${offLead.value}. Older backups still hold the key, so revoke it at its provider too.`,
+)
 const removeEndpointText = computed(() => {
   if (clearsFile.value) {
     return 'The unreadable settings file is cleared. If it held a key, older backups may still hold it, so revoke it at its provider.'
@@ -345,9 +397,7 @@ const removeEndpointText = computed(() => {
   const goes =
     model && keySet.value ? 'the model and key go' : model ? 'the model goes' : 'the key goes'
   const lead =
-    model || keySet.value
-      ? `The AI assistant turns off, and ${goes} with it.`
-      : 'The AI assistant turns off.'
+    model || keySet.value ? `${offLead.value}, and ${goes} with it.` : `${offLead.value}.`
   return keySet.value
     ? `${lead} Older backups still hold the key, so revoke it at its provider too.`
     : lead
@@ -415,10 +465,7 @@ const removeEndpointText = computed(() => {
               The settings file could not be read. Remove endpoint clears it, and saving an endpoint
               replaces it.
             </AppNotice>
-            <AppNotice v-if="turnsOff" kind="warn">
-              Saving a new endpoint turns the assistant off. Then load its models, pick one and turn
-              it on.
-            </AppNotice>
+            <AppNotice v-if="turnsOff" kind="warn">{{ turnsOffText }}</AppNotice>
             <div v-if="savedEndpoint || damaged" class="pt-1">
               <ConfirmButton
                 label="Remove endpoint"
@@ -463,7 +510,7 @@ const removeEndpointText = computed(() => {
               <ConfirmButton
                 label="Remove key"
                 question="Remove the key?"
-                description="The AI assistant turns off. Older backups still hold the key, so revoke it at its provider too."
+                :description="removeKeyText"
                 confirm-label="Remove"
                 :busy="remove.busy.value"
                 :disabled="busy"
@@ -565,6 +612,35 @@ const removeEndpointText = computed(() => {
           />
         </div>
       </template>
+
+      <fieldset v-if="ai.settings" class="field-group max-w-3xl">
+        <legend>Status reports</legend>
+        <ToggleRow
+          id="ai-report"
+          :model-value="reportOn"
+          label="Summarise status reports"
+          :hint="reportHint"
+          :disabled="busy || !canSetReport"
+          @update:model-value="setReport($event as boolean)"
+        />
+        <p class="text-sm">
+          When this is on, each daily status report and each summary asked for on the Dashboard
+          sends the endpoint counts, times, kinds of event and stand-ins for names, such as GW_1 for
+          a gateway.
+        </p>
+        <p class="text-sm">
+          Never sent: addresses, MAC addresses, device and host names, this router's name, drive
+          models, account names, error messages, log text and version numbers.
+        </p>
+        <p class="text-sm">
+          Ostiole cannot know what the endpoint keeps: whoever runs it can store and read what is
+          sent.
+        </p>
+        <p class="text-sm">
+          If the endpoint does not answer, the report goes out without a summary. Removing the key
+          or changing the endpoint turns this off.
+        </p>
+      </fieldset>
 
       <p class="max-w-3xl text-sm text-ink-muted">
         These settings save at once, outside Apply and History. A backup made without “Leave secrets

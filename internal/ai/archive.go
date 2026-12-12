@@ -10,10 +10,10 @@ import (
 // saved. It is what every backup writer passes.
 func (s *Store) Archive() *backup.AISettings {
 	v := s.Get()
-	return (&backup.AISettings{Enabled: v.Enabled, Endpoint: v.Endpoint, Model: v.Model, Mode: v.Mode, Key: v.Key}).OrNil()
+	return (&backup.AISettings{Enabled: v.Enabled, Report: v.Report, Endpoint: v.Endpoint, Model: v.Model, Mode: v.Mode, Key: v.Key}).OrNil()
 }
 
-// Restore writes a backup's section as archived: the switch, the endpoint,
+// Restore writes a backup's section as archived: the switches, the endpoint,
 // the model, the mode and the key, as one pair. It makes no call to the
 // endpoint, and it cannot move the stored key to another endpoint, since the
 // key comes with the endpoint it was saved for.
@@ -21,5 +21,5 @@ func (s *Store) Restore(a *backup.AISettings) error {
 	if a == nil {
 		return errors.New("this backup holds no AI assistant settings")
 	}
-	return s.Set(Settings{Enabled: a.Enabled, Endpoint: a.Endpoint, Key: a.Key, Model: a.Model, Mode: a.Mode})
+	return s.Set(Settings{Enabled: a.Enabled, Report: a.Report, Endpoint: a.Endpoint, Key: a.Key, Model: a.Model, Mode: a.Mode})
 }

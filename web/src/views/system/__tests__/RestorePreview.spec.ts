@@ -90,6 +90,26 @@ describe('RestorePreview AI assistant settings', () => {
     expect(w.text()).toContain('off, api.example.com, without a key.')
   })
 
+  it('names the status report switch when the backup has it on, and not when it is off', () => {
+    let w = open('admin', pendingOf({ ...held, report: true }))
+    expect(w.text()).toContain(
+      'This backup also holds AI assistant settings: on, acme/model-a at api.example.com, with a key, with status report summaries on.',
+    )
+    w = open('admin', pendingOf({ ...held, report: false }))
+    expect(w.text()).not.toContain('status report')
+    w = open('admin', pendingOf(held))
+    expect(w.text()).not.toContain('status report')
+  })
+
+  // A switch kept while the assistant is off is stored, and does nothing until the assistant is on.
+  it('says a report switch held by a backup with the assistant off takes effect only once it is on', () => {
+    const w = open('admin', pendingOf({ ...held, enabled: false, report: true }))
+    expect(w.text()).toContain(
+      'off, acme/model-a at api.example.com, with a key, with the status report summaries switch on, which takes effect only while the assistant is on.',
+    )
+    expect(w.text()).not.toContain('with status report summaries on')
+  })
+
   it('restores from the file already chosen, then says it is done', async () => {
     vi.mocked(api.ai.restore).mockResolvedValue(written())
     const source = { file, passphrase: 'pw' }
@@ -190,6 +210,30 @@ describe('RestorePreview AI assistant settings', () => {
       const { ask } = await asked({ enabled: true, model: 'acme/model-a', keySet: false })
       expect(ask).toHaveBeenCalledTimes(1)
       expect(described(ask)).toBe('The endpoint and model are replaced. The assistant turns on.')
+    })
+
+    it('says the status report summaries turn on with the assistant when the backup has them on', async () => {
+      saved({ keySet: true })
+      const { ask } = await asked({ ...held, report: true })
+      expect(described(ask)).toContain(
+        'The assistant turns on. Status report summaries turn on with it.',
+      )
+    })
+
+    it('does not say the summaries turn on when the backup turns the assistant off', async () => {
+      saved({ keySet: true })
+      const { ask } = await asked({ ...held, enabled: false, report: true })
+      const text = described(ask)
+      expect(text).toContain(
+        'The assistant turns off. The status report summaries switch is restored on and takes effect only while the assistant is on.',
+      )
+      expect(text).not.toContain('Status report summaries turn on')
+    })
+
+    it('says nothing of summaries when the backup has them off', async () => {
+      saved({ keySet: true })
+      const { ask } = await asked(held)
+      expect(described(ask)).not.toContain('Status report summaries')
     })
 
     it('writes nothing when the confirm is declined', async () => {
