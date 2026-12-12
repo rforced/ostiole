@@ -47,6 +47,9 @@ const (
 	// setupCodeChars is Crockford's base32: no I, L, O or U.
 	setupCodeChars = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 	setupCodeLen   = 12
+	// setupCodeMaxInput is the longest code a request may send, in bytes. A
+	// code is 14 with its hyphens; a longer one is wrong without being read.
+	setupCodeMaxInput = 64
 	// setupTableMax bounds the setup limiter's table.
 	setupTableMax = 10000
 	// setupSweepEvery is the least time between two sweeps of expired entries.
@@ -127,6 +130,27 @@ func normalizeSetupCode(code string) string {
 	return b.String()
 }
 
+// typedSetupCode is a code as a request sent it, read once and outside any
+// lock.
+type typedSetupCode struct {
+	sum [sha256.Size]byte
+	// long is a code over setupCodeMaxInput bytes. It is not read: it is
+	// never hashed and never matches, and it counts as a wrong code.
+	long bool
+}
+
+func readTypedSetupCode(code string) typedSetupCode {
+	if len(code) > setupCodeMaxInput {
+		return typedSetupCode{long: true}
+	}
+	return typedSetupCode{sum: sha256.Sum256([]byte(normalizeSetupCode(code)))}
+}
+
+// matches is a constant-time compare with the hash on file.
+func (c typedSetupCode) matches(hash []byte) bool {
+	return !c.long && subtle.ConstantTimeCompare(c.sum[:], hash) == 1
+}
+
 // storedSetupCode is the hash on file, and false when there is no code that
 // works now: none, one that does not read, one older than SetupCodeLife and
 // one made in the future.
@@ -149,11 +173,6 @@ func storedSetupCode(dir string, now time.Time) (hash []byte, ok bool) {
 	return hash, true
 }
 
-func setupCodeMatches(hash []byte, code string) bool {
-	sum := sha256.Sum256([]byte(normalizeSetupCode(code)))
-	return subtle.ConstantTimeCompare(sum[:], hash) == 1
-}
-
 // SetupCodeReady reports whether a setup code is on file and has not expired.
 func (s *Service) SetupCodeReady() bool {
 	_, ok := storedSetupCode(filepath.Dir(s.path), s.now())
@@ -161,18 +180,19 @@ func (s *Service) SetupCodeReady() bool {
 }
 
 // admitSetup checks code for a setup from remote. A wrong code is counted
-// against the address, and the limit, the code and the count are one step.
-// Nothing is counted while no code works.
+// against the address, and the limit, the code and the count are one step. The
+// code is read before that step, which holds the limiter's mutex for a compare
+// and no more. Nothing is counted while no code works.
 func (s *Service) admitSetup(code, remote string) error {
 	hash, ok := storedSetupCode(filepath.Dir(s.path), s.now())
-	return s.setupLimit.attempt(remote, hash, ok, code)
+	return s.setupLimit.attempt(remote, hash, ok, readTypedSetupCode(code))
 }
 
 // setupCodeHolds is admitSetup's check again, under the lock that saves the
 // account and with no count: a code rotated since is dead.
 func (s *Service) setupCodeHolds(code string) error {
 	hash, ok := storedSetupCode(filepath.Dir(s.path), s.now())
-	if !ok || !setupCodeMatches(hash, code) {
+	if !ok || !readTypedSetupCode(code).matches(hash) {
 		return ErrSetupCode
 	}
 	return nil
@@ -205,7 +225,7 @@ func newSetupLimiter(now func() time.Time) *setupLimiter {
 
 // attempt is one try from remote. An address over its limit is refused without
 // looking at the code.
-func (l *setupLimiter) attempt(remote string, hash []byte, ok bool, code string) error {
+func (l *setupLimiter) attempt(remote string, hash []byte, ok bool, code typedSetupCode) error {
 	key := limitKey(remote)
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -219,7 +239,7 @@ func (l *setupLimiter) attempt(remote string, hash []byte, ok bool, code string)
 	if !ok {
 		return ErrSetupCode
 	}
-	if setupCodeMatches(hash, code) {
+	if code.matches(hash) {
 		return nil
 	}
 	l.countLocked(key, now)

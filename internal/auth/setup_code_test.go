@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -147,6 +148,35 @@ func TestSetupCodeThatDoesNotWorkIsRefusedAndNotCounted(t *testing.T) {
 		if err := s.admitSetup(code, "192.0.2.1"); err != nil {
 			t.Errorf("%s: the address was counted, and now: %v", name, err)
 		}
+	}
+}
+
+// A code over setupCodeMaxInput bytes is wrong without being read, and is
+// counted as a wrong one.
+func TestSetupCodeOverTheLengthLimitIsWrongAndNotRead(t *testing.T) {
+	t.Parallel()
+	s, _, code, _ := setupRig(t)
+	if c := readTypedSetupCode(strings.Repeat("A", setupCodeMaxInput+1)); !c.long || c.sum != [sha256.Size]byte{} {
+		t.Errorf("a code over the limit was read: %+v", c)
+	}
+	if c := readTypedSetupCode(strings.Repeat("A", setupCodeMaxInput)); c.long {
+		t.Error("a code at the limit was not read")
+	}
+	padded := func(n int) string { return strings.Repeat(" ", n-len(code)) + code }
+	if err := s.admitSetup(padded(setupCodeMaxInput), "192.0.2.1"); err != nil {
+		t.Errorf("the right code padded to the limit: %v", err)
+	}
+	if err := s.admitSetup(padded(setupCodeMaxInput+1), "192.0.2.1"); !errors.Is(err, ErrSetupCode) {
+		t.Errorf("the right code padded past the limit: %v, want ErrSetupCode", err)
+	}
+	if err := s.admitSetup(strings.Repeat("A", 1<<20), "192.0.2.1"); !errors.Is(err, ErrSetupCode) {
+		t.Errorf("a megabyte of A: %v, want ErrSetupCode", err)
+	}
+	if got := s.setupLimit.failuresOf("192.0.2.1"); got != 2 {
+		t.Errorf("%d counted, want 2: the two over the limit", got)
+	}
+	if err := s.setupCodeHolds(padded(setupCodeMaxInput + 1)); !errors.Is(err, ErrSetupCode) {
+		t.Errorf("under the lock, the right code padded past the limit: %v", err)
 	}
 }
 
@@ -296,7 +326,7 @@ func TestSetupLimiterTableIsBounded(t *testing.T) {
 	hash := bytes.Repeat([]byte{1}, 32)
 	wrong := func(addr string) {
 		t.Helper()
-		if err := l.attempt(addr, hash, true, "nope"); !errors.Is(err, ErrSetupCode) {
+		if err := l.attempt(addr, hash, true, readTypedSetupCode("nope")); !errors.Is(err, ErrSetupCode) {
 			t.Fatalf("%s: %v, want a wrong code and never the limit or a lack of room", addr, err)
 		}
 	}
@@ -333,13 +363,13 @@ func TestSetupLimiterRestartedWindowMovesToTheBack(t *testing.T) {
 	l := newSetupLimiter(func() time.Time { return now })
 	l.max = 2
 	hash := bytes.Repeat([]byte{1}, 32)
-	_ = l.attempt("192.0.2.1", hash, true, "nope")
+	_ = l.attempt("192.0.2.1", hash, true, readTypedSetupCode("nope"))
 	now = now.Add(time.Second)
-	_ = l.attempt("192.0.2.2", hash, true, "nope")
+	_ = l.attempt("192.0.2.2", hash, true, readTypedSetupCode("nope"))
 	now = now.Add(FailureWindow)
 	// The first address starts a new window, so it is the newer of the two.
-	_ = l.attempt("192.0.2.1", hash, true, "nope")
-	_ = l.attempt("192.0.2.3", hash, true, "nope")
+	_ = l.attempt("192.0.2.1", hash, true, readTypedSetupCode("nope"))
+	_ = l.attempt("192.0.2.3", hash, true, readTypedSetupCode("nope"))
 	if l.failuresOf("192.0.2.2") != 0 || l.failuresOf("192.0.2.1") != 1 || l.failuresOf("192.0.2.3") != 1 {
 		t.Errorf("the evicted one is not the oldest window: %d, %d, %d",
 			l.failuresOf("192.0.2.1"), l.failuresOf("192.0.2.2"), l.failuresOf("192.0.2.3"))
@@ -352,7 +382,7 @@ func TestSetupLimiterSweepsAtMostOnceAMinute(t *testing.T) {
 	now := t0
 	l := newSetupLimiter(func() time.Time { return now })
 	hash := bytes.Repeat([]byte{1}, 32)
-	wrong := func(addr string) { _ = l.attempt(addr, hash, true, "nope") }
+	wrong := func(addr string) { _ = l.attempt(addr, hash, true, readTypedSetupCode("nope")) }
 	wrong("192.0.2.1")
 	now = t0.Add(time.Second)
 	wrong("192.0.2.2")
@@ -384,7 +414,7 @@ func TestSetupLimiterGuardLogsOncePerWindowAndRefusesNothing(t *testing.T) {
 	hash := bytes.Repeat([]byte{1}, 32)
 	l.all = bucket{failures: setupGuardAt - 1, start: now}
 	for i := range 5 {
-		if err := l.attempt(fmt.Sprintf("192.0.2.%d", i+1), hash, true, "nope"); !errors.Is(err, ErrSetupCode) {
+		if err := l.attempt(fmt.Sprintf("192.0.2.%d", i+1), hash, true, readTypedSetupCode("nope")); !errors.Is(err, ErrSetupCode) {
 			t.Fatalf("attempt %d: %v", i, err)
 		}
 	}
@@ -393,7 +423,7 @@ func TestSetupLimiterGuardLogsOncePerWindowAndRefusesNothing(t *testing.T) {
 	}
 	now = now.Add(FailureWindow + time.Second)
 	l.all = bucket{failures: setupGuardAt, start: now}
-	_ = l.attempt("192.0.2.9", hash, true, "nope")
+	_ = l.attempt("192.0.2.9", hash, true, readTypedSetupCode("nope"))
 	if n := strings.Count(buf.String(), "level=WARN"); n != 2 {
 		t.Errorf("%d warnings over two windows, want 2", n)
 	}
