@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"slices"
@@ -783,6 +784,11 @@ type errorResponse struct {
 
 func writeError(w http.ResponseWriter, status int, err error) {
 	resp := errorResponse{Error: err.Error()}
+	if ue, ok := errors.AsType[*auth.UnsavedError](err); ok {
+		slog.Error("a change could not be saved", "file", ue.File, "error", err)
+		resp.Error = ue.File + " could not be saved, so nothing was changed"
+		resp.Code = "store_unsaved"
+	}
 	if errors.Is(err, engine.ErrStale) {
 		resp.Code = "stale"
 	}
@@ -813,6 +819,8 @@ func statusFor(err error) int {
 	var rl *rateLimited
 	var ar *aiRefusal
 	switch {
+	case errors.Is(err, auth.ErrStoreUnsaved):
+		return http.StatusInternalServerError
 	case errors.As(err, &be):
 		return http.StatusBadRequest
 	case errors.As(err, &nf):

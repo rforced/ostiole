@@ -90,12 +90,12 @@ func CreateOwnedToken(svc *Service, tokens *Tokens, name string, role Role, ttl 
 func lockBoth(svc *Service, tokens *Tokens, fn func() error) error {
 	releaseTokens, err := lockFile(filepath.Dir(tokens.path), tokensLockFile)
 	if err != nil {
-		return err
+		return &UnsavedError{File: TokensFile, Err: err}
 	}
 	defer releaseTokens()
 	releaseUsers, err := lockFile(filepath.Dir(svc.path), usersLockFile)
 	if err != nil {
-		return err
+		return &UnsavedError{File: UsersFile, Err: err}
 	}
 	defer releaseUsers()
 	return tokens.exclusiveHeld(func() error { return svc.exclusiveHeld(fn) })

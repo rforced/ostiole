@@ -80,3 +80,41 @@ func TestTokenCreateAnswers503WhileTheUsersFileCannotBeRead(t *testing.T) {
 		}
 	}
 }
+
+// The token routes answer 500 with the code, naming tokens.json, when the
+// write fails, and leave the file as it was. Their locks are the tokens'
+// first, so that is the file named whichever store would have failed.
+func TestTokenWritesAnswer500WhileTheStoreCannotBeSaved(t *testing.T) {
+	for _, w := range []struct {
+		name         string
+		method, path string
+		body         any
+	}{
+		{"create", http.MethodPost, "/api/v1/auth/tokens", map[string]string{"name": "late", "role": "viewer"}},
+		{"delete your own", http.MethodDelete, "/api/v1/auth/tokens/", nil},
+		{"delete", http.MethodDelete, "/api/v1/tokens/", nil},
+	} {
+		t.Run(w.name, func(t *testing.T) {
+			s, root := newStoreSite(t, true)
+			made := jsonOf[createdToken](t, s.expect(t, http.StatusCreated, "", http.MethodPost, "/api/v1/auth/tokens", map[string]string{"name": "kept", "role": "viewer"}))
+			path := filepath.Join(s.dir, auth.TokensFile)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := w.path
+			if w.body == nil {
+				target += made.ID
+			}
+			logged := captureLog(t)
+
+			mend := breakStore(t, s.dir)
+			resp, raw := s.call(t, "", w.method, target, w.body)
+			mend()
+			unsavedAnswer(t, resp, raw, root, auth.TokensFile, logged.String())
+			if now, _ := os.ReadFile(path); string(now) != string(before) {
+				t.Errorf("the file changed: %q", now)
+			}
+		})
+	}
+}

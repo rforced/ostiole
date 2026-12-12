@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -262,5 +263,180 @@ func TestStoreUnreadableLogsTheFullErrorOnce(t *testing.T) {
 	}
 	if storeUnreadable(httptest.NewRecorder(), auth.ErrInvalidCredentials) {
 		t.Error("an error that is not about a stored file was answered")
+	}
+}
+
+// unsavedAnswer checks the answer to a write that could not be saved: 500,
+// the code, a message that names the file by its base name, and no trace of
+// the host's paths in the body. The path is in the log once.
+func unsavedAnswer(t *testing.T, resp *http.Response, raw []byte, root, file, logged string) {
+	t.Helper()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Errorf("%d %s, want 500", resp.StatusCode, raw)
+		return
+	}
+	var got errorResponse
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if want := file + " could not be saved, so nothing was changed"; got.Code != "store_unsaved" || got.Error != want {
+		t.Errorf("answer = %+v, want code store_unsaved and %q", got, want)
+	}
+	if strings.Contains(string(raw), "/") || strings.Contains(string(raw), root) {
+		t.Errorf("the answer names the host's path: %s", raw)
+	}
+	n := 0
+	for line := range strings.SplitSeq(logged, "\n") {
+		if strings.Contains(line, root) {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("%d log records hold the path, want one: %s", n, logged)
+	}
+}
+
+// lockedBuffer is a log destination the server's goroutines and the test
+// may both reach.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// captureLog sends the default logger to the buffer it returns until the test
+// ends. The default logger is the whole process's, so a test that calls it
+// does not run in parallel.
+func captureLog(t *testing.T) *lockedBuffer {
+	t.Helper()
+	logged := &lockedBuffer{}
+	was := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(was) })
+	return logged
+}
+
+// storeDirs makes the directories of a server that keeps its accounts and
+// tokens in a subdirectory of their own, and everything else (the audit log,
+// the engine's files) in root.
+func storeDirs(t *testing.T) (root, dir string) {
+	t.Helper()
+	root = t.TempDir()
+	dir = filepath.Join(root, "auth")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return root, dir
+}
+
+// newStoreSite is newFactorSite with the accounts, and the tokens when
+// asked, in the subdirectory storeDirs makes. Its dir is that subdirectory.
+func newStoreSite(t *testing.T, withTokens bool) (s *factorSite, root string) {
+	t.Helper()
+	root, dir := storeDirs(t)
+	eng := engine.New(store.New(root), &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
+	as, err := auth.NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := audit.Open(root)
+	deps := Deps{Engine: eng, Auth: as, Audit: log}
+	if withTokens {
+		if deps.Tokens, err = auth.NewTokens(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := httptest.NewServer(Handler(deps))
+	t.Cleanup(srv.Close)
+	s = &factorSite{srv: srv, as: as, log: log, dir: dir}
+	s.expect(t, http.StatusCreated, "", http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword})
+	return s, root
+}
+
+// breakStore puts a regular file where the store's directory was. Reads go on
+// from memory, since a stat that fails for any reason but a missing file is
+// ignored, and every write fails in os.MkdirAll with ENOTDIR, root too. It
+// returns what puts the directory back.
+func breakStore(t *testing.T, dir string) (mend func()) {
+	t.Helper()
+	away := dir + ".away"
+	if err := os.Rename(dir, away); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := os.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(away, dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Setup answers 500 with the code when the first account cannot be written,
+// and works once the directory is back.
+func TestSetupAnswers500WhileTheStoreCannotBeSaved(t *testing.T) {
+	root, dir := storeDirs(t)
+	eng := engine.New(store.New(root), &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
+	as, err := auth.NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(Handler(Deps{Engine: eng, Auth: as}))
+	t.Cleanup(srv.Close)
+	logged := captureLog(t)
+
+	mend := breakStore(t, dir)
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword})
+	mend()
+	unsavedAnswer(t, resp, raw, root, auth.UsersFile, logged.String())
+	if !as.NeedsSetup() {
+		t.Error("an account was made")
+	}
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword}); resp.StatusCode != http.StatusCreated {
+		t.Errorf("setup after the directory was back: %d %s", resp.StatusCode, raw)
+	}
+}
+
+// Every route that writes an account answers 500 with the code when the
+// write fails, and leaves the file as it was.
+func TestEveryAccountWriteAnswers500WhileTheStoreCannotBeSaved(t *testing.T) {
+	for _, w := range accountWrites {
+		t.Run(w.name, func(t *testing.T) {
+			s, root := newStoreSite(t, false)
+			if err := s.as.CreateUser("bob", testPassword, auth.RoleViewer); err != nil {
+				t.Fatal(err)
+			}
+			req := w.prepare(t, s)
+			path := filepath.Join(s.dir, auth.UsersFile)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			logged := captureLog(t)
+
+			mend := breakStore(t, s.dir)
+			resp, raw := s.call(t, req.host, req.method, req.path, req.body)
+			mend()
+			unsavedAnswer(t, resp, raw, root, auth.UsersFile, logged.String())
+			if now, _ := os.ReadFile(path); !bytes.Equal(now, before) {
+				t.Errorf("the file changed: %q", now)
+			}
+		})
 	}
 }

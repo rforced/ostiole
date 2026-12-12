@@ -38,12 +38,29 @@ var (
 	// ErrStoreUnreadable is a write refused because the stored file it would
 	// save over cannot be read or parsed.
 	ErrStoreUnreadable = errors.New("a stored file cannot be read, so nothing was saved")
+	// ErrStoreUnsaved is a change that could not be written to its stored
+	// file. The error is an *UnsavedError, which names the file.
+	ErrStoreUnsaved = errors.New("a stored file could not be saved, so nothing was changed")
 	// ErrUndoFailed is joined to the error of a change that failed and then
 	// could not be taken back.
 	ErrUndoFailed = errors.New("the change could not be undone")
 
 	errChangeLost = errors.New("the account changed during a password change")
 )
+
+// UnsavedError is a write that failed on one stored file. File is the file's
+// name, UsersFile or TokensFile, and Err is the cause, whose text Error
+// keeps, paths included.
+type UnsavedError struct {
+	File string
+	Err  error
+}
+
+func (e *UnsavedError) Error() string { return e.Err.Error() }
+func (e *UnsavedError) Unwrap() error { return e.Err }
+
+// Is matches ErrStoreUnsaved.
+func (e *UnsavedError) Is(target error) bool { return target == ErrStoreUnsaved }
 
 // hashSlots is how many passwords are hashed or checked at once. Each
 // takes 64 MiB, and the limiter only counts a failure once it is done, so
@@ -284,7 +301,12 @@ func (s *Service) putLocked(out []string, in ...User) error {
 	return nil
 }
 
-func (s *Service) save() error {
+func (s *Service) save() (err error) {
+	defer func() {
+		if err != nil {
+			err = &UnsavedError{File: UsersFile, Err: err}
+		}
+	}()
 	if s.beforeSave != nil {
 		s.beforeSave()
 	}
@@ -477,7 +499,7 @@ func (s *Service) Setup(username, password string) error {
 func (s *Service) exclusive(fn func() error) error {
 	release, err := lockFile(filepath.Dir(s.path), usersLockFile)
 	if err != nil {
-		return err
+		return &UnsavedError{File: UsersFile, Err: err}
 	}
 	defer release()
 	return s.exclusiveHeld(fn)

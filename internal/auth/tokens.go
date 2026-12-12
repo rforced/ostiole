@@ -236,7 +236,7 @@ const tokensLockFile = ".tokens.lock"
 func (t *Tokens) exclusive(fn func() error) error {
 	release, err := lockFile(filepath.Dir(t.path), tokensLockFile)
 	if err != nil {
-		return err
+		return &UnsavedError{File: TokensFile, Err: err}
 	}
 	defer release()
 	return t.exclusiveHeld(fn)
@@ -256,7 +256,12 @@ func (t *Tokens) exclusiveHeld(fn func() error) error {
 	return fn()
 }
 
-func (t *Tokens) save() error {
+func (t *Tokens) save() (err error) {
+	defer func() {
+		if err != nil {
+			err = &UnsavedError{File: TokensFile, Err: err}
+		}
+	}()
 	if t.beforeSave != nil {
 		t.beforeSave()
 	}
