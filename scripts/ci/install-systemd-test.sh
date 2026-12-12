@@ -714,6 +714,7 @@ dnf)
 	cat /tmp/hosts.clean >/etc/hosts
 	[ ! -e /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale ] ||
 		fail "a failed key replacement left the key file, so nothing would try again"
+	! rpm_summaries | grep -qF '<info@tailscale.com>' || fail "a failed key replacement left Tailscale's key in the rpm keyring"
 	bystander_kept "the failed key replacement"
 	ostiole tailscale-package repo >/tmp/ts-repo3.log 2>&1 ||
 		{ cat /tmp/ts-repo3.log; fail "the repo job did not recover once the network was back"; }

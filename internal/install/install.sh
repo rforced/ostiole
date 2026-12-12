@@ -785,9 +785,10 @@ tailscale_repo_write_dnf() {
 		ts_path=fedora
 	fi
 	# A first write or a rotation: the old key is found in the rpm keyring
-	# by its name, and the pinned one by its id. dnf's own keyring
-	# for the repository is filled by the makecache, so no later check has
-	# to ask.
+	# by its name, and the pinned one by its id. dnf's own keyring for the
+	# repository is filled by the makecache, which takes the key from the
+	# file, so no later check has to ask; the rpm keyring gets it only once
+	# that has worked.
 	if [ -f "$TS_RPM_KEY" ] && [ "$(cat "$TS_RPM_KEY")" = "$TAILSCALE_KEY" ]; then
 		tailscale_dnf_repo_file "$ts_path" || return 1
 	else
@@ -797,8 +798,8 @@ tailscale_repo_write_dnf() {
 			printf '%s\n' "$TAILSCALE_KEY" >"$TMP/tailscale.key" &&
 				install -D -m 0644 "$TMP/tailscale.key" "$TS_RPM_KEY" &&
 				tailscale_dnf_repo_file "$ts_path" &&
-				rpm --import "$TS_RPM_KEY" &&
-				pkg_dnf -y --repo=ostiole-tailscale --setopt=ostiole-tailscale.skip_if_unavailable=0 makecache >"$TMP/tailscale.log" 2>&1
+				pkg_dnf -y --repo=ostiole-tailscale --setopt=ostiole-tailscale.skip_if_unavailable=0 makecache >"$TMP/tailscale.log" 2>&1 &&
+				rpm --import "$TS_RPM_KEY"
 		}; then
 			[ ! -f "$TMP/tailscale.log" ] || tail -5 "$TMP/tailscale.log" >&2
 			# With the new key left in place nothing would ever write it again.
