@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"strings"
 	"text/tabwriter"
@@ -17,7 +18,7 @@ import (
 )
 
 func newUnusedCmd(g *globals) *cobra.Command {
-	var remove, yes bool
+	var remove, yes, allowLockout bool
 	var timeout time.Duration
 	cmd := &cobra.Command{
 		Use:   "unused",
@@ -26,7 +27,11 @@ func newUnusedCmd(g *globals) *cobra.Command {
 names or a zone no interface is in, and below it what is switched off.
 Nothing changes until you pass --remove, which deletes the unused items
 through the same confirmation window as a normal apply. A zone takes the
-rules and NAT written against it. What is switched off is kept.`,
+rules and NAT written against it. What is switched off is kept.
+
+Over SSH, --remove refuses a configuration whose management source list
+leaves out the address you are connected from; --allow-lockout goes on
+anyway.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, base, err := (&configSource{}).load(g.store())
@@ -84,6 +89,12 @@ rules and NAT written against it. What is switched off is kept.`,
 				return err
 			}
 			printChanges(cmd, changes)
+			err = guardSSHSource(&next, allowLockout, func(c netip.Addr) string {
+				return "add " + c.String() + " to the zone's management sources"
+			})
+			if err != nil {
+				return err
+			}
 			if yes {
 				timeout = 0
 			}
@@ -112,5 +123,6 @@ rules and NAT written against it. What is switched off is kept.`,
 	cmd.Flags().BoolVar(&remove, "remove", false, "delete the unused items instead of only listing them")
 	cmd.Flags().DurationVar(&timeout, "confirm-timeout", 60*time.Second, "how long to wait for confirmation before reverting")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "commit immediately without a confirmation window")
+	cmd.Flags().BoolVar(&allowLockout, "allow-lockout", false, "go on when the management sources leave out the address of your SSH session")
 	return cmd
 }

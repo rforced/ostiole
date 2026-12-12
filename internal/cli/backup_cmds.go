@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -136,7 +137,7 @@ func readPassphraseFile(path string) (string, error) {
 }
 
 func newRestoreCmd(g *globals) *cobra.Command {
-	var apply, withUsers, withAI, yes bool
+	var apply, withUsers, withAI, yes, allowLockout bool
 	var passFile string
 	var timeout time.Duration
 	cmd := &cobra.Command{
@@ -148,7 +149,10 @@ through the same confirmation window as a normal apply. With --with-users
 the administrator accounts in the backup replace the ones on this router,
 which signs everyone out and revokes the tokens the accounts own. With
 --with-ai the AI assistant's settings, its endpoint and API key replace
-this router's; no call is made to the endpoint.`,
+this router's; no call is made to the endpoint.
+
+Over SSH, --apply refuses a backup whose management source list leaves out
+the address you are connected from; --allow-lockout goes on anyway.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			raw, err := os.ReadFile(args[0])
@@ -192,6 +196,12 @@ this router's; no call is made to the endpoint.`,
 			if !apply {
 				fmt.Fprintln(out, "\nnothing changed; pass --apply to load this backup")
 				return nil
+			}
+			err = guardSSHSource(archive.Config, allowLockout, func(c netip.Addr) string {
+				return "add " + c.String() + " to the zone's management sources in the backup"
+			})
+			if err != nil {
+				return err
 			}
 			if withAI {
 				if err := aiRestorable(archive); err != nil {
@@ -243,6 +253,7 @@ this router's; no call is made to the endpoint.`,
 	cmd.Flags().BoolVar(&withAI, "with-ai", false, "also replace the AI assistant's settings and API key")
 	cmd.Flags().DurationVar(&timeout, "confirm-timeout", 60*time.Second, "how long to wait for confirmation before reverting")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "commit immediately without a confirmation window")
+	cmd.Flags().BoolVar(&allowLockout, "allow-lockout", false, "go on when the management sources leave out the address of your SSH session")
 	return cmd
 }
 
