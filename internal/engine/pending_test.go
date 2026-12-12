@@ -1245,3 +1245,54 @@ func TestACommitWhoseHistoryCannotBePrunedStillCommits(t *testing.T) {
 		})
 	}
 }
+
+// The record goes under the store's lock, once the services are told and
+// before anyone is woken: what OnCommit's function and the next look at the
+// store find is a router with nothing left to settle, and a process that
+// begins an apply cannot meet the record of one that was committed.
+func TestTheRecordGoesBeforeAnyoneIsWokenAndUnderTheStoresLock(t *testing.T) {
+	t.Parallel()
+	for name, commit := range map[string]func(e *Engine) error{
+		"an apply without a window": func(e *Engine) error {
+			_, err := e.Apply(context.Background(), cfg("next"), ApplyOptions{})
+			return err
+		},
+		"a confirm": func(e *Engine) error {
+			if _, err := e.Apply(context.Background(), cfg("next"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+				return err
+			}
+			_, err := e.Confirm(context.Background(), tester)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e, svc, st := committingEngine(t)
+			var servicesSaw, wokenSaw struct {
+				record, held bool
+				called       bool
+			}
+			svc.during = func() {
+				servicesSaw.called = true
+				_, err := st.ReadState(store.PendingFile)
+				servicesSaw.record = err == nil
+				servicesSaw.held = storeHeld(t, st)
+			}
+			e.OnCommit(func() {
+				wokenSaw.called = true
+				_, err := st.ReadState(store.PendingFile)
+				wokenSaw.record = err == nil
+				wokenSaw.held = storeHeld(t, st)
+			})
+			if err := commit(e); err != nil {
+				t.Fatal(err)
+			}
+			if !servicesSaw.called || !servicesSaw.record || !servicesSaw.held {
+				t.Errorf("when the services were told: %+v, want the record still there and the store locked", servicesSaw)
+			}
+			if !wokenSaw.called || wokenSaw.record || wokenSaw.held {
+				t.Errorf("when OnCommit ran: %+v, want the record gone and the store free", wokenSaw)
+			}
+		})
+	}
+}

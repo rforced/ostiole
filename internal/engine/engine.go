@@ -643,7 +643,6 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 			// match the saved configuration, as a reboot does the firewall.
 			return nil, err
 		}
-		e.clearRecord()
 		e.audit.Add(audit.Event{Action: audit.Apply, By: opts.By, Detail: told})
 		return &ApplyResult{Plan: *plan, Archived: archived}, nil
 	}
@@ -750,7 +749,6 @@ func (e *Engine) Confirm(_ context.Context, by audit.Actor) (*store.Revision, er
 		// the rest back to match, which is the safer failure.
 		return nil, fmt.Errorf("apply confirmed but not saved: %w", err)
 	}
-	e.clearRecord()
 	e.log.Info("apply confirmed")
 	e.audit.Add(audit.Event{Action: audit.Confirm, By: by, Target: p.by.Name, Detail: told})
 	return archived, nil
@@ -937,7 +935,8 @@ func (e *Engine) commit(cfg *model.Config, plan *Plan, before network.Files, aut
 
 // save is commit under the store's lock. The mark that this apply was
 // confirmed goes onto its record first: a record without it was never
-// confirmed, whatever the saved configuration says.
+// confirmed, whatever the saved configuration says. Once the services are
+// told, the record goes.
 func (e *Engine) save(cfg *model.Config, plan *Plan, before network.Files, author store.Author) (*store.Revision, string, error) {
 	unlock, err := e.store.Lock()
 	if err != nil {
@@ -964,7 +963,13 @@ func (e *Engine) save(cfg *model.Config, plan *Plan, before network.Files, autho
 	e.recovered = nil
 	// What was just rendered is what runs, so nothing differs.
 	e.drifted = &driftState{at: time.Now(), stamp: e.store.Stamp()}
-	return archived, joinNotes(pruned, e.tellServices(before, plan.Services, author.By.Name)), nil
+	told := e.tellServices(before, plan.Services, author.By.Name)
+	// Under the store's lock too, as settle does it: a record left for
+	// somebody else to find after the services were told would have them
+	// told again, and another process's apply could begin while it is
+	// still there.
+	e.clearRecord()
+	return archived, joinNotes(pruned, told), nil
 }
 
 // landed reports whether a Save that failed had written the configuration
