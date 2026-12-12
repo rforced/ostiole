@@ -1248,7 +1248,7 @@ func TestTheStartingRestartWaitsForWhatHoldsThePackageManager(t *testing.T) {
 			g := newRig(t)
 			d := &fakeDaemon{replaced: true}
 			g.r.Daemon = d
-			g.be.with(func() { g.be.active = true })
+			g.be.with(func() { g.be.applied, g.be.active = true, true })
 			c.setup(g)
 			g.runFor(100 * time.Millisecond)
 			if got := d.count(); got != c.want {

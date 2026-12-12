@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"ostiole/internal/engine"
 )
 
 type fakeDaemon struct {
@@ -57,7 +59,7 @@ func TestRestartRestartsOnlyWhenTheRunningBinaryWasReplaced(t *testing.T) {
 			g := newRig(t)
 			d := &fakeDaemon{replaced: c.replaced}
 			g.r.Daemon = d
-			g.be.with(func() { g.be.active = c.active })
+			g.be.with(func() { g.be.applied, g.be.active = true, c.active })
 			g.host.avail = c.avail
 			g.r.Restart(g.ctx)
 			if got := d.count(); got != c.want {
@@ -67,12 +69,148 @@ func TestRestartRestartsOnlyWhenTheRunningBinaryWasReplaced(t *testing.T) {
 	}
 }
 
+// A restart in the middle of an apply fails the apply's `tailscale set`, which
+// has the whole apply undone, and one beside a package job drops the node
+// under it. It is not made then, and not tried again by itself.
+func TestRestartWaitsForWhatIsHappeningToTailscale(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name string
+		hold func(g *rig)
+		want int
+	}{
+		{"nothing is happening", func(*rig) {}, 1},
+		{"Tailscale is not applied on", func(g *rig) { g.be.with(func() { g.be.applied = false }) }, 0},
+		{"a job this daemon runs", func(g *rig) {
+			g.r.init()
+			g.r.mu.Lock()
+			g.r.running[InstallUnit] = &running{kind: kindInstall}
+			g.r.mu.Unlock()
+		}, 0},
+		{"a job unit that is active", func(g *rig) { g.be.with(func() { g.be.jobActive = true }) }, 0},
+		{"an apply being made", func(g *rig) {
+			g.eng.mu.Lock()
+			g.eng.busy = true
+			g.eng.mu.Unlock()
+		}, 0},
+		{"an apply awaiting its confirm", func(g *rig) { g.eng.set(engine.IdlePending) }, 0},
+		{"an apply left unfinished", func(g *rig) { g.eng.set(engine.IdleUnfinished) }, 0},
+		{"a runner with no engine", func(g *rig) { g.r.Engine = nil }, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			g := newRig(t)
+			d := &fakeDaemon{replaced: true}
+			g.r.Daemon = d
+			g.be.with(func() { g.be.applied, g.be.active = true, true })
+			c.hold(g)
+			g.r.Restart(g.ctx)
+			if got := d.count(); got != c.want {
+				t.Errorf("restarted %d times, want %d", got, c.want)
+			}
+			if c.want == 0 {
+				// Nothing retries on its own; the next trigger finds the binary
+				// still replaced once the router is quiet.
+				g.be.with(func() { g.be.applied, g.be.jobActive = true, false })
+				g.eng.set(engine.IdleRan)
+				g.eng.mu.Lock()
+				g.eng.busy = false
+				g.eng.mu.Unlock()
+				g.r.mu.Lock()
+				clear(g.r.running)
+				g.r.mu.Unlock()
+				g.r.Restart(g.ctx)
+				if got := d.count(); got != 1 {
+					t.Errorf("restarted %d times by the next trigger, want 1", got)
+				}
+			}
+		})
+	}
+}
+
+// deadlineBackend keeps the context its Active was asked with.
+type deadlineBackend struct {
+	*fakeBackend
+	limited bool
+}
+
+func (b *deadlineBackend) Active(ctx context.Context) bool {
+	_, b.limited = ctx.Deadline()
+	return b.fakeBackend.Active(ctx)
+}
+
+// At the daemon's start the context has no deadline, and a systemctl that
+// hangs would hold up the runner's first pass.
+func TestRestartBoundsEverythingItAsks(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.be.with(func() { g.be.applied, g.be.active = true, true })
+	b := &deadlineBackend{fakeBackend: g.be}
+	g.r.Backend = b
+	g.r.Daemon = &fakeDaemon{}
+	g.r.Restart(context.Background())
+	if !b.limited {
+		t.Error("the unit was asked about without a time limit")
+	}
+}
+
+// slowDaemon is a tailscaled whose restart takes a while and puts the new
+// binary in place, as a restart does.
+type slowDaemon struct {
+	mu       sync.Mutex
+	replaced bool
+	restarts int
+}
+
+func (d *slowDaemon) Replaced(context.Context) bool {
+	d.mu.Lock()
+	replaced := d.replaced
+	d.mu.Unlock()
+	time.Sleep(5 * time.Millisecond)
+	return replaced
+}
+
+func (d *slowDaemon) TryRestart(context.Context) error {
+	d.mu.Lock()
+	d.restarts++
+	d.mu.Unlock()
+	time.Sleep(20 * time.Millisecond)
+	d.mu.Lock()
+	d.replaced = false
+	d.mu.Unlock()
+	return nil
+}
+
+// An OS update that ends as the daemon starts has the daemon's start and the
+// update's hook ask at once. Each would find the old binary, and each would
+// drop the tailnet.
+func TestTwoRestartsAtOnceMakeOne(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.be.with(func() { g.be.applied, g.be.active = true, true })
+	d := &slowDaemon{replaced: true}
+	g.r.Daemon = d
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 6 {
+		wg.Go(func() {
+			<-start
+			g.r.Restart(g.ctx)
+		})
+	}
+	close(start)
+	wg.Wait()
+	if d.restarts != 1 {
+		t.Errorf("restarted %d times, want 1", d.restarts)
+	}
+}
+
 func TestARestartThatFailsIsLoggedAndNothingMore(t *testing.T) {
 	t.Parallel()
 	g := newRig(t)
 	d := &fakeDaemon{replaced: true, restartErr: errors.New("systemctl failed")}
 	g.r.Daemon = d
-	g.be.with(func() { g.be.active = true })
+	g.be.with(func() { g.be.applied, g.be.active = true, true })
 	g.r.Restart(g.ctx)
 	if d.count() != 1 {
 		t.Errorf("restarted %d times", d.count())
@@ -84,7 +222,7 @@ func TestRestartWithNothingToAskIsANoOp(t *testing.T) {
 	var nilRunner *Runner
 	nilRunner.Restart(context.Background())
 	g := newRig(t)
-	g.be.with(func() { g.be.active = true })
+	g.be.with(func() { g.be.applied, g.be.active = true, true })
 	g.r.Restart(g.ctx)
 }
 
@@ -94,7 +232,7 @@ func TestRunLooksAtTheDaemonOnceAtStart(t *testing.T) {
 	d := &fakeDaemon{replaced: true}
 	g.r.Daemon = d
 	g.r.Interval = 10 * time.Millisecond
-	g.be.with(func() { g.be.active = true })
+	g.be.with(func() { g.be.applied, g.be.active = true, true })
 	ctx, cancel := context.WithCancel(g.ctx)
 	done := make(chan struct{})
 	go func() { defer close(done); g.r.Run(ctx) }()

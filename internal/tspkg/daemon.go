@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"ostiole/internal/engine"
 	"ostiole/internal/install"
 	"ostiole/internal/services"
 )
@@ -66,21 +68,55 @@ func (d *SystemDaemon) TryRestart(ctx context.Context) error {
 	return err
 }
 
+// restarting keeps two restarts apart: one from the daemon's start and one
+// from an update that ends as it starts can both find the old binary, and
+// each would drop the tailnet. The second looks after the first is done, and
+// finds the new binary running. The unit is one per process, so one lock.
+var restarting sync.Mutex
+
 // Restart restarts tailscaled when the binary it runs has been replaced: an
 // OS update put a new one in place, and the package restarts only its own,
-// masked unit. It runs after every OS update and once at daemon start. A
-// daemon that is not running is left alone, and so is a runner with no Daemon.
+// masked unit. It runs after every OS update and once at daemon start.
+//
+// It leaves tailscaled alone while Tailscale is not applied on, the unit is
+// not running, or a runner with no Daemon asks. A restart that is due while a
+// package job runs, or an apply is being made or waits to be confirmed, is
+// not made: a restart in the middle of an apply fails its `tailscale set` and
+// has the apply undone, and one beside a package job drops the node under it.
+// It is not tried again by itself. The next OS update or daemon start does it,
+// and the binary is still found replaced then.
 func (r *Runner) Restart(ctx context.Context) {
-	if r == nil || r.Daemon == nil || !r.Host.Available() || !r.Backend.Active(ctx) {
+	if r == nil || r.Daemon == nil || !r.Host.Available() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, restartTimeout)
 	defer cancel()
-	if !r.Daemon.Replaced(ctx) {
+	restarting.Lock()
+	defer restarting.Unlock()
+	if !r.Backend.Applied() || !r.Backend.Active(ctx) || !r.Daemon.Replaced(ctx) {
+		return
+	}
+	if why := r.restartHeld(ctx); why != "" {
+		r.log().Info("not restarting tailscaled for its updated package now", "why", why)
 		return
 	}
 	r.log().Info("restarting tailscaled, whose package was updated")
 	if err := r.Daemon.TryRestart(ctx); err != nil {
 		r.log().Warn("could not restart tailscaled for its updated package", "err", err)
 	}
+}
+
+// restartHeld says what keeps a restart from being made now, if anything. A
+// runner with no engine, the one of a cron run from the shell, cannot tell
+// whether an apply is being made.
+func (r *Runner) restartHeld(ctx context.Context) string {
+	if r.tracking() || r.Backend.JobActive(ctx) {
+		return "a package job is running"
+	}
+	if r.Engine != nil {
+		if g := r.Engine.Glance(); g.Busy || g.Idle != engine.IdleRan {
+			return "an apply is being made or waits to be confirmed"
+		}
+	}
+	return ""
 }
