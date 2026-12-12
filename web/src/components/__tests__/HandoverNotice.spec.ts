@@ -37,7 +37,7 @@ describe('HandoverNotice', () => {
   it('says so when no manager is listed and networkd is not running', () => {
     const text = shown(report({ managers: [] })).text()
     expect(text).toContain("Ostiole does not have this router's addresses")
-    expect(text).toContain('systemd-networkd is not running')
+    expect(text).toContain('the network service is not running')
     expect(text).toContain('interface settings will not take effect')
     expect(text).toContain('ostiole takeover --network, then')
     expect(text).toContain('within three minutes')

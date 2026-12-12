@@ -36,7 +36,7 @@ const owner = computed(() => {
   if (n?.owned) return 'owned by Ostiole'
   if (n?.switching) return 'being handed to the network service'
   if (n?.pending && n.networkd === 'active')
-    return 'owned by systemd-networkd, waiting to be confirmed'
+    return 'owned by the network service, waiting to be confirmed'
   if (n?.reverting)
     return 'being returned to ' + (n.managers?.join(', ') || 'the previous network manager')
   return 'owned by ' + (n?.managers?.join(', ') || 'something Ostiole does not drive')

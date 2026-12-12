@@ -52,7 +52,7 @@ const nobodyApplying = computed(
       Addressing is still with {{ managers }}, so interface settings will not take effect.
     </template>
     <template v-else>
-      Ostiole does not have this router's addresses and systemd-networkd is not running, so
+      Ostiole does not have this router's addresses and the network service is not running, so
       interface settings will not take effect.
     </template>
     On the router: <code class="font-mono text-code">ostiole takeover --network</code>, then

@@ -86,7 +86,7 @@ describe('HostPage', () => {
     expect(owned.text()).toContain('owned by Ostiole')
   })
 
-  it('names networkd as the owner while a handover waits to be confirmed', async () => {
+  it('names the network service as the owner while a handover waits to be confirmed', async () => {
     const waiting = await page({
       network: {
         backend: 'networkd',
@@ -96,7 +96,7 @@ describe('HostPage', () => {
         pending: true,
       },
     })
-    expect(waiting.text()).toContain('owned by systemd-networkd, waiting to be confirmed')
+    expect(waiting.text()).toContain('owned by the network service, waiting to be confirmed')
     expect(waiting.text()).not.toContain('owned by NetworkManager')
   })
 

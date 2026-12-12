@@ -22,7 +22,7 @@ func TestPrintHostSaysAHandoverIsWaiting(t *testing.T) {
 		Networkd: "active", Backend: "networkd", Pending: true, Managers: []string{"NetworkManager"},
 	}})
 	for _, want := range []string{
-		"owned by systemd-networkd, waiting to be confirmed",
+		"owned by the network service, waiting to be confirmed",
 		"replaced, restored unless confirmed: NetworkManager",
 		"a handover is waiting: ostiole takeover --network --confirm",
 	} {

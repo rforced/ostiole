@@ -128,7 +128,7 @@ func addressOwner(net host.NetworkState) string {
 		return "owned by Ostiole"
 	}
 	if net.Waiting() {
-		return "owned by systemd-networkd, waiting to be confirmed"
+		return "owned by the network service, waiting to be confirmed"
 	}
 	if net.Reverting {
 		return "being returned to " + or(strings.Join(net.Managers, ", "), "the previous network manager")
