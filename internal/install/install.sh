@@ -720,7 +720,7 @@ tailscale_suite() {
 		tailscale_fallback "$1"
 		return 0
 	fi
-	ts_code="$(curl -sS -o /dev/null -w '%{http_code}' -I --max-time 15 \
+	ts_code="$(curl -sS -o /dev/null -w '%{http_code}' -I -L --max-redirs 3 --proto =https --max-time 15 \
 		"https://pkgs.tailscale.com/stable/$1/dists/$ts_codename/InRelease")" || return 1
 	case "$ts_code" in
 	200) echo "$ts_codename" ;;
