@@ -71,15 +71,19 @@ func updateServer(t *testing.T, root bool) (*httptest.Server, *engine.Engine, *a
 
 func updateServerWith(t *testing.T, root bool, run sysupdate.Runner) (*httptest.Server, *engine.Engine, *auth.Service) {
 	t.Helper()
+	return updateServerOptions(t, sysupdate.Options{Run: run, Root: root})
+}
+
+func updateServerOptions(t *testing.T, o sysupdate.Options) (*httptest.Server, *engine.Engine, *auth.Service) {
+	t.Helper()
 	dir := t.TempDir()
 	eng := engine.New(store.New(dir), &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
 	as, err := auth.NewService(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	packages := sysupdate.New(sysupdate.Options{
-		PackageManager: "dnf", StateDir: dir, Run: run, Root: root, Log: slog.New(slog.DiscardHandler),
-	})
+	o.PackageManager, o.StateDir, o.Log = "dnf", dir, slog.New(slog.DiscardHandler)
+	packages := sysupdate.New(o)
 	srv := httptest.NewServer(Handler(Deps{Engine: eng, Auth: as, Packages: packages}))
 	jar, _ := cookiejar.New(nil)
 	srv.Client().Jar = jar
@@ -173,6 +177,54 @@ func TestSystemUpdateApplyHoldsBackWhatThePageNames(t *testing.T) {
 	})
 	if !run.saw("upgrade --security --exclude=bash") {
 		t.Error("the install did not hold bash back")
+	}
+}
+
+// gatedRunner holds the install until the test lets it go.
+type gatedRunner struct {
+	sysupdate.Runner
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (g *gatedRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if slices.Contains(args, "upgrade") {
+		g.once.Do(func() { close(g.entered) })
+		<-g.release
+	}
+	return g.Runner.Run(ctx, name, args...)
+}
+
+// A check refreshes the repository metadata, which an update in progress is
+// reading, so the button is refused until the update ends.
+func TestSystemUpdateCheckWaitsForARunningUpdate(t *testing.T) {
+	t.Parallel()
+	gate := &gatedRunner{Runner: dnfScript, entered: make(chan struct{}), release: make(chan struct{})}
+	srv, _, _ := updateServerOptions(t, sysupdate.Options{Run: gate, Root: true, Direct: true})
+	defer func() {
+		select {
+		case <-gate.release:
+		default:
+			close(gate.release)
+		}
+	}()
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/system/updates/apply", nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("apply: %d %s", resp.StatusCode, raw)
+	}
+	<-gate.entered
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/system/updates/check", nil)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "an update is already running") {
+		t.Errorf("check during an update: %d %s", resp.StatusCode, raw)
+	}
+	close(gate.release)
+	waitUntil(t, func() bool {
+		_, raw := do(t, srv, http.MethodGet, "/api/v1/system/updates", nil)
+		var st sysupdate.Status
+		return json.Unmarshal(raw, &st) == nil && !st.Running
+	})
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/system/updates/check", nil); resp.StatusCode != http.StatusOK {
+		t.Errorf("check after the update: %d %s", resp.StatusCode, raw)
 	}
 }
 

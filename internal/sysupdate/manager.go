@@ -195,6 +195,17 @@ func (m *Manager) Check(ctx context.Context) (Pending, error) {
 	return pending, nil
 }
 
+// CheckNow is Check for a caller that has not claimed the router: the API's
+// button. It refuses while an update runs, since a refresh must not read
+// the package database under a transaction.
+func (m *Manager) CheckNow(ctx context.Context) (Pending, error) {
+	if err := m.begin(false); err != nil {
+		return Pending{}, err
+	}
+	defer m.end()
+	return m.Check(ctx)
+}
+
 // Mode is what a scheduled run may install. It mirrors the update mode
 // in the configuration without this package having to know about the
 // configuration.

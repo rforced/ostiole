@@ -399,6 +399,48 @@ func TestStartClaimsTheBoxBeforeItReturns(t *testing.T) {
 	waitUntil(t, func() bool { return !m.Status().Running })
 }
 
+// The check button claims the router for as long as it runs and is refused
+// while an update does: a refresh would otherwise rewrite the repository
+// metadata under the transaction.
+func TestCheckNowClaimsTheRouter(t *testing.T) {
+	withSystemd(t, false)
+	run := dnfRunner(t)
+	var m *Manager
+	var startDuringCheck error
+	hooked := &sequencedRunner{inner: run, before: func(line string) {
+		if strings.HasSuffix(line, "--refresh check-update") {
+			startDuringCheck = m.Start(false, nil)
+		}
+	}}
+	m = New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: hooked, Root: true, Direct: true, Log: discard()})
+
+	if err := m.begin(false); err != nil {
+		t.Fatal(err)
+	}
+	before := run.count()
+	if _, err := m.CheckNow(t.Context()); !errors.Is(err, ErrBusy) {
+		t.Errorf("check during an update = %v, want ErrBusy", err)
+	}
+	if run.count() != before {
+		t.Errorf("a refused check ran commands:\n%s", run.transcript())
+	}
+	m.end()
+
+	pending, err := m.CheckNow(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending.Packages) != 6 || len(m.Status().Pending.Packages) != 6 {
+		t.Errorf("pending = %+v", pending)
+	}
+	if !errors.Is(startDuringCheck, ErrBusy) {
+		t.Errorf("an update started during a check: %v", startDuringCheck)
+	}
+	if m.Status().Running {
+		t.Error("the check did not let go of the router")
+	}
+}
+
 // waitUntil spins until something becomes true, or the test fails.
 func waitUntil(t *testing.T, done func() bool) {
 	t.Helper()

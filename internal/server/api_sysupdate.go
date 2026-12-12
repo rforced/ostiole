@@ -81,7 +81,7 @@ func (a *api) systemUpdateCheck(w http.ResponseWriter, r *http.Request) error {
 	if a.packages == nil {
 		return &unavailable{errors.New("nothing on this router drives a package manager")}
 	}
-	if _, err := a.packages.Check(r.Context()); err != nil {
+	if _, err := a.packages.CheckNow(r.Context()); err != nil {
 		return &badRequest{err}
 	}
 	writeJSON(w, http.StatusOK, a.systemUpdateStatus())
