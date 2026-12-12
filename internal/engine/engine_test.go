@@ -619,6 +619,38 @@ func TestLoadFallsBackWhenNothingElseLoads(t *testing.T) {
 	}
 }
 
+// A fallback the kernel refuses is not the end: the one without the
+// configuration goes in, and the dashboard hears why neither of the first two
+// did. With the kernel refusing that too, Load says so, with every reason.
+func TestLoadTriesTheMinimalFallbackWhenTheFallbackIsRefused(t *testing.T) {
+	t.Parallel()
+	e, fr, _ := newEngine(t)
+	ctx := context.Background()
+	if _, err := e.Apply(ctx, cfg("boot"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	fr.refuse = `iifname "eth1"`
+	got, err := e.Load(ctx)
+	if err != nil || got.Source != LoadedFallback {
+		t.Fatalf("Load = %+v, %v", got, err)
+	}
+	if want := nft.Fallback(nil, []uint16{model.DefaultWebPort, 22}); fr.last() != want {
+		t.Errorf("loaded:\n%s\nwant the minimal fallback:\n%s", fr.last(), want)
+	}
+	if got.Reason == nil || strings.Count(got.Reason.Error(), "refuses") < 2 {
+		t.Errorf("reason = %v, want the refusal of the saved ruleset and of the fallback", got.Reason)
+	}
+	status, _ := e.Status(ctx)
+	if status.Fallback == nil || strings.Count(status.Fallback.Reason, "refuses") < 2 {
+		t.Errorf("status after the minimal fallback = %+v", status.Fallback)
+	}
+
+	fr.refuse = "table inet ostiole"
+	if _, err := e.Load(ctx); err == nil || strings.Count(err.Error(), "refuses") < 3 {
+		t.Errorf("Load with nothing loading = %v, want the three refusals", err)
+	}
+}
+
 func TestNetworkAppliedAndRevertedTogether(t *testing.T) {
 	t.Parallel()
 	e, fr, fn := newEngineWithNet(t)

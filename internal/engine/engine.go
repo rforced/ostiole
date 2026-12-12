@@ -1058,8 +1058,9 @@ type LoadResult struct {
 // configuration. It is the early-boot path, so it never leaves the router
 // without a firewall: a saved ruleset that is missing or that nft refuses
 // is rendered again from the saved configuration, and when that will not
-// load either, the fallback goes in. The error is set only when not even
-// the fallback loaded.
+// load either, the fallback goes in, and when the kernel refuses that, the
+// fallback without the configuration. The error is set only when not even
+// that loaded.
 func (e *Engine) Load(ctx context.Context) (LoadResult, error) {
 	cfg, err := e.store.Load()
 	if err != nil || cfg.Validate() != nil {
@@ -1081,10 +1082,24 @@ func (e *Engine) Load(ctx context.Context) (LoadResult, error) {
 			}
 		}
 	}
-	if err := e.load(ctx, nft.Fallback(cfg, e.defaultPorts)); err != nil {
-		return LoadResult{}, fmt.Errorf("the saved ruleset did not load (%w) and neither did the fallback: %w", why, err)
+	err = e.load(ctx, nft.Fallback(cfg, e.defaultPorts))
+	if err == nil {
+		return e.loaded(cfg, LoadResult{Source: LoadedFallback, Reason: why}), nil
 	}
-	return e.loaded(cfg, LoadResult{Source: LoadedFallback, Reason: why}), nil
+	if cfg != nil {
+		// The fallback takes its ports and zones from the configuration,
+		// and the kernel may refuse what they add. Without one it is fixed
+		// text and the ports every install opens.
+		bare := e.load(ctx, nft.Fallback(nil, e.defaultPorts))
+		if bare == nil {
+			e.log.Error("the fallback for the saved configuration did not load; a minimal one did",
+				"saved", why, "fallback", err)
+			why = fmt.Errorf("%w; the fallback for the saved configuration did not load either: %w", why, err)
+			return e.loaded(cfg, LoadResult{Source: LoadedFallback, Reason: why}), nil
+		}
+		err = fmt.Errorf("%w; nor did the minimal one: %w", err, bare)
+	}
+	return LoadResult{}, fmt.Errorf("the saved ruleset did not load (%w) and neither did the fallback: %w", why, err)
 }
 
 // loaded finishes a Load that put a ruleset in: it notes or clears the
