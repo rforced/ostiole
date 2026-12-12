@@ -2,6 +2,7 @@ package auth
 
 import (
 	"container/list"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"ostiole/internal/atomicfile"
+	"ostiole/internal/logging"
 )
 
 // SetupCodeFile is the hash of the setup code, in the configuration directory.
@@ -252,7 +254,8 @@ func (l *setupLimiter) countLocked(key string, now time.Time) {
 	}
 	l.all.failures++
 	if l.all.failures == setupGuardAt+1 {
-		slog.Warn("many wrong setup codes from many addresses", "count", l.all.failures, "window", FailureWindow.String())
+		slog.WarnContext(logging.Always(context.Background()), "many wrong setup codes from many addresses",
+			"count", l.all.failures, "window", FailureWindow.String())
 	}
 	if el, found := l.byKey[key]; found {
 		h := el.Value.(*setupHits)

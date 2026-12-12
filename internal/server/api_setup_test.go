@@ -14,6 +14,7 @@ import (
 
 	"ostiole/internal/auth"
 	"ostiole/internal/engine"
+	"ostiole/internal/logging"
 	"ostiole/internal/nft/nfttest"
 	"ostiole/internal/store"
 )
@@ -198,5 +199,49 @@ func TestSetupStatusReportsNoCodeOnceAnAccountExists(t *testing.T) {
 	}
 	if got := s.status(t); got.Needed || got.Code {
 		t.Errorf("status = %+v, want no setup and no code", got)
+	}
+}
+
+// A refused setup is kept in the log at every level, with where it came from
+// and why, and never with the code. Not parallel: it takes the default logger.
+func TestSetupRefusalsAreLoggedAtEveryLevelWithoutTheCode(t *testing.T) {
+	logged := &lockedBuffer{}
+	was := slog.Default()
+	slog.SetDefault(slog.New(logging.Handler(slog.NewTextHandler(logged, &slog.HandlerOptions{Level: slog.LevelError}))))
+	t.Cleanup(func() { slog.SetDefault(was) })
+	s := newSetupSite(t, false)
+	code, err := s.as.IssueSetupCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := setupRequest{Username: "admin", Password: testPassword, Code: "AAAA-BBBB-CCCC"}
+	for range auth.MaxFailures {
+		s.call(t, http.MethodPost, "198.51.100.7:4000", wrong)
+	}
+	s.call(t, http.MethodPost, "198.51.100.7:4001", setupRequest{Username: "admin", Password: testPassword, Code: code})
+	lines := strings.Split(strings.TrimSpace(logged.String()), "\n")
+	refused, limited := 0, 0
+	for _, line := range lines {
+		if !strings.Contains(line, "setup refused") {
+			t.Errorf("an unexpected record: %s", line)
+			continue
+		}
+		if !strings.Contains(line, "level=WARN") || !strings.Contains(line, "address=198.51.100.7") {
+			t.Errorf("record %q: want a warning with the address", line)
+		}
+		switch {
+		case strings.Contains(line, "setup code is wrong or missing"):
+			refused++
+		case strings.Contains(line, "too many wrong setup codes"):
+			limited++
+		}
+	}
+	if refused != auth.MaxFailures || limited != 1 {
+		t.Errorf("%d refusals and %d limits logged, want %d and 1:\n%s", refused, limited, auth.MaxFailures, logged.String())
+	}
+	for _, secret := range []string{code, strings.ReplaceAll(code, "-", ""), wrong.Code, testPassword} {
+		if strings.Contains(logged.String(), secret) {
+			t.Errorf("the log holds %q", secret)
+		}
 	}
 }

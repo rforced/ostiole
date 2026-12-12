@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"ostiole/internal/logging"
 )
 
 var setupCodeShape = regexp.MustCompile(`^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{4}-[0-9ABCDEFGHJKMNPQRSTVWXYZ]{4}-[0-9ABCDEFGHJKMNPQRSTVWXYZ]{4}$`)
@@ -404,11 +406,12 @@ func TestSetupLimiterSweepsAtMostOnceAMinute(t *testing.T) {
 }
 
 // Not parallel: it takes the default logger.
-func TestSetupLimiterGuardLogsOncePerWindowAndRefusesNothing(t *testing.T) {
+func TestSetupLimiterGuardLogsOncePerWindowAtEveryLevelAndRefusesNothing(t *testing.T) {
 	var buf bytes.Buffer
 	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	slog.SetDefault(slog.New(logging.Handler(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelError}))))
 	t.Cleanup(func() { slog.SetDefault(old) })
+	warned := func() int { return strings.Count(buf.String(), "many wrong setup codes from many addresses") }
 	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
 	l := newSetupLimiter(func() time.Time { return now })
 	hash := bytes.Repeat([]byte{1}, 32)
@@ -418,13 +421,13 @@ func TestSetupLimiterGuardLogsOncePerWindowAndRefusesNothing(t *testing.T) {
 			t.Fatalf("attempt %d: %v", i, err)
 		}
 	}
-	if n := strings.Count(buf.String(), "level=WARN"); n != 1 {
-		t.Errorf("%d warnings in one window, want 1: %s", n, buf.String())
+	if n := warned(); n != 1 {
+		t.Errorf("%d warnings in one window with the level at error, want 1: %s", n, buf.String())
 	}
 	now = now.Add(FailureWindow + time.Second)
 	l.all = bucket{failures: setupGuardAt, start: now}
 	_ = l.attempt("192.0.2.9", hash, true, readTypedSetupCode("nope"))
-	if n := strings.Count(buf.String(), "level=WARN"); n != 2 {
+	if n := warned(); n != 2 {
 		t.Errorf("%d warnings over two windows, want 2", n)
 	}
 }

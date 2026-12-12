@@ -182,6 +182,11 @@ func (a *api) setup(w http.ResponseWriter, r *http.Request) error {
 		if storeUnreadable(w, err) {
 			return nil
 		}
+		if errors.Is(err, auth.ErrSetupCode) || errors.Is(err, auth.ErrSetupLimited) {
+			// Kept at every level, as a refused sign-in is. The code is never
+			// logged.
+			slog.WarnContext(logging.Always(r.Context()), "setup refused", "address", remoteIP(r), "reason", err)
+		}
 		if errors.Is(err, auth.ErrSetupCode) {
 			writeError(w, http.StatusForbidden, err)
 			return nil
