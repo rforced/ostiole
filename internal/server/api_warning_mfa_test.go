@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -190,4 +191,22 @@ func TestSecondStepWarningIsShownToAdministratorsOnly(t *testing.T) {
 
 	s.secondStep(t, "admin")
 	check("admin, once every administrator has one", admin, "")
+}
+
+// The warning is built from the accounts, and the reader's copy reads them
+// again. When the last administrator without a second step enrolled between
+// the two, the warning is gone, not worded for no one.
+func TestSecondStepWarningGoesWhenTheLastAdministratorEnrolledBeforeItIsRead(t *testing.T) {
+	t.Parallel()
+	s := newPublicSite(t)
+	a := &api{auth: s.as}
+	built := []Warning{{Kind: warnNoSecondStep, Level: "warn", Detail: secondStepDetail([]string{"alice"}, "")}, {Kind: "other", Level: "info"}}
+	s.secondStep(t, "alice")
+
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+	r = r.WithContext(context.WithValue(r.Context(), routePrincipal{}, Principal{Name: "alice", Role: auth.RoleAdmin}))
+	got := a.forReader(r, built)
+	if len(got) != 1 || got[0].Kind != "other" {
+		t.Errorf("warnings = %+v, want only the other one", got)
+	}
 }

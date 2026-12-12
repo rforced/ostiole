@@ -825,11 +825,16 @@ func (a *api) forReader(r *http.Request, ws []Warning) []Warning {
 	if !ok || !p.Role.Allows(auth.RoleAdmin) {
 		return slices.Delete(ws, i, i+1)
 	}
+	// The last account may have enrolled since the warning was built.
+	missing := a.adminsWithoutSecondStep()
+	if len(missing) == 0 {
+		return slices.Delete(ws, i, i+1)
+	}
 	reader := p.Name
 	if p.Token {
 		reader = p.Owner
 	}
-	ws[i].Detail = secondStepDetail(a.adminsWithoutSecondStep(), reader)
+	ws[i].Detail = secondStepDetail(missing, reader)
 	return ws
 }
 
