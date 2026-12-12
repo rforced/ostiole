@@ -83,14 +83,19 @@ func parseDNFCheck(out []byte) []Package {
 		case strings.HasPrefix(line, " ") && pending != "" && len(fields) == 2:
 			pkgs = append(pkgs, Package{Name: pending, Arch: pendingArch, To: fields[0], Repo: fields[1]})
 			pending, pendingArch = "", ""
-		case len(fields) == 1 && strings.Contains(fields[0], "."):
+		case len(fields) == 1:
 			pending, pendingArch = splitArch(fields[0])
-		// A row is exactly three columns. Anything else is dnf talking
-		// about its metadata, not about a package.
+			if pendingArch == "" {
+				pending = ""
+			}
+		// A row is exactly three columns and starts with name.arch.
+		// Anything else is dnf talking about its metadata or a skipped
+		// repository, not about a package.
 		case len(fields) == 3:
 			pending, pendingArch = "", ""
-			name, arch := splitArch(fields[0])
-			pkgs = append(pkgs, Package{Name: name, Arch: arch, To: fields[1], Repo: fields[2]})
+			if name, arch := splitArch(fields[0]); arch != "" {
+				pkgs = append(pkgs, Package{Name: name, Arch: arch, To: fields[1], Repo: fields[2]})
+			}
 		}
 	}
 	return pkgs
@@ -102,6 +107,7 @@ func parseDNFCheck(out []byte) []Package {
 var rpmArches = map[string]bool{
 	"x86_64": true, "aarch64": true, "noarch": true, "i686": true,
 	"armv7hl": true, "s390x": true, "ppc64le": true, "src": true,
+	"riscv64": true, "ppc64": true, "loongarch64": true, "i386": true, "i586": true,
 }
 
 func splitArch(name string) (string, string) {

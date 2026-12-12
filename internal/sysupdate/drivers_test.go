@@ -207,6 +207,24 @@ func TestDNFCheck(t *testing.T) {
 	}
 }
 
+// The fixture is made up: dnf's warnings arrive on a run that exits 0 or 100
+// when a repository is skipped, and some of them are three words long or
+// a lone word with a dot in it.
+func TestParseDNFCheckIgnoresWarnings(t *testing.T) {
+	t.Parallel()
+	got := parseDNFCheck([]byte(fixture(t, "dnf-check-update-warnings.txt")))
+	var names []string
+	for _, p := range got {
+		names = append(names, p.Name)
+	}
+	if want := []string{"bash", "tzdata", "NetworkManager-libnm"}; !slices.Equal(names, want) {
+		t.Fatalf("parsed %v, want %v", names, want)
+	}
+	if wrapped := got[2]; wrapped.Arch != "x86_64" || wrapped.To != "1:1.52.0-3.el10" || wrapped.Repo != "appstream" {
+		t.Errorf("wrapped row = %+v", wrapped)
+	}
+}
+
 func TestDNFUpgradeArgv(t *testing.T) {
 	t.Parallel()
 	d := dnf{}

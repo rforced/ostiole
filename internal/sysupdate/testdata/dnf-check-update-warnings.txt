@@ -1,0 +1,11 @@
+Ignoring repositories: example-extra
+repomd.xml
+    1.0-1.el10                  example-extra
+Metadata cache created.
+
+bash.x86_64                     5.2.26-4.el10                   baseos
+repomd.xml
+tzdata.noarch                   2026c-1.el10                    baseos
+Waiting for process lock
+NetworkManager-libnm.x86_64
+                                1:1.52.0-3.el10                 appstream
