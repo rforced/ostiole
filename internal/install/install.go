@@ -60,7 +60,11 @@ type Layout struct {
 	// NetworkdConfDir takes the drop-in that keeps networkd off the policy
 	// routing rules; empty writes none.
 	NetworkdConfDir string
-	Leftovers       Leftovers
+	// Registry lists the repositories the install script added. The script
+	// writes it under this literal path whatever the configuration
+	// directory is, so a purge removes it on its own; empty leaves it.
+	Registry  string
+	Leftovers Leftovers
 }
 
 // Leftovers is what Ostiole puts on the host outside its own directories.
@@ -125,7 +129,7 @@ func ScriptMaskOnly() []string {
 func DefaultLayout() Layout {
 	return Layout{BinDir: "/usr/local/bin", UnitDir: "/etc/systemd/system", ConfigDir: "/etc/ostiole",
 		BackupDir: backup.Dir, LogDir: logfile.Dir, NetworkdConfDir: "/etc/systemd/networkd.conf.d",
-		Leftovers: DefaultLeftovers()}
+		Registry: "/etc/ostiole/added-repos", Leftovers: DefaultLeftovers()}
 }
 
 // NetworkdConfFile is the drop-in's name in NetworkdConfDir.
@@ -831,6 +835,14 @@ func purge(ctx context.Context, sc Systemctl, run Runner, lay Layout, log *slog.
 	}
 	if err := os.RemoveAll(lay.ConfigDir); err != nil {
 		return err
+	}
+	if lay.Registry != "" {
+		if err := os.Remove(lay.Registry); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		// The script made the directory for it. This fails, and is meant
+		// to, while anything else is in it.
+		_ = os.Remove(filepath.Dir(lay.Registry))
 	}
 	if lay.LogDir != "" {
 		if err := os.RemoveAll(lay.LogDir); err != nil {

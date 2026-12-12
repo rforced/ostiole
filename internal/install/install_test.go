@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"ostiole/internal/network"
+	"ostiole/internal/sysupdate"
 )
 
 type fakeSystemctl struct {
@@ -228,6 +229,91 @@ func TestInstallAndUninstall(t *testing.T) {
 	}
 }
 
+// The registry sits at a literal path whatever the configuration directory
+// is, and a purge takes it with its directory unless something else lives
+// there. A router with no registry is no error.
+func TestPurgeRemovesTheRegistryOutsideTheConfigDir(t *testing.T) {
+	t.Parallel()
+	purge := func(t *testing.T, lay Layout) {
+		t.Helper()
+		lay.Leftovers = Leftovers{}
+		sc := &fakeSystemctl{}
+		if err := Uninstall(context.Background(), sc, &fakeRunner{}, lay, UninstallOptions{Purge: true}, slog.New(slog.DiscardHandler)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("elrepo\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gone := func(t *testing.T, paths ...string) {
+		t.Helper()
+		for _, p := range paths {
+			if _, err := os.Lstat(p); err == nil {
+				t.Errorf("%s is still there", p)
+			}
+		}
+	}
+
+	t.Run("a configuration directory of its own", func(t *testing.T) {
+		t.Parallel()
+		lay := tempLayout(t)
+		lay.Registry = filepath.Join(t.TempDir(), "etc-ostiole", "added-repos")
+		write(t, lay.Registry)
+		purge(t, lay)
+		gone(t, lay.Registry, filepath.Dir(lay.Registry), lay.ConfigDir)
+	})
+	t.Run("the registry inside the configuration directory", func(t *testing.T) {
+		t.Parallel()
+		lay := tempLayout(t)
+		lay.Registry = filepath.Join(lay.ConfigDir, "added-repos")
+		write(t, lay.Registry)
+		purge(t, lay)
+		gone(t, lay.Registry, lay.ConfigDir)
+	})
+	t.Run("a directory with something else in it stays", func(t *testing.T) {
+		t.Parallel()
+		lay := tempLayout(t)
+		lay.Registry = filepath.Join(t.TempDir(), "etc-ostiole", "added-repos")
+		other := filepath.Join(filepath.Dir(lay.Registry), "other")
+		write(t, lay.Registry)
+		write(t, other)
+		purge(t, lay)
+		gone(t, lay.Registry)
+		if _, err := os.Stat(other); err != nil {
+			t.Errorf("a file that is not the registry went: %v", err)
+		}
+	})
+	t.Run("no registry", func(t *testing.T) {
+		t.Parallel()
+		lay := tempLayout(t)
+		lay.Registry = filepath.Join(t.TempDir(), "etc-ostiole", "added-repos")
+		purge(t, lay)
+	})
+	t.Run("a layout that names none leaves it alone", func(t *testing.T) {
+		t.Parallel()
+		lay := tempLayout(t)
+		kept := filepath.Join(t.TempDir(), "added-repos")
+		write(t, kept)
+		purge(t, lay)
+		if _, err := os.Stat(kept); err != nil {
+			t.Errorf("the registry went: %v", err)
+		}
+	})
+}
+
+func TestDefaultLayoutNamesTheRegistryTheScriptWrites(t *testing.T) {
+	t.Parallel()
+	if got := DefaultLayout().Registry; got != sysupdate.AddedReposFile {
+		t.Errorf("Registry = %q, the updater reads %q", got, sysupdate.AddedReposFile)
+	}
+}
+
 func TestUninstallLeftovers(t *testing.T) {
 	t.Parallel()
 	for _, purge := range []bool{false, true} {
@@ -244,6 +330,8 @@ func TestUninstallLeftovers(t *testing.T) {
 			Binaries: []string{"ostiole-wombat"},
 			User:     "ostiole-wombat",
 		}
+		// The script keeps it at a literal path, apart from the configuration directory.
+		lay.Registry = at("etc-ostiole", "added-repos")
 		resolv := "nameserver 127.0.0.1\nnameserver ::1\n"
 		if err := os.WriteFile(at("resolv.conf"), []byte(resolv), 0o600); err != nil {
 			t.Fatal(err)
@@ -265,7 +353,7 @@ func TestUninstallLeftovers(t *testing.T) {
 		kept := []string{at("quokka.d", "distro.conf"), at("lib", "quokka", "distro.leases"),
 			filepath.Join(lay.BinDir, "other-tool"), filepath.Join(lay.UnitDir, "multi-user.target.wants", "other.service")}
 		// Each file holds its own path, so a renamed one shows where it came from.
-		for _, p := range slices.Concat(files, state, units, daemon, kept, []string{firewall, nft, cfg("users.json"), cfg("users.json.bak")}) {
+		for _, p := range slices.Concat(files, state, units, daemon, kept, []string{firewall, nft, cfg("users.json"), cfg("users.json.bak"), lay.Registry}) {
 			if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -287,9 +375,9 @@ func TestUninstallLeftovers(t *testing.T) {
 		gone := slices.Concat(daemon, []string{filepath.Join(lay.UnitDir, DaemonUnit+".d")})
 		if purge {
 			gone = slices.Concat(gone, files, units, state, []string{firewall, lay.ConfigDir, at("lib", "ostiole-wombat"),
-				filepath.Join(lay.UnitDir, "ostiole-quokka.service.d")})
+				filepath.Join(lay.UnitDir, "ostiole-quokka.service.d"), lay.Registry, filepath.Dir(lay.Registry)})
 		} else {
-			kept = slices.Concat(kept, files, units, state, []string{firewall})
+			kept = slices.Concat(kept, files, units, state, []string{firewall, lay.Registry})
 		}
 		for _, p := range gone {
 			if _, err := os.Lstat(p); err == nil {
