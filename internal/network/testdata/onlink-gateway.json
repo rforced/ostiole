@@ -17,6 +17,11 @@
     { "name": "gw_eth1_v6", "enabled": true, "interface": "eth1", "address": "fe80::1" },
     { "name": "gw_eth3_v4", "enabled": true, "interface": "eth3", "address": "198.18.0.1" }
   ],
+  "routes": [
+    { "id": "via-eth0", "enabled": true, "destination": "198.18.64.0/24", "gateway": "203.0.113.1", "interface": "eth0" },
+    { "id": "via-eth2-v6", "enabled": true, "destination": "2001:db8:99::/48", "gateway": "fe80::2", "interface": "eth2" },
+    { "id": "via-eth3", "enabled": true, "destination": "198.18.65.0/24", "gateway": "198.18.0.7", "interface": "eth3" }
+  ],
   "rules": [
     { "id": "allow-lan", "description": "Allow LAN to any", "enabled": true, "zone": "lan", "action": "accept", "protocol": "any", "source": {}, "destination": {} }
   ],

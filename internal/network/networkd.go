@@ -487,6 +487,9 @@ func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRout
 	}
 	for _, r := range routes {
 		fmt.Fprintf(&b, "\n[Route]\nDestination=%s\nGateway=%s\n", r.Destination, r.Gateway)
+		if outsideNetwork(in, r.Gateway) {
+			b.WriteString("GatewayOnLink=yes\n")
+		}
 	}
 	return b.String()
 }

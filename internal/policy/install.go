@@ -290,6 +290,10 @@ func (i *Installer) routesFor(t Target, family int) []*netlink.Route {
 // later tier's line take what the tunnel was meant to hide.
 func (i *Installer) routeFor(t Target, family int) *netlink.Route {
 	v4 := family == unix.AF_INET
+	var addrs []netlink.Addr
+	if v4 {
+		addrs, _ = netlink.Addrs(unix.AF_INET)
+	}
 	for _, tier := range t.Tiers {
 		var hops []netlink.Nexthop
 		tunnel := false
@@ -316,7 +320,11 @@ func (i *Installer) routeFor(t Target, family int) *netlink.Route {
 			if err != nil {
 				continue
 			}
-			hops = append(hops, netlink.Nexthop{LinkIndex: link.Index, Gw: ip})
+			hop := netlink.Nexthop{LinkIndex: link.Index, Gw: ip}
+			if v4 && offNetwork(addrs, link.Index, ip) {
+				hop.Flags = unix.RTNH_F_ONLINK
+			}
+			hops = append(hops, hop)
 		}
 		if len(hops) == 0 {
 			if tunnel {
@@ -326,7 +334,7 @@ func (i *Installer) routeFor(t Target, family int) *netlink.Route {
 		}
 		route := &netlink.Route{Table: t.Table, Dst: defaultDst(family)}
 		if len(hops) == 1 {
-			route.LinkIndex, route.Gw = hops[0].LinkIndex, hops[0].Gw
+			route.LinkIndex, route.Gw, route.Flags = hops[0].LinkIndex, hops[0].Gw, hops[0].Flags
 			if route.Gw == nil && v4 {
 				// What ip(8) gives an IPv4 route with no next hop.
 				route.Scope = unix.RT_SCOPE_LINK
@@ -340,6 +348,24 @@ func (i *Installer) routeFor(t Target, family int) *netlink.Route {
 		return &netlink.Route{Table: t.Table, Dst: defaultDst(family), Type: unix.RTN_BLACKHOLE}
 	}
 	return nil
+}
+
+// offNetwork reports whether the IPv4 gateway lies outside every network
+// the link has an address in, as with a provider's /32 and a gateway next to
+// it. The kernel takes such a next hop only when told it is on the link. A
+// link with no IPv4 address is left as it is.
+func offNetwork(addrs []netlink.Addr, link int, gw net.IP) bool {
+	has := false
+	for _, a := range addrs {
+		if a.LinkIndex != link {
+			continue
+		}
+		has = true
+		if (a.IPNet != nil && a.IPNet.Contains(gw)) || (a.Peer != nil && a.Peer.Contains(gw)) {
+			return false
+		}
+	}
+	return has
 }
 
 // rulesFor returns the two ip rules a target needs. The first sends the

@@ -22,12 +22,13 @@ func TestRenderMarksAGatewayOutsideItsNetworkOnLink(t *testing.T) {
 		missing []string
 	}{
 		// The interface's own gateway moves into a [Route] section.
-		{"eth0", 1, []string{"\n[Route]\nGateway=203.0.113.1\nGatewayOnLink=yes\n"}, []string{"Destination="}},
+		// A static route through the same gateway carries it too.
+		{"eth0", 2, []string{"\n[Route]\nGateway=203.0.113.1\nGatewayOnLink=yes\n", "Destination=198.18.64.0/24\nGateway=203.0.113.1\nGatewayOnLink=yes\n"}, nil},
 		// A gateway entry carries the line; the IPv6 one beside it does not.
 		{"eth1", 1, []string{"Gateway=198.51.100.1\nMetric=10\nGatewayOnLink=yes\n", "Gateway=fe80::1\nMetric=10\n"}, nil},
 		// On the network, or an IPv6 gateway: written as before.
-		{"eth2", 0, []string{"\nGateway=192.0.2.1\nGateway=fe80::1\n"}, []string{"[Route]"}},
-		{"eth3", 0, []string{"Gateway=198.18.0.1\nMetric=10\n"}, nil},
+		{"eth2", 0, []string{"\nGateway=192.0.2.1\nGateway=fe80::1\n", "Gateway=fe80::2\n"}, nil},
+		{"eth3", 0, []string{"Gateway=198.18.0.1\nMetric=10\n", "Destination=198.18.65.0/24\nGateway=198.18.0.7\n"}, nil},
 	} {
 		unit := files["00-ostiole-"+c.iface+".network"]
 		if got := strings.Count(unit, "GatewayOnLink=yes"); got != c.onLink {

@@ -58,6 +58,9 @@ var keptAttrs = map[uint16]bool{
 type Nexthop struct {
 	LinkIndex int
 	Gw        net.IP
+	// Flags are the hop's RTNH_F_* bits; only RTNH_F_ONLINK and
+	// RTNH_F_PERVASIVE go back out.
+	Flags int
 }
 
 // sentFlags are the route flags a request carries.
@@ -223,7 +226,7 @@ func (e *encoder) route(add bool, r Route) {
 				// struct rtnexthop: its length, flags and hops, then the
 				// link, then the hop's own attributes.
 				start := len(e.b)
-				e.b = append(e.b, 0, 0, 0, 0)
+				e.b = append(e.b, 0, 0, e.n8(hop.Flags&sentFlags, "hop flags"), 0)
 				e.b = native.AppendUint32(e.b, e.n32(hop.LinkIndex, "link index"))
 				if hop.Gw != nil {
 					e.ip(unix.RTA_GATEWAY, fam, hop.Gw)
@@ -340,7 +343,7 @@ func parseNexthops(b []byte) ([]Nexthop, error) {
 		if n < 8 || n > len(b) {
 			return nil, fmt.Errorf("netlink: a next hop of %d bytes in %d", n, len(b))
 		}
-		hop := Nexthop{LinkIndex: int(native.Uint32(b[4:]))}
+		hop := Nexthop{LinkIndex: int(native.Uint32(b[4:])), Flags: int(b[2])}
 		as, err := attrs(b[8:n])
 		if err != nil {
 			return nil, err
