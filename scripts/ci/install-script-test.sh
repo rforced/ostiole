@@ -192,6 +192,16 @@ out=$(ts_mode repo-remove 2>/tmp/ts-repo-remove.err) ||
 	{ cat /tmp/ts-repo-remove.err; fail "a second repo-remove failed"; }
 [ -z "$out" ] || fail "a second repo-remove said '$out', want nothing"
 
+step "an unknown OSTIOLE_TAILSCALE mode is refused without running the installer"
+if ts_mode bogus >/tmp/ts-bogus.out 2>/tmp/ts-bogus.err; then
+	cat /tmp/ts-bogus.out /tmp/ts-bogus.err
+	fail "an unknown OSTIOLE_TAILSCALE mode was accepted"
+fi
+grep -q "unknown OSTIOLE_TAILSCALE mode: bogus" /tmp/ts-bogus.err ||
+	{ cat /tmp/ts-bogus.err; fail "the refusal does not name the mode"; }
+[ ! -s /tmp/ts-bogus.out ] || fail "an unknown mode printed on stdout"
+[ ! -e /usr/local/bin/ostiole ] || fail "an unknown mode still placed a binary"
+
 step "a router without curl is told so"
 hide_curl
 if OSTIOLE_BASE_URL="$BASE" sh /tmp/install.sh --yes 2>/tmp/err.txt; then
