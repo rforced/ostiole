@@ -130,7 +130,7 @@ func NewCountries(dir string, f *Fetcher) *Countries {
 		maxDownload: registryDownload,
 		timeout:     registryTimeout,
 		shuffle: func(names []string) {
-			rand.Shuffle(len(names), func(i, j int) { names[i], names[j] = names[j], names[i] }) //nolint:gosec // only the order of five fetches
+			rand.Shuffle(len(names), func(i, j int) { names[i], names[j] = names[j], names[i] })
 		},
 	}
 	c.reset()

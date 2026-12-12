@@ -135,7 +135,7 @@ jobs:
         run: find ~/.cache/go-build -type f -exec touch {} +
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
-          version: v2.15.0
+          version: v2.16.0
       - run: go vet ./...
       - run: scripts/ci/check-imports.sh
       # What the tests need from the runner. The kernel tests run in an
@@ -285,7 +285,7 @@ jobs:
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
-          version: v2.20.5
+          version: v2.20.6
           args: release --snapshot --clean --skip=sign,publish,sbom,before
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
