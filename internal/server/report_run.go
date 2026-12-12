@@ -101,9 +101,10 @@ func reportOn(cfg *model.Config) bool {
 	return n.Enabled && n.Report.Enabled && (n.Email.Enabled || n.Webhook.Enabled)
 }
 
-// runReport is the daily report: build it plain, keep it and queue it as a
-// notice. A scheduled run skips a day it already sent. A report that could not
-// be queued fails the run.
+// runReport is the daily report: build it plain, add the AI's summary when
+// that is on, keep it and queue it as a notice. A scheduled run skips a day
+// it already sent. A failed summary never fails the run; a report that could
+// not be queued does.
 func (a *api) runReport(parent context.Context, h *Reports) (string, error) {
 	ctx, cancel := a.reportRunContext(parent)
 	defer cancel()
@@ -132,6 +133,7 @@ func (a *api) runReport(parent context.Context, h *Reports) (string, error) {
 	to := now.In(loc)
 	gen := a.reports.Gen()
 	rep := a.buildReport(ctx, cfg, trigger, to.AddDate(0, 0, -1), to, by)
+	line := a.dailySummary(ctx, cfg, &rep, gen)
 	a.reports.Add(rep, gen, now, a.memoryKeep())
 	if err := a.notifier.QueueReport(reportNotice(rep, now)); err != nil {
 		return "", err
@@ -142,7 +144,7 @@ func (a *api) runReport(parent context.Context, h *Reports) (string, error) {
 			a.wafNotice.markSent(now, loc)
 		}
 	}
-	return "queued, plain", nil
+	return "queued, " + line, nil
 }
 
 // reportNotice is the report as a notice: its code title, and its text cut for

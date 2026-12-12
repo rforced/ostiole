@@ -115,4 +115,5 @@ func (a *api) clearReports() {
 	if a.reports != nil {
 		a.reports.Clear()
 	}
+	a.digests.clear()
 }

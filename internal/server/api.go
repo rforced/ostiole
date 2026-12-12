@@ -170,6 +170,8 @@ type api struct {
 	reports   *report.Store
 	began     time.Time
 	wafNotice *wafNoticer
+	// digests keeps the digest of each report that has one.
+	digests reportDigests
 	// requests keeps what the proxy answered; nil answers 503.
 	requests *requestlog.Log
 	// dhcplog keeps what the DHCP server says of its clients; nil answers
@@ -261,6 +263,7 @@ func (a *api) register(mux *router) {
 	a.registerNotify(mux)
 	a.registerReports(mux)
 	a.registerReportRun(mux)
+	a.registerReportSummary(mux)
 	a.registerAIAsk(mux)
 	a.registerMetrics(mux)
 	a.registerOpenAPI(mux)

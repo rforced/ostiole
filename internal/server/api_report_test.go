@@ -27,7 +27,8 @@ import (
 )
 
 // reportHarness is a server with a configuration applied that sends notices
-// by mail into a box, and the daemon's log in a buffer.
+// by mail into a box, the assistant set up against the fake endpoint with the
+// report switch off, and the daemon's log in a buffer.
 type reportHarness struct {
 	*aiHarness
 	box      *outbox
@@ -75,6 +76,7 @@ func newReportHarness(t *testing.T, edit ...func(*Deps)) *reportHarness {
 		runner = cron.NewRunner(d.Engine.Effective, runsTheReport{holder, ran}, slog.New(slog.DiscardHandler), "")
 		d.Crons = runner
 		d.AI.Log = slog.New(slog.NewTextHandler(&buf, nil))
+		d.AI.reportTimeout = 5 * time.Second
 		n.Config = d.Engine.Effective
 	}}, edit...)...)
 	go n.Run(t.Context())
@@ -83,7 +85,20 @@ func newReportHarness(t *testing.T, edit ...func(*Deps)) *reportHarness {
 	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/apply", applyRequest{BaseRevision: revision(t, h.srv), Config: (*draftConfig)(cfg)}); resp.StatusCode != http.StatusOK {
 		t.Fatalf("apply: %d %s", resp.StatusCode, raw)
 	}
+	if err := h.settings.Set(h.ready()); err != nil {
+		t.Fatal(err)
+	}
 	return &reportHarness{aiHarness: h, box: box, notifier: n, holder: holder, log: &buf, runner: runner, ran: ran}
+}
+
+// summarising turns the report switch on.
+func (h *reportHarness) summarising(t *testing.T) {
+	t.Helper()
+	s := h.ready()
+	s.Report = true
+	if err := h.settings.Set(s); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (h *reportHarness) build(t *testing.T, window string) report.Report {

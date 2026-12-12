@@ -109,6 +109,7 @@ const (
 	BlocklistImport   = "blocklist-import"   // Target: the list
 	AISettings        = "ai.settings"        // Detail: AIDetail, never the key
 	AIAsk             = "ai.ask"             // the actor and the time, nothing of the question or the answer
+	ReportSummary     = "report.summary"     // the actor and the time, nothing of the digest or the reply
 
 	MFATOTP         = "mfa-totp"
 	MFAClear        = "mfa-clear"
@@ -334,6 +335,8 @@ func (e *Event) Sentence() string {
 		return "Changed the AI assistant settings: " + d
 	case AIAsk:
 		return "Asked the AI assistant"
+	case ReportSummary:
+		return "Asked the AI assistant to summarise a status report"
 	case MFATOTP:
 		return "Set up an authenticator app"
 	case MFAClear:

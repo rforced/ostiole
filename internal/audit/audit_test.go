@@ -335,6 +335,7 @@ func TestAIEventsNeverCarryAKey(t *testing.T) {
 		{Event{Action: AISettings, Detail: detail}, "Changed the AI assistant settings: on, endpoint api.example.com, model example-org/model-1, key set"},
 		{Event{Action: AISettings}, "Changed the AI assistant settings"},
 		{Event{Action: AIAsk}, "Asked the AI assistant"},
+		{Event{Action: ReportSummary}, "Asked the AI assistant to summarise a status report"},
 	} {
 		if got := c.ev.Sentence(); got != c.want {
 			t.Errorf("%s: %q, want %q", c.ev.Action, got, c.want)
