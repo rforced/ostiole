@@ -2,12 +2,58 @@ package nft
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"ostiole/internal/model"
 )
+
+// An anonymous set is loaded as written, so a repeated or nested prefix in
+// it would be left to the nft of the day to refuse: each family comes back
+// sorted, with a prefix another one covers dropped.
+func TestCollapseFamilies(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		in     []string
+		v4, v6 []string
+	}{
+		{"none", nil, nil, nil},
+		{"empty", []string{}, nil, nil},
+		{"one host", []string{"192.0.2.10"}, []string{"192.0.2.10"}, nil},
+		{"duplicates", []string{"192.0.2.10", "192.0.2.10", "192.0.2.0/24", "192.0.2.0/24"}, []string{"192.0.2.0/24"}, nil},
+		{"a host written two ways", []string{"192.0.2.10/32", "192.0.2.10"}, []string{"192.0.2.10"}, nil},
+		{"host bits are masked", []string{"198.51.100.9/24", "198.51.100.0/24"}, []string{"198.51.100.0/24"}, nil},
+		{"a host inside a network", []string{"203.0.113.7", "203.0.113.0/24"}, []string{"203.0.113.0/24"}, nil},
+		{"a network inside a network", []string{"203.0.113.64/26", "203.0.113.0/24", "203.0.113.128/25"}, []string{"203.0.113.0/24"}, nil},
+		{"nested three deep", []string{"10.1.2.3", "10.0.0.0/8", "10.1.0.0/16"}, []string{"10.0.0.0/8"}, nil},
+		{"neighbours both stay", []string{"203.0.113.128/25", "203.0.113.0/25"}, []string{"203.0.113.0/25", "203.0.113.128/25"}, nil},
+		{"sorted by address", []string{"203.0.113.0/24", "198.51.100.0/24", "10.9.0.1"}, []string{"10.9.0.1", "198.51.100.0/24", "203.0.113.0/24"}, nil},
+		{"a host past a network", []string{"192.0.2.0/25", "192.0.2.200"}, []string{"192.0.2.0/25", "192.0.2.200"}, nil},
+		{"mixed families", []string{"2001:db8:a::5", "192.0.2.10", "2001:db8:a::/48", "192.0.2.0/24", "2001:db8:b::7"},
+			[]string{"192.0.2.0/24"}, []string{"2001:db8:a::/48", "2001:db8:b::7"}},
+		{"a v4 network does not cover a v6 host", []string{"0.0.0.0/8", "::1"}, []string{"0.0.0.0/8"}, []string{"::1"}},
+		{"a v4 /0 holds every v4 and no v6", []string{"192.0.2.10", "0.0.0.0/0", "2001:db8::/32"}, []string{"0.0.0.0/0"}, []string{"2001:db8::/32"}},
+		{"a v6 /0 holds every v6 and no v4", []string{"2001:db8::5", "::/0", "192.0.2.10", "fe80::/10"}, []string{"192.0.2.10"}, []string{"::/0"}},
+		{"both /0", []string{"::/0", "0.0.0.0/0", "0.0.0.0/0", "192.0.2.1"}, []string{"0.0.0.0/0"}, []string{"::/0"}},
+		{"an address that does not parse is left to validation", []string{"nope", "192.0.2.1"}, []string{"192.0.2.1"}, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			in := slices.Clone(tc.in)
+			v4, v6 := collapseFamilies(in)
+			if !slices.Equal(v4, tc.v4) || !slices.Equal(v6, tc.v6) {
+				t.Errorf("collapseFamilies(%q) = %q, %q; want %q, %q", tc.in, v4, v6, tc.v4, tc.v6)
+			}
+			if !slices.Equal(in, tc.in) {
+				t.Errorf("the list was changed: %q, was %q", in, tc.in)
+			}
+		})
+	}
+}
 
 // A zone's source list becomes one accept for each family in it, behind the
 // zone's flood hold and ahead of its chain, under the one comment the
@@ -21,9 +67,9 @@ func TestAntiLockoutSourcesRenderOneAcceptPerFamily(t *testing.T) {
 	}
 	input := baseChain(t, out, "input")
 	for _, want := range []string{
-		`iifname "eth0" ip saddr { 203.0.113.0/24, 203.0.113.7, 203.0.113.0/24, 198.51.100.0/24 } tcp dport { 9443, 22 } counter accept comment "anti-lockout:wan"`,
+		`iifname "eth0" ip saddr { 198.51.100.0/24, 203.0.113.0/24 } tcp dport { 9443, 22 } counter accept comment "anti-lockout:wan"`,
 		`iifname "eth1" ip saddr 192.0.2.10 tcp dport { 9443, 22 } counter accept comment "anti-lockout:mgmt"`,
-		`iifname "eth1" ip6 saddr { 2001:db8:a::/48, 2001:db8:a::5, 2001:db8:b::7 } tcp dport { 9443, 22 } counter accept comment "anti-lockout:mgmt"`,
+		`iifname "eth1" ip6 saddr { 2001:db8:a::/48, 2001:db8:b::7 } tcp dport { 9443, 22 } counter accept comment "anti-lockout:mgmt"`,
 		`iifname "eth2" tcp dport { 9443, 22 } counter accept comment "anti-lockout:lan"`,
 	} {
 		if !strings.Contains(input, want) {
@@ -53,8 +99,8 @@ func TestAntiLockoutSourcesRenderOneAcceptPerFamily(t *testing.T) {
 		}
 	}
 	want := map[string]string{
-		"wan":  "203.0.113.0/24, 203.0.113.7, 203.0.113.0/24, 198.51.100.0/24 (IPv6 closed)",
-		"mgmt": "192.0.2.10, 2001:db8:a::/48, 2001:db8:a::5, 2001:db8:b::7",
+		"wan":  "198.51.100.0/24, 203.0.113.0/24 (IPv6 closed)",
+		"mgmt": "192.0.2.10, 2001:db8:a::/48, 2001:db8:b::7",
 		"lan":  "any",
 	}
 	for zone, text := range want {
@@ -89,9 +135,9 @@ func TestFallbackKeepsEachZonesSources(t *testing.T) {
 	cfg := loadConfig(t, "testdata/anti-lockout-sources.json")
 	out := Fallback(cfg, nil)
 	for _, want := range []string{
-		`iifname "eth0" ip saddr { 203.0.113.0/24, 203.0.113.7, 203.0.113.0/24, 198.51.100.0/24 } tcp dport { 9443, 22 } accept comment "fallback:management"`,
+		`iifname "eth0" ip saddr { 198.51.100.0/24, 203.0.113.0/24 } tcp dport { 9443, 22 } accept comment "fallback:management"`,
 		`iifname "eth1" ip saddr 192.0.2.10 tcp dport { 9443, 22 } accept comment "fallback:management"`,
-		`iifname "eth1" ip6 saddr { 2001:db8:a::/48, 2001:db8:a::5, 2001:db8:b::7 } tcp dport { 9443, 22 } accept comment "fallback:management"`,
+		`iifname "eth1" ip6 saddr { 2001:db8:a::/48, 2001:db8:b::7 } tcp dport { 9443, 22 } accept comment "fallback:management"`,
 		`iifname "eth2" tcp dport { 9443, 22 } accept comment "fallback:management"`,
 		`iifname { "eth1", "eth2" } udp dport { 67, 547 } accept comment "fallback:dhcp"`,
 	} {

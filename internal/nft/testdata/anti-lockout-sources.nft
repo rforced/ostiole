@@ -38,9 +38,9 @@ table inet ostiole {
 		iifname "eth0" ip6 saddr fe80::/10 ip6 daddr fe80::/10 udp sport 547 udp dport 546 counter accept comment "client:dhcpv6:wan"
 		iifname "eth0" tcp dport { 9443, 22 } ct state new add @synflood_wan_v4 { ip saddr limit rate over 30/second burst 60 packets } counter drop comment "anti-lockout-flood:wan"
 		iifname "eth0" tcp dport { 9443, 22 } ct state new add @synflood_wan_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 30/second burst 60 packets } counter drop comment "anti-lockout-flood:wan"
-		iifname "eth0" ip saddr { 203.0.113.0/24, 203.0.113.7, 203.0.113.0/24, 198.51.100.0/24 } tcp dport { 9443, 22 } counter accept comment "anti-lockout:wan"
+		iifname "eth0" ip saddr { 198.51.100.0/24, 203.0.113.0/24 } tcp dport { 9443, 22 } counter accept comment "anti-lockout:wan"
 		iifname "eth1" ip saddr 192.0.2.10 tcp dport { 9443, 22 } counter accept comment "anti-lockout:mgmt"
-		iifname "eth1" ip6 saddr { 2001:db8:a::/48, 2001:db8:a::5, 2001:db8:b::7 } tcp dport { 9443, 22 } counter accept comment "anti-lockout:mgmt"
+		iifname "eth1" ip6 saddr { 2001:db8:a::/48, 2001:db8:b::7 } tcp dport { 9443, 22 } counter accept comment "anti-lockout:mgmt"
 		iifname "eth2" tcp dport { 9443, 22 } counter accept comment "anti-lockout:lan"
 		iifname vmap { "eth0" : jump zone_wan, "eth1" : jump zone_mgmt, "eth2" : jump zone_lan }
 		counter comment "default-drop"

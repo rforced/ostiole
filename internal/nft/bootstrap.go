@@ -95,7 +95,7 @@ func minimal(title, tag string, ports []uint16, zones []lockZone) string {
 			accepts = append(accepts, from)
 			continue
 		}
-		v4, v6 := splitFamilies(z.sources)
+		v4, v6 := collapseFamilies(z.sources)
 		if len(v4) > 0 {
 			accepts = append(accepts, from+"ip saddr "+setOrSingle(v4)+" ")
 		}

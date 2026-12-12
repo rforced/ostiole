@@ -3,6 +3,7 @@
 package nft
 
 import (
+	"cmp"
 	"fmt"
 	"iter"
 	"net/netip"
@@ -138,17 +139,64 @@ func splitFamilies(addrs []string) (v4, v6 []string) {
 		if err != nil {
 			continue // validated upstream
 		}
-		s := p.String()
-		if p.Bits() == p.Addr().BitLen() {
-			s = p.Addr().String()
-		}
 		if p.Addr().Is4() {
-			v4 = append(v4, s)
+			v4 = append(v4, prefixText(p))
 		} else {
-			v6 = append(v6, s)
+			v6 = append(v6, prefixText(p))
 		}
 	}
 	return v4, v6
+}
+
+// prefixText writes a prefix as nft reads it: a host with no length.
+func prefixText(p netip.Prefix) string {
+	if p.Bits() == p.Addr().BitLen() {
+		return p.Addr().String()
+	}
+	return p.String()
+}
+
+// collapseFamilies is splitFamilies for an anonymous set, which an nft
+// older than the one the golden files were loaded on may refuse when an
+// interval repeats or lies inside another. Each family comes back sorted,
+// with every prefix another one covers dropped.
+func collapseFamilies(addrs []string) (v4, v6 []string) {
+	var p4, p6 []netip.Prefix
+	for _, a := range addrs {
+		p, err := model.ParseAddress(a)
+		if err != nil {
+			continue // validated upstream
+		}
+		if p.Addr().Is4() {
+			p4 = append(p4, p)
+		} else {
+			p6 = append(p6, p)
+		}
+	}
+	return collapsed(p4), collapsed(p6)
+}
+
+// collapsed sorts masked prefixes of one family by address, then by length,
+// so a prefix comes before everything it holds, and keeps those no earlier
+// one covers. The kept ones never overlap, so the last of them is the only
+// one that can cover the next.
+func collapsed(ps []netip.Prefix) []string {
+	slices.SortFunc(ps, func(a, b netip.Prefix) int {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Bits(), b.Bits())
+	})
+	var out []string
+	var last netip.Prefix
+	for _, p := range ps {
+		if last.IsValid() && last.Overlaps(p) {
+			continue
+		}
+		last = p
+		out = append(out, prefixText(p))
+	}
+	return out
 }
 
 // entriesOf is what an alias puts in its set: what is written in the
@@ -1067,7 +1115,7 @@ func (r *renderer) antiLockout() {
 		if len(z.AntiLockout.Sources) == 0 {
 			accept("")
 		} else {
-			v4, v6 := splitFamilies(z.AntiLockout.Sources)
+			v4, v6 := collapseFamilies(z.AntiLockout.Sources)
 			if len(v4) > 0 {
 				accept("ip saddr " + setOrSingle(v4) + " ")
 			}
