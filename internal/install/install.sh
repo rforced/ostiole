@@ -942,6 +942,23 @@ tailscale_install_failed() {
 	tailscale_unmask
 }
 
+# tailscale_from_own_repo says the installed package came from Tailscale's
+# repository, and not from the distribution's or another source. dnf records
+# the repository a package came from; apt is asked for the sources of the
+# installed version.
+tailscale_from_own_repo() {
+	case "$MANAGER" in
+	dnf) pkg_dnf repoquery --installed --qf '%{from_repo}\n' tailscale 2>/dev/null | grep -qx ostiole-tailscale ;;
+	apt-get)
+		apt-cache policy tailscale 2>/dev/null | awk '
+			substr($0, 1, 5) == " *** " { on = 1; next }
+			substr($0, 1, 8) == "        " { if (on && index($0, "pkgs.tailscale.com")) found = 1; next }
+			{ on = 0 }
+			END { exit !found }'
+		;;
+	esac
+}
+
 # tailscale_install puts Tailscale on, from Tailscale's repository on
 # Debian, Ubuntu, Fedora and Enterprise Linux and from Arch's own package
 # on Arch. A tailscaled that is here already is left as it is, whatever it
@@ -981,11 +998,14 @@ tailscale_install() {
 		;;
 	esac
 	tailscale_here || { echo "tailscaled is not on the router after the install" >&2; tailscale_install_failed; return 1; }
-	# Fedora's own build must not have been taken in Tailscale's place.
-	if [ "$MANAGER" = dnf ] &&
-		! pkg_dnf repoquery --installed --qf '%{from_repo}\n' tailscale 2>/dev/null | grep -qx ostiole-tailscale; then
+	# The distribution's own build must not have been taken in Tailscale's
+	# place.
+	if ! tailscale_from_own_repo; then
 		echo "tailscale did not come from Tailscale's repository; removing it" >&2
-		pkg_dnf -y remove tailscale >/dev/null 2>&1 || true
+		case "$MANAGER" in
+		dnf) pkg_dnf -y remove tailscale >/dev/null 2>&1 || true ;;
+		apt-get) tailscale_apt remove --purge -y -q tailscale >/dev/null 2>&1 || true ;;
+		esac
 		tailscale_install_failed
 		return 1
 	fi

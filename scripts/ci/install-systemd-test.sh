@@ -188,8 +188,8 @@ assert_tailscale() {
 		done
 		! pkg_present tailscale-archive-keyring ||
 			fail "tailscale-archive-keyring is installed, the pin should keep it off"
-		apt-cache policy tailscale | grep -q 'pkgs\.tailscale\.com' ||
-			fail "tailscale does not come from pkgs.tailscale.com: $(apt-cache policy tailscale)"
+		apt_installed_from_tailscale ||
+			fail "the installed tailscale does not come from pkgs.tailscale.com: $(apt-cache policy tailscale | head -12)"
 		apt-cache policy tailscale | grep -q '^ \*\*\* .* 990$' ||
 			fail "the installed tailscale is not at the priority the pin gives it: $(apt-cache policy tailscale | head -12)"
 		;;
