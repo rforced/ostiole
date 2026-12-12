@@ -491,6 +491,54 @@ func TestKeepsClientInJudgesTheInterfaceTheClientComesInOn(t *testing.T) {
 	}
 }
 
+// A link the draft makes a port of a bridge or a bond is in no zone of its
+// own: its packets arrive on the interface that carries them, and that
+// one's list counts.
+func TestKeepsClientInJudgesAPortByItsMaster(t *testing.T) {
+	t.Parallel()
+	a := guardAPI()
+	open := model.AntiLockout{Enabled: true}
+	bridged := func(lan model.AntiLockout, edit func(c *model.Config)) *model.Config {
+		c := guardConfig(open, lan)
+		for i := range c.Interfaces {
+			if c.Interfaces[i].Name == "eth1" {
+				c.Interfaces[i].Zone = ""
+			}
+		}
+		c.Interfaces = append(c.Interfaces, model.Interface{
+			Name: "br0", Enabled: true, Zone: "lan", Bridge: &model.Bridge{Members: []string{"eth1"}},
+		})
+		if edit != nil {
+			edit(c)
+		}
+		return c
+	}
+	for _, tc := range []struct {
+		name    string
+		cfg     *model.Config
+		refused bool
+	}{
+		{"the bridge's list leaves the client out", bridged(on("192.0.2.0/30"), nil), true},
+		{"the bridge's list holds the client", bridged(on("192.0.2.0/24"), nil), false},
+		{"the bridge has no list", bridged(open, nil), false},
+		{"the bridge is switched off", bridged(on("192.0.2.0/30"), func(c *model.Config) { c.Interfaces[len(c.Interfaces)-1].Enabled = false }), false},
+		{"the port is a bond's, and the bond a bridge's", bridged(on("192.0.2.0/30"), func(c *model.Config) {
+			br := &c.Interfaces[len(c.Interfaces)-1]
+			br.Bridge.Members = []string{"bond0"}
+			c.Interfaces = append(c.Interfaces, model.Interface{Name: "bond0", Enabled: true, Bond: &model.Bond{Members: []string{"eth1"}}})
+		}), true},
+	} {
+		err := a.keepsClientIn(applyFrom("192.0.2.50:4000", guardWAN), tc.cfg)
+		var ve *model.ValidationError
+		switch {
+		case !tc.refused && err != nil:
+			t.Errorf("%s: refused: %v", tc.name, err)
+		case tc.refused && (!errors.As(err, &ve) || len(ve.Issues) != 1 || ve.Issues[0].Path != "zones[1].antiLockout.sources"):
+			t.Errorf("%s: err = %v, want a refusal at zones[1]", tc.name, err)
+		}
+	}
+}
+
 // The draft decides which zone an interface is in, so a link it does not
 // manage, a disabled one, or one in no zone has no list to refuse by.
 func TestKeepsClientInLeavesUnmanagedLinksAlone(t *testing.T) {

@@ -1437,11 +1437,7 @@ func (a *api) keepsClientIn(r *http.Request, next *model.Config) error {
 	if self || name == "" {
 		return nil
 	}
-	in := slices.IndexFunc(next.Interfaces, func(i model.Interface) bool { return i.Enabled && i.Name == name })
-	if in < 0 {
-		return nil
-	}
-	zone := next.Interfaces[in].Zone
+	zone := arrivalZone(next, name)
 	zi := slices.IndexFunc(next.Zones, func(z model.Zone) bool { return z.Name == zone })
 	if zi < 0 {
 		return nil
@@ -1453,6 +1449,24 @@ func (a *api) keepsClientIn(r *http.Request, next *model.Config) error {
 		Path:    fmt.Sprintf("zones[%d].antiLockout.sources", zi),
 		Message: fmt.Sprintf("your address %s is not in zone %s's management sources, so this apply would cut you off", client, zone),
 	}}}
+}
+
+// arrivalZone is the zone of the link a connection arrives on once the draft
+// is applied: its own, or for a port of a bridge or a bond the one of the
+// interface that carries its traffic, which is the one the ruleset sees.
+func arrivalZone(next *model.Config, link string) string {
+	masters := next.MasterOf()
+	for range len(next.Interfaces) + 1 {
+		if i := slices.IndexFunc(next.Interfaces, func(i model.Interface) bool { return i.Enabled && i.Name == link }); i >= 0 && next.Interfaces[i].Zone != "" {
+			return next.Interfaces[i].Zone
+		}
+		master, ok := masters[link]
+		if !ok {
+			break
+		}
+		link = master
+	}
+	return ""
 }
 
 // arrivalLink names the link a connection from client reached the router
