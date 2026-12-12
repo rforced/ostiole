@@ -804,6 +804,8 @@ tailscale_repo_write_dnf() {
 			[ ! -f "$TMP/tailscale.log" ] || tail -5 "$TMP/tailscale.log" >&2
 			# With the new key left in place nothing would ever write it again.
 			rm -f "$TS_RPM_KEY"
+			tailscale_rpm_forget || true
+			tailscale_dnf_clean ostiole-tailscale
 			return 1
 		fi
 	fi
