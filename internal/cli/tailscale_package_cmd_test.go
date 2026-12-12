@@ -539,8 +539,8 @@ func TestTailscalePackageInstall(t *testing.T) {
 		if doc.Source != "tailscale" || doc.Version != "1.106.5" || doc.InstalledAt == nil || !doc.InstalledAt.Equal(f.p.now()) {
 			t.Errorf("package.json = %+v", doc)
 		}
-		if doc.LastRemoval == nil || doc.LastRemoval.Logout != "ok" {
-			t.Errorf("the earlier removal was lost: %+v", doc.LastRemoval)
+		if doc.LastRemoval != nil {
+			t.Errorf("the last removal outlived an install: %+v", doc.LastRemoval)
 		}
 	})
 	t.Run("a script that fails sets nothing up", func(t *testing.T) {
@@ -577,6 +577,31 @@ func TestTailscalePackageInstall(t *testing.T) {
 			t.Errorf("package.json = %+v", doc)
 		}
 	})
+}
+
+// A removal that finds no state to log out of keeps what an earlier try of
+// the same removal said, but not what a removal before an install said.
+func TestTailscalePackageInstallEndsTheLastRemovalsWord(t *testing.T) {
+	f := newTSFixture(t)
+	f.writeState()
+	f.states = []string{"Running"}
+	f.logoutErrs = []error{errors.New("x"), errors.New("x")}
+	if err := f.p.remove(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.doc().LastRemoval.Logout; !strings.HasPrefix(got, "failed: ") {
+		t.Fatalf("logout = %q", got)
+	}
+	if err := f.p.install(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// Turned on, never signed in, turned off again: no state, no word of its own.
+	if err := f.p.remove(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.doc().LastRemoval.Logout; got != "skipped" {
+		t.Errorf("logout = %q, want skipped and not the word of the removal before the install", got)
+	}
 }
 
 func TestTailscalePackageRepo(t *testing.T) {

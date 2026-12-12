@@ -182,6 +182,9 @@ func (p *tsPackage) install(ctx context.Context) error {
 	return p.update(func(doc *tsPackageFile) {
 		at := p.now().UTC()
 		doc.Source, doc.Version, doc.InstalledAt = source, version, &at
+		// The last removal belongs to a package that is gone. Kept, a
+		// later removal that finds no state would copy its word forward.
+		doc.LastRemoval = nil
 	})
 }
 
