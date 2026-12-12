@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"ostiole/internal/acme"
+	"ostiole/internal/arrival"
 	"ostiole/internal/audit"
 	"ostiole/internal/auth"
 	"ostiole/internal/backup"
@@ -237,10 +238,9 @@ type api struct {
 	tracker  *notify.Tracker
 	// watchEvery replaces the minute between looks in tests.
 	watchEvery time.Duration
-	// links and guardRoutes read the kernel's links and routes for the
-	// apply guard; nil reads this router's.
-	links       func() ([]network.Link, error)
-	guardRoutes routeReader
+	// kernel is what the apply guard reads of the links and routes; nil is
+	// this router's.
+	kernel arrival.Kernel
 }
 
 // GatewayStatuser reports what the gateway monitor knows.
@@ -1443,28 +1443,23 @@ func (a *api) apply(w http.ResponseWriter, r *http.Request) error {
 // connection by the interface it arrives on, whatever address it was sent
 // to, so that interface's zone is the one whose list counts.
 func (a *api) keepsClientIn(r *http.Request, next *model.Config) error {
-	client, ok := clientAddr(r)
-	if !ok || client.IsLoopback() {
+	conn, ok := connOf(r)
+	if !ok {
 		return nil
 	}
-	discover := network.Discover
-	if a.links != nil {
-		discover = a.links
+	var k arrival.Kernel = arrival.System{}
+	if a.kernel != nil {
+		k = a.kernel
 	}
-	// Without the links the route to the client can still name one.
-	links, _ := discover()
-	var routes routeReader = kernelRoutes{}
-	if a.guardRoutes != nil {
-		routes = a.guardRoutes
-	}
-	name, self := arrivalLink(links, routes, client, localAddr(r), arrivalScope(r))
+	res := arrival.Resolve(k, conn)
+	client := conn.Client.Unmap().WithZone("")
 	switch {
-	case self:
+	case res.Self:
 		return nil
-	case name == "":
+	case res.Link == "":
 		return refuseUnknownArrival(next, client)
 	}
-	zone := arrivalZone(next, name)
+	zone := arrivalZone(next, res.Link)
 	zi := slices.IndexFunc(next.Zones, func(z model.Zone) bool { return z.Name == zone })
 	if zi < 0 {
 		return nil
@@ -1476,6 +1471,23 @@ func (a *api) keepsClientIn(r *http.Request, next *model.Config) error {
 		Path:    fmt.Sprintf("zones[%d].antiLockout.sources", zi),
 		Message: fmt.Sprintf("your address %s is not in zone %s's management sources, so this apply would cut you off", client, zone),
 	}}}
+}
+
+// connOf is the two ends of the request's connection, with the zones an IPv6
+// link-local address carries. It is false when the client's address cannot
+// be read.
+func connOf(r *http.Request) (arrival.Conn, bool) {
+	client, err := netip.ParseAddr(remoteIP(r))
+	if err != nil {
+		return arrival.Conn{}, false
+	}
+	conn := arrival.Conn{Client: client}
+	if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+		if ap, err := netip.ParseAddrPort(la.String()); err == nil {
+			conn.Local = ap.Addr()
+		}
+	}
+	return conn, true
 }
 
 // refuseUnknownArrival is the guard when it cannot tell which interface the
@@ -1515,115 +1527,6 @@ func arrivalZone(next *model.Config, link string) string {
 		link = master
 	}
 	return ""
-}
-
-// arrivalLink names the link a connection from client reached the router
-// through, or "" when it cannot tell, and says whether client is one of the
-// router's own addresses, which no zone judges. The order is:
-//  1. A link-local address carries the interface it came in on, as the zone
-//     of either end of the connection.
-//  2. A client inside the network of a link's address is on that link,
-//     whichever of the router's addresses it opened.
-//  3. A client outside every network came through a gateway. The kernel's
-//     route to it names the link a reply leaves by, and that is the link a
-//     request came in by, unless the route is a default one and the address
-//     the client opened belongs to another uplink: with several uplinks a
-//     connection is answered out of the line it came in on, and that line's
-//     address names it. A default route and an address on an inside link is
-//     a prefix delegated to it, reached from the internet.
-//  4. Without a route, the link that carries the address the client opened.
-func arrivalLink(links []network.Link, routes routeReader, client, local netip.Addr, scope string) (link string, self bool) {
-	local = local.WithZone("")
-	owner, best, bits := "", "", -1
-	for _, l := range links {
-		for _, s := range l.Addresses {
-			p, err := netip.ParsePrefix(s)
-			if err != nil {
-				continue
-			}
-			if p.Addr() == client {
-				return "", true
-			}
-			if p.Addr() == local && owner == "" {
-				owner = l.Name
-			}
-			if p.Addr().IsGlobalUnicast() && p.Masked().Contains(client) && p.Bits() > bits {
-				best, bits = l.Name, p.Bits()
-			}
-		}
-	}
-	if name := scopeLink(links, scope); name != "" {
-		return name, false
-	}
-	if best != "" {
-		return best, false
-	}
-	if client.IsLinkLocalUnicast() {
-		return owner, false
-	}
-	out, byDefault, err := routes.to(client)
-	switch {
-	case errors.Is(err, errLocalRoute):
-		return "", true
-	case err != nil:
-		return owner, false
-	case !byDefault || owner == "" || owner == out:
-		return out, false
-	}
-	uplinks, err := routes.uplinks()
-	switch {
-	case err != nil:
-		return "", false
-	case uplinks[owner]:
-		return owner, false
-	}
-	return out, false
-}
-
-// scopeLink is the link a zone of an IPv6 address names: its name, or its
-// index as the kernel writes it when the name is not known.
-func scopeLink(links []network.Link, scope string) string {
-	if scope == "" {
-		return ""
-	}
-	for _, l := range links {
-		if l.Name == scope || strconv.Itoa(l.Index) == scope {
-			return l.Name
-		}
-	}
-	return ""
-}
-
-// arrivalScope is the zone of the connection's link-local address, which
-// the kernel sets to the interface the packets came in on: the client's if
-// it has one, else the one it opened.
-func arrivalScope(r *http.Request) string {
-	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil && ap.Addr().Zone() != "" {
-		return ap.Addr().Zone()
-	}
-	ap, _ := localAddrPort(r)
-	return ap.Addr().Zone()
-}
-
-// localAddrPort is the address and port this request was sent to, when the
-// connection says.
-func localAddrPort(r *http.Request) (netip.AddrPort, bool) {
-	la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
-	if !ok {
-		return netip.AddrPort{}, false
-	}
-	ap, err := netip.ParseAddrPort(la.String())
-	return ap, err == nil
-}
-
-// localAddr is the address this request was sent to, unmapped and without
-// its zone, or the zero address when the connection does not say.
-func localAddr(r *http.Request) netip.Addr {
-	ap, ok := localAddrPort(r)
-	if !ok {
-		return netip.Addr{}
-	}
-	return ap.Addr().Unmap().WithZone("")
 }
 
 type confirmReply struct {
