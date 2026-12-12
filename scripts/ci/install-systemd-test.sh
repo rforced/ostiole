@@ -338,6 +338,7 @@ assert_no_tailscale() {
 		fail "apt still holds lists from pkgs.tailscale.com"
 	case "$(manager)" in
 	dnf)
+		! rpm_summaries | grep -qF 'Tailscale Inc.' || fail "Tailscale's key is in the rpm keyring"
 		! ls -d /var/cache/libdnf5/ostiole-tailscale-* /var/cache/libdnf5/tailscale-stable-* \
 			/var/cache/dnf/ostiole-tailscale-* /var/cache/dnf/tailscale-stable-* >/dev/null 2>&1 ||
 			fail "dnf still holds a cache, or a keyring, for Tailscale's repository"
@@ -568,6 +569,8 @@ pacman) ;;
 	step "a key that does not verify installs nothing and leaves nothing behind"
 	script_key AUR_UPNP_KEY >/tmp/other-key.asc
 	tailscale_with_key /tmp/other-key.asc /tmp/install-wrongkey.sh
+	keyring_before=""
+	[ "$(manager)" != dnf ] || keyring_before=$(rpm -qa 'gpg-pubkey*' | sort)
 	if tailscale_script install /tmp/install-wrongkey.sh; then
 		cat /tmp/tailscale-script.log
 		fail "an install with the wrong key succeeded"
@@ -575,6 +578,9 @@ pacman) ;;
 	tail -5 /tmp/tailscale-script.log
 	assert_no_tailscale "wrong key"
 	assert_unmasked "wrong key"
+	# Whatever key the install tried must not have been left trusted.
+	[ "$(manager)" != dnf ] || [ "$keyring_before" = "$(rpm -qa 'gpg-pubkey*' | sort)" ] ||
+		fail "the failed install changed the rpm keyring: $(rpm -qa 'gpg-pubkey*' | sort)"
 
 	step "another Tailscale source stops the install and is left as it was"
 	script_key TAILSCALE_KEY >/tmp/tailscale-key.asc
