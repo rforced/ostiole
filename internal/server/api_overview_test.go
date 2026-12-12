@@ -1006,7 +1006,7 @@ func TestWarnsWhenAntiLockoutBlocksPrivateSources(t *testing.T) {
 	if !ok {
 		t.Fatal("missing eth0")
 	}
-	wanZone.AntiLockout = true
+	wanZone.AntiLockout.Enabled = true
 	wan.BlockPrivate = true
 	find := func() *Warning {
 		ws := (&api{}).warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{})

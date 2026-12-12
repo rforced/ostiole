@@ -1,5 +1,5 @@
 {
-  "version": 16,
+  "version": 17,
   "system": {
     "dnsServers": ["9.9.9.9"],
     "management": { "webPort": 8443, "sshPort": 22 },
@@ -7,7 +7,7 @@
   },
   "zones": [
     { "name": "wan", "external": true },
-    { "name": "lan", "antiLockout": true }
+    { "name": "lan", "antiLockout": { "enabled": true } }
   ],
   "interfaces": [
     { "name": "eth0", "zone": "wan", "enabled": true, "ipv4": { "mode": "dhcp" }, "ipv6": { "mode": "none" } },

@@ -25,6 +25,20 @@ func older(t *testing.T, cfg *Config) []byte {
 		t.Fatal(err)
 	}
 	doc["version"] = oldestMigrated
+	// 17 turned a zone's antiLockout from a bool into a block. The sources
+	// have no place in the old shape.
+	if zones, ok := doc["zones"].([]any); ok {
+		for _, item := range zones {
+			zone := item.(map[string]any)
+			if block, ok := zone["antiLockout"].(map[string]any); ok {
+				if block["enabled"] == true {
+					zone["antiLockout"] = true
+				} else {
+					delete(zone, "antiLockout")
+				}
+			}
+		}
+	}
 	// 16 dropped the proxy's routes, which access lines named.
 	if proxy := object(doc, "services", "proxy"); proxy != nil {
 		proxy["routes"] = []any{map[string]any{"id": "imap", "enabled": true, "protocol": "tcp", "port": json.Number("993"),
@@ -462,5 +476,67 @@ func TestMigrateDropsTheProxyRoutes(t *testing.T) {
 	only := `{"version":15,"services":{"proxy":{"access":[{"id":"mail","enabled":true,"zone":"wan","routes":["imap"],"source":{},"action":"accept"}]}}}`
 	if got := string(Migrate([]byte(only))); strings.Contains(got, `"access"`) {
 		t.Errorf("an emptied access list was left behind: %s", got)
+	}
+}
+
+// Each zone's bool becomes a block: on is on for any address, off is no
+// key. A zone with no key stays without one.
+func TestMigrateTurnsAntiLockoutIntoABlock(t *testing.T) {
+	t.Parallel()
+	raw := `{"version":16,"zones":[
+		{"name":"lan","antiLockout":true},
+		{"name":"guest","antiLockout":false},
+		{"name":"wan","external":true}]}`
+	got := Migrate([]byte(raw))
+	dec := json.NewDecoder(bytes.NewReader(got))
+	dec.DisallowUnknownFields()
+	var cfg Config
+	if err := dec.Decode(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	want := []Zone{
+		{Name: "lan", AntiLockout: AntiLockout{Enabled: true}},
+		{Name: "guest"},
+		{Name: "wan", External: true},
+	}
+	if !reflect.DeepEqual(cfg.Zones, want) {
+		t.Errorf("zones = %+v\nwant %+v", cfg.Zones, want)
+	}
+	if strings.Contains(string(got), `"antiLockout":false`) || strings.Count(string(got), `"antiLockout"`) != 1 {
+		t.Errorf("Migrate = %s, want the one block and no key for the zones without", got)
+	}
+}
+
+// A value that was never a bool is not read as off: the decoder refuses it
+// as it refuses any malformed field.
+func TestMigrateLeavesAWrongAntiLockoutForTheDecoder(t *testing.T) {
+	t.Parallel()
+	raw := `{"version":16,"zones":[{"name":"lan","antiLockout":"yes"}]}`
+	if got := string(Migrate([]byte(raw))); !strings.Contains(got, `"antiLockout":"yes"`) {
+		t.Errorf("Migrate = %s, want the value left alone", got)
+	}
+	if _, err := ParseConfig([]byte(raw)); err == nil {
+		t.Error("a string antiLockout decoded")
+	}
+}
+
+// The block round-trips: a zone with sources is written and read as it was.
+func TestAntiLockoutBlockKeepsItsSources(t *testing.T) {
+	t.Parallel()
+	var cfg Config
+	raw := `{"version":17,"zones":[{"name":"wan","antiLockout":{"enabled":true,"sources":["198.51.100.0/24","2001:db8::1"]}},{"name":"lan"}]}`
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	want := AntiLockout{Enabled: true, Sources: []string{"198.51.100.0/24", "2001:db8::1"}}
+	if !reflect.DeepEqual(cfg.Zones[0].AntiLockout, want) {
+		t.Errorf("antiLockout = %+v, want %+v", cfg.Zones[0].AntiLockout, want)
+	}
+	out, err := json.Marshal(cfg.Zones)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(out), "antiLockout") != 1 {
+		t.Errorf("zones = %s, want a block on the first zone only", out)
 	}
 }

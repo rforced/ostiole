@@ -22,7 +22,7 @@ func fixture() (*model.Config, []Device) {
 		Version: model.SchemaVersion,
 		System:  model.System{Hostname: "router"},
 		Zones: []model.Zone{
-			{Name: "lan", Description: "Hearth of Anna", AntiLockout: true},
+			{Name: "lan", Description: "Hearth of Anna", AntiLockout: model.AntiLockout{Enabled: true}},
 			{Name: "guest", Description: "Friends of Anna"},
 			{Name: "wan", External: true},
 			{Name: "wifi", Description: "Radio net"},

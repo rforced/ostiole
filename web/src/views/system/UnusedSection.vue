@@ -243,7 +243,8 @@ const DELETES: Record<string, (id: string, d: Partial<Config>) => Deletion | nul
           question: `Delete zone ${id}?`,
           dependents: config.zoneDependents(id),
           typed: id,
-          disabled: config.zoneInterfaces(id).length > 0 || (z.antiLockout && !auth.isAdmin),
+          disabled:
+            config.zoneInterfaces(id).length > 0 || (config.antiLockoutOn(z) && !auth.isAdmin),
         },
         run: () => config.removeZone(id),
       }
@@ -453,7 +454,7 @@ const removedNames = computed(() =>
 /** What the server keeps to an admin. */
 function needsAdmin(it: Unused) {
   if (it.kind === 'dns-provider' || it.kind === 'acme-account') return true
-  return it.kind === 'zone' && byKey(config.zones, 'name', it.id)?.antiLockout === true
+  return it.kind === 'zone' && config.antiLockoutOn(byKey(config.zones, 'name', it.id))
 }
 const removeLocked = computed(() => !auth.isAdmin && unused.value.some(needsAdmin))
 

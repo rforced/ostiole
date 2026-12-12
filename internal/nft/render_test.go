@@ -674,6 +674,53 @@ func TestChallengesPassAProxyThatDoesNotAnswerThem(t *testing.T) {
 }
 
 // sectionOf returns the lines of one chain block.
+func TestEmptyPortsAliasMatchesNothing(t *testing.T) {
+	t.Parallel()
+	cfg := loadConfig(t, "testdata/proxy.json")
+	cfg.Aliases = append(cfg.Aliases,
+		model.Alias{Name: "none", Type: model.AliasPorts},
+		model.Alias{Name: "web", Type: model.AliasPorts, Entries: []string{"443"}})
+	cfg.Rules = append(cfg.Rules,
+		model.Rule{ID: "open-none", Enabled: true, Zone: "wan", Action: model.ActionAccept, Protocol: model.ProtocolTCP,
+			Destination: model.Endpoint{PortAlias: "none"}},
+		model.Rule{ID: "block-none", Enabled: true, Zone: "wan", Action: model.ActionDrop, Protocol: model.ProtocolTCPUDP,
+			Source: model.Endpoint{PortAlias: "none"}},
+		model.Rule{ID: "all-but-none", Enabled: true, Zone: "wan", Action: model.ActionDrop, Protocol: model.ProtocolTCP,
+			Destination: model.Endpoint{PortAlias: "none", NotPorts: true}},
+		model.Rule{ID: "open-web", Enabled: true, Zone: "wan", Action: model.ActionAccept, Protocol: model.ProtocolTCP,
+			Destination: model.Endpoint{PortAlias: "web"}})
+	got, err := Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"open-none", "block-none"} {
+		if !strings.Contains(got, "# rule "+id+` skipped: ports alias "none" has no entries`) {
+			t.Errorf("rule %s on an empty ports alias is not skipped:\n%s", id, got)
+		}
+		if strings.Contains(got, `comment "id:`+id+`"`) {
+			t.Errorf("rule %s on an empty ports alias still matches packets:\n%s", id, got)
+		}
+	}
+	var inverted, web bool
+	for line := range strings.Lines(got) {
+		switch {
+		case strings.Contains(line, `comment "id:all-but-none"`):
+			inverted = true
+			if strings.Contains(line, "dport") {
+				t.Errorf("an inverted empty ports alias should match every port: %s", line)
+			}
+		case strings.Contains(line, `comment "id:open-web"`):
+			web = true
+			if !strings.Contains(line, "tcp dport @alias_web_ports") {
+				t.Errorf("a ports alias with entries should match its set: %s", line)
+			}
+		}
+	}
+	if !inverted || !web {
+		t.Errorf("missing rules: inverted %v, web %v\n%s", inverted, web, got)
+	}
+}
+
 func sectionOf(ruleset, header string) string {
 	_, rest, ok := strings.Cut(ruleset, header+" {")
 	if !ok {

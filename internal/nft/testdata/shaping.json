@@ -1,5 +1,5 @@
 {
-  "version": 16,
+  "version": 17,
   "system": {
     "hostname": "shaping",
     "management": {
@@ -15,7 +15,7 @@
     },
     {
       "name": "lan",
-      "antiLockout": true,
+      "antiLockout": { "enabled": true },
       "busy": {
         "connections": 200,
         "priority": "bulk"

@@ -15,7 +15,11 @@ function field(iface: string, zone: string, role: Role) {
   useConfigStore().replaceDraft(
     fixture<Config>({
       version: 12,
-      zones: [{ name: 'wan', external: true }, { name: 'lan', antiLockout: true }, { name: 'dmz' }],
+      zones: [
+        { name: 'wan', external: true },
+        { name: 'lan', antiLockout: { enabled: true } },
+        { name: 'dmz' },
+      ],
       interfaces: [
         { name: 'eth0', zone: 'wan', enabled: true },
         { name: 'eth1', zone: 'lan', enabled: true },

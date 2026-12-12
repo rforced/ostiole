@@ -1,12 +1,12 @@
 {
-  "version": 16,
+  "version": 17,
   "system": {
     "hostname": "aggregated",
     "management": { "webPort": 443, "sshPort": 22 }
   },
   "zones": [
     { "name": "wan", "external": true },
-    { "name": "lan", "antiLockout": true },
+    { "name": "lan", "antiLockout": { "enabled": true } },
     { "name": "guest" }
   ],
   "interfaces": [

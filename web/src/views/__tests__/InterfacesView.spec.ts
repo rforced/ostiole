@@ -6,8 +6,9 @@ import { nextTick, ref } from 'vue'
 
 import { api } from '@/lib/api'
 import type { Interface, LiveLink, ServicesStatus } from '@/lib/types.gen'
+import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
-import { configOf, emptyConfig, fixture, iface, must } from '@/test/fixtures'
+import { configOf, emptyConfig, fixture, iface, must, sessionOf } from '@/test/fixtures'
 import InterfacesView from '@/views/InterfacesView.vue'
 
 // The page only needs its tabs to exist; the router is not what is under
@@ -227,5 +228,34 @@ describe('InterfacesView', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+  // A list on the block limits who may reach the router from the zone, which
+  // the badge says, and only an admin deletes a zone that holds the way in.
+  it('marks a zone that limits management and keeps its Delete to an admin', async () => {
+    const config = useConfigStore()
+    config.draft = {
+      ...emptyConfig(),
+      zones: [
+        { name: 'open', antiLockout: { enabled: true } },
+        { name: 'limited', antiLockout: { enabled: true, sources: ['198.51.100.7'] } },
+        { name: 'plain' },
+      ],
+    }
+    config.loaded = true
+    const wrapper = mount(InterfacesView, { global: { stubs } })
+    await flushPromises()
+
+    const flags = (zone: string) => rowFor(wrapper, zone).find('td[data-label="Flags"]').text()
+    expect(flags('open')).toBe('anti-lockout')
+    expect(flags('limited')).toBe('anti-lockout limited')
+    expect(flags('plain')).toBe('')
+    const locked = (zone: string) =>
+      rowFor(wrapper, zone).findComponent({ name: 'ConfirmButton' }).props('disabled') as boolean
+    expect(locked('limited')).toBe(true)
+    expect(locked('plain')).toBe(false)
+
+    useAuthStore().user = sessionOf({ username: 'root', role: 'admin' })
+    await nextTick()
+    expect(locked('limited')).toBe(false)
   })
 })

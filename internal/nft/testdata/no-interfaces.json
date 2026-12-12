@@ -1,9 +1,9 @@
 {
-  "version": 16,
+  "version": 17,
   "system": { "management": { "webPort": 443, "sshPort": 443 } },
   "zones": [
     { "name": "wan", "external": true },
-    { "name": "lan", "antiLockout": true }
+    { "name": "lan", "antiLockout": { "enabled": true } }
   ],
   "interfaces": [],
   "rules": [

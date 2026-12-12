@@ -229,7 +229,7 @@ func wayOutConfig(router, provider *ecdh.PrivateKey) *model.Config {
 		System:  model.System{Hostname: "fw", Management: model.Management{WebPort: 443, SSHPort: 22}},
 		Zones: []model.Zone{
 			{Name: "wan", External: true},
-			{Name: "lan", AntiLockout: true},
+			{Name: "lan", AntiLockout: model.AntiLockout{Enabled: true}},
 			{Name: "vpn", External: true},
 		},
 		Interfaces: []model.Interface{
@@ -409,7 +409,7 @@ func siteConfig(router, cabin *ecdh.PrivateKey, dial, translate bool) *model.Con
 	return &model.Config{
 		Version: model.SchemaVersion,
 		System:  model.System{Hostname: "fw", Management: model.Management{WebPort: 443, SSHPort: 22}},
-		Zones:   []model.Zone{{Name: "wan", External: true}, {Name: "lan", AntiLockout: true}, {Name: "sites"}},
+		Zones:   []model.Zone{{Name: "wan", External: true}, {Name: "lan", AntiLockout: model.AntiLockout{Enabled: true}}, {Name: "sites"}},
 		Interfaces: []model.Interface{
 			{
 				Name: "eth0", Zone: "wan", Enabled: true,
@@ -583,7 +583,7 @@ func deviceConfig(router, device *ecdh.PrivateKey) *model.Config {
 	return &model.Config{
 		Version: model.SchemaVersion,
 		System:  model.System{Hostname: "fw", Management: model.Management{WebPort: 443, SSHPort: 22}},
-		Zones:   []model.Zone{{Name: "wan", External: true}, {Name: "lan", AntiLockout: true}, {Name: "wg0"}},
+		Zones:   []model.Zone{{Name: "wan", External: true}, {Name: "lan", AntiLockout: model.AntiLockout{Enabled: true}}, {Name: "wg0"}},
 		Interfaces: []model.Interface{
 			{
 				Name: "eth0", Zone: "wan", Enabled: true,

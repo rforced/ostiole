@@ -1,5 +1,5 @@
 {
-  "version": 16,
+  "version": 17,
   "system": {
     "hostname": "hardened",
     "management": {
@@ -12,11 +12,11 @@
     {
       "name": "wan",
       "external": true,
-      "antiLockout": true
+      "antiLockout": { "enabled": true }
     },
     {
       "name": "lan",
-      "antiLockout": true
+      "antiLockout": { "enabled": true }
     },
     {
       "name": "iot"

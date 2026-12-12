@@ -4,6 +4,7 @@
 package model
 
 import (
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
@@ -30,10 +31,11 @@ import (
 // "url" into its entries, dropping "select"; version 15 made a rule's
 // destination zone a destination match, so it no longer combines with
 // destination addresses, an alias, a peer or self; version 16 dropped the
-// proxy's layer 4 "routes". A bump adds a step to migrations, which brings
+// proxy's layer 4 "routes"; version 17 turned a zone's antiLockout into a
+// block with its sources. A bump adds a step to migrations, which brings
 // a file from version 6 on up to date as it is read; an older one needs
 // each change made by hand.
-const SchemaVersion = 16
+const SchemaVersion = 17
 
 // Action is a rule verdict.
 type Action string
@@ -698,7 +700,7 @@ func (s System) ASNTemplates() (prefixes, names string) {
 }
 
 // Management describes how the router itself is administered. The ports feed
-// the anti-lockout rule on zones that have AntiLockout set. A zero port
+// the anti-lockout rule on zones that have AntiLockout enabled. A zero port
 // disables that entry.
 type Management struct {
 	WebPort uint16 `json:"webPort"`
@@ -744,6 +746,17 @@ func (f FirewallLog) Size() int {
 	return DefaultFirewallLogEntries
 }
 
+// AntiLockout is a zone's standing way in to the web UI and SSH.
+type AntiLockout struct {
+	Enabled bool `json:"enabled,omitempty"`
+	// Sources limits it to these addresses or networks. Empty means any
+	// address.
+	Sources []string `json:"sources,omitempty"`
+}
+
+// IsZero keeps an empty block out of the file.
+func (a AntiLockout) IsZero() bool { return !a.Enabled && len(a.Sources) == 0 }
+
 // Zone is a security zone: interfaces that share a rule list.
 type Zone struct {
 	Name        string `json:"name"`
@@ -753,7 +766,7 @@ type Zone struct {
 	External bool `json:"external,omitempty"`
 	// AntiLockout always allows the management ports from this zone so a
 	// bad rule cannot lock the admin out.
-	AntiLockout bool `json:"antiLockout,omitempty"`
+	AntiLockout AntiLockout `json:"antiLockout,omitzero"`
 	// LogDrops logs packets that reach the end of this zone's rules.
 	LogDrops bool `json:"logDrops,omitempty"`
 	// Busy holds back a host on this zone that is opening a lot of
@@ -2278,11 +2291,32 @@ func (c *Config) AntiLockoutPrivateBlocked() []string {
 		if !in.Enabled || !in.BlockPrivate || in.Zone == "" {
 			continue
 		}
-		if z, ok := c.Zone(in.Zone); ok && z.AntiLockout {
+		if z, ok := c.Zone(in.Zone); ok && z.AntiLockout.Enabled {
 			out = append(out, in.Name)
 		}
 	}
 	return out
+}
+
+// ManagementAdmitsOn reports whether the anti-lockout of a zone lets addr
+// in to the management ports: it is enabled there, and it has no list of
+// sources or the list holds addr. An IPv4-mapped address counts as its
+// IPv4 form.
+func (c *Config) ManagementAdmitsOn(zone string, addr netip.Addr) bool {
+	z, ok := c.Zone(zone)
+	if !ok || !z.AntiLockout.Enabled {
+		return false
+	}
+	if len(z.AntiLockout.Sources) == 0 {
+		return true
+	}
+	addr = addr.Unmap().WithZone("")
+	for _, s := range z.AntiLockout.Sources {
+		if p, err := ParseAddress(s); err == nil && p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 // StaticLease pins addresses to a MAC. IPv6 may be a host part of the

@@ -81,9 +81,14 @@ export interface Zone {
   name: string
   description?: string
   external?: boolean
-  antiLockout?: boolean
+  antiLockout?: AntiLockout
   logDrops?: boolean
   busy?: BusyHosts
+}
+
+export interface AntiLockout {
+  enabled?: boolean
+  sources?: string[]
 }
 
 export interface BusyHosts {
@@ -1823,6 +1828,7 @@ export interface SessionResponse {
   mfa: boolean
   bypassUntil?: string
   bypassBy?: string
+  address: string
 }
 
 export type Role = 'admin' | 'operator' | 'viewer'

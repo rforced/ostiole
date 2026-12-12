@@ -1,0 +1,38 @@
+{
+  "version": 17,
+  "system": { "hostname": "fw", "management": { "webPort": 9443, "sshPort": 22 } },
+  "zones": [
+    {
+      "name": "wan",
+      "external": true,
+      "antiLockout": { "enabled": true, "sources": ["203.0.113.0/24", "203.0.113.7", "203.0.113.0/24", "198.51.100.9/24"] }
+    },
+    {
+      "name": "mgmt",
+      "antiLockout": { "enabled": true, "sources": ["192.0.2.10", "2001:db8:a::/48", "2001:db8:a::5", "2001:db8:b::7"] }
+    },
+    { "name": "lan", "antiLockout": { "enabled": true } }
+  ],
+  "interfaces": [
+    { "name": "eth0", "zone": "wan", "enabled": true, "ipv4": { "mode": "dhcp" }, "ipv6": { "mode": "slaac" } },
+    { "name": "eth1", "zone": "mgmt", "enabled": true, "ipv4": { "mode": "static", "address": "192.0.2.1/24" }, "ipv6": { "mode": "static", "address": "2001:db8:a::1/64" } },
+    { "name": "eth2", "zone": "lan", "enabled": true, "ipv4": { "mode": "static", "address": "192.168.1.1/24" }, "ipv6": { "mode": "none" } }
+  ],
+  "protection": {
+    "zones": ["wan"],
+    "synFlood": { "rate": 30, "unit": "second", "burst": 60, "perSource": true }
+  },
+  "rules": [
+    {
+      "id": "allow-lan",
+      "description": "Allow LAN to any",
+      "enabled": true,
+      "zone": "lan",
+      "action": "accept",
+      "protocol": "any",
+      "source": {},
+      "destination": {}
+    }
+  ],
+  "nat": { "outbound": { "mode": "automatic" } }
+}

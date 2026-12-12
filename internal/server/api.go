@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -228,6 +229,9 @@ type api struct {
 	tracker  *notify.Tracker
 	// watchEvery replaces the minute between looks in tests.
 	watchEvery time.Duration
+	// links reads the kernel's links for the apply guard; nil reads this
+	// router's.
+	links func() ([]network.Link, error)
 }
 
 // GatewayStatuser reports what the gateway monitor knows.
@@ -1303,6 +1307,9 @@ func (a *api) apply(w http.ResponseWriter, r *http.Request) error {
 	if err := a.mayChange(r, req.Config.config()); err != nil {
 		return err
 	}
+	if err := a.keepsClientIn(r, req.Config.config()); err != nil {
+		return err
+	}
 	res, err := a.engine.Apply(r.Context(), req.Config.config(), engine.ApplyOptions{
 		ConfirmTimeout: time.Duration(req.ConfirmTimeoutSeconds) * time.Second,
 		Base:           base,
@@ -1316,6 +1323,94 @@ func (a *api) apply(w http.ResponseWriter, r *http.Request) error {
 	res.Archived = a.withoutAuthor(r, res.Archived)
 	writeJSON(w, http.StatusOK, res)
 	return nil
+}
+
+// keepsClientIn refuses an apply that would cut the client off through a
+// zone's source list. An established connection survives the apply, so the
+// cut would show only at the next request. The ruleset judges a management
+// connection by the interface it arrives on, whatever address it was sent
+// to, so that interface's zone is the one whose list counts.
+func (a *api) keepsClientIn(r *http.Request, next *model.Config) error {
+	client, ok := clientAddr(r)
+	if !ok || client.IsLoopback() {
+		return nil
+	}
+	discover := network.Discover
+	if a.links != nil {
+		discover = a.links
+	}
+	links, err := discover()
+	if err != nil {
+		return nil
+	}
+	name := arrivalLink(links, client, localAddr(r))
+	if name == "" {
+		return nil
+	}
+	in := slices.IndexFunc(next.Interfaces, func(i model.Interface) bool { return i.Enabled && i.Name == name })
+	if in < 0 {
+		return nil
+	}
+	zone := next.Interfaces[in].Zone
+	zi := slices.IndexFunc(next.Zones, func(z model.Zone) bool { return z.Name == zone })
+	if zi < 0 {
+		return nil
+	}
+	if z := next.Zones[zi]; !z.AntiLockout.Enabled || len(z.AntiLockout.Sources) == 0 || next.ManagementAdmitsOn(zone, client) {
+		return nil
+	}
+	return &model.ValidationError{Issues: []model.Issue{{
+		Path:    fmt.Sprintf("zones[%d].antiLockout.sources", zi),
+		Message: fmt.Sprintf("your address %s is not in zone %s's management sources, so this apply would cut you off", client, zone),
+	}}}
+}
+
+// arrivalLink names the link a connection from client reached the router
+// through, or "" when it cannot tell. A client inside the network of a link's
+// address is on that link, whichever of the router's addresses it opened. One
+// outside every network came through a gateway, to the address it was sent
+// to, and that address belongs to a link.
+func arrivalLink(links []network.Link, client, local netip.Addr) string {
+	best, bits := "", -1
+	for _, l := range links {
+		for _, s := range l.Addresses {
+			p, err := netip.ParsePrefix(s)
+			if err != nil || !p.Addr().IsGlobalUnicast() {
+				continue
+			}
+			if p.Addr() == client {
+				return ""
+			}
+			if p.Masked().Contains(client) && p.Bits() > bits {
+				best, bits = l.Name, p.Bits()
+			}
+		}
+	}
+	if best != "" || !local.IsValid() {
+		return best
+	}
+	for _, l := range links {
+		for _, s := range l.Addresses {
+			if p, err := netip.ParsePrefix(s); err == nil && p.Addr() == local {
+				return l.Name
+			}
+		}
+	}
+	return ""
+}
+
+// localAddr is the address this request was sent to, unmapped, or the zero
+// address when the connection does not say.
+func localAddr(r *http.Request) netip.Addr {
+	la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	if !ok {
+		return netip.Addr{}
+	}
+	ap, err := netip.ParseAddrPort(la.String())
+	if err != nil {
+		return netip.Addr{}
+	}
+	return ap.Addr().Unmap().WithZone("")
 }
 
 type confirmReply struct {

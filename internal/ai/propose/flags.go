@@ -85,7 +85,7 @@ func ruleFlags(draft *model.Config, p *Proposal, r *model.Rule, add func(code, t
 	if r.DestZone == "" && namesRouter(draft, p, r.Destination) {
 		add(FlagRouterItself, "The destination is this router itself.")
 	}
-	if r.Action != model.ActionAccept && (z != nil && z.AntiLockout || coversManagement(draft, p, r)) {
+	if r.Action != model.ActionAccept && (z != nil && z.AntiLockout.Enabled || coversManagement(draft, p, r)) {
 		add(FlagMayLockOut, "Could cut off your access to this router. Check it before applying.")
 	}
 }

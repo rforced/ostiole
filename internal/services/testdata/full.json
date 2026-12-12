@@ -1,5 +1,5 @@
 {
-  "version": 16,
+  "version": 17,
   "system": {
     "hostname": "edge",
     "management": {
@@ -20,7 +20,7 @@
     {
       "name": "lan",
       "description": "Local",
-      "antiLockout": true,
+      "antiLockout": { "enabled": true },
       "logDrops": true
     },
     {

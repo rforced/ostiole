@@ -41,6 +41,7 @@ describe('signing in with MFA', () => {
     lastSeen: '',
     expires: '',
     mfa: false,
+    address: '192.0.2.10',
   }
   const credential = {
     id: 'cred',
@@ -201,6 +202,7 @@ describe('first-run setup', () => {
     lastSeen: '',
     expires: '',
     mfa: false,
+    address: '192.0.2.10',
   }
 
   beforeEach(() => {

@@ -3,6 +3,8 @@ package nft
 import (
 	"strings"
 	"testing"
+
+	"ostiole/internal/model"
 )
 
 func TestBootstrap(t *testing.T) {
@@ -66,7 +68,7 @@ func TestFallbackKeepsManagementOnTheAntiLockoutInterfaces(t *testing.T) {
 	// No zone keeps anybody in: the ports open from anywhere rather than
 	// from nowhere, as on a router that was just installed.
 	for i := range cfg.Zones {
-		cfg.Zones[i].AntiLockout = false
+		cfg.Zones[i].AntiLockout = model.AntiLockout{}
 	}
 	if r := Fallback(cfg, nil); !strings.Contains(r, "\t\ttcp dport { 443, 22 } accept comment \"fallback:management\"") ||
 		strings.Contains(r, `"fallback:dhcp"`) {

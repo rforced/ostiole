@@ -639,6 +639,12 @@ export const useConfigStore = defineStore('config', () => {
     return interfaces.value.filter((i) => i.zone === name).map((i) => i.name)
   }
 
+  /** Whether a zone, given or named, keeps the web UI and SSH reachable. */
+  function antiLockoutOn(zone: Zone | string | undefined) {
+    const z = typeof zone === 'string' ? zones.value.find((x) => x.name === zone) : zone
+    return z?.antiLockout?.enabled === true
+  }
+
   /**
    * Rules and NAT entries written against a zone. They go with it when it
    * is deleted: none of them mean anything without their zone, and a rule
@@ -1989,6 +1995,7 @@ export const useConfigStore = defineStore('config', () => {
     peerDependents,
     upsertZone,
     zoneInterfaces,
+    antiLockoutOn,
     zoneDependents,
     removeZone,
     rulesForZone,

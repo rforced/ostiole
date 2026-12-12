@@ -236,7 +236,7 @@ function reverted() {
         <li v-for="z in preview.zones" :key="z.name">
           Zone <span class="font-mono">{{ z.name }}</span
           >: {{ z.description }}<span v-if="z.external">, external (outbound NAT)</span
-          ><span v-if="z.antiLockout">, anti-lockout on</span>
+          ><span v-if="config.antiLockoutOn(z)">, anti-lockout on</span>
         </li>
         <li v-for="i in preview.interfaces" :key="i.name">
           <span class="font-mono">{{ i.name }}</span> in <span class="font-mono">{{ i.zone }}</span

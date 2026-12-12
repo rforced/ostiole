@@ -161,6 +161,40 @@ func TestParseBringsAnOlderConfigurationUpToDate(t *testing.T) {
 	}
 }
 
+// A backup that kept anti-lockout as a bool restores with the block.
+func TestParseTurnsAnAntiLockoutBoolIntoABlock(t *testing.T) {
+	t.Parallel()
+	c := cfg()
+	for i := range c.Zones {
+		c.Zones[i].AntiLockout = model.AntiLockout{Enabled: true}
+	}
+	a, err := Create(c, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = bytes.Replace(raw, []byte(`"version":`+strconv.Itoa(model.SchemaVersion)), []byte(`"version":16`), 1)
+	raw = bytes.ReplaceAll(raw, []byte(`"antiLockout":{"enabled":true}`), []byte(`"antiLockout":true`))
+	if !bytes.Contains(raw, []byte(`"antiLockout":true`)) || bytes.Contains(raw, []byte(`"antiLockout":{`)) {
+		t.Fatalf("the backup is not at version 16: %s", raw)
+	}
+	got, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, z := range got.Config.Zones {
+		if !z.AntiLockout.Enabled {
+			t.Errorf("zone %s lost its anti-lockout", z.Name)
+		}
+	}
+	if got.Config.Version != model.SchemaVersion {
+		t.Errorf("version = %d, want %d", got.Config.Version, model.SchemaVersion)
+	}
+}
+
 func TestSummaryCounts(t *testing.T) {
 	t.Parallel()
 	c := cfg()

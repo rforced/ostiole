@@ -1,5 +1,5 @@
 {
-  "version": 16,
+  "version": 17,
   "system": {
     "hostname": "proxy-fw",
     "management": {
@@ -14,7 +14,7 @@
     },
     {
       "name": "lan",
-      "antiLockout": true
+      "antiLockout": { "enabled": true }
     }
   ],
   "interfaces": [

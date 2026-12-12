@@ -16,6 +16,7 @@ describe('streamLost', () => {
       lastSeen: '',
       expires: '',
       mfa: false,
+      address: '192.0.2.10',
     })
   })
 

@@ -99,7 +99,7 @@ var routeDocs = map[string]routeDoc{
 	"GET /api/v1/auth/login":     {summary: "Report the hostname the sign-in page shows, and whether an account has a passkey made on the host name the page was opened at.", public: true},
 	"POST /api/v1/auth/login":    {summary: "Sign in and receive a session cookie.", public: true},
 	"POST /api/v1/auth/logout":   {summary: "End the current session.", role: auth.RoleViewer, session: true},
-	"GET /api/v1/auth/me":        {summary: "Describe the current session and the role it acts with.", role: auth.RoleViewer, session: true},
+	"GET /api/v1/auth/me":        {summary: "Describe the current session and the role it acts with, and the address this request came from.", role: auth.RoleViewer, session: true},
 	"POST /api/v1/auth/password": {summary: "Change the signed-in account's password.", role: auth.RoleViewer, session: true},
 
 	"POST /api/v1/auth/login/start":           {summary: "Start a sign-in with a passkey alone: a token and the request options for the browser, naming no account and listing no passkey, so the browser offers the passkeys it keeps for this host name. The request has to come to a host name, not an address.", public: true},
@@ -216,7 +216,7 @@ var routeDocs = map[string]routeDoc{
 
 	"POST /api/v1/config/starter":               {summary: "Build a first configuration from the wizard's answers.", role: auth.RoleOperator},
 	"POST /api/v1/check":                        {summary: "Validate a configuration and render it without applying. Changes only an administrator may apply are refused.", role: auth.RoleOperator},
-	"POST /api/v1/apply":                        {summary: "Apply a configuration, optionally with a confirmation window. baseRevision is required: the ETag from GET /api/v1/config the draft was read from, with or without its quotes. When the configuration has changed since, the reply is 409 with code stale. An optional tag of up to 64 bytes comes back in GET /api/v1/status while the apply awaits confirmation, so a client whose reply was lost can tell whether its apply was made. Command crons, backups that carry accounts, updates, the remote backup, notifications, management access and anti-lockout need an administrator.", role: auth.RoleOperator},
+	"POST /api/v1/apply":                        {summary: "Apply a configuration, optionally with a confirmation window. baseRevision is required: the ETag from GET /api/v1/config the draft was read from, with or without its quotes. When the configuration has changed since, the reply is 409 with code stale. An optional tag of up to 64 bytes comes back in GET /api/v1/status while the apply awaits confirmation, so a client whose reply was lost can tell whether its apply was made. Command crons, backups that carry accounts, updates, the remote backup, notifications, management access and anti-lockout need an administrator. An apply is 422 with an issue at zones[i].antiLockout.sources when the zone the request arrived through limits management to sources that leave out the caller's address.", role: auth.RoleOperator},
 	"POST /api/v1/apply/confirm":                {summary: "Confirm the pending apply.", role: auth.RoleOperator},
 	"POST /api/v1/apply/revert":                 {summary: "Undo the pending apply.", role: auth.RoleOperator},
 	"GET /api/v1/apply/drift":                   {summary: "What applying the saved configuration again would change: this release's render of it against what the last apply rendered, line by line.", role: auth.RoleOperator},

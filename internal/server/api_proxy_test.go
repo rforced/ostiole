@@ -80,7 +80,7 @@ func proxyConfig() *model.Config {
 	return &model.Config{
 		Version: model.SchemaVersion,
 		System:  model.System{Hostname: "fw", Management: model.Management{WebPort: 8443, SSHPort: 22}},
-		Zones:   []model.Zone{{Name: "wan", External: true}, {Name: "lan", AntiLockout: true}},
+		Zones:   []model.Zone{{Name: "wan", External: true}, {Name: "lan", AntiLockout: model.AntiLockout{Enabled: true}}},
 		Interfaces: []model.Interface{
 			{Name: "eth1", Zone: "lan", Enabled: true,
 				IPv4: model.IPv4{Mode: model.AddrStatic, Address: "192.168.1.1/24"},

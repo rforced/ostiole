@@ -104,7 +104,7 @@ describe('InterfaceDialog anti-lockout', () => {
     useConfigStore().replaceDraft({
       ...emptyConfig(),
       version: 12,
-      zones: [{ name: 'lan', antiLockout: true }, { name: 'dmz' }],
+      zones: [{ name: 'lan', antiLockout: { enabled: true } }, { name: 'dmz' }],
       interfaces: [iface({ zone })],
     })
     const wrapper = mount(InterfaceDialog, {
@@ -289,7 +289,7 @@ describe('InterfaceDialog blockPrivate on anti-lockout zone', () => {
     useConfigStore().replaceDraft({
       ...emptyConfig(),
       version: 16,
-      zones: [{ name: 'wan', external: true, antiLockout: true }],
+      zones: [{ name: 'wan', external: true, antiLockout: { enabled: true } }],
       interfaces: [wan],
     })
     const wrapper = mount(InterfaceDialog, {

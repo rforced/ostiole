@@ -1,9 +1,9 @@
 {
-  "version": 16,
+  "version": 17,
   "system": { "hostname": "fw", "management": { "webPort": 443, "sshPort": 22 } },
   "zones": [
     { "name": "wan", "external": true },
-    { "name": "lan", "antiLockout": true }
+    { "name": "lan", "antiLockout": { "enabled": true } }
   ],
   "interfaces": [
     { "name": "eth0", "zone": "wan", "enabled": true, "ipv4": { "mode": "static", "address": "203.0.113.5/32", "gateway": "203.0.113.1" }, "ipv6": { "mode": "none" } },

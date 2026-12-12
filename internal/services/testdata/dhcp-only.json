@@ -1,7 +1,7 @@
 {
-  "version": 16,
+  "version": 17,
   "system": { "dnsServers": ["8.8.8.8"], "management": { "webPort": 443, "sshPort": 22 } },
-  "zones": [{ "name": "wan", "external": true }, { "name": "lan", "antiLockout": true }],
+  "zones": [{ "name": "wan", "external": true }, { "name": "lan", "antiLockout": { "enabled": true } }],
   "interfaces": [
     { "name": "eth0", "zone": "wan", "enabled": true, "ipv4": { "mode": "dhcp" }, "ipv6": { "mode": "none" } },
     { "name": "eth1", "zone": "lan", "enabled": true, "ipv4": { "mode": "static", "address": "10.0.0.1/24" }, "ipv6": { "mode": "none" } }

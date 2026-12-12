@@ -1,0 +1,15 @@
+{
+  "version": 17,
+  "system": { "hostname": "fw", "management": { "webPort": 9443, "sshPort": 22 } },
+  "zones": [
+    { "name": "wan", "external": true, "logDrops": true, "antiLockout": { "enabled": true, "sources": ["2001:db8:c::/64"] } }
+  ],
+  "interfaces": [
+    { "name": "eth0", "zone": "wan", "enabled": true, "ipv4": { "mode": "dhcp" }, "ipv6": { "mode": "slaac" } }
+  ],
+  "protection": {
+    "zones": ["wan"],
+    "synFlood": { "rate": 30, "unit": "second", "burst": 60, "perSource": true }
+  },
+  "nat": { "outbound": { "mode": "automatic" } }
+}

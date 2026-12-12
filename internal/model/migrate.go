@@ -239,6 +239,26 @@ var migrations = map[int]func(doc map[string]any){
 			proxy["access"] = kept
 		}
 	},
+	// 17 turned a zone's antiLockout into a block that can carry the
+	// sources it is limited to. A value of any other type stays, for the
+	// decoder to refuse.
+	16: func(doc map[string]any) {
+		zones, _ := doc["zones"].([]any)
+		for _, item := range zones {
+			zone, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			on, isBool := zone["antiLockout"].(bool)
+			switch {
+			case !isBool:
+			case on:
+				zone["antiLockout"] = map[string]any{"enabled": true}
+			default:
+				delete(zone, "antiLockout")
+			}
+		}
+	},
 }
 
 // Migrate brings a configuration written at an older version up to

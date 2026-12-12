@@ -13,7 +13,7 @@ func protectedConfig() *Config {
 		System:  System{Hostname: "fw", Management: Management{WebPort: 443, SSHPort: 22}},
 		Zones: []Zone{
 			{Name: "wan", External: true},
-			{Name: "lan", AntiLockout: true},
+			{Name: "lan", AntiLockout: AntiLockout{Enabled: true}},
 		},
 		Interfaces: []Interface{
 			{Name: "eth0", Zone: "wan", Enabled: true, IPv4: IPv4{Mode: AddrDHCP}, IPv6: IPv6{Mode: AddrNone}},

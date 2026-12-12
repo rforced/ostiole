@@ -255,7 +255,7 @@ func (r *renderer) protectZone(zone string) {
 // the zone's connection flood limit: a zone that faces the internet, with
 // the flood defence on for it.
 func (r *renderer) lockoutFlooded(z model.Zone) bool {
-	return z.External && z.AntiLockout && r.cfg.Protection.SynFlood != nil && r.protects(z.Name)
+	return z.External && z.AntiLockout.Enabled && r.cfg.Protection.SynFlood != nil && r.protects(z.Name)
 }
 
 // lockoutFlood holds new connections to the management ports of a zone

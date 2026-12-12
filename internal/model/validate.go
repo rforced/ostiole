@@ -85,6 +85,7 @@ func (c *Config) Validate() error {
 			v.add(path+".name", "duplicate zone %q", z.Name)
 		}
 		zones[z.Name] = true
+		v.antiLockout(path+".antiLockout", z.AntiLockout)
 		v.busyHosts(path, z)
 	}
 
@@ -2045,6 +2046,38 @@ func (v *validator) enslaved(c *Config, ifaces map[string]bool) map[string]strin
 	}
 	_ = ifaces
 	return masters
+}
+
+// MaxManagementSources caps a zone's list of management sources.
+const MaxManagementSources = 64
+
+// antiLockout checks the sources a zone's management is limited to. An
+// entry that says "any address" is refused, since an empty list says it,
+// and an IPv4-mapped one, which nft puts in the IPv6 set where no packet
+// matches it.
+func (v *validator) antiLockout(path string, a AntiLockout) {
+	if len(a.Sources) == 0 {
+		return
+	}
+	spath := path + ".sources"
+	if !a.Enabled {
+		v.add(spath, "a list of sources needs anti-lockout switched on; with it off the list would read as a limit that is not there")
+	}
+	if len(a.Sources) > MaxManagementSources {
+		v.add(spath, "at most %d sources", MaxManagementSources)
+	}
+	for i, e := range a.Sources {
+		epath := fmt.Sprintf("%s[%d]", spath, i)
+		p, err := ParseAddress(e)
+		switch {
+		case err != nil:
+			v.add(epath, "%v", err)
+		case p.Bits() == 0:
+			v.add(epath, "%q is every address; leave the list empty to allow any address", e)
+		case p.Addr().Is4In6():
+			v.add(epath, "%q is an IPv4-mapped address; write it as %s", e, p.Addr().Unmap())
+		}
+	}
 }
 
 // busyHosts checks a zone's connection tally. The count is kept per

@@ -53,8 +53,8 @@ func Starter(o StarterOptions) *Config {
 			Management: Management{WebPort: web, SSHPort: 22, SSHPasswords: o.SSHPasswords},
 		},
 		Zones: []Zone{
-			{Name: "wan", Description: "Internet", External: true, AntiLockout: o.ManagementFromWAN},
-			{Name: "lan", Description: "Local network", AntiLockout: true},
+			{Name: "wan", Description: "Internet", External: true, AntiLockout: AntiLockout{Enabled: o.ManagementFromWAN}},
+			{Name: "lan", Description: "Local network", AntiLockout: AntiLockout{Enabled: true}},
 		},
 		Rules: []Rule{
 			{

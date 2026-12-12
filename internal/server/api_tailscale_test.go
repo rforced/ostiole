@@ -141,7 +141,7 @@ func tailscaleConfig() *model.Config {
 	return &model.Config{
 		Version: model.SchemaVersion,
 		System:  model.System{Hostname: "fw", Management: model.Management{WebPort: 443, SSHPort: 22}},
-		Zones:   []model.Zone{{Name: "lan", AntiLockout: true}, {Name: "tailnet"}},
+		Zones:   []model.Zone{{Name: "lan", AntiLockout: model.AntiLockout{Enabled: true}}, {Name: "tailnet"}},
 		Interfaces: []model.Interface{
 			{Name: "eth1", Zone: "lan", Enabled: true,
 				IPv4: model.IPv4{Mode: model.AddrStatic, Address: "192.168.1.1/24"},

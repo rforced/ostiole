@@ -907,7 +907,7 @@ describe('config store traffic shaping', () => {
     const config = useConfigStore()
     config.replaceDraft(configOf(draft()))
     expect(config.sectionFor('zones[lan].busy.connections')).toBe('/traffic/shaping')
-    expect(config.sectionFor('zones[lan].antiLockout')).toBe('/interfaces')
+    expect(config.sectionFor('zones[lan].antiLockout.enabled')).toBe('/interfaces')
   })
 
   // A network is an interface, but it is made and edited on Wireless.

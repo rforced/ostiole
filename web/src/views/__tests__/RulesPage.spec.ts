@@ -32,7 +32,7 @@ const config: {
 } = {
   version: 3,
   zones: [
-    { name: 'lan', antiLockout: true },
+    { name: 'lan', antiLockout: { enabled: true } },
     { name: 'wan', external: true },
   ],
   interfaces: [
@@ -396,8 +396,8 @@ describe('RulesPage system rules', () => {
     const wrapper = await mountPage()
     expect(api.systemRules).toHaveBeenCalledTimes(1)
     const store = useConfigStore()
-    store.upsertZone({ name: 'lan', antiLockout: false })
-    store.upsertZone({ name: 'lan', antiLockout: true })
+    store.upsertZone({ name: 'lan' })
+    store.upsertZone({ name: 'lan', antiLockout: { enabled: true } })
     await vi.waitFor(() => expect(api.systemRules).toHaveBeenCalledTimes(2))
     // One read for the two edits, and it was given the draft, not the saved state.
     expect(api.systemRules).toHaveBeenLastCalledWith(store.draft)

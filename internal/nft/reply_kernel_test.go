@@ -107,7 +107,7 @@ func twoLinesConfig(oneZone bool) *model.Config {
 	cfg := &model.Config{
 		Version: model.SchemaVersion,
 		System:  model.System{Hostname: "fw", Management: model.Management{WebPort: 443, SSHPort: 22}},
-		Zones:   []model.Zone{{Name: "wan", External: true}, {Name: "lan", AntiLockout: true}},
+		Zones:   []model.Zone{{Name: "wan", External: true}, {Name: "lan", AntiLockout: model.AntiLockout{Enabled: true}}},
 		Interfaces: []model.Interface{
 			{
 				Name: "eth0", Zone: "wan", Enabled: true,

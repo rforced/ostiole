@@ -65,8 +65,11 @@ func TestAdminChanges(t *testing.T) {
 		// Who gets in.
 		{"ssh passwords", func(c *Config) { c.System.Management.SSHPasswords = !c.System.Management.SSHPasswords }, []string{"management access"}},
 		{"the web port", func(c *Config) { c.System.Management.WebPort = 8443 }, []string{"management access"}},
-		{"anti-lockout on the wan", func(c *Config) { c.Zones[0].AntiLockout = true }, []string{"anti-lockout"}},
-		{"anti-lockout off the lan", func(c *Config) { c.Zones[1].AntiLockout = false }, []string{"anti-lockout"}},
+		{"anti-lockout on the wan", func(c *Config) { c.Zones[0].AntiLockout.Enabled = true }, []string{"anti-lockout"}},
+		{"anti-lockout off the lan", func(c *Config) { c.Zones[1].AntiLockout.Enabled = false }, []string{"anti-lockout"}},
+		{"a source added to the lan's anti-lockout", func(c *Config) {
+			c.Zones[1].AntiLockout.Sources = []string{"192.0.2.0/24"}
+		}, []string{"anti-lockout"}},
 		{"the wan moved into the anti-lockout zone", func(c *Config) { c.Interfaces[1].Zone = "lan" }, []string{"anti-lockout"}},
 		{"a new interface in the anti-lockout zone", func(c *Config) {
 			c.Interfaces = append(c.Interfaces, Interface{Name: "eth2", Zone: "lan", Enabled: true})

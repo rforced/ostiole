@@ -8,7 +8,7 @@ import ErrorLine from '@/components/ErrorLine.vue'
 import FormField from '@/components/FormField.vue'
 import ToggleRow from '@/components/ToggleRow.vue'
 import { nameProblem } from '@/lib/names'
-import type { Zone } from '@/lib/types.gen'
+import type { AntiLockout, Zone } from '@/lib/types.gen'
 import { ADMIN_ONLY, adminOnly, useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 
@@ -19,9 +19,12 @@ const open = defineModel('open', { type: Boolean, default: false })
 
 const auth = useAuthStore()
 const config = useConfigStore()
-const form = ref<Zone>(blank())
+/** The zone as the dialog edits it: a tick and a line of sources, not the block. */
+type ZoneForm = Omit<Zone, 'antiLockout'> & { antiLockout: boolean; sources: string }
+
+const form = ref<ZoneForm>(blank())
 // Anti-lockout is kept by zone name, so renaming such a zone changes it.
-const nameLocked = computed(() => !auth.isAdmin && props.zone?.antiLockout === true)
+const nameLocked = computed(() => !auth.isAdmin && config.antiLockoutOn(props.zone ?? undefined))
 /** Interfaces in this zone whose private-source block would run ahead of anti-lockout. */
 const privateBlocked = computed(() => {
   const zone = props.zone?.name || form.value.name.trim()
@@ -30,14 +33,35 @@ const privateBlocked = computed(() => {
 })
 const error = ref('')
 
-function blank(): Zone {
-  return { name: '', description: '', external: false, antiLockout: false, logDrops: false }
+function blank(): ZoneForm {
+  return {
+    name: '',
+    description: '',
+    external: false,
+    antiLockout: false,
+    sources: '',
+    logDrops: false,
+  }
+}
+
+function load(zone: Zone | null): ZoneForm {
+  const { antiLockout, ...rest } = zone ?? {}
+  return {
+    ...blank(),
+    ...rest,
+    antiLockout: antiLockout?.enabled === true,
+    sources: (antiLockout?.sources ?? []).join(', '),
+  }
+}
+
+function sourceList(text: string) {
+  return text.split(/[\s,]+/).filter(Boolean)
 }
 
 watch(
   () => [open.value, props.zone],
   () => {
-    if (open.value) form.value = { ...blank(), ...(props.zone ?? {}) }
+    if (open.value) form.value = load(props.zone)
     error.value = ''
   },
   { immediate: true },
@@ -53,9 +77,21 @@ function save() {
     error.value = `Zone ${name} already exists.`
     return
   }
-  const out = { ...form.value, name }
+  const { antiLockout, sources, ...rest } = form.value
+  const out: Zone = { ...rest, name }
   for (const k of ['description'] as const) if (!out[k]) delete out[k]
-  for (const k of ['external', 'antiLockout', 'logDrops'] as const) if (!out[k]) delete out[k]
+  for (const k of ['external', 'logDrops'] as const) if (!out[k]) delete out[k]
+  // A change to the block is an admin's, so anyone else writes it back as it was.
+  const was = props.zone?.antiLockout
+  if (!auth.isAdmin) {
+    if (was) out.antiLockout = was
+  } else if (antiLockout) {
+    const block: AntiLockout = { ...was, enabled: true }
+    const list = sourceList(sources)
+    if (list.length) block.sources = list
+    else delete block.sources
+    out.antiLockout = block
+  }
   config.upsertZone(out, previous)
   open.value = false
 }
@@ -102,6 +138,22 @@ function save() {
           "
           :disabled="!auth.isAdmin"
         />
+        <FormField
+          v-if="form.antiLockout"
+          id="zone-sources"
+          label="Management sources"
+          hint="Addresses or networks that may reach the web UI and SSH from this zone. Empty means any address."
+        >
+          <input
+            id="zone-sources"
+            v-model="form.sources"
+            :disabled="!auth.isAdmin"
+            class="input font-mono"
+            placeholder="Any address"
+            autocapitalize="none"
+            spellcheck="false"
+          />
+        </FormField>
         <AppNotice v-if="form.antiLockout && privateBlocked.length">
           Blocking private sources is on for {{ privateBlocked.join(', ') }} and runs ahead of
           anti-lockout, so management from a private upstream will be dropped.

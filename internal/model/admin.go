@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"strings"
 )
 
 // AdminChanges names what in the change from old to next only an
@@ -98,13 +99,15 @@ func providerCredentials(cfg *Config) map[string]DNSProvider {
 }
 
 // antiLockout keys the interfaces the management ports stay open on by
-// their zone: the zones with anti-lockout, and which interfaces are in
-// them, decide alike who reaches the router to manage it.
+// their zone, with the sources the zone limits them to: the zones with
+// anti-lockout, which interfaces are in them and who may come in on them
+// decide alike who reaches the router to manage it.
 func antiLockout(cfg *Config) map[string][]string {
 	out := map[string][]string{}
 	for _, z := range cfg.Zones {
-		if z.AntiLockout {
-			out[z.Name] = slices.Sorted(slices.Values(cfg.ZoneInterfaces(z.Name)))
+		if z.AntiLockout.Enabled {
+			key := slices.Sorted(slices.Values(cfg.ZoneInterfaces(z.Name)))
+			out[z.Name] = append(key, "sources:"+strings.Join(slices.Sorted(slices.Values(z.AntiLockout.Sources)), ","))
 		}
 	}
 	return out

@@ -1049,7 +1049,7 @@ func (r *renderer) antiLockout() {
 		return
 	}
 	for _, z := range r.cfg.Zones {
-		if !z.AntiLockout {
+		if !z.AntiLockout.Enabled {
 			continue
 		}
 		ifs := r.cfg.ZoneInterfaces(z.Name)
@@ -1059,11 +1059,32 @@ func (r *renderer) antiLockout() {
 		if z.External {
 			r.lockoutFlood(z.Name, ifs, ports)
 		}
-		r.line(fmt.Sprintf("iifname %s tcp dport %s counter accept comment \"anti-lockout:%s\"",
-			ifnameSet(ifs), setOrSingle(ports), z.Name))
+		accept := func(from string) {
+			r.line(fmt.Sprintf("iifname %s %stcp dport %s counter accept comment \"anti-lockout:%s\"",
+				ifnameSet(ifs), from, setOrSingle(ports), z.Name))
+		}
+		source := "any"
+		if len(z.AntiLockout.Sources) == 0 {
+			accept("")
+		} else {
+			v4, v6 := splitFamilies(z.AntiLockout.Sources)
+			if len(v4) > 0 {
+				accept("ip saddr " + setOrSingle(v4) + " ")
+			}
+			if len(v6) > 0 {
+				accept("ip6 saddr " + setOrSingle(v6) + " ")
+			}
+			source = strings.Join(slices.Concat(v4, v6), ", ")
+			switch {
+			case len(v6) == 0:
+				source += " (IPv6 closed)"
+			case len(v4) == 0:
+				source += " (IPv4 closed)"
+			}
+		}
 		r.sys(SystemRule{
 			Chain: "input", Zones: []string{z.Name}, Action: "accept", Protocol: string(model.ProtocolTCP),
-			Source: "any", Destination: firewallDest(ports),
+			Source: source, Destination: firewallDest(ports),
 			Description: "Anti-lockout, keeps the web UI and SSH reachable",
 			Keys:        []string{"input/anti-lockout:" + z.Name}, Setting: "zone",
 		})
@@ -1560,10 +1581,27 @@ func (r *renderer) buildMatch(rule *model.Rule, withDestZone bool) (match, bool)
 		}
 		m.prefix = append(m.prefix, "oifname "+ifnameSet(ifs))
 	}
+	for _, e := range []model.Endpoint{rule.Source, rule.Destination} {
+		if r.emptyPortAlias(e) {
+			r.line(fmt.Sprintf("# rule %s skipped: ports alias %q has no entries", rule.ID, e.PortAlias))
+			return m, false
+		}
+	}
 	m.src = r.endpointAddr("saddr", rule.Source)
 	m.dst = r.endpointAddr("daddr", rule.Destination)
 	m.l4 = r.l4(rule)
 	return m, true
+}
+
+// emptyPortAlias reports an endpoint that matches ports in a written alias
+// with nothing in it. Such a rule matches no packet, as an empty address
+// alias does; inverted, it matches every port.
+func (r *renderer) emptyPortAlias(e model.Endpoint) bool {
+	if e.PortAlias == "" || e.NotPorts {
+		return false
+	}
+	a, ok := r.cfg.Alias(e.PortAlias)
+	return ok && !a.Fetched() && len(r.entriesOf(*a)) == 0
 }
 
 // emit writes the rule once, or once per address family when the two ends

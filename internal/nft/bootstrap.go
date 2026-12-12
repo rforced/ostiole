@@ -29,31 +29,47 @@ func Bootstrap(ports []uint16) string {
 // Fallback renders what goes into the kernel when the saved ruleset will
 // not, so a router never runs without a firewall. It accepts what
 // Bootstrap accepts and forwards nothing. With a configuration, the
-// management ports are the ones it names, open only on the interfaces of
-// its anti-lockout zones, which also answer DHCP so a client can get an
-// address to reach the UI from. Without one, or with no marked zone that
-// has an interface, the ports are open from anywhere, as on a router that
-// was just installed.
+// management ports are the ones it names, open on the interfaces of each
+// anti-lockout zone to the sources that zone limits them to, and only the
+// zones that are not external also answer DHCP, so a client can get an
+// address to reach the UI from. Without one, or with no anti-lockout zone
+// that has an interface, the ports are open from any address on every
+// interface, as on a router that was just installed. That is acceptable
+// only because the setup code and sshd's own authentication stand in front
+// of it.
 func Fallback(cfg *model.Config, ports []uint16) string {
-	var ifaces []string
+	var zones []lockZone
 	if cfg != nil {
 		m := cfg.System.Management
 		if m.WebPort != 0 || m.SSHPort != 0 {
 			ports = []uint16{m.WebPort, m.SSHPort}
 		}
 		for _, z := range cfg.Zones {
-			if z.AntiLockout {
-				ifaces = append(ifaces, cfg.ZoneInterfaces(z.Name)...)
+			if !z.AntiLockout.Enabled {
+				continue
+			}
+			if ifs := cfg.ZoneInterfaces(z.Name); len(ifs) > 0 {
+				zones = append(zones, lockZone{ifaces: ifs, sources: z.AntiLockout.Sources, external: z.External})
 			}
 		}
 	}
 	return minimal("# Fallback ruleset: the saved one did not load. The next apply replaces it.",
-		"fallback", ports, ifaces)
+		"fallback", ports, zones)
+}
+
+// lockZone is one anti-lockout zone as minimal writes it: where its
+// management comes in, from which sources, and whether it faces the
+// internet.
+type lockZone struct {
+	ifaces   []string
+	sources  []string
+	external bool
 }
 
 // minimal renders the input-only table Bootstrap and Fallback share. With
-// ifaces, management is accepted on them alone, and DHCP with it.
-func minimal(title, tag string, ports []uint16, ifaces []string) string {
+// zones, management is accepted on each one's interfaces from its own
+// sources, and DHCP on those that are not external.
+func minimal(title, tag string, ports []uint16, zones []lockZone) string {
 	seen := map[uint16]bool{}
 	var list []string
 	for _, p := range ports {
@@ -62,9 +78,30 @@ func minimal(title, tag string, ports []uint16, ifaces []string) string {
 			list = append(list, fmt.Sprint(p))
 		}
 	}
-	from := ""
-	if len(ifaces) > 0 {
-		from = "iifname " + ifnameSet(ifaces) + " "
+	var accepts []string
+	var dhcp []string
+	if len(zones) == 0 {
+		zones = []lockZone{{}}
+	}
+	for _, z := range zones {
+		from := ""
+		if len(z.ifaces) > 0 {
+			from = "iifname " + ifnameSet(z.ifaces) + " "
+		}
+		if !z.external && len(z.ifaces) > 0 {
+			dhcp = append(dhcp, z.ifaces...)
+		}
+		if len(z.sources) == 0 {
+			accepts = append(accepts, from)
+			continue
+		}
+		v4, v6 := splitFamilies(z.sources)
+		if len(v4) > 0 {
+			accepts = append(accepts, from+"ip saddr "+setOrSingle(v4)+" ")
+		}
+		if len(v6) > 0 {
+			accepts = append(accepts, from+"ip6 saddr "+setOrSingle(v6)+" ")
+		}
 	}
 	var b strings.Builder
 	b.WriteString(Header + "\n")
@@ -91,10 +128,12 @@ func minimal(title, tag string, ports []uint16, ifaces []string) string {
 	b.WriteString("\t\ticmpv6 type " + icmpv6Needed + " accept comment \"" + tag + ":icmpv6\"\n")
 	b.WriteString("\t\tip6 saddr fe80::/10 ip6 daddr fe80::/10 udp sport 547 udp dport 546 accept comment \"" + tag + ":dhcpv6-client\"\n")
 	if len(list) > 0 {
-		b.WriteString("\t\t" + from + "tcp dport " + setOrSingle(list) + " accept comment \"" + tag + ":management\"\n")
+		for _, from := range accepts {
+			b.WriteString("\t\t" + from + "tcp dport " + setOrSingle(list) + " accept comment \"" + tag + ":management\"\n")
+		}
 	}
-	if from != "" {
-		b.WriteString("\t\t" + from + "udp dport { 67, 547 } accept comment \"" + tag + ":dhcp\"\n")
+	if len(dhcp) > 0 {
+		b.WriteString("\t\tiifname " + ifnameSet(dhcp) + " udp dport { 67, 547 } accept comment \"" + tag + ":dhcp\"\n")
 	}
 	b.WriteString("\t}\n")
 	b.WriteString("\tchain forward {\n")

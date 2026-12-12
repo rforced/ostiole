@@ -1,5 +1,5 @@
 {
-  "version": 16,
+  "version": 17,
   "system": {
     "hostname": "policy",
     "management": {
@@ -20,7 +20,7 @@
     },
     {
       "name": "lan",
-      "antiLockout": true
+      "antiLockout": { "enabled": true }
     },
     {
       "name": "guest"

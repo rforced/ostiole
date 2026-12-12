@@ -1,5 +1,5 @@
 {
-  "version": 16,
+  "version": 17,
   "system": {
     "hostname": "options-fw",
     "management": {
@@ -9,7 +9,7 @@
   },
   "zones": [
     {"name": "wan", "external": true},
-    {"name": "lan", "antiLockout": true},
+    {"name": "lan", "antiLockout": { "enabled": true }},
     {"name": "lab"}
   ],
   "interfaces": [

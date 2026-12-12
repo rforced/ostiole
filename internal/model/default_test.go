@@ -12,7 +12,7 @@ func TestStarterManagementFromWANIsTheZoneSwitch(t *testing.T) {
 	t.Parallel()
 	on := Starter(StarterOptions{LAN: "eth1", LANAddress: "192.168.1.1/24", WAN: "eth0", ManagementFromWAN: true})
 	wan, ok := on.Zone("wan")
-	if !ok || !wan.AntiLockout {
+	if !ok || !wan.AntiLockout.Enabled {
 		t.Fatalf("wan zone = %+v, want anti-lockout on", wan)
 	}
 	for _, r := range on.Rules {
@@ -30,7 +30,7 @@ func TestStarterManagementFromWANIsTheZoneSwitch(t *testing.T) {
 	}
 
 	off := Starter(StarterOptions{LAN: "eth1", LANAddress: "192.168.1.1/24", WAN: "eth0"})
-	if wan, _ := off.Zone("wan"); wan.AntiLockout {
+	if wan, _ := off.Zone("wan"); wan.AntiLockout.Enabled {
 		t.Error("the wan zone got anti-lockout without being asked")
 	}
 	if in, _ := off.Interface("eth0"); !in.BlockPrivate {

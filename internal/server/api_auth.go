@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -91,6 +92,16 @@ func remoteIP(r *http.Request) string {
 	return host
 }
 
+// clientAddr is the address a request came from, unmapped and without an
+// IPv6 zone, the form a source list is matched against.
+func clientAddr(r *http.Request) (netip.Addr, bool) {
+	addr, err := netip.ParseAddr(remoteIP(r))
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap().WithZone(""), true
+}
+
 // clientOf is where a sign-in came from, as its session keeps it.
 func clientOf(r *http.Request) auth.Client {
 	return auth.Client{Address: remoteIP(r), Agent: r.UserAgent()}
@@ -115,13 +126,19 @@ type sessionResponse struct {
 	// started at the command line, for as long as it runs.
 	BypassUntil time.Time `json:"bypassUntil,omitzero"`
 	BypassBy    string    `json:"bypassBy,omitempty"`
+	// Address is where this request came from, which is not always where
+	// the session was made.
+	Address string `json:"address"`
 }
 
-func (a *api) describe(sess *auth.Session) sessionResponse {
+func (a *api) describe(r *http.Request, sess *auth.Session) sessionResponse {
 	res := sessionResponse{
 		Username: sess.Username, Role: a.auth.Role(sess.Username),
 		Created: sess.Created, LastSeen: sess.LastSeen, Expires: sess.Expires,
-		MFA: a.auth.HasMFA(sess.Username),
+		MFA: a.auth.HasMFA(sess.Username), Address: remoteIP(r),
+	}
+	if addr, ok := clientAddr(r); ok {
+		res.Address = addr.String()
 	}
 	if b, ok := a.auth.Bypass(); ok {
 		res.BypassUntil, res.BypassBy = b.Until, b.By
@@ -176,7 +193,7 @@ func (a *api) setup(w http.ResponseWriter, r *http.Request) error {
 	}
 	a.recordAs(r, sess, audit.Setup, "")
 	setSessionCookie(w, r, sess)
-	writeJSON(w, http.StatusCreated, a.describe(sess))
+	writeJSON(w, http.StatusCreated, a.describe(r, sess))
 	return nil
 }
 
@@ -250,7 +267,7 @@ func (a *api) startSession(w http.ResponseWriter, r *http.Request, sess *auth.Se
 	}
 	a.recordAs(r, sess, audit.SignIn, how)
 	setSessionCookie(w, r, sess)
-	writeJSON(w, http.StatusOK, a.describe(sess))
+	writeJSON(w, http.StatusOK, a.describe(r, sess))
 }
 
 // pendingSignIn is what a sign-in that passed the password answers with: the
@@ -300,7 +317,7 @@ func (a *api) me(w http.ResponseWriter, r *http.Request) error {
 	if !ok {
 		return errUnauthorized
 	}
-	writeJSON(w, http.StatusOK, a.describe(sess))
+	writeJSON(w, http.StatusOK, a.describe(r, sess))
 	return nil
 }
 
@@ -330,7 +347,7 @@ func (a *api) changePassword(w http.ResponseWriter, r *http.Request) error {
 	}
 	a.recordAs(r, fresh, audit.Password, "")
 	setSessionCookie(w, r, fresh)
-	writeJSON(w, http.StatusOK, a.describe(fresh))
+	writeJSON(w, http.StatusOK, a.describe(r, fresh))
 	return nil
 }
 

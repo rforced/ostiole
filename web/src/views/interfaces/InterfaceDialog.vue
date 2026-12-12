@@ -39,7 +39,7 @@ const zoneField = ref<InstanceType<typeof ZoneField> | null>(null)
  */
 const enabledLocked = computed(() => {
   const zone = config.interfaces.find((i) => i.name === form.value.name)?.zone
-  return auth.isOperator && config.zones.some((z) => z.name === zone && z.antiLockout)
+  return auth.isOperator && config.antiLockoutOn(zone)
 })
 
 function blank(): InterfaceForm {
@@ -167,9 +167,7 @@ const external = computed(
 )
 
 /** Blocking private sources runs ahead of anti-lockout on this interface's zone. */
-const antiLockout = computed(
-  () => config.zones.find((z) => z.name === form.value.zone)?.antiLockout ?? false,
-)
+const antiLockout = computed(() => config.antiLockoutOn(form.value.zone))
 
 /**
  * The router holds IPv6 sources to the routes on an inside interface it

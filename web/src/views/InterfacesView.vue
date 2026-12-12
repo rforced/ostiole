@@ -434,7 +434,9 @@ function editZone(z: Zone | null) {
                 </td>
                 <td class="space-x-1" data-label="Flags">
                   <span v-if="z.external" class="badge">external</span>
-                  <span v-if="z.antiLockout" class="badge badge-ok">anti-lockout</span>
+                  <span v-if="config.antiLockoutOn(z)" class="badge badge-ok">{{
+                    z.antiLockout?.sources?.length ? 'anti-lockout limited' : 'anti-lockout'
+                  }}</span>
                   <span v-if="z.logDrops" class="badge">log drops</span>
                 </td>
                 <td class="actions" data-label="">
@@ -447,7 +449,8 @@ function editZone(z: Zone | null) {
                     :dependents="config.zoneDependents(z.name)"
                     :typed="z.name"
                     :disabled="
-                      config.zoneInterfaces(z.name).length > 0 || (z.antiLockout && !auth.isAdmin)
+                      config.zoneInterfaces(z.name).length > 0 ||
+                      (config.antiLockoutOn(z) && !auth.isAdmin)
                     "
                     @confirm="config.removeZone(z.name)"
                   />

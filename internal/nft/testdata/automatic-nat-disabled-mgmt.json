@@ -1,10 +1,10 @@
 {
-  "version": 16,
+  "version": 17,
   "system": { "management": { "webPort": 0, "sshPort": 0 } },
   "zones": [
     { "name": "wan", "external": true },
     { "name": "wan2", "external": true },
-    { "name": "lan", "antiLockout": true }
+    { "name": "lan", "antiLockout": { "enabled": true } }
   ],
   "interfaces": [
     { "name": "eth0", "zone": "wan", "enabled": true, "ipv4": { "mode": "dhcp" }, "ipv6": { "mode": "none" } },
