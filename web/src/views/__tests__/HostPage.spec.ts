@@ -100,6 +100,22 @@ describe('HostPage', () => {
     expect(waiting.text()).not.toContain('owned by NetworkManager')
   })
 
+  it('says the old manager is coming back while a revert runs', async () => {
+    const reverting = await page({
+      network: {
+        backend: 'networkd',
+        networkd: 'active',
+        owned: false,
+        managers: ['NetworkManager'],
+        pending: false,
+        reverting: true,
+      },
+    })
+    expect(reverting.text()).toContain('being returned to NetworkManager')
+    expect(reverting.text()).not.toContain('waiting to be confirmed')
+    expect(reverting.text()).not.toContain('owned by NetworkManager')
+  })
+
   // A waiting handover is a console matter: the page says which command
   // settles it rather than offering a button that may drop the session.
   it('points a pending handover at the console', async () => {

@@ -106,6 +106,9 @@ type NetworkState struct {
 	// Pending is whether a handover is waiting to be confirmed, in which
 	// case the only thing to do is confirm it or let it revert.
 	Pending bool `json:"pending"`
+	// Reverting is whether a revert is running: the previous manager, in
+	// Managers, is coming back and nothing is left to confirm.
+	Reverting bool `json:"reverting,omitempty"`
 }
 
 // Report is what this router has to say about itself.
@@ -229,37 +232,35 @@ func networkState(ctx context.Context, d Deps) NetworkState {
 			st.Networkd = "missing"
 		default:
 			st.Networkd = "inactive"
-			if install.ActiveState(ctx, d.Units, install.NetworkdUnit) == "active" {
+			// A reload leaves it in charge, as HandoverHolds counts it.
+			if state := install.ActiveState(ctx, d.Units, install.NetworkdUnit); state == "active" || state == "reloading" {
 				st.Networkd = "active"
 			}
 		}
 	}
 	// A record alone is not ownership: a revert leaves it behind with the
 	// old manager running again, and while one is armed networkd may be
-	// about to lose the addresses.
+	// about to lose the addresses. The timer is the only record of a
+	// handover waiting to be confirmed. It is read once, so the owner and
+	// Pending come from the same answer.
 	rec, err := install.LoadTakeoverRecord(d.Dir)
-	held := err == nil && rec != nil && d.Units != nil && install.HandoverHolds(ctx, d.Units, rec.Managers)
-	inFlight := held && d.Root && install.RevertInFlight(ctx, d.Units)
+	recorded := err == nil && rec != nil && d.Units != nil
+	armed := d.Units != nil && install.RevertArmed(ctx, d.Units)
+	reverting := recorded && install.RevertRunning(ctx, d.Units)
+	held := recorded && install.HandoverHolds(ctx, d.Units, rec.Managers)
+	inFlight := held && (armed || install.TakeoverRunning(ctx, d.Units))
 	switch {
+	case reverting:
+		st.Managers, st.Reverting = rec.Managers, true
 	case held && !inFlight:
 		st.Owned, st.Managers = true, rec.Managers
-	case held && revertArmed(ctx, d):
+	case held && armed:
 		// The managers it replaced are masked until the handover is
 		// confirmed or reverted, so only the record names them.
 		st.Managers = rec.Managers
 	case d.Units != nil:
 		st.Managers = install.NetworkTakeoverTargets(ctx, d.Units)
 	}
-	st.Pending = revertArmed(ctx, d)
+	st.Pending = armed && !reverting
 	return st
-}
-
-// revertArmed reports whether a network handover is waiting to be
-// confirmed. The timer is the only record of that, and it is the thing
-// that will put the old manager back if nobody says otherwise.
-func revertArmed(ctx context.Context, d Deps) bool {
-	if !d.Root || d.Units == nil {
-		return false
-	}
-	return install.ActiveState(ctx, d.Units, install.RevertTimerUnit+".timer") == "active"
 }

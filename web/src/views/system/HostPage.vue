@@ -29,12 +29,15 @@ const root = computed(() => report.value?.root === true)
 const units = computed(() => report.value?.units ?? [])
 const network = computed(() => report.value?.network)
 // A handover networkd holds until it is confirmed is not Ostiole's yet, and the
-// managers listed are the ones it replaced.
+// managers listed are the ones it replaced. Once the revert runs they are the
+// ones coming back.
 const owner = computed(() => {
   const n = network.value
   if (n?.owned) return 'owned by Ostiole'
   if (n?.pending && n.networkd === 'active')
     return 'owned by systemd-networkd, waiting to be confirmed'
+  if (n?.reverting)
+    return 'being returned to ' + (n.managers?.join(', ') || 'the previous network manager')
   return 'owned by ' + (n?.managers?.join(', ') || '—')
 })
 const present = computed(() => {

@@ -96,6 +96,8 @@ func printHost(cmd *cobra.Command, rep host.Report) {
 			verb = "retired by Ostiole"
 		case rep.Network.Waiting():
 			verb = "replaced, restored unless confirmed"
+		case rep.Network.Reverting:
+			verb = "coming back"
 		}
 		fmt.Fprintf(out, "            %s: %s\n", verb, strings.Join(rep.Network.Managers, ", "))
 	}
@@ -121,7 +123,10 @@ func addressOwner(net host.NetworkState) string {
 		return "owned by Ostiole"
 	}
 	if net.Waiting() {
-		return "systemd-networkd, waiting to be confirmed"
+		return "owned by systemd-networkd, waiting to be confirmed"
+	}
+	if net.Reverting {
+		return "being returned to " + or(strings.Join(net.Managers, ", "), "the previous network manager")
 	}
 	if len(net.Managers) == 0 {
 		return "owned by something Ostiole does not drive"

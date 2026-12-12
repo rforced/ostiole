@@ -1305,10 +1305,20 @@ func timerArmed(state string) bool { return state == "active" || state == "activ
 // manual revert is running or stopping. While it is true the replaced
 // managers' packages stay.
 func RevertInFlight(ctx context.Context, sc Systemctl) bool {
-	if timerArmed(ActiveState(ctx, sc, RevertTimerUnit+".timer")) {
-		return true
-	}
-	return busy(ctx, sc, RevertTimerUnit+".service", RevertNowUnit+".service", TakeoverUnit+".service")
+	return RevertArmed(ctx, sc) || RevertRunning(ctx, sc) || TakeoverRunning(ctx, sc)
+}
+
+// RevertArmed reports whether the revert timer will still fire: a handover
+// is waiting to be confirmed. The revert's own first step stops the timer,
+// so a revert that is running is not armed.
+func RevertArmed(ctx context.Context, sc Systemctl) bool {
+	return timerArmed(ActiveState(ctx, sc, RevertTimerUnit+".timer"))
+}
+
+// TakeoverRunning reports whether the detached switch to networkd is
+// starting, running or stopping.
+func TakeoverRunning(ctx context.Context, sc Systemctl) bool {
+	return busy(ctx, sc, TakeoverUnit+".service")
 }
 
 // RevertRunning reports whether a revert, the timer's or a manual one, has

@@ -22,7 +22,7 @@ func TestPrintHostSaysAHandoverIsWaiting(t *testing.T) {
 		Networkd: "active", Backend: "networkd", Pending: true, Managers: []string{"NetworkManager"},
 	}})
 	for _, want := range []string{
-		"systemd-networkd, waiting to be confirmed",
+		"owned by systemd-networkd, waiting to be confirmed",
 		"replaced, restored unless confirmed: NetworkManager",
 		"a handover is waiting: ostiole takeover --network --confirm",
 	} {
@@ -32,5 +32,31 @@ func TestPrintHostSaysAHandoverIsWaiting(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "does not drive") || strings.Contains(out.String(), "still running") {
 		t.Errorf("a waiting handover reads as nobody's or the manager's:\n%s", out.String())
+	}
+}
+
+// Once the revert runs nothing is waiting: the previous manager is on its
+// way back, and the report says so instead of pointing at a confirm that
+// would answer "the revert had already started".
+func TestPrintHostSaysARevertIsRunning(t *testing.T) {
+	t.Parallel()
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+	printHost(cmd, host.Report{Network: host.NetworkState{
+		Networkd: "active", Backend: "networkd", Reverting: true, Managers: []string{"NetworkManager"},
+	}})
+	for _, want := range []string{
+		"being returned to NetworkManager",
+		"coming back: NetworkManager",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("no %q in\n%s", want, out.String())
+		}
+	}
+	for _, bad := range []string{"waiting", "--confirm", "does not drive", "still running"} {
+		if strings.Contains(out.String(), bad) {
+			t.Errorf("a running revert reads as %q:\n%s", bad, out.String())
+		}
 	}
 }

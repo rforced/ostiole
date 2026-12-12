@@ -3,7 +3,6 @@ package host
 import (
 	"context"
 	"slices"
-	"strings"
 	"testing"
 
 	"ostiole/internal/install"
@@ -20,6 +19,7 @@ func TestStatusNamesWhoHasTheAddresses(t *testing.T) {
 		active       map[string]string
 		enabled      map[string]string
 		armed        bool
+		reverting    bool
 		wantOwned    bool
 		wantManagers []string
 	}{
@@ -50,9 +50,41 @@ func TestStatusNamesWhoHasTheAddresses(t *testing.T) {
 			wantManagers: []string{"NetworkManager"},
 		},
 		{
-			name:    "the timer's revert is running",
-			active:  map[string]string{install.NetworkdUnit: "active", install.RevertTimerUnit + ".service": "active"},
-			enabled: map[string]string{"NetworkManager.service": "masked"},
+			name:         "networkd is reloading under an armed revert",
+			active:       map[string]string{install.NetworkdUnit: "reloading", timer: "active"},
+			enabled:      map[string]string{"NetworkManager.service": "masked"},
+			armed:        true,
+			wantManagers: []string{"NetworkManager"},
+		},
+		{
+			// The revert's first step stops the timer, so it is never armed
+			// while its service runs: the previous manager is coming back.
+			name:         "the timer's revert is running",
+			active:       map[string]string{install.NetworkdUnit: "active", install.RevertTimerUnit + ".service": "active"},
+			enabled:      map[string]string{"NetworkManager.service": "masked"},
+			reverting:    true,
+			wantManagers: []string{"NetworkManager"},
+		},
+		{
+			name:         "a manual revert is running",
+			active:       map[string]string{install.NetworkdUnit: "active", install.RevertNowUnit + ".service": "active"},
+			enabled:      map[string]string{"NetworkManager.service": "masked"},
+			reverting:    true,
+			wantManagers: []string{"NetworkManager"},
+		},
+		{
+			name:         "the timer fired and has not stopped yet",
+			active:       map[string]string{install.NetworkdUnit: "active", timer: "active", install.RevertTimerUnit + ".service": "activating"},
+			enabled:      map[string]string{"NetworkManager.service": "masked"},
+			reverting:    true,
+			wantManagers: []string{"NetworkManager"},
+		},
+		{
+			name:         "the revert is running and the manager is back",
+			active:       map[string]string{"NetworkManager.service": "active", install.RevertTimerUnit + ".service": "active"},
+			enabled:      map[string]string{"NetworkManager.service": "enabled"},
+			reverting:    true,
+			wantManagers: []string{"NetworkManager"},
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -69,13 +101,19 @@ func TestStatusNamesWhoHasTheAddresses(t *testing.T) {
 			if rep.Network.Pending != c.armed {
 				t.Errorf("pending = %v, want %v", rep.Network.Pending, c.armed)
 			}
+			if rep.Network.Reverting != c.reverting {
+				t.Errorf("reverting = %v, want %v", rep.Network.Reverting, c.reverting)
+			}
+			if rep.Network.Waiting() != (c.armed && !c.wantOwned) {
+				t.Errorf("waiting = %v with network %+v", rep.Network.Waiting(), rep.Network)
+			}
 		})
 	}
 }
 
-// A daemon that is not root cannot read the revert units either, as it
-// cannot read the timer for Pending, and says what the record says.
-func TestStatusWithoutRootDoesNotAskAboutTheRevert(t *testing.T) {
+// The units answer to any user, so a daemon that is not root says what a
+// root one would.
+func TestStatusWithoutRootAsksAboutTheRevertToo(t *testing.T) {
 	t.Parallel()
 	units := &fakeUnits{
 		enabled: map[string]string{"NetworkManager.service": "masked"},
@@ -88,13 +126,42 @@ func TestStatusWithoutRootDoesNotAskAboutTheRevert(t *testing.T) {
 		t.Fatal(err)
 	}
 	rep := Status(context.Background(), d)
-	if !rep.Network.Owned || rep.Network.Pending {
-		t.Errorf("network = %+v", rep.Network)
+	if rep.Network.Owned || !rep.Network.Pending || !rep.Network.Waiting() {
+		t.Errorf("network = %+v, want a handover waiting to be confirmed", rep.Network)
 	}
-	for _, c := range units.calls {
-		if strings.Contains(c, install.RevertTimerUnit) {
-			t.Errorf("asked systemd about %q", c)
-		}
+}
+
+// Pending and the owner come from one answer about the timer, not one
+// each, which a timer disarmed in between would make disagree.
+func TestStatusReadsTheRevertTimerOnce(t *testing.T) {
+	t.Parallel()
+	for name, active := range map[string]map[string]string{
+		"armed":    {install.NetworkdUnit: "active", install.RevertTimerUnit + ".timer": "active"},
+		"held":     {install.NetworkdUnit: "active"},
+		"reverted": {"NetworkManager.service": "active"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			units := &fakeUnits{
+				enabled: map[string]string{"NetworkManager.service": "masked"},
+				active:  active,
+				known:   map[string]bool{install.NetworkdUnit: true},
+			}
+			d := testDeps(t, units)
+			if err := install.SaveTakeoverRecord(d.Dir, install.TakeoverRecord{Managers: []string{"NetworkManager"}}); err != nil {
+				t.Fatal(err)
+			}
+			Status(context.Background(), d)
+			asked := 0
+			for _, c := range units.calls {
+				if c == "is-active "+install.RevertTimerUnit+".timer" {
+					asked++
+				}
+			}
+			if asked != 1 {
+				t.Errorf("asked about the revert timer %d times, want once", asked)
+			}
+		})
 	}
 }
 
