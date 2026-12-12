@@ -1,0 +1,364 @@
+package sysupdate
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	installUnit = "ostiole-tailscale-install"
+	removeUnit  = "ostiole-tailscale-remove"
+	repoUnit    = "ostiole-tailscale-repo"
+	finishUnit  = "ostiole-finish"
+
+	unitAbsent   = "LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nInvocationID=\n"
+	unitRunning  = "LoadState=loaded\nActiveState=activating\nSubState=start\nResult=success\nExecMainStatus=0\nInvocationID=abc123\n"
+	unitServing  = "LoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\nInvocationID=abc123\n"
+	unitStopping = "LoadState=loaded\nActiveState=deactivating\nSubState=stop-sigterm\nResult=timeout\nExecMainStatus=0\nInvocationID=abc123\n"
+	unitExited   = "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=abc123\n"
+	unitFailed   = "LoadState=loaded\nActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainStatus=3\nInvocationID=abc123\n"
+
+	journalOf = "journalctl --no-pager -o cat _SYSTEMD_INVOCATION_ID=abc123"
+)
+
+func showOf(unit string) string {
+	return "systemctl show " + unit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID"
+}
+
+// jobManager is a dnf router with systemd, where no unit exists yet.
+func jobManager(t *testing.T, guard ...string) (*Manager, *fakeRunner) {
+	t.Helper()
+	withSystemd(t, true)
+	run := dnfRunner(t)
+	for _, u := range []string{installUnit, removeUnit, repoUnit, finishUnit, TransientUnit} {
+		run.say(showOf(u), unitAbsent)
+	}
+	m := New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true, Direct: true, Guard: guard, Log: discard()})
+	m.unit.poll = time.Millisecond
+	return m, run
+}
+
+var installArgv = []string{"/usr/bin/ostiole", "--config-dir", "/etc/ostiole", "tailscale-package", "install"}
+
+func TestAJobRunsInItsOwnUnitAndHoldsThePackageManager(t *testing.T) {
+	m, run := jobManager(t)
+	started := &sequencedRunner{inner: run, before: func(line string) {
+		if strings.HasPrefix(line, "systemd-run --unit="+installUnit+" ") {
+			run.say(showOf(installUnit), unitRunning)
+		}
+	}}
+	m.unit.run = started
+
+	job, err := m.StartJob(t.Context(), installUnit, installArgv, 15*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "systemd-run --unit=" + installUnit + " --quiet --no-block --property=Type=oneshot --property=RemainAfterExit=yes --property=TimeoutStartSec=900 --setenv=LC_ALL=C --setenv=LANG=C --setenv=DEBIAN_FRONTEND=noninteractive -- /usr/bin/ostiole --config-dir /etc/ostiole tailscale-package install"
+	if !run.ran(want) {
+		t.Errorf("no such command in:\n%s", run.transcript())
+	}
+	// The page does not call a Tailscale install an update.
+	if m.Status().Running {
+		t.Error("a job set the update flag")
+	}
+	if !m.Busy(t.Context()) || !m.JobActive(t.Context(), installUnit) || m.JobActive(t.Context(), removeUnit) {
+		t.Errorf("busy %v, install active %v, remove active %v", m.Busy(t.Context()), m.JobActive(t.Context(), installUnit), m.JobActive(t.Context(), removeUnit))
+	}
+
+	// Nothing else gets the package manager: not a second job, not an
+	// update, not a check, and the refusal says why.
+	before := run.count()
+	if _, err := m.StartJob(t.Context(), removeUnit, installArgv, time.Minute); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("second job = %v, want ErrManagerBusy", err)
+	}
+	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("the same job again = %v, want ErrManagerBusy", err)
+	}
+	if err := m.Start(false, nil); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("update = %v, want ErrManagerBusy", err)
+	}
+	if _, err := m.Apply(t.Context(), true, nil); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("Apply = %v, want ErrManagerBusy", err)
+	}
+	if _, err := m.CheckNow(t.Context()); !errors.Is(err, ErrManagerBusy) || err.Error() != "the package manager is busy" {
+		t.Errorf("CheckNow = %v, want ErrManagerBusy", err)
+	}
+	if _, err := m.CheckScheduled(t.Context()); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("CheckScheduled = %v, want ErrManagerBusy", err)
+	}
+	if _, err := m.RunScheduled(t.Context(), ModeSecurity, nil); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("RunScheduled = %v, want ErrManagerBusy", err)
+	}
+	for _, c := range run.calls[before:] {
+		if strings.Contains(c, "dnf") || strings.HasPrefix(c, "systemd-run") {
+			t.Errorf("a refused call ran %q", c)
+		}
+	}
+
+	run.say(showOf(installUnit), unitExited)
+	run.say(journalOf, "installed tailscale 1.80.2")
+	out, err := job.Wait(t.Context())
+	if err != nil || out != "installed tailscale 1.80.2" {
+		t.Errorf("Wait = %q, %v", out, err)
+	}
+	if !run.ran("systemctl stop " + installUnit) {
+		t.Error("the unit was not cleared")
+	}
+	// A second Wait says the same, and nothing is held any more.
+	if again, err := job.Wait(t.Context()); again != out || err != nil {
+		t.Errorf("second Wait = %q, %v", again, err)
+	}
+	run.say(showOf(installUnit), unitAbsent)
+	if m.Busy(t.Context()) {
+		t.Error("still busy after the job was collected")
+	}
+	if _, err := m.CheckNow(t.Context()); err != nil {
+		t.Errorf("CheckNow after the job: %v", err)
+	}
+	if next, err := m.StartJob(t.Context(), removeUnit, installArgv, time.Minute); err != nil || next == nil {
+		t.Errorf("a job after the job: %v", err)
+	}
+}
+
+func TestAJobThatFailedOrVanishedIsAnError(t *testing.T) {
+	m, run := jobManager(t)
+	run.say(showOf(installUnit), unitFailed)
+	run.say(journalOf, "dnf: no such package")
+	job, ok := m.AttachJob(t.Context(), installUnit)
+	if !ok {
+		t.Fatal("a failed unit was not attached")
+	}
+	out, err := job.Wait(t.Context())
+	var coded interface{ ExitCode() int }
+	if out != "dnf: no such package" || !errors.As(err, &coded) || coded.ExitCode() != 3 {
+		t.Errorf("failed job: %q, %v", out, err)
+	}
+	if m.Busy(t.Context()) {
+		t.Error("a failed job kept the claim")
+	}
+
+	// Somebody stopped the unit and it left no result: not a success.
+	run.say(showOf(removeUnit), unitRunning)
+	job, ok = m.AttachJob(t.Context(), removeUnit)
+	if !ok {
+		t.Fatal("a running unit was not attached")
+	}
+	run.say(showOf(removeUnit), unitAbsent)
+	if _, err := job.Wait(t.Context()); err == nil || !strings.Contains(err.Error(), "without a result") {
+		t.Errorf("vanished job: %v", err)
+	}
+	if m.Busy(t.Context()) {
+		t.Error("a vanished job kept the claim")
+	}
+}
+
+func TestAWaitThatIsCancelledLeavesTheJobHeld(t *testing.T) {
+	m, run := jobManager(t)
+	run.say(showOf(installUnit), unitRunning)
+	job, ok := m.AttachJob(t.Context(), installUnit)
+	if !ok {
+		t.Fatal("not attached")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := job.Wait(ctx); err == nil {
+		t.Fatal("Wait returned with the job still running")
+	}
+	if !m.Busy(t.Context()) {
+		t.Error("the claim was let go while the job runs")
+	}
+	run.say(showOf(installUnit), unitExited)
+	if _, err := job.Wait(t.Context()); err != nil {
+		t.Errorf("Wait again: %v", err)
+	}
+	if m.Busy(t.Context()) {
+		t.Error("still held")
+	}
+}
+
+func TestAJobAndAnUpdateExcludeEachOther(t *testing.T) {
+	m, run := jobManager(t)
+	if err := m.begin(false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); !errors.Is(err, ErrBusy) || errors.Is(err, ErrManagerBusy) {
+		t.Errorf("job during an update = %v, want ErrBusy", err)
+	}
+	if !m.Busy(t.Context()) {
+		t.Error("an update is not busy")
+	}
+	if run.ranMatching("systemd-run", installUnit) {
+		t.Errorf("a job was started beside an update:\n%s", run.transcript())
+	}
+	m.end()
+	if m.Busy(t.Context()) {
+		t.Error("busy with nothing running")
+	}
+	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); err != nil {
+		t.Errorf("job after the update: %v", err)
+	}
+}
+
+func TestAnUpdateUnitTheDaemonDoesNotKnowIsBusy(t *testing.T) {
+	m, run := jobManager(t)
+	run.say(showOf(TransientUnit), unitRunning)
+	if !m.Busy(t.Context()) {
+		t.Error("an update running in its unit is not busy")
+	}
+	run.say(showOf(TransientUnit), unitStopping)
+	if !m.Busy(t.Context()) {
+		t.Error("an update being stopped is not busy")
+	}
+}
+
+func TestAGuardedUnitBlocksEverythingUntilItEnds(t *testing.T) {
+	m, run := jobManager(t, finishUnit)
+	run.say(showOf(finishUnit), unitRunning)
+
+	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("job beside the guarded unit = %v", err)
+	}
+	if _, err := m.CheckNow(t.Context()); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("check beside the guarded unit = %v", err)
+	}
+	if err := m.Start(true, nil); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("update beside the guarded unit = %v", err)
+	}
+	if !m.Busy(t.Context()) {
+		t.Error("not busy with a guarded unit running")
+	}
+	if run.ranMatching("systemd-run", installUnit) || run.ranMatching("check-update") {
+		t.Errorf("something ran beside the guarded unit:\n%s", run.transcript())
+	}
+
+	run.say(showOf(finishUnit), unitStopping)
+	if _, err := m.CheckNow(t.Context()); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("check beside a guarded unit being stopped = %v", err)
+	}
+
+	// A plain service, which systemd-run starts as Type=simple, reads
+	// active/running while it works.
+	run.say(showOf(finishUnit), unitServing)
+	if _, err := m.CheckNow(t.Context()); !errors.Is(err, ErrManagerBusy) || !m.Busy(t.Context()) {
+		t.Errorf("check beside a running service = %v, busy %v", err, m.Busy(t.Context()))
+	}
+
+	// A finished guard unit that keeps its name does not block.
+	run.say(showOf(finishUnit), unitExited)
+	if m.Busy(t.Context()) {
+		t.Error("busy with the guarded unit done")
+	}
+	if _, err := m.CheckNow(t.Context()); err != nil {
+		t.Errorf("check after the guarded unit: %v", err)
+	}
+}
+
+func TestAttachJobTakesOverWhatAPreviousDaemonLeft(t *testing.T) {
+	// The unit being attached is itself guarded, as the daemon configures it.
+	m, run := jobManager(t, installUnit, removeUnit, repoUnit, finishUnit)
+
+	if _, ok := m.AttachJob(t.Context(), installUnit); ok {
+		t.Error("attached a unit that does not exist")
+	}
+
+	run.say(showOf(installUnit), unitRunning)
+	job, ok := m.AttachJob(t.Context(), installUnit)
+	if !ok {
+		t.Fatal("a running unit was not attached")
+	}
+	if _, again := m.AttachJob(t.Context(), installUnit); again {
+		t.Error("the same unit was attached twice")
+	}
+	if !m.Busy(t.Context()) || m.Status().Running {
+		t.Errorf("busy %v, running %v", m.Busy(t.Context()), m.Status().Running)
+	}
+	if err := m.Start(false, nil); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("update beside an attached job = %v", err)
+	}
+
+	// Units that finished while nobody was looking are collected one by
+	// one, each as its own job, while the first still runs.
+	run.say(showOf(removeUnit), unitExited)
+	run.say(showOf(repoUnit), unitFailed)
+	removal, ok := m.AttachJob(t.Context(), removeUnit)
+	if !ok {
+		t.Fatal("a finished unit was not attached")
+	}
+	repo, ok := m.AttachJob(t.Context(), repoUnit)
+	if !ok {
+		t.Fatal("a failed unit was not attached")
+	}
+	run.say(journalOf, "removed")
+	if out, err := removal.Wait(t.Context()); out != "removed" || err != nil {
+		t.Errorf("finished unit: %q, %v", out, err)
+	}
+	if _, err := repo.Wait(t.Context()); err == nil {
+		t.Error("a failed unit was collected as a success")
+	}
+	if !m.Busy(t.Context()) {
+		t.Error("the running job's claim went with the others'")
+	}
+	run.say(showOf(installUnit), unitExited)
+	if _, err := job.Wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	run.say(showOf(installUnit), unitAbsent)
+	run.say(showOf(removeUnit), unitAbsent)
+	run.say(showOf(repoUnit), unitAbsent)
+	if m.Busy(t.Context()) {
+		t.Error("busy after every job was collected")
+	}
+}
+
+func TestAJobUnitBeingStoppedStillCountsAsActive(t *testing.T) {
+	m, run := jobManager(t)
+	run.say(showOf(removeUnit), unitStopping)
+	if !m.JobActive(t.Context(), removeUnit) {
+		t.Error("a unit that is being stopped is not active")
+	}
+	if _, err := m.StartJob(t.Context(), removeUnit, installArgv, time.Minute); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("a job over a stopping one = %v", err)
+	}
+	if run.ranMatching("systemd-run", removeUnit) {
+		t.Error("a job was started over a unit that is still being stopped")
+	}
+}
+
+func TestStartJobRefusesWhatItCannotRun(t *testing.T) {
+	m, _ := jobManager(t)
+	for name, tc := range map[string]struct {
+		unit    string
+		timeout time.Duration
+	}{
+		"no name":         {"", time.Minute},
+		"the update unit": {TransientUnit, time.Minute},
+		"a space":         {"a b", time.Minute},
+		"an option":       {"x=y", time.Minute},
+		"no limit":        {installUnit, 0},
+	} {
+		if _, err := m.StartJob(t.Context(), tc.unit, installArgv, tc.timeout); err == nil {
+			t.Errorf("%s: started", name)
+		}
+	}
+	if _, err := m.StartJob(t.Context(), installUnit, nil, time.Minute); err == nil {
+		t.Error("an empty command was started")
+	}
+	if m.Busy(t.Context()) {
+		t.Error("a refused job kept the claim")
+	}
+
+	notRoot := New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: &fakeRunner{}, Log: discard()})
+	if _, err := notRoot.StartJob(t.Context(), installUnit, installArgv, time.Minute); !errors.Is(err, ErrNotRoot) {
+		t.Errorf("without root = %v", err)
+	}
+	withSystemd(t, false)
+	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); err == nil {
+		t.Error("a job started without systemd")
+	}
+	if _, ok := m.AttachJob(t.Context(), installUnit); ok || m.JobActive(t.Context(), installUnit) {
+		t.Error("a unit was found without systemd")
+	}
+}

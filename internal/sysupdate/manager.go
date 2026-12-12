@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,10 @@ import (
 
 // ErrBusy means an update is already running.
 var ErrBusy = errors.New("an update is already running on this router")
+
+// ErrManagerBusy is what a check, an update or a job gets while a job or a
+// guarded unit runs.
+var ErrManagerBusy = errors.New("the package manager is busy")
 
 // ErrNotRoot means the daemon cannot drive a package manager from here.
 var ErrNotRoot = errors.New("system updates need root; this daemon is not running as root")
@@ -73,9 +78,17 @@ type Manager struct {
 	unit transient
 	// direct skips the transient unit; see Options.Direct.
 	direct bool
+	// root is Options.Root, which a job needs whether or not a package
+	// manager was found.
+	root bool
+	// guard is Options.Guard.
+	guard []string
 
 	mu      sync.Mutex
 	running bool
+	// jobs holds the units of the jobs in flight. A job sets this and not
+	// running, so the page does not say "Updating" during one.
+	jobs map[string]bool
 	// rechecking is the reboot re-check at start under way.
 	rechecking bool
 }
@@ -96,7 +109,11 @@ type Options struct {
 	// process instead of in a transient unit. A test sets it, so that its
 	// fake runner sees the command and not systemd-run.
 	Direct bool
-	Log    *slog.Logger
+	// Guard names units whose running blocks an update, a check and a job:
+	// another part of Ostiole that removes packages. A unit counts from its
+	// start until it has exited, whether it is a oneshot or a plain service.
+	Guard []string
+	Log   *slog.Logger
 }
 
 // New finds the package manager and reads what is known about it.
@@ -116,6 +133,8 @@ func New(o Options) *Manager {
 		Distro: distroName(),
 		unit:   transient{unit: TransientUnit, run: run},
 		direct: o.Direct,
+		root:   o.Root,
+		guard:  slices.Clone(o.Guard),
 	}
 	// Only root can raise a transient unit, and only a router with systemd
 	// has one to raise; everywhere else the command runs as a child and
@@ -371,10 +390,14 @@ func (m *Manager) begin(security bool) error {
 	if security && !m.Driver.SecurityCapable() {
 		return errors.New(SecurityUnavailable(m.Driver))
 	}
+	guarded := m.guardActive(context.Background(), "")
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.running {
+	switch {
+	case m.running:
 		return ErrBusy
+	case guarded || len(m.jobs) > 0:
+		return ErrManagerBusy
 	}
 	m.running = true
 	return nil

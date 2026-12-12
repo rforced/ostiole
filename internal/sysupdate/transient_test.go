@@ -61,6 +61,7 @@ func TestStateCountsAStoppingUnitAsActive(t *testing.T) {
 		active    bool
 	}{
 		{"stopping", "LoadState=loaded\nActiveState=deactivating\nSubState=stop-sigterm\nResult=timeout\nExecMainStatus=0\nInvocationID=abc", true},
+		{"a plain service running", "LoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\nInvocationID=abc", true},
 		{"starting", "LoadState=loaded\nActiveState=activating\nSubState=start\nResult=\nExecMainStatus=0\nInvocationID=abc", true},
 		{"finished", "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=abc", false},
 		{"failed", "LoadState=loaded\nActiveState=failed\nSubState=failed\nResult=timeout\nExecMainStatus=0\nInvocationID=abc", false},

@@ -1,0 +1,176 @@
+package sysupdate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+// guardTimeout bounds the questions put to systemd about the guarded units.
+const guardTimeout = 10 * time.Second
+
+// Job is a command running in a transient unit of its own that holds the
+// package manager until Wait has seen it end.
+type Job struct {
+	m    *Manager
+	t    transient
+	unit string
+
+	mu   sync.Mutex
+	done bool
+	out  string
+	err  error
+}
+
+// jobUnit is the unit a job of this name runs in. It shares the systemd
+// plumbing of the update unit.
+func (m *Manager) jobUnit(unit string) transient {
+	return transient{unit: unit, run: m.unit.run, poll: m.unit.poll}
+}
+
+// guardActive reports whether a guarded unit other than except is running.
+func (m *Manager) guardActive(ctx context.Context, except string) bool {
+	if len(m.guard) == 0 || !m.unit.supported() {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, guardTimeout)
+	defer cancel()
+	for _, unit := range m.guard {
+		if unit != except && m.jobUnit(unit).state(ctx).Active {
+			return true
+		}
+	}
+	return false
+}
+
+// claimJob takes the package manager for a job. An update running is
+// ErrBusy; another job, or a guarded unit, is ErrManagerBusy.
+func (m *Manager) claimJob(ctx context.Context, unit string) error {
+	guarded := m.guardActive(ctx, "")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch {
+	case m.running:
+		return ErrBusy
+	case guarded || len(m.jobs) > 0:
+		return ErrManagerBusy
+	}
+	m.holdJob(unit)
+	return nil
+}
+
+func (m *Manager) holdJob(unit string) {
+	if m.jobs == nil {
+		m.jobs = map[string]bool{}
+	}
+	m.jobs[unit] = true
+}
+
+func (m *Manager) releaseJob(unit string) {
+	m.mu.Lock()
+	delete(m.jobs, unit)
+	m.mu.Unlock()
+}
+
+// StartJob runs argv in the named transient unit and claims the package
+// manager. ErrBusy while an update runs, ErrManagerBusy while a job or a
+// guarded unit runs. Waiting for the result is Job.Wait's.
+func (m *Manager) StartJob(ctx context.Context, unit string, argv []string, timeout time.Duration) (*Job, error) {
+	switch {
+	case !m.root:
+		return nil, ErrNotRoot
+	case !m.unit.supported():
+		return nil, errors.New("a package job needs systemd")
+	case unit == "" || unit == TransientUnit || strings.ContainsAny(unit, " \t\n/="):
+		return nil, fmt.Errorf("%q cannot name a job unit", unit)
+	case timeout <= 0:
+		return nil, errors.New("a package job needs a time limit")
+	}
+	if err := m.claimJob(ctx, unit); err != nil {
+		return nil, err
+	}
+	t := m.jobUnit(unit)
+	if err := t.start(ctx, argv, timeout); err != nil {
+		m.releaseJob(unit)
+		// A unit of that name that is running is a job, not an update.
+		if errors.Is(err, ErrBusy) {
+			return nil, ErrManagerBusy
+		}
+		return nil, err
+	}
+	m.Log.Info("package job started", "unit", unit)
+	return &Job{m: m, t: t, unit: unit}, nil
+}
+
+// AttachJob takes over a job unit a previous daemon started. It claims the
+// package manager, ignoring unit itself in the guard, and returns a Job to
+// wait on. False when no such unit runs or waits to be collected, or when
+// this daemon already holds it. The unit is already there, so another job or
+// update running does not keep it from being taken over: what ended must be
+// collected whatever else is going on.
+func (m *Manager) AttachJob(ctx context.Context, unit string) (*Job, bool) {
+	if !m.unit.supported() {
+		return nil, false
+	}
+	t := m.jobUnit(unit)
+	if !t.state(ctx).Known {
+		return nil, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.jobs[unit] {
+		return nil, false
+	}
+	m.holdJob(unit)
+	return &Job{m: m, t: t, unit: unit}, true
+}
+
+// Wait blocks until the job ends, returns its output, clears the unit and
+// releases the claim. When ctx ends first it returns ctx's error, the job and
+// its claim stay as they are, and Wait can be called again.
+func (j *Job) Wait(ctx context.Context) (string, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.done {
+		return j.out, j.err
+	}
+	res, err := j.t.wait(ctx)
+	if err != nil {
+		return "", err
+	}
+	ctx = context.WithoutCancel(ctx)
+	j.out = j.t.output(ctx, res.Invocation)
+	j.err = res.err()
+	if !res.Known {
+		// Somebody stopped the unit, or cleared it, before it was done.
+		j.err = fmt.Errorf("%s ended without a result", j.unit)
+	}
+	j.t.clear(ctx)
+	j.done = true
+	j.m.releaseJob(j.unit)
+	return j.out, j.err
+}
+
+// JobActive reports whether a unit is still running, whoever started it.
+func (m *Manager) JobActive(ctx context.Context, unit string) bool {
+	return m.unit.supported() && m.jobUnit(unit).state(ctx).Active
+}
+
+// Busy reports whether an update, a check, a job or a guarded unit holds the
+// package manager.
+func (m *Manager) Busy(ctx context.Context) bool {
+	m.mu.Lock()
+	held := m.running || len(m.jobs) > 0
+	m.mu.Unlock()
+	if held {
+		return true
+	}
+	// An update started by a daemon that has since gone, or from the console.
+	if m.unit.supported() && m.unit.state(ctx).Active {
+		return true
+	}
+	return m.guardActive(ctx, "")
+}
