@@ -747,6 +747,33 @@ func TestApplyRefusesToCutTheCallerOff(t *testing.T) {
 	}
 }
 
+// A list that does not validate is reported as what is wrong with it. The
+// guard cannot read such an entry, so judging first would say the client is
+// left out of a list it may well be in.
+func TestApplyReportsABadSourceBeforeTheGuardJudgesIt(t *testing.T) {
+	t.Parallel()
+	g := newGuardServer(t)
+	for name, tc := range map[string]struct{ source, message string }{
+		"a typo":                 {"203.0.113.999", "invalid address"},
+		"an alias name":          {"office", "invalid address"},
+		"a mapped address":       {"::ffff:203.0.113.9", "IPv4-mapped"},
+		"the loopback":           {"127.0.0.1", "loopback"},
+		"an address with a zone": {"fe80::1%eth0", "names an interface"},
+	} {
+		cfg := guardConfig(on(tc.source), model.AntiLockout{Enabled: true})
+		rec := g.apply(t, "203.0.113.9:4000", cfg)
+		var e errorResponse
+		if rec.Code != http.StatusUnprocessableEntity || json.Unmarshal(rec.Body.Bytes(), &e) != nil || len(e.Issues) != 1 ||
+			e.Issues[0].Path != "zones[0].antiLockout.sources[0]" || !strings.Contains(e.Issues[0].Message, tc.message) ||
+			strings.Contains(rec.Body.String(), "cut you off") {
+			t.Errorf("%s: %d %s, want one issue at the entry saying %q", name, rec.Code, rec.Body, tc.message)
+		}
+	}
+	if g.store.Exists() {
+		t.Error("a refused apply saved a configuration")
+	}
+}
+
 // A request from the shell's loopback is never judged, and neither is a draft
 // with no list.
 func TestApplyGuardPassesLoopbackAndOpenZones(t *testing.T) {

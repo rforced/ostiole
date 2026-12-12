@@ -1390,13 +1390,19 @@ func (a *api) apply(w http.ResponseWriter, r *http.Request) error {
 	if len(req.Tag) > maxApplyTag {
 		return &badRequest{fmt.Errorf("tag must be at most %d bytes", maxApplyTag)}
 	}
-	if err := a.mayChange(r, req.Config.config()); err != nil {
+	next := req.Config.config()
+	if err := a.mayChange(r, next); err != nil {
 		return err
 	}
-	if err := a.keepsClientIn(r, req.Config.config()); err != nil {
+	// A list the guard cannot read would refuse the client as left out and
+	// hide what is wrong with it.
+	if err := next.Validate(); err != nil {
 		return err
 	}
-	res, err := a.engine.Apply(r.Context(), req.Config.config(), engine.ApplyOptions{
+	if err := a.keepsClientIn(r, next); err != nil {
+		return err
+	}
+	res, err := a.engine.Apply(r.Context(), next, engine.ApplyOptions{
 		ConfirmTimeout: time.Duration(req.ConfirmTimeoutSeconds) * time.Second,
 		Base:           base,
 		By:             a.actor(r),
