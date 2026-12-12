@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -110,7 +111,7 @@ func TestKeepsClientIn(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := a.keepsClientIn(applyFrom(tc.remote, tc.local), tc.cfg)
+			err := a.keepsClientIn(applyFrom(tc.remote, tc.local), nil, tc.cfg)
 			if tc.refused == "" {
 				if err != nil {
 					t.Fatalf("refused: %v", err)
@@ -240,7 +241,7 @@ func TestKeepsClientInJudgesTheInterfaceTheClientComesInOn(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			a := &api{kernel: tc.kernel}
-			err := a.keepsClientIn(applyFrom(tc.remote, tc.local), tc.cfg)
+			err := a.keepsClientIn(applyFrom(tc.remote, tc.local), nil, tc.cfg)
 			if tc.refused == "" {
 				if err != nil {
 					t.Fatalf("refused: %v", err)
@@ -295,7 +296,7 @@ func TestKeepsClientInJudgesAPortByItsMaster(t *testing.T) {
 			c.Interfaces = append(c.Interfaces, model.Interface{Name: "bond0", Enabled: true, Bond: &model.Bond{Members: []string{"eth1"}}})
 		}), true},
 	} {
-		err := a.keepsClientIn(applyFrom("192.0.2.50:4000", guardWAN), tc.cfg)
+		err := a.keepsClientIn(applyFrom("192.0.2.50:4000", guardWAN), nil, tc.cfg)
 		var ve *model.ValidationError
 		switch {
 		case !tc.refused && err != nil:
@@ -303,6 +304,55 @@ func TestKeepsClientInJudgesAPortByItsMaster(t *testing.T) {
 		case tc.refused && (!errors.As(err, &ve) || len(ve.Issues) != 1 || ve.Issues[0].Path != "zones[1].antiLockout.sources"):
 			t.Errorf("%s: err = %v, want a refusal at zones[1]", tc.name, err)
 		}
+	}
+}
+
+var zoneInMessage = regexp.MustCompile(`in zone (\S+)'s management sources`)
+
+// refusedZones are the zones a guard refusal names.
+func refusedZones(err error) []string {
+	var ve *model.ValidationError
+	if !errors.As(err, &ve) {
+		return nil
+	}
+	var out []string
+	for _, is := range ve.Issues {
+		if m := zoneInMessage.FindStringSubmatch(is.Message); m != nil {
+			out = append(out, m[1])
+		}
+	}
+	return out
+}
+
+// Only a zone that lets the client in under the running configuration and
+// would not under the next refuses, whether or not the guard knows the
+// interface: an edit that leaves the lists alone never does.
+func TestKeepsClientInRefusesOnlyWhatTheRunningConfigurationAdmits(t *testing.T) {
+	t.Parallel()
+	open := model.AntiLockout{Enabled: true}
+	blind := &arrivaltest.Kernel{LinksErr: errors.New("no netlink"), RouteErr: errors.New("no route")}
+	for _, tc := range []struct {
+		name          string
+		kernel        *arrivaltest.Kernel
+		running, next *model.Config
+		refused       []string
+	}{
+		{"known: open before, a list that leaves the client out after", guardKernel(), guardConfig(open, open), guardConfig(on("203.0.113.0/28"), open), []string{"wan"}},
+		{"known: in the list before, out of it after", guardKernel(), guardConfig(on("203.0.113.0/24"), open), guardConfig(on("203.0.113.0/28"), open), []string{"wan"}},
+		{"known: out of the list before as well", guardKernel(), guardConfig(on("203.0.113.0/28"), open), guardConfig(on("203.0.113.0/28"), open), nil},
+		{"known: no running configuration", guardKernel(), nil, guardConfig(on("203.0.113.0/28"), open), []string{"wan"}},
+		{"unknown: open before, lists after", blind, guardConfig(open, open), guardConfig(on("203.0.113.0/28"), on("192.0.2.0/30")), []string{"wan", "lan"}},
+		{"unknown: an edit that leaves the lists alone", blind, guardConfig(on("203.0.113.0/28"), on("192.0.2.0/30")), guardConfig(on("203.0.113.0/28"), on("192.0.2.0/30")), nil},
+		{"unknown: one list that changed", blind, guardConfig(on("203.0.113.0/28"), open), guardConfig(on("203.0.113.0/28"), on("192.0.2.0/30")), []string{"lan"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a := &api{kernel: tc.kernel}
+			err := a.keepsClientIn(applyFrom("203.0.113.99:4000", guardWAN), tc.running, tc.next)
+			if got := refusedZones(err); !slices.Equal(got, tc.refused) {
+				t.Errorf("refused zones %v (%v), want %v", got, err, tc.refused)
+			}
+		})
 	}
 }
 
@@ -336,7 +386,7 @@ func TestKeepsClientInLeavesUnmanagedLinksAlone(t *testing.T) {
 			}
 		}),
 	} {
-		if err := a.keepsClientIn(applyFrom("203.0.113.99:4000", guardWAN), c); err != nil {
+		if err := a.keepsClientIn(applyFrom("203.0.113.99:4000", guardWAN), nil, c); err != nil {
 			t.Errorf("%s: refused: %v", name, err)
 		}
 	}
@@ -388,7 +438,7 @@ func TestKeepsClientInJudgesEveryZoneWhenItCannotTellTheInterface(t *testing.T) 
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := blind().keepsClientIn(applyFrom("203.0.113.99:4000", guardWAN), tc.cfg)
+			err := blind().keepsClientIn(applyFrom("203.0.113.99:4000", guardWAN), nil, tc.cfg)
 			if got := paths(err); !slices.Equal(got, tc.want) {
 				t.Errorf("issues at %v (%v), want %v", got, err, tc.want)
 			}
@@ -401,11 +451,11 @@ func TestKeepsClientInJudgesEveryZoneWhenItCannotTellTheInterface(t *testing.T) 
 	t.Run("the loopback and the router's own address are not judged", func(t *testing.T) {
 		t.Parallel()
 		cfg := guardConfig(on("203.0.113.0/28"), on("192.0.2.0/30"))
-		if err := blind().keepsClientIn(applyFrom("127.0.0.1:4000", "127.0.0.1"), cfg); err != nil {
+		if err := blind().keepsClientIn(applyFrom("127.0.0.1:4000", "127.0.0.1"), nil, cfg); err != nil {
 			t.Errorf("loopback: %v", err)
 		}
 		a := &api{kernel: &arrivaltest.Kernel{Interfaces: guardLinks(), RouteErr: broken}}
-		if err := a.keepsClientIn(applyFrom(guardWAN+":4000", guardWAN), cfg); err != nil {
+		if err := a.keepsClientIn(applyFrom(guardWAN+":4000", guardWAN), nil, cfg); err != nil {
 			t.Errorf("the router's own address: %v", err)
 		}
 	})
@@ -415,7 +465,7 @@ func TestKeepsClientInJudgesEveryZoneWhenItCannotTellTheInterface(t *testing.T) 
 		k := guardKernel()
 		k.Interfaces, k.LinksErr = nil, broken
 		a := &api{kernel: k}
-		err := a.keepsClientIn(applyFrom("203.0.113.99:4000", guardWAN), guardConfig(on("203.0.113.0/28"), open))
+		err := a.keepsClientIn(applyFrom("203.0.113.99:4000", guardWAN), nil, guardConfig(on("203.0.113.0/28"), open))
 		var ve *model.ValidationError
 		if !errors.As(err, &ve) || len(ve.Issues) != 1 || strings.Contains(ve.Issues[0].Message, unknown) {
 			t.Errorf("err = %v, want zone wan's refusal without the doubt", err)
@@ -557,6 +607,31 @@ func TestApplyReportsABadSourceBeforeTheGuardJudgesIt(t *testing.T) {
 	}
 	if g.store.Exists() {
 		t.Error("a refused apply saved a configuration")
+	}
+}
+
+// The guard compares with what the router runs now. An edit that leaves the
+// lists as they are goes through even when the caller is outside a list, and
+// one that adds a list that leaves the caller out, to a zone that let it in,
+// does not.
+func TestApplyRefusesOnlyAChangeThatCutsTheCallerOff(t *testing.T) {
+	t.Parallel()
+	g := newGuardServer(t)
+	open := model.AntiLockout{Enabled: true}
+	if rec := g.apply(t, "127.0.0.1:4000", guardConfig(on("203.0.113.0/28"), open)); rec.Code != http.StatusOK {
+		t.Fatalf("first apply: %d %s", rec.Code, rec.Body)
+	}
+	renamed := guardConfig(on("203.0.113.0/28"), open)
+	renamed.System.Hostname = "fw2"
+	if rec := g.apply(t, "203.0.113.99:4000", renamed); rec.Code != http.StatusOK {
+		t.Errorf("an unrelated edit from an address the list leaves out: %d %s", rec.Code, rec.Body)
+	}
+
+	if rec := g.apply(t, "127.0.0.1:4000", guardConfig(open, open)); rec.Code != http.StatusOK {
+		t.Fatalf("a list taken away: %d %s", rec.Code, rec.Body)
+	}
+	if rec := g.apply(t, "203.0.113.99:4000", guardConfig(on("203.0.113.0/28"), open)); rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("a list that leaves the caller out where it was let in: %d %s", rec.Code, rec.Body)
 	}
 }
 

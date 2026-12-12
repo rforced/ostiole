@@ -1419,7 +1419,7 @@ func (a *api) apply(w http.ResponseWriter, r *http.Request) error {
 	if err := next.Validate(); err != nil {
 		return err
 	}
-	if err := a.keepsClientIn(r, next); err != nil {
+	if err := a.keepsClientIn(r, a.running(), next); err != nil {
 		return err
 	}
 	res, err := a.engine.Apply(r.Context(), next, engine.ApplyOptions{
@@ -1441,8 +1441,10 @@ func (a *api) apply(w http.ResponseWriter, r *http.Request) error {
 // zone's source list. An established connection survives the apply, so the
 // cut would show only at the next request. The ruleset judges a management
 // connection by the interface it arrives on, whatever address it was sent
-// to, so that interface's zone is the one whose list counts.
-func (a *api) keepsClientIn(r *http.Request, next *model.Config) error {
+// to, so that interface's zone is the one whose list counts. Only a zone
+// that lets the client in under the running configuration and would not
+// under the next refuses, so an edit that leaves the lists alone never does.
+func (a *api) keepsClientIn(r *http.Request, running, next *model.Config) error {
 	conn, ok := connOf(r)
 	if !ok {
 		return nil
@@ -1451,26 +1453,30 @@ func (a *api) keepsClientIn(r *http.Request, next *model.Config) error {
 	if a.kernel != nil {
 		k = a.kernel
 	}
-	res := arrival.Resolve(k, conn)
 	client := conn.Client.Unmap().WithZone("")
-	switch {
-	case res.Self:
-		return nil
-	case res.Link == "":
-		return refuseUnknownArrival(next, client)
-	}
-	zone := arrivalZone(next, res.Link)
-	zi := slices.IndexFunc(next.Zones, func(z model.Zone) bool { return z.Name == zone })
-	if zi < 0 {
+	refusals := arrival.Judge(running, next, arrival.Resolve(k, conn), client)
+	if len(refusals) == 0 {
 		return nil
 	}
-	if z := next.Zones[zi]; !z.AntiLockout.Enabled || len(z.AntiLockout.Sources) == 0 || next.ManagementAdmitsOn(zone, client) {
+	issues := make([]model.Issue, len(refusals))
+	for i, f := range refusals {
+		message := fmt.Sprintf("your address %s is not in zone %s's management sources, so this apply would cut you off", client, f.Zone)
+		if !f.Known {
+			message = fmt.Sprintf("your address %s is not in zone %s's management sources, and this check could not tell which interface you came in on, so this apply could cut you off", client, f.Zone)
+		}
+		issues[i] = model.Issue{Path: fmt.Sprintf("zones[%d].antiLockout.sources", f.Index), Message: message}
+	}
+	return &model.ValidationError{Issues: issues}
+}
+
+// running is the configuration the kernel runs now: the pending one while an
+// apply awaits its confirmation, whose lists are the ones every request is
+// judged by, and the saved one after. Nil is a router with none.
+func (a *api) running() *model.Config {
+	if a.engine == nil {
 		return nil
 	}
-	return &model.ValidationError{Issues: []model.Issue{{
-		Path:    fmt.Sprintf("zones[%d].antiLockout.sources", zi),
-		Message: fmt.Sprintf("your address %s is not in zone %s's management sources, so this apply would cut you off", client, zone),
-	}}}
+	return a.engine.Effective()
 }
 
 // connOf is the two ends of the request's connection, with the zones an IPv6
@@ -1488,45 +1494,6 @@ func connOf(r *http.Request) (arrival.Conn, bool) {
 		}
 	}
 	return conn, true
-}
-
-// refuseUnknownArrival is the guard when it cannot tell which interface the
-// client came in on. It does not let the apply through on that: the client
-// has to be in every list the draft sets on a zone that has an interface.
-func refuseUnknownArrival(next *model.Config, client netip.Addr) error {
-	var issues []model.Issue
-	for zi, z := range next.Zones {
-		if !z.AntiLockout.Enabled || len(z.AntiLockout.Sources) == 0 || len(next.ZoneInterfaces(z.Name)) == 0 || next.ManagementAdmitsOn(z.Name, client) {
-			continue
-		}
-		issues = append(issues, model.Issue{
-			Path: fmt.Sprintf("zones[%d].antiLockout.sources", zi),
-			Message: fmt.Sprintf("your address %s is not in zone %s's management sources, and this check could not tell which interface you came in on, so this apply could cut you off",
-				client, z.Name),
-		})
-	}
-	if len(issues) == 0 {
-		return nil
-	}
-	return &model.ValidationError{Issues: issues}
-}
-
-// arrivalZone is the zone of the link a connection arrives on once the draft
-// is applied: its own, or for a port of a bridge or a bond the one of the
-// interface that carries its traffic, which is the one the ruleset sees.
-func arrivalZone(next *model.Config, link string) string {
-	masters := next.MasterOf()
-	for range len(next.Interfaces) + 1 {
-		if i := slices.IndexFunc(next.Interfaces, func(i model.Interface) bool { return i.Enabled && i.Name == link }); i >= 0 && next.Interfaces[i].Zone != "" {
-			return next.Interfaces[i].Zone
-		}
-		master, ok := masters[link]
-		if !ok {
-			break
-		}
-		link = master
-	}
-	return ""
 }
 
 type confirmReply struct {
