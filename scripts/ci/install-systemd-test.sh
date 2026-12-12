@@ -473,6 +473,9 @@ needed true || fail "a refused setup made an account"
 status=$(setup_post "$code")
 [ "$status" = 201 ] || { cat /tmp/setup-reply.json; fail "setup with the code answered $status, want 201"; }
 needed false || fail "an account was made and setup is still needed"
+[ ! -e /etc/ostiole/setup-code.json ] || fail "the setup code is still on file after it was used"
+status=$(setup_post "$code")
+[ "$status" = 409 ] || { cat /tmp/setup-reply.json; fail "setup with the used code answered $status, want 409"; }
 
 step "a second run inside the revert window removes nothing"
 # A timer of the name the handover arms stands for the window, and ppp,
@@ -489,7 +492,8 @@ grep -qF 'a handover is waiting to be confirmed; nothing was removed' /tmp/windo
 pkg_present ppp || fail "ppp was removed while a revert was armed"
 systemctl stop ostiole-network-revert.timer
 step "and finishes the removal once nothing is armed"
-ostiole takeover --network --for-install --remove-on-confirm ppp >/tmp/window2.log 2>&1 ||
+# Without the list: the blocked run above saved it in the record.
+ostiole takeover --network --for-install >/tmp/window2.log 2>&1 ||
 	{ cat /tmp/window2.log; fail "the handover step failed after the window"; }
 cat /tmp/window2.log
 ! pkg_present ppp || fail "ppp is still installed after the window closed"
