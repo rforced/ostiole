@@ -16,6 +16,7 @@ import (
 	"ostiole/internal/nft"
 	"ostiole/internal/services"
 	"ostiole/internal/sysupdate"
+	"ostiole/internal/tspkg"
 	"ostiole/internal/update"
 	"ostiole/internal/version"
 	"ostiole/internal/wol"
@@ -139,12 +140,34 @@ it works whether or not the daemon is up.`,
 	return cmd
 }
 
-// packages drives the distro package manager as root, which is what a
-// cron run from the command line is.
-func (g *globals) packages() *sysupdate.Manager {
-	return sysupdate.New(sysupdate.Options{
+// packageGuard is the units whose running keeps the package manager busy:
+// the three jobs that install, remove and re-key Tailscale's package. Every
+// package manager Ostiole builds guards them, so that an update and a job
+// never run together, whichever process started the update.
+func packageGuard() []string {
+	return []string{tspkg.InstallUnit, tspkg.RemoveUnit, tspkg.RepoUnit}
+}
+
+// packageOptions is the package manager of a cron run from the command line,
+// which is root. It waits for the Tailscale jobs the daemon runs, and has
+// tailscaled restarted after an update that replaced it, as the daemon's does.
+func (g *globals) packageOptions() sysupdate.Options {
+	tailscale := &tspkg.Runner{
+		Backend: services.NewTailscale(g.configDir),
+		Host:    tspkg.NewSystemHost(true),
+		Daemon:  tspkg.NewSystemDaemon(),
+	}
+	return sysupdate.Options{
 		PackageManager: g.packageManager,
 		StateDir:       g.updatesDir(),
 		Root:           true,
-	})
+		Guard:          packageGuard(),
+		AfterInstall:   tailscale.Restart,
+	}
+}
+
+// packages drives the distro package manager as root, which is what a
+// cron run from the command line is.
+func (g *globals) packages() *sysupdate.Manager {
+	return sysupdate.New(g.packageOptions())
 }
