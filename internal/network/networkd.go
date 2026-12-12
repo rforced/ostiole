@@ -436,8 +436,15 @@ func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRout
 	// A gateway entry owns the default route and gives it a metric, so
 	// failover has something to compare. Without one, the interface's own
 	// gateway is used, and the kernel's default metric is fine.
-	if !hasGateway(gateways, 4) && in.IPv4.Gateway != "" {
-		fmt.Fprintf(&b, "Gateway=%s\n", in.IPv4.Gateway)
+	own4 := ""
+	if !hasGateway(gateways, 4) {
+		own4 = in.IPv4.Gateway
+	}
+	// The option that lets a gateway outside the address's network through
+	// exists only in a [Route] section.
+	own4OnLink := own4 != "" && outsideNetwork(in, own4)
+	if own4 != "" && !own4OnLink {
+		fmt.Fprintf(&b, "Gateway=%s\n", own4)
 	}
 	if !hasGateway(gateways, 6) && in.IPv6.Gateway != "" {
 		fmt.Fprintf(&b, "Gateway=%s\n", in.IPv6.Gateway)
@@ -449,6 +456,9 @@ func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRout
 		fmt.Fprintf(&b, "VLAN=%s\n", v)
 	}
 	b.WriteString(delegationSections(in, gateways))
+	if own4OnLink {
+		fmt.Fprintf(&b, "\n[Route]\nGateway=%s\nGatewayOnLink=yes\n", own4)
+	}
 	for _, g := range gateways {
 		if g.Address == "" {
 			continue
@@ -458,6 +468,9 @@ func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRout
 			dst = "::/0"
 		}
 		fmt.Fprintf(&b, "\n[Route]\nDestination=%s\nGateway=%s\nMetric=%d\n", dst, g.Address, g.GatewayMetric())
+		if outsideNetwork(in, g.Address) {
+			b.WriteString("GatewayOnLink=yes\n")
+		}
 	}
 	for _, r := range in.TunnelRoutes() {
 		// A network shown under another prefix has this side's numbers:
@@ -476,6 +489,22 @@ func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRout
 		fmt.Fprintf(&b, "\n[Route]\nDestination=%s\nGateway=%s\n", r.Destination, r.Gateway)
 	}
 	return b.String()
+}
+
+// outsideNetwork reports whether gw is an IPv4 gateway beyond the network
+// of the interface's static IPv4 address, as with a provider's /32 and a
+// gateway next to it. The kernel refuses that route unless it is marked
+// on-link. IPv6 needs no mark: a link-local gateway is always on the link.
+func outsideNetwork(in model.Interface, gw string) bool {
+	if in.IPv4.Mode != model.AddrStatic {
+		return false
+	}
+	g, err := model.ParseIP(gw)
+	if err != nil || !g.Is4() {
+		return false
+	}
+	p, err := netip.ParsePrefix(in.IPv4.Address)
+	return err == nil && !p.Contains(g)
 }
 
 // tokenLine is the host part of an address made from a router

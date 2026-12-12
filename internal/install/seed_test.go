@@ -185,3 +185,23 @@ func TestSeedInterfaceRefusesALinkItCannotSeed(t *testing.T) {
 		t.Error("an interface that does not exist was seeded")
 	}
 }
+
+// A provider that numbers a server with a /32 and a gateway beside it is
+// seeded as it is, and the unit marks the route on-link or the kernel
+// refuses it.
+func TestSeedRendersAnOnLinkGateway(t *testing.T) {
+	t.Parallel()
+	cfg := model.Starter(model.StarterOptions{})
+	in, gws := seedInterface(network.Link{
+		Name: "eth0", Kind: "ethernet", Addresses: []string{"203.0.113.5/32"},
+	}, netip.MustParseAddr("203.0.113.1"), netip.Addr{})
+	cfg.Interfaces = append(cfg.Interfaces, *in)
+	cfg.Gateways = append(cfg.Gateways, gws...)
+	files, err := network.NewNetworkd().Render(cfg)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	if unit := files["00-ostiole-eth0.network"]; !strings.Contains(unit, "Gateway=203.0.113.1\nMetric=10\nGatewayOnLink=yes\n") {
+		t.Errorf("the route is not marked on-link:\n%s", unit)
+	}
+}

@@ -1,0 +1,50 @@
+package network
+
+import (
+	"strings"
+	"testing"
+)
+
+// The kernel refuses an IPv4 default route through a gateway outside the
+// network of the interface's address unless it is marked on-link, which a
+// provider's /32 with a gateway next to it needs. IPv6 gateways, link-local
+// ones included, never are.
+func TestRenderMarksAGatewayOutsideItsNetworkOnLink(t *testing.T) {
+	t.Parallel()
+	files, err := (&Networkd{}).Render(loadConfig(t, "testdata/onlink-gateway.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		iface   string
+		onLink  int
+		in      []string
+		missing []string
+	}{
+		// The interface's own gateway moves into a [Route] section.
+		{"eth0", 1, []string{"\n[Route]\nGateway=203.0.113.1\nGatewayOnLink=yes\n"}, []string{"Destination="}},
+		// A gateway entry carries the line; the IPv6 one beside it does not.
+		{"eth1", 1, []string{"Gateway=198.51.100.1\nMetric=10\nGatewayOnLink=yes\n", "Gateway=fe80::1\nMetric=10\n"}, nil},
+		// On the network, or an IPv6 gateway: written as before.
+		{"eth2", 0, []string{"\nGateway=192.0.2.1\nGateway=fe80::1\n"}, []string{"[Route]"}},
+		{"eth3", 0, []string{"Gateway=198.18.0.1\nMetric=10\n"}, nil},
+	} {
+		unit := files["00-ostiole-"+c.iface+".network"]
+		if got := strings.Count(unit, "GatewayOnLink=yes"); got != c.onLink {
+			t.Errorf("%s: %d on-link routes, want %d:\n%s", c.iface, got, c.onLink, unit)
+		}
+		for _, s := range c.in {
+			if !strings.Contains(unit, s) {
+				t.Errorf("%s: no %q in\n%s", c.iface, s, unit)
+			}
+		}
+		for _, s := range c.missing {
+			if strings.Contains(unit, s) {
+				t.Errorf("%s: unexpected %q in\n%s", c.iface, s, unit)
+			}
+		}
+	}
+	if unit := files["00-ostiole-eth0.network"]; strings.Contains(strings.SplitN(unit, "[Route]", 2)[0], "Gateway=") {
+		t.Errorf("eth0 keeps its gateway under [Network]:\n%s", unit)
+	}
+}
