@@ -550,7 +550,11 @@ no_warnings /tmp/repair.log
 
 assert_router "repair"
 
-tailscale_key_check
+# Whether this image has gpg already. None of the installs below uses it:
+# the key travels as an armored file so that no router needs it.
+if command -v gpg >/dev/null 2>&1; then
+	echo "  note: gpg is on this image, so the installs below do not prove a router can do without it"
+fi
 
 step "ostiole repair --tailscale is refused before anything runs"
 if ostiole repair --yes --tailscale >/tmp/tailscale.log 2>&1; then
@@ -792,6 +796,7 @@ esac
 case "$(manager)" in
 dnf)
 	step "a rotated key is replaced everywhere it is trusted, and a cut network leaves nothing to retry on"
+	ensure_gpg
 	# An earlier key of Tailscale's, which nothing here can sign with: the
 	# same name in the rpm keyring is what finds it.
 	rot=$(mktemp -d)
@@ -984,6 +989,8 @@ ostiole tailscale-package remove >/tmp/ts-remove4.log 2>&1 ||
 	{ cat /tmp/ts-remove4.log; fail "ostiole tailscale-package remove failed"; }
 assert_no_tailscale "remove of a package from elsewhere"
 assert_unmasked "remove of a package from elsewhere"
+
+tailscale_key_check
 
 step "ostiole repair --wireless adds what a radio needs"
 ostiole repair --yes --wireless >/tmp/wireless.log 2>&1 ||
