@@ -687,7 +687,7 @@ tailscale_other_source() {
 		case "$ts_file" in
 		"$TS_APT_SOURCE" | "$TS_DNF_REPO" | /etc/apt/sources.list.d/tailscale.list | /etc/yum.repos.d/tailscale.repo) continue ;;
 		esac
-		if grep -v '^[[:space:]]*#' "$ts_file" 2>/dev/null | grep -q 'pkgs\.tailscale\.com'; then
+		if grep -v '^[[:space:]]*#' "$ts_file" 2>/dev/null | grep -qi 'pkgs\.tailscale\.com'; then
 			echo "$ts_file"
 			return 0
 		fi

@@ -581,14 +581,15 @@ pacman) ;;
 	case "$(manager)" in
 	apt-get)
 		other=/etc/apt/sources.list.d/other-tailscale.list
-		printf 'deb [trusted=yes] https://pkgs.tailscale.com/stable/debian trixie main\n' >"$other"
+		# The host in capitals: it is the same host.
+		printf 'deb [trusted=yes] HTTPS://PKGS.TAILSCALE.COM/stable/debian trixie main\n' >"$other"
 		held=/var/lib/apt/lists/pkgs.tailscale.com_stable_debian_dists_trixie_InRelease
 		: >"$held"
 		;;
 	dnf)
 		other=/etc/yum.repos.d/other-tailscale.repo
 		# shellcheck disable=SC2016 # $basearch is dnf's, not the shell's
-		printf '[other-tailscale]\nname=mine\nbaseurl=https://pkgs.tailscale.com/stable/fedora/$basearch\nenabled=0\n' >"$other"
+		printf '[other-tailscale]\nname=mine\nbaseurl=HTTPS://PKGS.TAILSCALE.COM/stable/fedora/$basearch\nenabled=0\n' >"$other"
 		rpm --import /tmp/tailscale-key.asc
 		;;
 	esac
@@ -618,10 +619,18 @@ case "$(manager)" in
 apt-get)
 	printf 'deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/debian trixie main\n' >/etc/apt/sources.list.d/tailscale.list
 	printf 'x' >/usr/share/keyrings/tailscale-archive-keyring.gpg
+	# What does not set up a source must not be taken for one: a line that is
+	# commented out, and a file apt does not read.
+	printf '# deb https://pkgs.tailscale.com/stable/debian trixie main\n' >/etc/apt/sources.list.d/commented-tailscale.list
+	printf 'deb https://pkgs.tailscale.com/stable/debian trixie main\n' >/etc/apt/sources.list.d/old-tailscale.list.bak
 	;;
 dnf)
 	# shellcheck disable=SC2016 # $basearch is dnf's, not the shell's
 	printf '[tailscale-stable]\nname=Tailscale stable\nbaseurl=https://pkgs.tailscale.com/stable/fedora/$basearch\nenabled=1\n' >/etc/yum.repos.d/tailscale.repo
+	# shellcheck disable=SC2016 # $basearch is dnf's, not the shell's
+	printf '[commented]\nname=mine\n#baseurl=https://pkgs.tailscale.com/stable/fedora/$basearch\nenabled=0\n' >/etc/yum.repos.d/commented-tailscale.repo
+	# shellcheck disable=SC2016 # $basearch is dnf's, not the shell's
+	printf '[old]\nname=mine\nbaseurl=https://pkgs.tailscale.com/stable/fedora/$basearch\nenabled=0\n' >/etc/yum.repos.d/old-tailscale.repo.bak
 	;;
 pacman)
 	sync_before=$(ls -l --time-style=full-iso /var/lib/pacman/sync)
@@ -646,6 +655,8 @@ pacman)
 		{ cat /tmp/tailscale-script.log; fail "a repeated install does not say the package is Tailscale's"; }
 	;;
 esac
+rm -f /etc/apt/sources.list.d/commented-tailscale.list /etc/apt/sources.list.d/old-tailscale.list.bak \
+	/etc/yum.repos.d/commented-tailscale.repo /etc/yum.repos.d/old-tailscale.repo.bak
 
 assert_tailscale "package install"
 assert_router "package install"
