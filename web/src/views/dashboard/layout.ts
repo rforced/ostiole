@@ -29,6 +29,7 @@ export const CARDS = Object.freeze([
   { name: 'wireless', title: 'Wireless' },
   { name: 'blocking', title: 'DNS Blocking' },
   { name: 'router', title: 'Router' },
+  { name: 'report', title: 'Status Report' },
 ])
 
 /** The order the page starts with, and the one Restore brings back. */

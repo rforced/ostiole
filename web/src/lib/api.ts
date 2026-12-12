@@ -7,6 +7,13 @@
  */
 
 import type {
+  ReportEntry,
+  ReportOutgoing,
+  ReportTimeCheck,
+  ReportWindow,
+  StatusReport,
+} from '@/lib/report'
+import type {
   AIService,
   Account,
   Actor,
@@ -770,6 +777,27 @@ export const api = {
           : { remote: source.remote, passphrase: source.passphrase ?? '' }
       return post<AiSettingsReply>('/ai/settings/restore', body)
     },
+  },
+  reports: {
+    /** The reports the router keeps, newest first. */
+    list: () => get<ReportEntry[]>('/reports'),
+    /** Builds a plain report of the window. It sends nothing; an operator's or an admin's is kept. */
+    run: (window: ReportWindow) => post<StatusReport>('/reports', { window }),
+    /** A kept report, a 404 once it has aged out. */
+    get: (id: string) => get<StatusReport>(`/reports/${encodeURIComponent(id)}`),
+    /** The exact text a summary would send; it sends nothing. */
+    outgoing: (id: string) => get<ReportOutgoing>(`/reports/${encodeURIComponent(id)}/outgoing`),
+    /** Asks the model for a summary. A stale previewHash is a 409 whose body holds the new text. */
+    summarise: (id: string, previewHash?: string, signal?: AbortSignal) =>
+      request<StatusReport>(
+        'POST',
+        `/reports/${encodeURIComponent(id)}/summary`,
+        previewHash ? { previewHash } : undefined,
+        signal,
+      ),
+    /** Whether the router's clock skips or repeats a time of day, within a year. */
+    timeCheck: (time: string) =>
+      get<ReportTimeCheck>(`/reports/time-check?time=${encodeURIComponent(time)}`),
   },
   notifications: {
     /** How mail and the webhook have done, and what went out lately. */

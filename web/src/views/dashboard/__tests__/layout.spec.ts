@@ -32,6 +32,15 @@ describe('normalizeLayout', () => {
     expect(order).toEqual(['router', ...DEFAULT_ORDER.filter((n) => n !== 'router')])
   })
 
+  // A layout kept before the Status Report card existed gains it, at the end, drawn.
+  it('adds the Status Report card to a layout kept without it, after the others', () => {
+    const before = DEFAULT_ORDER.filter((n) => n !== 'report')
+    const layout = normalizeLayout({ order: ['router', ...before.filter((n) => n !== 'router')] })
+    expect(layout.order.at(-1)).toBe('report')
+    expect(layout.hidden).toEqual([])
+    expect(CARDS.find((c) => c.name === 'report')?.title).toBe('Status Report')
+  })
+
   it('removes a name the order repeats', () => {
     expect(normalizeLayout({ order: ['system', 'system', 'router'], hidden: [] }).order).toEqual([
       'system',

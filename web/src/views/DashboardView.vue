@@ -10,6 +10,7 @@ import { api } from '@/lib/api'
 import { errorMessage, useAsync } from '@/lib/async'
 import type { GatewayStrip, HealthResponse, Overview, Snapshot, Stats } from '@/lib/types.gen'
 import { createRateTracker } from '@/lib/rates'
+import type { ReportEntry } from '@/lib/report'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import { useSystemStore } from '@/stores/system'
@@ -29,6 +30,7 @@ import InterfaceSummary from '@/views/dashboard/InterfaceSummary.vue'
 import LayoutDialog from '@/views/dashboard/LayoutDialog.vue'
 import RecentBlocksCard from '@/views/dashboard/RecentBlocksCard.vue'
 import RecentLeasesCard from '@/views/dashboard/RecentLeasesCard.vue'
+import ReportCard from '@/views/dashboard/ReportCard.vue'
 import RouterCard from '@/views/dashboard/RouterCard.vue'
 import ServicesCard from '@/views/dashboard/ServicesCard.vue'
 import SystemLoadCard from '@/views/dashboard/SystemLoadCard.vue'
@@ -91,6 +93,19 @@ const loadStrips = useAsync(
   { interval: 60_000, autostart: false },
 )
 
+/** The reports the router keeps; none until the list has answered. */
+const reports = ref<ReportEntry[]>()
+const loadReports = useAsync(
+  async () => {
+    try {
+      reports.value = await api.reports.list()
+    } catch {
+      reports.value = []
+    }
+  },
+  { interval: 60_000, autostart: false },
+)
+
 const error = computed(() => healthError.value || load.error.value || system.error)
 /** Until the first overview arrives, an empty list means not read yet. */
 const loaded = computed(() => load.updatedAt.value > 0)
@@ -133,7 +148,7 @@ const grid = computed(() => layout.value.order.filter(shown))
  * by the layout alone, so a first visit still reads the strips with the
  * rest, before the overview says there are gateways.
  */
-const polls = { system: loadStats, gateways: loadStrips }
+const polls = { system: loadStats, gateways: loadStrips, report: loadReports }
 
 /** Reads a card's own data and polls it, unless the card is hidden. */
 function follow(card: keyof typeof polls) {
@@ -222,7 +237,14 @@ async function readUpdate() {
 // Nothing here needs another's answer, so all go at once; none throws. The
 // overview is the slow one, and the cards wait for it together.
 onMounted(async () => {
-  await Promise.all([readHealth(), load.run(), follow('system'), readUpdate(), follow('gateways')])
+  await Promise.all([
+    readHealth(),
+    load.run(),
+    follow('system'),
+    readUpdate(),
+    follow('gateways'),
+    follow('report'),
+  ])
   answered.value = true
 })
 </script>
@@ -355,6 +377,14 @@ onMounted(async () => {
           :health="health"
           :update="update"
           :loaded="ready"
+        />
+        <ReportCard
+          v-else-if="card === 'report'"
+          data-card="report"
+          :style="hold('report')"
+          :reports="reports ?? []"
+          :loaded="ready"
+          @changed="loadReports.run"
         />
       </template>
     </div>

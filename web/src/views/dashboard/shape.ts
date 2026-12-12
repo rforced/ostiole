@@ -46,7 +46,16 @@ export const FIRST_SHAPE: Readonly<Shape> = Object.freeze({
 export const OPTIONAL = ['gateways', 'traffic', 'blocks', 'leases', 'wireless', 'blocking']
 
 /** The blocks of the page, by the data-card name each carries. */
-const BLOCKS = ['warnings', 'interfaces', 'system', 'rules', 'services', 'router', ...OPTIONAL]
+const BLOCKS = [
+  'warnings',
+  'interfaces',
+  'system',
+  'rules',
+  'services',
+  'router',
+  'report',
+  ...OPTIONAL,
+]
 
 /** No placeholder list runs longer than this, whatever was stored. */
 const MOST = 20

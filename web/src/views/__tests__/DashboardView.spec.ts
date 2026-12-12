@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import type { ReportEntry } from '@/lib/report'
 import type {
   HealthResponse,
   Overview,
@@ -27,6 +28,7 @@ vi.mock('@/lib/api', () => ({
     systemStats: vi.fn(),
     traffic: { interfaces: vi.fn() },
     update: { status: vi.fn() },
+    reports: { list: vi.fn(), run: vi.fn(), get: vi.fn() },
   },
 }))
 
@@ -86,6 +88,7 @@ describe('DashboardView', () => {
     })
     vi.mocked(api.systemStats).mockResolvedValue(fixture<Stats>(stats))
     vi.mocked(api.update.status).mockResolvedValue(fixture<UpdateStatusReply>({}))
+    vi.mocked(api.reports.list).mockResolvedValue([])
     vi.mocked(api.overview).mockReturnValue(
       new Promise<Overview>((resolve) => (answer = (v) => resolve(fixture<Overview>(v)))),
     )
@@ -115,7 +118,14 @@ describe('DashboardView', () => {
   // every other card was still grey.
   it('holds the usage meters until the overview is in', async () => {
     const w = await mountDashboard()
-    for (const title of ['Interfaces', 'System', 'Busiest Rules', 'Services', 'Router']) {
+    for (const title of [
+      'Interfaces',
+      'System',
+      'Busiest Rules',
+      'Services',
+      'Router',
+      'Status Report',
+    ]) {
       expect(card(w, title).attributes('aria-busy')).toBe('true')
       expect(card(w, title).text()).toContain('Reading…')
     }
@@ -132,7 +142,14 @@ describe('DashboardView', () => {
 
   it('holds room for the cards every router has on a first visit', async () => {
     const w = await mountDashboard()
-    expect(titles(w)).toEqual(['Interfaces', 'System', 'Busiest Rules', 'Services', 'Router'])
+    expect(titles(w)).toEqual([
+      'Interfaces',
+      'System',
+      'Busiest Rules',
+      'Services',
+      'Router',
+      'Status Report',
+    ])
     expect(reading(w, 'Interfaces')).toHaveLength(3)
     expect(reading(w, 'Busiest Rules')).toHaveLength(3)
   })
@@ -157,6 +174,7 @@ describe('DashboardView', () => {
       'Services',
       'Recent Leases',
       'Router',
+      'Status Report',
     ])
     expect(w.findAll('[data-reading] > .rounded-lg')).toHaveLength(2)
     expect(reading(w, 'Interfaces')).toHaveLength(4)
@@ -185,6 +203,7 @@ describe('DashboardView', () => {
       'Busiest Rules',
       'Services',
       'Router',
+      'Status Report',
     ])
     for (const section of w.findAll('section')) {
       expect(section.attributes('aria-busy')).toBeUndefined()
@@ -221,7 +240,15 @@ describe('DashboardView', () => {
     expect(card(w, 'Traffic').findAll('[data-reading]')).toHaveLength(2)
 
     const busy = () => w.findAll('section[aria-busy="true"]').map((s) => s.get('h2').text())
-    const all = ['Interfaces', 'System', 'Traffic', 'Busiest Rules', 'Services', 'Router']
+    const all = [
+      'Interfaces',
+      'System',
+      'Traffic',
+      'Busiest Rules',
+      'Services',
+      'Router',
+      'Status Report',
+    ]
     answer({
       ...overview,
       interfaces: [{ name: 'eth0', zone: 'wan', external: true, present: true, configured: true }],
@@ -278,6 +305,101 @@ describe('DashboardView', () => {
     expect(localStorage.getItem(SHAPE_KEY)).toBeNull()
   })
 
+  describe('the Status Report card', () => {
+    const kept = {
+      id: 'r1',
+      at: '2026-12-12T07:00:00Z',
+      trigger: 'daily' as const,
+      level: 'warn' as const,
+      title: 'Daily report: 2 things need attention',
+      summarised: false,
+    }
+
+    it('says there is no report until the router keeps one', async () => {
+      const w = await mountDashboard()
+      answer(overview)
+      await flushPromises()
+      expect(api.reports.list).toHaveBeenCalledTimes(1)
+      expect(card(w, 'Status Report').attributes('aria-busy')).toBeUndefined()
+      expect(card(w, 'Status Report').text()).toContain('No report since the router started.')
+    })
+
+    it('draws the newest kept report', async () => {
+      vi.mocked(api.reports.list).mockResolvedValue([kept])
+      const w = await mountDashboard()
+      answer(overview)
+      await flushPromises()
+      expect(card(w, 'Status Report').text()).toContain('Daily report: 2 things need attention')
+      expect(card(w, 'Status Report').text()).not.toContain('No report')
+    })
+
+    it('fills in with the other cards, when the list answers last', async () => {
+      let list: (v: ReportEntry[]) => void = () => undefined
+      vi.mocked(api.reports.list).mockReturnValue(
+        new Promise<ReportEntry[]>((resolve) => (list = resolve)),
+      )
+      const w = await mountDashboard()
+      answer(overview)
+      await flushPromises()
+      const busy = () => w.findAll('section[aria-busy="true"]').map((s) => s.get('h2').text())
+      expect(busy()).toContain('System')
+      expect(busy()).toContain('Status Report')
+      list([kept])
+      await flushPromises()
+      expect(busy()).toEqual([])
+      expect(card(w, 'Status Report').text()).toContain('Daily report: 2 things need attention')
+    })
+
+    it('is a card with nothing to say, not an error, when the list cannot be read', async () => {
+      vi.mocked(api.reports.list).mockRejectedValue(new Error('unavailable'))
+      const w = await mountDashboard()
+      answer(overview)
+      await flushPromises()
+      expect(w.find('[role=alert]').exists()).toBe(false)
+      expect(card(w, 'Status Report').text()).toContain('No report since the router started.')
+    })
+
+    it('reads the list again when the card builds a report', async () => {
+      vi.mocked(api.reports.run).mockResolvedValue({
+        ...kept,
+        from: '2026-12-11T07:00:00Z',
+        to: '2026-12-12T07:00:00Z',
+        window: '24h',
+        trigger: 'manual',
+        sections: [],
+        attention: [],
+      })
+      const w = await mountDashboard()
+      answer(overview)
+      await flushPromises()
+      vi.mocked(api.reports.list).mockResolvedValue([kept])
+      const run = must(
+        card(w, 'Status Report')
+          .findAll('button')
+          .find((b) => b.text() === 'Run report'),
+      )
+      await run.trigger('click')
+      await flushPromises()
+      expect(api.reports.run).toHaveBeenCalledWith('24h')
+      expect(api.reports.list).toHaveBeenCalledTimes(2)
+      expect(card(w, 'Status Report').text()).toContain('Daily report: 2 things need attention')
+    })
+
+    it('reads no list while it is hidden, and reads it once shown', async () => {
+      localStorage.setItem(LAYOUT_KEY, JSON.stringify({ order: DEFAULT_ORDER, hidden: ['report'] }))
+      const w = await mountDashboard()
+      answer(overview)
+      await flushPromises()
+      expect(titles(w)).not.toContain('Status Report')
+      expect(api.reports.list).not.toHaveBeenCalled()
+
+      w.findComponent(LayoutDialog).vm.$emit('change', { order: [...DEFAULT_ORDER], hidden: [] })
+      await flushPromises()
+      expect(api.reports.list).toHaveBeenCalledTimes(1)
+      expect(titles(w)).toContain('Status Report')
+    })
+  })
+
   describe('with a layout of its own', () => {
     const keep = (layout: object) => localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout))
 
@@ -288,10 +410,18 @@ describe('DashboardView', () => {
         hidden: ['gateways', 'rules'],
       })
       const w = await mountDashboard()
-      expect(titles(w)).toEqual(['Interfaces', 'Router', 'Recent Leases', 'Services', 'System'])
+      const expected = [
+        'Interfaces',
+        'Router',
+        'Recent Leases',
+        'Services',
+        'System',
+        'Status Report',
+      ]
+      expect(titles(w)).toEqual(expected)
       answer({ ...overview, dhcp: { enabled: true } })
       await flushPromises()
-      expect(titles(w)).toEqual(['Interfaces', 'Router', 'Recent Leases', 'Services', 'System'])
+      expect(titles(w)).toEqual(expected)
     })
 
     it('reads no usage while the System card is hidden, and reads it once shown', async () => {
@@ -338,7 +468,14 @@ describe('DashboardView', () => {
         hidden: [],
       })
       await flushPromises()
-      expect(titles(w)).toEqual(['Interfaces', 'Router', 'System', 'Busiest Rules', 'Services'])
+      expect(titles(w)).toEqual([
+        'Interfaces',
+        'Router',
+        'System',
+        'Busiest Rules',
+        'Services',
+        'Status Report',
+      ])
     })
   })
 })

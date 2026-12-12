@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 
 import {
   FIRST_SHAPE,
+  OPTIONAL,
   SHAPE_KEY,
   externalLinks,
   heightsIn,
@@ -88,6 +89,22 @@ describe('rememberedShape', () => {
       cards: { gateways: 0, leases: 2 },
       heights: { interfaces: 290 },
     })
+  })
+})
+
+describe('rememberedShape for the Status Report card', () => {
+  beforeEach(() => localStorage.clear())
+
+  // The card is on every router, so it never comes and goes: only its height is kept.
+  it('keeps the height the card took, and gives it no row count', () => {
+    localStorage.setItem(
+      SHAPE_KEY,
+      JSON.stringify({ heights: { report: 168 }, cards: { report: 2 } }),
+    )
+    const shape = rememberedShape()
+    expect(shape.heights).toEqual({ report: 168 })
+    expect(shape.cards).toEqual({})
+    expect(OPTIONAL).not.toContain('report')
   })
 })
 

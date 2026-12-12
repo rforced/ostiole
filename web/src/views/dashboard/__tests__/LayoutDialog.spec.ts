@@ -31,8 +31,11 @@ describe('LayoutDialog', () => {
   })
 
   it('lists every card in the layout order, with a switch for each', () => {
-    const w = open({ order: ['router', ...DEFAULT_ORDER.slice(0, -1)], hidden: ['wireless'] })
-    expect(titles(w)).toHaveLength(10)
+    const w = open({
+      order: ['router', ...DEFAULT_ORDER.filter((n) => n !== 'router')],
+      hidden: ['wireless'],
+    })
+    expect(titles(w)).toHaveLength(11)
     expect(titles(w).slice(0, 2)).toEqual(['Router', 'System'])
     expect(row(w, 'Wireless').get<HTMLInputElement>('[role=switch]').element.checked).toBe(false)
     expect(row(w, 'Services').get<HTMLInputElement>('[role=switch]').element.checked).toBe(true)
