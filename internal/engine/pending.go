@@ -299,8 +299,7 @@ func (e *Engine) snapshot(r *record) error {
 // alone an apply another running process is making, and reports whether
 // it put anything back.
 func (e *Engine) Recover(ctx context.Context) (bool, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.working()()
 	if e.pending != nil {
 		return false, nil
 	}
@@ -396,9 +395,29 @@ func (e *Engine) WhileIdle(fn func() error) (Idle, error) {
 	return IdleRan, fn()
 }
 
-// Glance is a look at the engine that never waits.
+// glanceWait is how long a glance waits for the engine's lock when something
+// other than an apply holds it, and glancePoll how often it tries.
+const (
+	glanceWait = 300 * time.Millisecond
+	glancePoll = 2 * time.Millisecond
+)
+
+// working takes the engine's lock for a call that makes an apply, confirms
+// one or puts one back, which can hold it for minutes, and has a glance say
+// so while it does. Whatever else takes the lock is short.
+func (e *Engine) working() (done func()) {
+	e.mu.Lock()
+	e.applying.Add(1)
+	return func() {
+		e.applying.Add(-1)
+		e.mu.Unlock()
+	}
+}
+
+// Glance is a look at the engine that never waits long.
 type Glance struct {
-	// Busy says an apply is being made right now. Nothing else was read.
+	// Busy says an apply is being made, confirmed or undone right now. Only
+	// Saved was read.
 	Busy bool
 	// Idle is what WhileIdle would answer, except that a committed record
 	// left behind reads as idle: the next WhileIdle settles it, a look does
@@ -407,24 +426,51 @@ type Glance struct {
 	// Config is the configuration in force: the pending one while an apply
 	// awaits its confirm, otherwise the saved one, nil when there is none.
 	Config *model.Config
+	// Saved is the saved configuration as the same look read it, nil when
+	// there is none or it cannot be read.
+	Saved *model.Config
 }
 
 // Glance reads what a status page needs in one look, and writes nothing. It
-// only tries the engine's lock, for the few file reads of a look, and never
-// takes the store's, so an apply that runs for minutes does not hold it up:
-// it answers Busy instead.
+// answers Busy at once while an apply is being made, confirmed or undone, and
+// never takes the store's lock, so one that runs for minutes does not hold it
+// up. Anything else holds the engine's lock for a moment, which a glance
+// waits out. When one holds it for longer, the answer is read from the files
+// alone and knows nothing of an apply awaiting its confirm.
 func (e *Engine) Glance() Glance {
-	if !e.mu.TryLock() {
-		return Glance{Busy: true}
+	timeout := time.NewTimer(glanceWait)
+	defer timeout.Stop()
+	for !e.mu.TryLock() {
+		if e.applying.Load() > 0 {
+			return Glance{Busy: true, Saved: e.saved()}
+		}
+		select {
+		case <-timeout.C:
+			return e.look(nil)
+		case <-time.After(glancePoll):
+		}
 	}
 	defer e.mu.Unlock()
-	if p := e.pending; p != nil {
-		return Glance{Idle: IdlePending, Config: p.cfg}
+	return e.look(e.pending)
+}
+
+func (e *Engine) saved() *model.Config {
+	cfg, err := e.store.Load()
+	if err != nil {
+		return nil
 	}
-	var g Glance
-	if cfg, err := e.store.Load(); err == nil {
-		g.Config = cfg
+	return cfg
+}
+
+// look reads the files for a glance, with p as the apply awaiting its
+// confirm, if any.
+func (e *Engine) look(p *pendingApply) Glance {
+	g := Glance{Saved: e.saved()}
+	if p != nil {
+		g.Idle, g.Config = IdlePending, p.cfg
+		return g
 	}
+	g.Config = g.Saved
 	raw, err := e.store.ReadState(store.PendingFile)
 	switch {
 	case errors.Is(err, store.ErrNotFound):

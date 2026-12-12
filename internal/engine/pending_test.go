@@ -1116,7 +1116,7 @@ func TestGlanceAnswersBusyWhileAnApplyIsBeingMade(t *testing.T) {
 		applied <- err
 	}()
 	<-entered
-	if g := glanceWithin(t, e); !g.Busy || g.Config != nil || g.Idle != IdleRan {
+	if g := glanceWithin(t, e); !g.Busy || g.Config != nil || g.Idle != IdleRan || g.Saved != nil {
 		t.Errorf("glance during the apply = %+v, want busy and nothing else", g)
 	}
 	// Nor does the store's lock, which a CLI apply holds, hold it up.
@@ -1132,28 +1132,24 @@ func TestGlanceAnswersBusyWhileAnApplyIsBeingMade(t *testing.T) {
 	if err := <-applied; err != nil {
 		t.Fatal(err)
 	}
-	if g := glanceWithin(t, e); g.Busy || g.Idle != IdleRan || g.Config == nil || g.Config.System.Hostname != "one" {
+	if g := glanceWithin(t, e); g.Busy || g.Idle != IdleRan || g.Config == nil || g.Config.System.Hostname != "one" ||
+		g.Saved == nil || g.Saved.System.Hostname != "one" {
 		t.Errorf("glance after the apply = %+v, want idle with the saved configuration", g)
 	}
 }
 
-func TestGlanceIsBusyUnderAHeldLockAndDoesNotWaitOnTheStoresEither(t *testing.T) {
+func TestGlanceDoesNotWaitOnTheStoresLock(t *testing.T) {
 	t.Parallel()
 	e, _, st := committingEngine(t)
 	if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	e.mu.Lock()
-	if g := glanceWithin(t, e); !g.Busy {
-		t.Errorf("glance = %+v with the engine's lock held", g)
-	}
-	e.mu.Unlock()
 	unlock, err := st.Lock()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer unlock()
-	if g := glanceWithin(t, e); g.Busy || g.Idle != IdleRan || g.Config == nil {
+	if g := glanceWithin(t, e); g.Busy || g.Idle != IdleRan || g.Config == nil || g.Saved == nil {
 		t.Errorf("glance with the store's lock held = %+v, want a look all the same", g)
 	}
 	// The engine's lock is let go again.
@@ -1161,6 +1157,100 @@ func TestGlanceIsBusyUnderAHeldLockAndDoesNotWaitOnTheStoresEither(t *testing.T)
 		t.Fatal("a glance kept the engine's lock")
 	}
 	e.mu.Unlock()
+}
+
+// A holder that is not an apply is waited for, and a glance that has waited
+// long enough reads the files rather than say an apply is under way.
+func TestGlanceWaitsOutAShortHolderAndGivesUpOnALongOne(t *testing.T) {
+	t.Parallel()
+	e, _, _ := committingEngine(t)
+	ctx := context.Background()
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Apply(ctx, cfg("pending"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+
+	e.mu.Lock()
+	go func() {
+		time.Sleep(glanceWait / 6)
+		e.mu.Unlock()
+	}()
+	if g := glanceWithin(t, e); g.Busy || g.Idle != IdlePending || g.Config == nil || g.Config.System.Hostname != "pending" {
+		t.Errorf("glance behind a short holder = %+v, want the pending apply", g)
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	start := time.Now()
+	g := glanceWithin(t, e)
+	if g.Busy || g.Saved == nil || g.Saved.System.Hostname != "saved" || g.Config != g.Saved {
+		t.Errorf("glance behind a long holder = %+v, want the saved configuration and not busy", g)
+	}
+	if took := time.Since(start); took < glanceWait {
+		t.Errorf("glance gave up after %v, before the wait of %v", took, glanceWait)
+	}
+}
+
+// An apply that is confirmed, undone by a request or undone by its window
+// running out holds the lock as long as an apply does, and a glance says so.
+func TestGlanceIsBusyWhileAnApplyIsConfirmedRevertedOrExpired(t *testing.T) {
+	t.Parallel()
+	pending := func(t *testing.T) (*Engine, *fakeRunner, *committing) {
+		t.Helper()
+		st := store.New(t.TempDir())
+		fr, svc := &fakeRunner{}, newCommitting()
+		e := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+		if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Apply(context.Background(), cfg("pending"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+		if g := glanceWithin(t, e); g.Busy || g.Idle != IdlePending {
+			t.Fatalf("glance with an apply awaiting its confirm = %+v", g)
+		}
+		return e, fr, svc
+	}
+	// busy holds fn inside the call under test until the glance has looked.
+	busy := func(t *testing.T, e *Engine, hold *func(), call func() error) {
+		t.Helper()
+		entered, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		*hold = func() {
+			once.Do(func() { close(entered) })
+			<-release
+		}
+		done := make(chan error, 1)
+		go func() { done <- call() }()
+		<-entered
+		if g := glanceWithin(t, e); !g.Busy || g.Config != nil || g.Saved == nil {
+			t.Errorf("glance during the call = %+v, want busy and the saved configuration", g)
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+		if g := glanceWithin(t, e); g.Busy {
+			t.Errorf("glance after the call = %+v", g)
+		}
+	}
+	t.Run("confirm", func(t *testing.T) {
+		t.Parallel()
+		e, _, svc := pending(t)
+		busy(t, e, &svc.during, func() error { _, err := e.Confirm(context.Background(), alice); return err })
+	})
+	t.Run("revert", func(t *testing.T) {
+		t.Parallel()
+		e, fr, _ := pending(t)
+		busy(t, e, &fr.onApply, func() error { return e.Revert(context.Background(), alice) })
+	})
+	t.Run("expiry", func(t *testing.T) {
+		t.Parallel()
+		e, fr, _ := pending(t)
+		busy(t, e, &fr.onApply, e.Lapse)
+	})
 }
 
 func TestGlanceSaysWhatTheRouterRunsAndWhetherItIsIdle(t *testing.T) {

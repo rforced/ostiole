@@ -86,7 +86,7 @@ type Status struct {
 // Engine is the part of the engine the runner works through.
 type Engine interface {
 	WhileIdle(fn func() error) (engine.Idle, error)
-	// Glance is a look that never waits for an apply, for Status.
+	// Glance is a look that does not wait for an apply, for Status.
 	Glance() engine.Glance
 }
 

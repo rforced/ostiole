@@ -112,6 +112,9 @@ type Engine struct {
 	refused map[string]network.Files
 	// onCommit is told after each commit and each settled record.
 	onCommit func()
+	// applying counts the calls that make, confirm or undo an apply, each of
+	// which holds mu for as long as it takes. It is only set while mu is held.
+	applying atomic.Int32
 }
 
 type pendingApply struct {
@@ -558,8 +561,7 @@ type ApplyResult struct {
 // finishes or goes back to where it started whatever the caller does: a
 // browser tab closed halfway must not leave half a configuration.
 func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions) (*ApplyResult, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.working()()
 	if e.pending != nil {
 		return nil, ErrPending
 	}
@@ -730,8 +732,7 @@ func (e *Engine) fresh(from string) error {
 
 // Confirm commits the pending apply, confirmed by by.
 func (e *Engine) Confirm(_ context.Context, by audit.Actor) (*store.Revision, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.working()()
 	p := e.pending
 	if p == nil {
 		return nil, ErrNothingPending
@@ -757,8 +758,7 @@ func (e *Engine) Confirm(_ context.Context, by audit.Actor) (*store.Revision, er
 // Revert cancels the pending apply and restores the previous ruleset, at
 // the asking of by. It runs to the end even when the caller goes away.
 func (e *Engine) Revert(ctx context.Context, by audit.Actor) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.working()()
 	p := e.pending
 	if p == nil {
 		return ErrNothingPending
@@ -878,8 +878,7 @@ func (e *Engine) Lapse() error {
 // undoExpired puts back the apply whose window ran out, and says what to
 // tell of it.
 func (e *Engine) undoExpired(id string) (notify.Event, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.working()()
 	p := e.pending
 	if p == nil || p.id != id {
 		return notify.Event{}, false

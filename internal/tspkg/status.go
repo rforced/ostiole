@@ -101,11 +101,12 @@ func (r *Runner) state(installed bool, st *Status) string {
 		return StateInstalling
 	}
 
-	// One look at the engine, which never waits: a status that stalled for
-	// the length of an apply would stall the page that polls it.
+	// One look at the engine, which never waits for an apply: a status that
+	// stalled for the length of one would stall the page that polls it. The
+	// saved configuration comes from the same look as the rest.
 	g := r.Engine.Glance()
-	saved, err := r.Store.Load()
-	configured := err == nil
+	saved := g.Saved
+	configured := saved != nil
 	if configured {
 		if orders, err := services.LoadTailscaleOrders(r.dir()); err == nil && (orders.Remove != nil || orders.Install != nil) {
 			return r.orderState(&orders, g, st)

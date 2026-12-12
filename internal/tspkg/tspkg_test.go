@@ -32,7 +32,10 @@ type fakeEngine struct {
 	// WhileIdle would wait for.
 	busy bool
 	cfg  *model.Config
-	runs int
+	// afterGlance runs once a glance has read, as a commit that lands
+	// between a glance and the next read of the store would.
+	afterGlance func()
+	runs        int
 	// calls counts every WhileIdle, whether or not it ran its function.
 	calls int
 }
@@ -63,12 +66,18 @@ func (f *fakeEngine) WhileIdle(fn func() error) (engine.Idle, error) {
 }
 
 func (f *fakeEngine) Glance() engine.Glance {
+	saved, _ := f.st.Load()
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	g := engine.Glance{Idle: f.idle, Config: f.cfg, Saved: saved}
 	if f.busy {
-		return engine.Glance{Busy: true}
+		g = engine.Glance{Busy: true, Saved: saved}
 	}
-	return engine.Glance{Idle: f.idle, Config: f.cfg}
+	after := f.afterGlance
+	f.mu.Unlock()
+	if after != nil {
+		after()
+	}
+	return g
 }
 
 func (f *fakeEngine) whileIdleCalls() int {
@@ -87,6 +96,8 @@ type fakeBackend struct {
 	starts    int
 	startErr  error
 	ordered   []string
+	// onStart runs inside Start, holding nothing of the backend's.
+	onStart func()
 }
 
 func (b *fakeBackend) with(fn func()) {
@@ -120,6 +131,9 @@ func (b *fakeBackend) JobActive(context.Context) bool {
 }
 
 func (b *fakeBackend) Start(context.Context) error {
+	if b.onStart != nil {
+		b.onStart()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.starts++
@@ -1148,6 +1162,22 @@ func TestStatusDuringAnApplyTakesTheSavedConfiguration(t *testing.T) {
 	}
 }
 
+// A commit that lands after the look at the engine does not turn the state
+// into one that never was: the saved configuration is the look's own.
+func TestStatusReadsOneSnapshotOfTheConfiguration(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.be.with(func() { g.be.installed = true })
+	g.eng.afterGlance = func() {
+		if _, err := g.st.Save(tailscaleConfig(true), "# ruleset\n", store.Author{}); err != nil {
+			t.Error(err)
+		}
+	}
+	if st := g.statusWithin(); st.State != StateUnused {
+		t.Errorf("state = %s, want unused", st.State)
+	}
+}
+
 // blockingNft loads rulesets only when told to, so that an apply can be held
 // halfway.
 type blockingNft struct {
@@ -1211,6 +1241,34 @@ func TestStatusDoesNotWaitForARealApply(t *testing.T) {
 	if err := eng.Revert(g.ctx, audit.Actor{Name: "alice", Kind: audit.Account}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// The runner's own pass holds the real engine's lock while it starts
+// tailscaled, which can take half a minute. That is not an apply: Status
+// answers within a second and does not say one is under way.
+func TestStatusDuringTheRunnersOwnPassIsNotWaitingForAnApply(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.r.Engine = engine.New(g.st, &blockingNft{}, nil, slog.New(slog.DiscardHandler))
+	entered, release := make(chan struct{}), make(chan struct{})
+	g.be.onStart = func() {
+		close(entered)
+		<-release
+	}
+	g.be.with(func() { g.be.applied, g.be.installed = true, true })
+	g.write(services.TailscaleOrders{Install: g.order("alice")})
+	done := make(chan struct{})
+	go func() { defer close(done); g.pass() }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pass never started tailscaled")
+	}
+	if st := g.statusWithin(); st.State != StateUnused {
+		t.Errorf("state during the pass = %s, want unused", st.State)
+	}
+	close(release)
+	<-done
 }
 
 // runFor runs the runner until it has looked at the daemon, which it does at
