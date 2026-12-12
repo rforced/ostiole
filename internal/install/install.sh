@@ -846,10 +846,20 @@ tailscale_apt_files() {
 	printf '%s\n' "$TAILSCALE_KEY" >"$TMP/tailscale.key" &&
 		install -D -m 0644 "$TMP/tailscale.key" "$TS_APT_KEY" || return 1
 	# The package recommends a keyring of its own, a second and unpinned
-	# key file; the pin keeps it off the router at install and at every
-	# upgrade.
+	# key file; the first stanza keeps it off the router at install and at
+	# every upgrade. The next two make Tailscale's repository the only
+	# source of the package itself, whatever version another source offers.
+	# The first stanza that matches a version sets its priority.
 	cat >"$TMP/tailscale.pin" <<'EOF' || return 1
 Package: tailscale-archive-keyring
+Pin: version *
+Pin-Priority: -1
+
+Package: tailscale
+Pin: origin "pkgs.tailscale.com"
+Pin-Priority: 990
+
+Package: tailscale
 Pin: version *
 Pin-Priority: -1
 EOF

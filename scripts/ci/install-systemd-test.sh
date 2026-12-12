@@ -190,6 +190,8 @@ assert_tailscale() {
 			fail "tailscale-archive-keyring is installed, the pin should keep it off"
 		apt-cache policy tailscale | grep -q 'pkgs\.tailscale\.com' ||
 			fail "tailscale does not come from pkgs.tailscale.com: $(apt-cache policy tailscale)"
+		apt-cache policy tailscale | grep -q '^ \*\*\* .* 990$' ||
+			fail "the installed tailscale is not at the priority the pin gives it: $(apt-cache policy tailscale | head -12)"
 		;;
 	dnf)
 		for f in /etc/yum.repos.d/ostiole-tailscale.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale; do
@@ -223,6 +225,16 @@ assert_tailscale() {
 script_key() {
 	sed -n "/^$1='/,/^-----END PGP PUBLIC KEY BLOCK-----'\$/p" /tmp/install.sh |
 		sed "s/^$1='//; s/'\$//"
+}
+
+# apt_installed_from_tailscale says the installed version of tailscale is
+# offered by pkgs.tailscale.com.
+apt_installed_from_tailscale() {
+	apt-cache policy tailscale 2>/dev/null | awk '
+		substr($0, 1, 5) == " *** " { on = 1; next }
+		substr($0, 1, 8) == "        " { if (on && index($0, "pkgs.tailscale.com")) found = 1; next }
+		{ on = 0 }
+		END { exit !found }'
 }
 
 # tailscale_key_check holds the pin to what Tailscale serves: the key the
@@ -619,6 +631,30 @@ ostiole repair --yes >/tmp/repair6.log 2>&1 ||
 no_warnings /tmp/repair6.log
 
 assert_tailscale "plain repair after the package install"
+
+case "$(manager)" in
+apt-get)
+	step "a higher tailscale from another source is never the candidate"
+	# Tailscale's repository is the only source of the package, whatever
+	# version another source offers: Debian and Ubuntu ship none today.
+	fake=/var/tmp/fake-tailscale
+	mkdir -p "$fake/pkg/DEBIAN" "$fake/repo"
+	printf 'Package: tailscale\nVersion: 9.9.9\nArchitecture: all\nMaintainer: test <test@example.com>\nDescription: stand-in\n' >"$fake/pkg/DEBIAN/control"
+	dpkg-deb --build "$fake/pkg" "$fake/repo/tailscale_9.9.9_all.deb" >/dev/null
+	printf 'Package: tailscale\nVersion: 9.9.9\nArchitecture: all\nMaintainer: test <test@example.com>\nFilename: ./tailscale_9.9.9_all.deb\nSize: %s\nSHA256: %s\nDescription: stand-in\n' \
+		"$(stat -c %s "$fake/repo/tailscale_9.9.9_all.deb")" \
+		"$(sha256sum "$fake/repo/tailscale_9.9.9_all.deb" | cut -d' ' -f1)" >"$fake/repo/Packages"
+	echo "deb [trusted=yes] file:$fake/repo ./" >/etc/apt/sources.list.d/fake-tailscale.list
+	apt-get update >/tmp/fake-update.log 2>&1 || { cat /tmp/fake-update.log; fail "apt-get update failed with the stand-in source"; }
+	apt-cache policy tailscale | grep -q '^     9\.9\.9 -1$' ||
+		fail "the stand-in 9.9.9 is not pinned out: $(apt-cache policy tailscale | head -12)"
+	[ "$(apt-cache policy tailscale | sed -n 's/^  Candidate: //p')" != 9.9.9 ] ||
+		fail "a higher version from another source is the candidate"
+	apt_installed_from_tailscale || fail "the installed tailscale no longer comes from pkgs.tailscale.com"
+	rm -rf "$fake" /etc/apt/sources.list.d/fake-tailscale.list
+	apt-get update -qq >/dev/null 2>&1 || fail "apt-get update failed after the stand-in source went"
+	;;
+esac
 
 step "repo-remove, which the purge runs, takes the repository out and leaves the package"
 repo_remove_out=$(OSTIOLE_TAILSCALE=repo-remove OSTIOLE_IGNORE_KERNEL=1 OSTIOLE_NO_DOWNLOAD=1 \
