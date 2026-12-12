@@ -88,7 +88,7 @@ func (o TailscaleOrders) Save(dir string) error {
 // Committed implements Committer. It compares the files the backend held
 // before the apply with those the apply gave it, and nothing else: a turn-off
 // writes a removal order and drops a waiting install, a turn-on writes an
-// install order and drops a removal that has not started.
+// install order and drops a removal that has no start stamp.
 func (t *Tailscale) Committed(before, after network.Files, c network.Commit) error {
 	_, was := before[tailscaleEnvName]
 	_, is := after[tailscaleEnvName]
@@ -106,7 +106,11 @@ func (t *Tailscale) Committed(before, after network.Files, c network.Commit) err
 		orders.Remove, orders.Install = order, nil
 	} else {
 		orders.Install = order
-		if orders.Remove != nil && !t.unitRunning(context.Background(), TailscaleRemoveUnit) {
+		// A removal that has started is left to finish and the install
+		// follows; one still waiting is cancelled. The stamp is written under
+		// the store's lock, which this holds, so it says "started" exactly:
+		// a unit started with --no-block can still read inactive for a moment.
+		if orders.Remove != nil && orders.Remove.Started == nil {
 			orders.Remove = nil
 		}
 	}

@@ -80,21 +80,26 @@ func TestTailscaleCommittedTurnOnOrdersAnInstall(t *testing.T) {
 func TestTailscaleCommittedTurnOnCancelsARemovalThatHasNotStarted(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
+		stamped bool
 		running []string
 		keeps   bool
 	}{
-		"no job":                         {nil, false},
-		"the install unit is running":    {[]string{TailscaleInstallUnit}, false},
-		"the remove unit is running":     {[]string{TailscaleRemoveUnit}, true},
-		"the repository unit is running": {[]string{TailscaleRepoUnit}, false},
-		"the remove unit among the rest": {[]string{TailscaleRepoUnit, TailscaleRemoveUnit}, true},
+		"started, and systemd cannot see the unit yet": {true, nil, true},
+		"started, and the remove unit is running":      {true, []string{TailscaleRemoveUnit}, true},
+		"waiting, with nothing running":                {false, nil, false},
+		"waiting, with the install unit running":       {false, []string{TailscaleInstallUnit}, false},
+		"waiting, with the repository unit running":    {false, []string{TailscaleRepoUnit}, false},
+		// A job of an older order, for which this one was written without a stamp.
+		"waiting, with the remove unit running": {false, []string{TailscaleRemoveUnit}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			ts, _, _ := tailscaleBackendWithJobs(t, tc.running...)
+			ts, cmd, _ := tailscaleBackendWithJobs(t, tc.running...)
 			started := time.Date(2026, 12, 12, 10, 5, 0, 0, time.UTC)
 			remove := order("old")
-			remove.Started = &started
+			if tc.stamped {
+				remove.Started = &started
+			}
 			if err := (TailscaleOrders{Remove: remove}).Save(ts.Dir); err != nil {
 				t.Fatal(err)
 			}
@@ -107,9 +112,13 @@ func TestTailscaleCommittedTurnOnCancelsARemovalThatHasNotStarted(t *testing.T) 
 			}
 			switch {
 			case tc.keeps && (got.Remove == nil || got.Remove.Sum != "old" || got.Remove.Started == nil || !got.Remove.Started.Equal(started)):
-				t.Errorf("the running removal was not left as it was: %+v", got.Remove)
+				t.Errorf("the started removal was not left as it was: %+v", got.Remove)
 			case !tc.keeps && got.Remove != nil:
 				t.Errorf("the removal survived: %+v", got.Remove)
+			}
+			// The stamp decides, so systemd is not asked.
+			if len(cmd.calls) != 0 {
+				t.Errorf("a commit asked systemd: %v", cmd.calls)
 			}
 		})
 	}
