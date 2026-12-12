@@ -105,7 +105,6 @@ want of --yes.`,
 
 			bootstrap := !g.store().Exists() && !rulesetExists(g.configDir)
 			firewalls := conflictingFirewalls(ctx, sc)
-			owned := networkOwned(ctx, g.configDir, sc)
 			// What this router has already decided. `ostiole repair` runs
 			// this command again, so anything installed from a default here
 			// would quietly undo a setting the configuration holds.
@@ -139,11 +138,7 @@ want of --yes.`,
 				fmt.Fprintf(out, "  stop and mask:        %s\n", strings.Join(firewalls, ", "))
 			}
 			fmt.Fprintln(out, "  clear:                whatever an older firewall left in the kernel")
-			if owned {
-				fmt.Fprintln(out, "  leave alone:          addressing, which systemd-networkd already has")
-			} else {
-				fmt.Fprintln(out, "  hand to networkd:     this router's addresses, keeping the ones it has now, last")
-			}
+			fmt.Fprintln(out, addressingPlan(ctx, g.configDir, sc))
 			if dryRun {
 				return nil
 			}
@@ -346,12 +341,21 @@ func conflictingFirewalls(ctx context.Context, sc install.Systemctl) []string {
 	return out
 }
 
-// networkOwned reports whether Ostiole has the addresses: a handover was
-// made, networkd holds it, and no revert is waiting to undo it.
-func networkOwned(ctx context.Context, dir string, sc install.Systemctl) bool {
+// addressingPlan is the plan's line about the router's addresses, saying
+// what installHandover will do: hand them to networkd, leave them with it,
+// or leave a handover that is waiting or was reverted as it is.
+func addressingPlan(ctx context.Context, dir string, sc install.Systemctl) string {
 	rec, err := install.LoadTakeoverRecord(dir)
-	return err == nil && rec != nil &&
-		install.HandoverHolds(ctx, sc, rec.Managers) && !install.RevertInFlight(ctx, sc)
+	switch {
+	case err != nil || rec == nil:
+		return "  hand to networkd:     this router's addresses, keeping the ones it has now, last"
+	case install.RevertInFlight(ctx, sc):
+		return "  leave alone:          addressing, with a handover waiting to be confirmed (ostiole takeover --network --confirm)"
+	case !install.HandoverHolds(ctx, sc, rec.Managers):
+		return fmt.Sprintf("  leave alone:          addressing, which %s has again after a revert (ostiole takeover --network hands it over)",
+			strings.Join(rec.Managers, ", "))
+	}
+	return "  leave alone:          addressing, which systemd-networkd already has"
 }
 
 // addressesKept polls until every global address that was there before is
