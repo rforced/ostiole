@@ -540,3 +540,63 @@ func TestAntiLockoutBlockKeepsItsSources(t *testing.T) {
 		t.Errorf("zones = %s, want a block on the first zone only", out)
 	}
 }
+
+// A second pass over what the step wrote, and a pass over a file that is
+// already at the current version, change nothing: the same bytes, and the
+// same configuration.
+func TestMigrateIsIdempotent(t *testing.T) {
+	t.Parallel()
+	for name, raw := range map[string]string{
+		"a version 16 file": `{"version":16,"zones":[
+			{"name":"lan","antiLockout":true},
+			{"name":"guest","antiLockout":false},
+			{"name":"wan","external":true}]}`,
+		"a version 16 file that already holds a block": `{"version":16,"zones":[{"name":"wan","antiLockout":{"enabled":true,"sources":["198.51.100.0/24"]}}]}`,
+		"a version 17 file": `{"version":17,"zones":[
+			{"name":"lan","antiLockout":{"enabled":true}},
+			{"name":"wan","external":true,"antiLockout":{"enabled":true,"sources":["198.51.100.0/24","2001:db8::1"]}}]}`,
+	} {
+		once := Migrate([]byte(raw))
+		twice := Migrate(once)
+		if !bytes.Equal(once, twice) {
+			t.Errorf("%s: a second pass changed it:\n%s\n%s", name, once, twice)
+		}
+		a, err := ParseConfig([]byte(raw))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		b, err := ParseConfig(twice)
+		if err != nil || !reflect.DeepEqual(a, b) {
+			t.Errorf("%s: read as %+v and then %+v (%v)", name, a.Zones, b.Zones, err)
+		}
+		if a.Version != SchemaVersion {
+			t.Errorf("%s: version = %d, want %d", name, a.Version, SchemaVersion)
+		}
+		if strings.HasPrefix(name, "a version 17") && !bytes.Equal(once, []byte(raw)) {
+			t.Errorf("%s: Migrate rewrote a file that needs no step:\n%s", name, once)
+		}
+	}
+}
+
+// A null is what a zone with no setting reads as, at either version: the
+// step leaves it alone and the decoder takes it for the zero block.
+func TestMigrateReadsANullAntiLockoutAsOff(t *testing.T) {
+	t.Parallel()
+	for _, version := range []int{16, SchemaVersion} {
+		raw := `{"version":` + strconv.Itoa(version) + `,"zones":[{"name":"lan","antiLockout":null},{"name":"wan","antiLockout":true}]}`
+		if version == SchemaVersion {
+			raw = `{"version":` + strconv.Itoa(version) + `,"zones":[{"name":"lan","antiLockout":null},{"name":"wan","antiLockout":{"enabled":true}}]}`
+		}
+		cfg, err := ParseConfig([]byte(raw))
+		if err != nil {
+			t.Fatalf("version %d: %v", version, err)
+		}
+		if len(cfg.Zones) != 2 || cfg.Zones[0].AntiLockout.Enabled || cfg.Zones[0].AntiLockout.Sources != nil || !cfg.Zones[1].AntiLockout.Enabled {
+			t.Errorf("version %d: zones = %+v, want a null as off and the other as on", version, cfg.Zones)
+		}
+	}
+	raw := `{"version":16,"zones":[{"name":"lan","antiLockout":null}]}`
+	if got := string(Migrate([]byte(raw))); !strings.Contains(got, `"antiLockout":null`) {
+		t.Errorf("Migrate = %s, want the null left alone", got)
+	}
+}

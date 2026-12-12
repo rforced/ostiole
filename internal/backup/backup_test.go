@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -192,6 +193,74 @@ func TestParseTurnsAnAntiLockoutBoolIntoABlock(t *testing.T) {
 	}
 	if got.Config.Version != model.SchemaVersion {
 		t.Errorf("version = %d, want %d", got.Config.Version, model.SchemaVersion)
+	}
+}
+
+// A version 16 backup keeps anti-lockout in every form a zone had it: on,
+// off, a null and no key. It restores with the block where there was an on
+// and nothing elsewhere, at the current version, and what is saved from it
+// reads back the same.
+func TestParseReadsEveryAntiLockoutFormOfAVersion16Backup(t *testing.T) {
+	t.Parallel()
+	c := cfg()
+	c.Zones = append(c.Zones, model.Zone{Name: "guest"}, model.Zone{Name: "dmz"})
+	a, err := Create(c, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	conf := doc["config"].(map[string]any)
+	conf["version"] = 16
+	for _, z := range conf["zones"].([]any) {
+		zone := z.(map[string]any)
+		switch zone["name"] {
+		case "lan":
+			zone["antiLockout"] = true
+		case "wan":
+			zone["antiLockout"] = false
+		case "guest":
+			zone["antiLockout"] = nil
+		default:
+			delete(zone, "antiLockout")
+		}
+	}
+	if raw, err = json.Marshal(doc); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Config.Version != model.SchemaVersion {
+		t.Errorf("version = %d, want %d", got.Config.Version, model.SchemaVersion)
+	}
+	for _, z := range got.Config.Zones {
+		if want := z.Name == "lan"; z.AntiLockout.Enabled != want || len(z.AntiLockout.Sources) != 0 {
+			t.Errorf("zone %s: anti-lockout = %+v, want enabled=%v", z.Name, z.AntiLockout, want)
+		}
+	}
+	saved, err := Create(got.Config, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := Parse(again)
+	if err != nil || !reflect.DeepEqual(back.Config.Zones, got.Config.Zones) {
+		t.Errorf("saved and read again: %+v, %v; want %+v", back, err, got.Config.Zones)
+	}
+	if n := strings.Count(string(again), `"antiLockout"`); n != 1 {
+		t.Errorf("the saved backup names anti-lockout %d times, want the one zone that has it", n)
 	}
 }
 
