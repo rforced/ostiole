@@ -1692,12 +1692,16 @@ fi
 # by itself when every address comes back, or when the next session
 # confirms it.
 echo "handing the network to systemd-networkd; if this session drops, reconnect within three minutes and run \`ostiole takeover --network --confirm\`, or the previous manager comes back on its own"
+handover_status=0
 if [ -n "$NETWORK_PKGS" ]; then
-	"$BIN_DIR/ostiole" takeover --network --for-install --remove-on-confirm "$(printf '%s' "$NETWORK_PKGS" | tr ' ' ',')"
+	"$BIN_DIR/ostiole" takeover --network --for-install --remove-on-confirm "$(printf '%s' "$NETWORK_PKGS" | tr ' ' ',')" || handover_status=$?
 else
-	"$BIN_DIR/ostiole" takeover --network --for-install
+	"$BIN_DIR/ostiole" takeover --network --for-install || handover_status=$?
 fi
-"$BIN_DIR/ostiole" setup-code --closing
+# A handover that failed is when the way to the setup page is most needed,
+# and the script still ends with the handover's status.
+"$BIN_DIR/ostiole" setup-code --closing || true
+return "$handover_status"
 }
 
 main "$@"
