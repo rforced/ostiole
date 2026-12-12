@@ -12,7 +12,8 @@ import (
 )
 
 // What follows is for tests, which build a network in a namespace and ask
-// the kernel about it. The daemon calls none of it.
+// the kernel about it. The daemon calls none of it but RouteGet, which the
+// apply guard asks where a reply would go.
 
 // vethInfoPeer is VETH_INFO_PEER, from linux/veth.h.
 const vethInfoPeer = 1

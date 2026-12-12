@@ -35,6 +35,53 @@ func guardLinks() ([]network.Link, error) {
 
 const guardWAN = "198.51.100.10"
 
+// guardTable is a routing table as the kernel answers from it: the longest
+// prefix that holds the address wins, and a /0 is a default route.
+type guardTable struct {
+	routes []guardRoute
+	uplink map[string]bool
+	// toErr and uplinkErr make the kernel fail.
+	toErr, uplinkErr error
+}
+
+type guardRoute struct {
+	prefix netip.Prefix
+	link   string
+}
+
+// guardRouting is the router of guardLinks with a default route out of the
+// WAN in both families, and extra routes written "prefix=link".
+func guardRouting(extra ...string) *guardTable {
+	t := &guardTable{uplink: map[string]bool{"eth0": true}}
+	for _, r := range append([]string{"0.0.0.0/0=eth0", "::/0=eth0"}, extra...) {
+		prefix, link, _ := strings.Cut(r, "=")
+		t.routes = append(t.routes, guardRoute{netip.MustParsePrefix(prefix), link})
+	}
+	return t
+}
+
+func (g *guardTable) to(dst netip.Addr) (string, bool, error) {
+	if g.toErr != nil {
+		return "", false, g.toErr
+	}
+	best, bits := "", -1
+	for _, r := range g.routes {
+		if r.prefix.Contains(dst) && r.prefix.Bits() > bits {
+			best, bits = r.link, r.prefix.Bits()
+		}
+	}
+	if bits < 0 {
+		return "", false, errors.New("network is unreachable")
+	}
+	return best, bits == 0, nil
+}
+
+func (g *guardTable) uplinks() (map[string]bool, error) { return g.uplink, g.uplinkErr }
+
+// guardAPI is an API that reads the guard's links and routes from the
+// fixtures above.
+func guardAPI() *api { return &api{links: guardLinks, guardRoutes: guardRouting()} }
+
 // guardConfig is the starter with eth0 as the WAN and eth1 as the LAN, and
 // the two zones' anti-lockout as given.
 func guardConfig(wan, lan model.AntiLockout) *model.Config {
@@ -56,7 +103,8 @@ func guardRequest(method, path string, body io.Reader, remote, local string) *ht
 	req := httptest.NewRequest(method, path, body)
 	req.RemoteAddr = remote
 	if local != "" {
-		addr := &net.TCPAddr{IP: net.ParseIP(local), Port: 9443}
+		host, zone, _ := strings.Cut(local, "%")
+		addr := &net.TCPAddr{IP: net.ParseIP(host), Port: 9443, Zone: zone}
 		req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey, net.Addr(addr)))
 	}
 	return req
@@ -89,22 +137,148 @@ func TestArrivalLink(t *testing.T) {
 		name          string
 		client, local string
 		want          string
+		self          bool
 	}{
-		{"a client on the WAN's own network", "198.51.100.77", guardWAN, "eth0"},
-		{"a LAN client that opened the WAN address", "192.0.2.50", guardWAN, "eth1"},
-		{"a client through a gateway to the WAN address", "203.0.113.9", guardWAN, "eth0"},
-		{"an IPv6 client through a gateway", "2001:db8:ffff::9", "2001:db8:2::10", "eth0"},
-		{"an IPv6 neighbour", "2001:db8:2::77", "2001:db8:2::10", "eth0"},
-		{"a link-local neighbour reaches the link by its address", "fe80::5", "fe80::1", "eth0"},
-		{"a client sent to an address that is not the router's", "203.0.113.9", "203.0.113.200", ""},
-		{"a client with no local address", "203.0.113.9", "", ""},
-		{"the router's own address", guardWAN, guardWAN, ""},
+		{"a client on the WAN's own network", "198.51.100.77", guardWAN, "eth0", false},
+		{"a LAN client that opened the WAN address", "192.0.2.50", guardWAN, "eth1", false},
+		{"a client through a gateway to the WAN address", "203.0.113.9", guardWAN, "eth0", false},
+		{"an IPv6 client through a gateway", "2001:db8:ffff::9", "2001:db8:2::10", "eth0", false},
+		{"an IPv6 neighbour", "2001:db8:2::77", "2001:db8:2::10", "eth0", false},
+		{"a link-local neighbour reaches the link by its address", "fe80::5", "fe80::1", "eth0", false},
+		{"a client sent to an address that is not the router's", "203.0.113.9", "203.0.113.200", "eth0", false},
+		{"a client with no local address", "203.0.113.9", "", "eth0", false},
+		{"the router's own address", guardWAN, guardWAN, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			client, local := netipAddr(t, tc.client), netipAddr(t, tc.local)
-			if got := arrivalLink(links, client, local); got != tc.want {
-				t.Errorf("arrivalLink(%s, %s) = %q, want %q", tc.client, tc.local, got, tc.want)
+			got, self := arrivalLink(links, guardRouting(), client, local, "")
+			if got != tc.want || self != tc.self {
+				t.Errorf("arrivalLink(%s, %s) = %q, %v, want %q, %v", tc.client, tc.local, got, self, tc.want, tc.self)
+			}
+		})
+	}
+}
+
+// The ruleset judges the interface a packet arrives on, and a reply leaves
+// by the way the kernel routes to the client, so that way names it whichever
+// of the router's addresses the client opened.
+func TestArrivalLinkFollowsTheRouteToTheClient(t *testing.T) {
+	t.Parallel()
+	link := func(name string, index int, addrs ...string) network.Link {
+		return network.Link{Name: name, Index: index, Addresses: addrs}
+	}
+	for _, tc := range []struct {
+		name          string
+		links         []network.Link
+		routes        *guardTable
+		client, local string
+		scope         string
+		want          string
+	}{
+		{
+			// The WAN has a link-local address and the router's global ones
+			// are the prefix delegated to the LAN, which the internet reaches.
+			name: "a prefix delegated to the LAN, opened from the internet",
+			links: []network.Link{
+				link("eth0", 2, "fe80::2/64", "203.0.113.2/24"),
+				link("eth1", 3, "2001:db8:1::1/64", "192.0.2.1/24"),
+			},
+			routes: guardRouting(), client: "2001:db8:ffff::5", local: "2001:db8:1::1", want: "eth0",
+		},
+		{
+			name: "a routed inside subnet that opened the WAN address",
+			links: []network.Link{
+				link("eth0", 2, "198.51.100.10/24"),
+				link("eth1", 3, "192.0.2.1/24"),
+			},
+			routes: guardRouting("192.168.50.0/24=eth1"), client: "192.168.50.7", local: "198.51.100.10", want: "eth1",
+		},
+		{
+			name: "a VPN subnet that opened the LAN address",
+			links: []network.Link{
+				link("eth0", 2, "198.51.100.10/24"),
+				link("eth1", 3, "192.0.2.1/24"),
+				link("wg0", 4, "10.20.0.1/24"),
+			},
+			routes: guardRouting("10.20.5.0/24=wg0"), client: "10.20.5.9", local: "192.0.2.1", want: "wg0",
+		},
+		{
+			name: "a client of the VPN's own network",
+			links: []network.Link{
+				link("eth0", 2, "198.51.100.10/24"),
+				link("wg0", 4, "10.20.0.1/24"),
+			},
+			routes: guardRouting(), client: "10.20.0.9", local: "198.51.100.10", want: "wg0",
+		},
+		{
+			name: "the second line of two answers out of the line it came in on",
+			links: []network.Link{
+				link("eth0", 2, "203.0.113.2/24"),
+				link("eth1", 3, "198.51.100.20/24"),
+				link("eth2", 4, "192.0.2.1/24"),
+			},
+			routes: &guardTable{routes: guardRouting().routes, uplink: map[string]bool{"eth0": true, "eth1": true}},
+			client: "100.64.5.5", local: "198.51.100.20", want: "eth1",
+		},
+		{
+			name: "the first line of two",
+			links: []network.Link{
+				link("eth0", 2, "203.0.113.2/24"),
+				link("eth1", 3, "198.51.100.20/24"),
+			},
+			routes: &guardTable{routes: guardRouting().routes, uplink: map[string]bool{"eth0": true, "eth1": true}},
+			client: "100.64.5.5", local: "203.0.113.2", want: "eth0",
+		},
+		{
+			name: "a link-local address names the link in its zone, among links that share one",
+			links: []network.Link{
+				link("eth0", 2, "fe80::1/64"),
+				link("eth0.10", 3, "fe80::1/64"),
+			},
+			routes: guardRouting(), client: "fe80::5", local: "fe80::1", scope: "eth0.10", want: "eth0.10",
+		},
+		{
+			name: "a zone written as the link's index",
+			links: []network.Link{
+				link("eth0", 2, "fe80::1/64"),
+				link("eth0.10", 3, "fe80::1/64"),
+			},
+			routes: guardRouting(), client: "fe80::5", local: "fe80::1", scope: "3", want: "eth0.10",
+		},
+		{
+			name: "a link-local address with no zone falls back to the link that holds it",
+			links: []network.Link{
+				link("eth0", 2, "fe80::1/64"),
+				link("eth0.10", 3, "fe80::1/64"),
+			},
+			routes: guardRouting(), client: "fe80::5", local: "fe80::1", want: "eth0",
+		},
+		{
+			name:   "no route to the client: the link that holds the address it opened",
+			links:  []network.Link{link("eth0", 2, "198.51.100.10/24"), link("eth1", 3, "192.0.2.1/24")},
+			routes: &guardTable{toErr: errors.New("network is unreachable")}, client: "203.0.113.9", local: "192.0.2.1", want: "eth1",
+		},
+		{
+			name:   "no route to the client and an address no link holds",
+			links:  []network.Link{link("eth0", 2, "198.51.100.10/24")},
+			routes: &guardTable{toErr: errors.New("network is unreachable")}, client: "203.0.113.9", local: "203.0.113.200", want: "",
+		},
+		{
+			name: "the uplinks cannot be read",
+			links: []network.Link{
+				link("eth0", 2, "203.0.113.2/24"),
+				link("eth1", 3, "198.51.100.20/24"),
+			},
+			routes: &guardTable{routes: guardRouting().routes, uplinkErr: errors.New("dump failed")},
+			client: "100.64.5.5", local: "198.51.100.20", want: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, self := arrivalLink(tc.links, tc.routes, netipAddr(t, tc.client), netipAddr(t, tc.local), tc.scope)
+			if got != tc.want || self {
+				t.Errorf("arrivalLink = %q, %v, want %q", got, self, tc.want)
 			}
 		})
 	}
@@ -112,7 +286,7 @@ func TestArrivalLink(t *testing.T) {
 
 func TestKeepsClientIn(t *testing.T) {
 	t.Parallel()
-	a := &api{links: guardLinks}
+	a := guardAPI()
 	open := model.AntiLockout{Enabled: true}
 	for _, tc := range []struct {
 		name          string
@@ -137,7 +311,7 @@ func TestKeepsClientIn(t *testing.T) {
 		{"the loopback", guardConfig(on("203.0.113.0/28"), on("192.0.2.0/30")), "127.0.0.1:4000", "127.0.0.1", "", ""},
 		{"the IPv6 loopback", guardConfig(on("203.0.113.0/28"), on("192.0.2.0/30")), "[::1]:4000", "::1", "", ""},
 		{"the router's own address", guardConfig(on("203.0.113.0/28"), on("192.0.2.0/30")), guardWAN + ":4000", guardWAN, "", ""},
-		{"an address that belongs to no link here", guardConfig(on("203.0.113.0/28"), on("192.0.2.0/30")), "203.0.113.99:4000", "203.0.113.200", "", ""},
+		{"an address that belongs to no link here is judged by the way the kernel answers the client", guardConfig(on("203.0.113.0/28"), on("192.0.2.0/30")), "203.0.113.99:4000", "203.0.113.200", "wan", "zones[0].antiLockout.sources"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -165,11 +339,163 @@ func TestKeepsClientIn(t *testing.T) {
 	}
 }
 
+// The zone that counts is the one of the interface the client's packets
+// arrive on, which is where the kernel sends the reply: not the zone of the
+// link that holds the address the client opened.
+func TestKeepsClientInJudgesTheInterfaceTheClientComesInOn(t *testing.T) {
+	t.Parallel()
+	open := model.AntiLockout{Enabled: true}
+	pd := func() ([]network.Link, error) {
+		return []network.Link{
+			{Name: "eth0", Index: 2, Addresses: []string{"fe80::2/64", "203.0.113.2/24"}},
+			{Name: "eth1", Index: 3, Addresses: []string{"2001:db8:1::1/64", "192.0.2.1/24"}},
+		}, nil
+	}
+	for _, tc := range []struct {
+		name          string
+		links         func() ([]network.Link, error)
+		routes        *guardTable
+		cfg           *model.Config
+		remote, local string
+		refused       string
+		at            string
+	}{
+		{
+			name:  "IPv6 prefix delegation: the admin opens a LAN address from outside, and the WAN's list holds only IPv4",
+			links: pd, routes: guardRouting(), cfg: guardConfig(on("198.51.100.0/24"), open),
+			remote: "[2001:db8:ffff::5]:4000", local: "2001:db8:1::1", refused: "wan", at: "zones[0].antiLockout.sources",
+		},
+		{
+			name:  "IPv6 prefix delegation: the same admin on the WAN's list",
+			links: pd, routes: guardRouting(), cfg: guardConfig(on("198.51.100.0/24", "2001:db8:ffff::/48"), open),
+			remote: "[2001:db8:ffff::5]:4000", local: "2001:db8:1::1",
+		},
+		{
+			name:  "IPv6 prefix delegation: a LAN list that leaves the admin out does not count",
+			links: pd, routes: guardRouting(), cfg: guardConfig(open, on("192.0.2.0/24")),
+			remote: "[2001:db8:ffff::5]:4000", local: "2001:db8:1::1",
+		},
+		{
+			name:  "a routed inside subnet opens the WAN address and the LAN's list leaves it out",
+			links: guardLinks, routes: guardRouting("192.168.50.0/24=eth1"), cfg: guardConfig(open, on("192.0.2.0/24")),
+			remote: "192.168.50.7:4000", local: guardWAN, refused: "lan", at: "zones[1].antiLockout.sources",
+		},
+		{
+			name:  "a routed inside subnet is not judged by the WAN's list",
+			links: guardLinks, routes: guardRouting("192.168.50.0/24=eth1"), cfg: guardConfig(on("203.0.113.0/24"), open),
+			remote: "192.168.50.7:4000", local: guardWAN,
+		},
+		{
+			name: "a VPN subnet opens the LAN address and the VPN zone's list leaves it out",
+			links: func() ([]network.Link, error) {
+				links, _ := guardLinks()
+				return append(links, network.Link{Name: "wg0", Index: 5, Addresses: []string{"10.20.0.1/24"}}), nil
+			},
+			routes: guardRouting("10.20.5.0/24=wg0"),
+			cfg: func() *model.Config {
+				c := guardConfig(open, open)
+				c.Zones = append(c.Zones, model.Zone{Name: "vpn", AntiLockout: on("10.20.0.0/24")})
+				c.Interfaces = append(c.Interfaces, model.Interface{Name: "wg0", Enabled: true, Zone: "vpn"})
+				return c
+			}(),
+			remote: "10.20.5.9:4000", local: "192.0.2.1", refused: "vpn", at: "zones[2].antiLockout.sources",
+		},
+		{
+			name: "a link-local client on a VLAN that shares its parent's address is judged by the VLAN's zone",
+			links: func() ([]network.Link, error) {
+				return []network.Link{
+					{Name: "eth0", Index: 2, Addresses: []string{"fe80::1/64"}},
+					{Name: "eth1", Index: 3, Addresses: []string{"fe80::1/64"}},
+				}, nil
+			},
+			routes: guardRouting(), cfg: guardConfig(open, on("192.0.2.0/24")),
+			remote: "[fe80::5%eth1]:4000", local: "fe80::1", refused: "lan", at: "zones[1].antiLockout.sources",
+		},
+		{
+			name: "a link-local client on the parent is not judged by the VLAN's zone",
+			links: func() ([]network.Link, error) {
+				return []network.Link{
+					{Name: "eth0", Index: 2, Addresses: []string{"fe80::1/64"}},
+					{Name: "eth1", Index: 3, Addresses: []string{"fe80::1/64"}},
+				}, nil
+			},
+			routes: guardRouting(), cfg: guardConfig(open, on("192.0.2.0/24")),
+			remote: "[fe80::5%eth0]:4000", local: "fe80::1",
+		},
+		{
+			name: "the zone of the address the client opened names the link when the client's own has none",
+			links: func() ([]network.Link, error) {
+				return []network.Link{
+					{Name: "eth0", Index: 2, Addresses: []string{"fe80::1/64"}},
+					{Name: "eth1", Index: 3, Addresses: []string{"fe80::1/64"}},
+				}, nil
+			},
+			routes: guardRouting(), cfg: guardConfig(open, on("192.0.2.0/24")),
+			remote: "[fe80::5]:4000", local: "fe80::1%eth1", refused: "lan", at: "zones[1].antiLockout.sources",
+		},
+		{
+			name: "two uplinks: a client of the second answers out of it, and its list counts",
+			links: func() ([]network.Link, error) {
+				return []network.Link{
+					{Name: "eth0", Index: 2, Addresses: []string{"198.51.100.10/24"}},
+					{Name: "eth1", Index: 3, Addresses: []string{"192.0.2.1/24"}},
+					{Name: "eth2", Index: 4, Addresses: []string{"203.0.113.2/24"}},
+				}, nil
+			},
+			routes: &guardTable{routes: guardRouting().routes, uplink: map[string]bool{"eth0": true, "eth2": true}},
+			cfg: func() *model.Config {
+				c := guardConfig(on("203.0.113.0/28"), open)
+				c.Zones = append(c.Zones, model.Zone{Name: "wan2", External: true, AntiLockout: on("100.64.0.0/16")})
+				c.Interfaces = append(c.Interfaces, model.Interface{Name: "eth2", Enabled: true, Zone: "wan2"})
+				return c
+			}(),
+			remote: "100.64.5.5:4000", local: "203.0.113.2",
+		},
+		{
+			name: "two uplinks: the second's list leaves its own client out",
+			links: func() ([]network.Link, error) {
+				return []network.Link{
+					{Name: "eth0", Index: 2, Addresses: []string{"198.51.100.10/24"}},
+					{Name: "eth1", Index: 3, Addresses: []string{"192.0.2.1/24"}},
+					{Name: "eth2", Index: 4, Addresses: []string{"203.0.113.2/24"}},
+				}, nil
+			},
+			routes: &guardTable{routes: guardRouting().routes, uplink: map[string]bool{"eth0": true, "eth2": true}},
+			cfg: func() *model.Config {
+				c := guardConfig(open, open)
+				c.Zones = append(c.Zones, model.Zone{Name: "wan2", External: true, AntiLockout: on("100.65.0.0/16")})
+				c.Interfaces = append(c.Interfaces, model.Interface{Name: "eth2", Enabled: true, Zone: "wan2"})
+				return c
+			}(),
+			remote: "100.64.5.5:4000", local: "203.0.113.2", refused: "wan2", at: "zones[2].antiLockout.sources",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a := &api{links: tc.links, guardRoutes: tc.routes}
+			err := a.keepsClientIn(applyFrom(tc.remote, tc.local), tc.cfg)
+			if tc.refused == "" {
+				if err != nil {
+					t.Fatalf("refused: %v", err)
+				}
+				return
+			}
+			var ve *model.ValidationError
+			if !errors.As(err, &ve) || len(ve.Issues) != 1 {
+				t.Fatalf("err = %v, want one validation issue", err)
+			}
+			if got := ve.Issues[0]; got.Path != tc.at || !strings.Contains(got.Message, "is not in zone "+tc.refused+"'s management sources") {
+				t.Errorf("issue = %+v, want %s in zone %s", got, tc.at, tc.refused)
+			}
+		})
+	}
+}
+
 // The draft decides which zone an interface is in, so a link it does not
 // manage, a disabled one, or one in no zone has no list to refuse by.
 func TestKeepsClientInLeavesUnmanagedLinksAlone(t *testing.T) {
 	t.Parallel()
-	a := &api{links: guardLinks}
+	a := guardAPI()
 	cfg := func(edit func(*model.Config)) *model.Config {
 		c := guardConfig(on("203.0.113.0/28"), model.AntiLockout{Enabled: true})
 		edit(c)
@@ -234,7 +560,7 @@ func newGuardServer(t *testing.T) *guardServer {
 		t.Fatal(err)
 	}
 	h, a := build(Deps{Engine: eng, Auth: as})
-	a.links = guardLinks
+	a.links, a.guardRoutes = guardLinks, guardRouting()
 	sess, err := as.Login("admin", testPassword, "192.0.2.1")
 	if err != nil {
 		t.Fatal(err)

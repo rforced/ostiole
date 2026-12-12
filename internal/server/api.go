@@ -234,9 +234,10 @@ type api struct {
 	tracker  *notify.Tracker
 	// watchEvery replaces the minute between looks in tests.
 	watchEvery time.Duration
-	// links reads the kernel's links for the apply guard; nil reads this
-	// router's.
-	links func() ([]network.Link, error)
+	// links and guardRoutes read the kernel's links and routes for the
+	// apply guard; nil reads this router's.
+	links       func() ([]network.Link, error)
+	guardRoutes routeReader
 }
 
 // GatewayStatuser reports what the gateway monitor knows.
@@ -1428,8 +1429,12 @@ func (a *api) keepsClientIn(r *http.Request, next *model.Config) error {
 	if err != nil {
 		return nil
 	}
-	name := arrivalLink(links, client, localAddr(r))
-	if name == "" {
+	var routes routeReader = kernelRoutes{}
+	if a.guardRoutes != nil {
+		routes = a.guardRoutes
+	}
+	name, self := arrivalLink(links, routes, client, localAddr(r), arrivalScope(r))
+	if self || name == "" {
 		return nil
 	}
 	in := slices.IndexFunc(next.Interfaces, func(i model.Interface) bool { return i.Enabled && i.Name == name })
@@ -1451,48 +1456,109 @@ func (a *api) keepsClientIn(r *http.Request, next *model.Config) error {
 }
 
 // arrivalLink names the link a connection from client reached the router
-// through, or "" when it cannot tell. A client inside the network of a link's
-// address is on that link, whichever of the router's addresses it opened. One
-// outside every network came through a gateway, to the address it was sent
-// to, and that address belongs to a link.
-func arrivalLink(links []network.Link, client, local netip.Addr) string {
-	best, bits := "", -1
+// through, or "" when it cannot tell, and says whether client is one of the
+// router's own addresses, which no zone judges. The order is:
+//  1. A link-local address carries the interface it came in on, as the zone
+//     of either end of the connection.
+//  2. A client inside the network of a link's address is on that link,
+//     whichever of the router's addresses it opened.
+//  3. A client outside every network came through a gateway. The kernel's
+//     route to it names the link a reply leaves by, and that is the link a
+//     request came in by, unless the route is a default one and the address
+//     the client opened belongs to another uplink: with several uplinks a
+//     connection is answered out of the line it came in on, and that line's
+//     address names it. A default route and an address on an inside link is
+//     a prefix delegated to it, reached from the internet.
+//  4. Without a route, the link that carries the address the client opened.
+func arrivalLink(links []network.Link, routes routeReader, client, local netip.Addr, scope string) (link string, self bool) {
+	local = local.WithZone("")
+	owner, best, bits := "", "", -1
 	for _, l := range links {
 		for _, s := range l.Addresses {
 			p, err := netip.ParsePrefix(s)
-			if err != nil || !p.Addr().IsGlobalUnicast() {
+			if err != nil {
 				continue
 			}
 			if p.Addr() == client {
-				return ""
+				return "", true
 			}
-			if p.Masked().Contains(client) && p.Bits() > bits {
+			if p.Addr() == local && owner == "" {
+				owner = l.Name
+			}
+			if p.Addr().IsGlobalUnicast() && p.Masked().Contains(client) && p.Bits() > bits {
 				best, bits = l.Name, p.Bits()
 			}
 		}
 	}
-	if best != "" || !local.IsValid() {
-		return best
+	if name := scopeLink(links, scope); name != "" {
+		return name, false
+	}
+	if best != "" {
+		return best, false
+	}
+	if client.IsLinkLocalUnicast() {
+		return owner, false
+	}
+	out, byDefault, err := routes.to(client)
+	switch {
+	case errors.Is(err, errLocalRoute):
+		return "", true
+	case err != nil:
+		return owner, false
+	case !byDefault || owner == "" || owner == out:
+		return out, false
+	}
+	uplinks, err := routes.uplinks()
+	switch {
+	case err != nil:
+		return "", false
+	case uplinks[owner]:
+		return owner, false
+	}
+	return out, false
+}
+
+// scopeLink is the link a zone of an IPv6 address names: its name, or its
+// index as the kernel writes it when the name is not known.
+func scopeLink(links []network.Link, scope string) string {
+	if scope == "" {
+		return ""
 	}
 	for _, l := range links {
-		for _, s := range l.Addresses {
-			if p, err := netip.ParsePrefix(s); err == nil && p.Addr() == local {
-				return l.Name
-			}
+		if l.Name == scope || strconv.Itoa(l.Index) == scope {
+			return l.Name
 		}
 	}
 	return ""
 }
 
-// localAddr is the address this request was sent to, unmapped, or the zero
-// address when the connection does not say.
-func localAddr(r *http.Request) netip.Addr {
+// arrivalScope is the zone of the connection's link-local address, which
+// the kernel sets to the interface the packets came in on: the client's if
+// it has one, else the one it opened.
+func arrivalScope(r *http.Request) string {
+	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil && ap.Addr().Zone() != "" {
+		return ap.Addr().Zone()
+	}
+	ap, _ := localAddrPort(r)
+	return ap.Addr().Zone()
+}
+
+// localAddrPort is the address and port this request was sent to, when the
+// connection says.
+func localAddrPort(r *http.Request) (netip.AddrPort, bool) {
 	la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
 	if !ok {
-		return netip.Addr{}
+		return netip.AddrPort{}, false
 	}
 	ap, err := netip.ParseAddrPort(la.String())
-	if err != nil {
+	return ap, err == nil
+}
+
+// localAddr is the address this request was sent to, unmapped and without
+// its zone, or the zero address when the connection does not say.
+func localAddr(r *http.Request) netip.Addr {
+	ap, ok := localAddrPort(r)
+	if !ok {
 		return netip.Addr{}
 	}
 	return ap.Addr().Unmap().WithZone("")
