@@ -5,13 +5,21 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"ostiole/internal/audit"
+	"ostiole/internal/model"
 	"ostiole/internal/network"
+	"ostiole/internal/services"
 	"ostiole/internal/store"
 )
 
@@ -265,5 +273,510 @@ func TestApplyRefusesADraftOfAnOlderConfiguration(t *testing.T) {
 	}
 	if _, err := e.Apply(ctx, cfg("anyway"), ApplyOptions{}); err != nil {
 		t.Fatalf("apply with no base: %v", err)
+	}
+}
+
+// committing is a services backend that keeps one file, the hostname, and
+// notes what it is told of commits.
+type committing struct {
+	mu    sync.Mutex
+	files network.Files
+	told  []commitCall
+	// err is what Committed answers.
+	err error
+	// during runs inside Committed.
+	during func()
+	// applyErr fails the next Apply that is not a revert.
+	applyErr error
+}
+
+type commitCall struct {
+	before, after network.Files
+	commit        network.Commit
+}
+
+func newCommitting() *committing { return &committing{files: network.Files{}} }
+
+func (c *committing) Name() string { return "svc" }
+
+func (c *committing) Render(cfg *model.Config) (network.Files, error) {
+	return network.Files{"host": cfg.System.Hostname}, nil
+}
+
+func (c *committing) Snapshot() (network.Files, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return maps.Clone(c.files), nil
+}
+
+func (c *committing) Apply(_ context.Context, files network.Files) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.applyErr; err != nil {
+		c.applyErr = nil
+		return err
+	}
+	c.files = maps.Clone(files)
+	return nil
+}
+
+func (c *committing) Committed(before, after network.Files, cm network.Commit) error {
+	if c.during != nil {
+		c.during()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.told = append(c.told, commitCall{before, after, cm})
+	return c.err
+}
+
+func (c *committing) calls() []commitCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.told)
+}
+
+var _ Committer = (*committing)(nil)
+
+// The bundle is what the daemon hands the engine, so its method has to fit
+// the engine's interface.
+var _ Committer = (*services.Bundle)(nil)
+
+// storeHeld says whether some other holder has the store's lock.
+func storeHeld(t *testing.T, st *store.Store) bool {
+	t.Helper()
+	f, err := os.OpenFile(filepath.Join(st.Dir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err == nil {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		return false
+	}
+	if !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatal(err)
+	}
+	return true
+}
+
+func committingEngine(t *testing.T) (*Engine, *committing, *store.Store) {
+	t.Helper()
+	st := store.New(t.TempDir())
+	svc := newCommitting()
+	e := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+	return e, svc, st
+}
+
+func readRecordOf(t *testing.T, st *store.Store) record {
+	t.Helper()
+	raw, err := st.ReadState(store.PendingFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r record
+	if err := json.Unmarshal(raw, &r); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// A confirm, and an apply made without a window, tell the services what they
+// held before the apply and what it gave them, after the save and under the
+// store's lock. An apply that still waits tells them nothing.
+func TestACommitTellsTheServicesWhatTheApplyChanged(t *testing.T) {
+	t.Parallel()
+	e, svc, st := committingEngine(t)
+	ctx := context.Background()
+	var during struct {
+		held      bool
+		saved     string
+		confirmed bool
+	}
+	svc.during = func() {
+		during.held = storeHeld(t, st)
+		saved, _ := st.Load()
+		during.saved = saved.System.Hostname
+		during.confirmed = readRecordOf(t, st).Confirmed
+	}
+
+	if _, err := e.Apply(ctx, cfg("one"), ApplyOptions{By: alice}); err != nil {
+		t.Fatal(err)
+	}
+	sum, _ := st.Sum()
+	got := svc.calls()
+	if len(got) != 1 {
+		t.Fatalf("%d calls after an apply without a window, want 1", len(got))
+	}
+	if got[0].before == nil || len(got[0].before) != 0 || !reflect.DeepEqual(got[0].after, network.Files{"host": "one"}) {
+		t.Errorf("told before %#v and after %#v", got[0].before, got[0].after)
+	}
+	if c := got[0].commit; c.Sum != sum || c.By != "alice" || time.Since(c.At) > time.Minute || c.At.IsZero() {
+		t.Errorf("commit = %+v, want sum %s by alice, just now", c, sum)
+	}
+	if !during.held || during.saved != "one" || !during.confirmed {
+		t.Errorf("during the call: store locked %v, saved %q, marked %v", during.held, during.saved, during.confirmed)
+	}
+	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("the record outlived the commit: %v", err)
+	}
+
+	if _, err := e.Apply(ctx, cfg("two"), ApplyOptions{ConfirmTimeout: time.Hour, By: alice}); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(svc.calls()); n != 1 {
+		t.Fatalf("an apply awaiting its confirm told the services (%d calls)", n)
+	}
+	if _, err := e.Confirm(ctx, bob); err != nil {
+		t.Fatal(err)
+	}
+	got = svc.calls()
+	if len(got) != 2 {
+		t.Fatalf("%d calls after the confirm, want 2", len(got))
+	}
+	if !reflect.DeepEqual(got[1].before, network.Files{"host": "one"}) || !reflect.DeepEqual(got[1].after, network.Files{"host": "two"}) {
+		t.Errorf("told before %#v and after %#v", got[1].before, got[1].after)
+	}
+	if got[1].commit.By != "alice" || during.saved != "two" {
+		t.Errorf("commit = %+v, saved %q", got[1].commit, during.saved)
+	}
+}
+
+// Nothing is committed by a revert, an expired window, a stage that failed
+// or a recovery that undoes, so the services hear of none of them.
+func TestTheServicesAreNotToldOfAnApplyThatIsUndone(t *testing.T) {
+	t.Parallel()
+	e, svc, st := committingEngine(t)
+	ctx := context.Background()
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	want := len(svc.calls())
+
+	if _, err := e.Apply(ctx, cfg("reverted"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Revert(ctx, tester); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Apply(ctx, cfg("expired"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Lapse(); err != nil {
+		t.Fatal(err)
+	}
+	svc.applyErr = errors.New("the stage failed")
+	if _, err := e.Apply(ctx, cfg("failed"), ApplyOptions{}); err == nil {
+		t.Fatal("the apply of a failing stage succeeded")
+	}
+	if _, err := e.Apply(ctx, cfg("unconfirmed"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	e.pending.timer.Stop() // the process is gone; so is its timer
+	next := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+	if undone, err := next.Recover(ctx); err != nil || !undone {
+		t.Fatalf("Recover = %v, %v", undone, err)
+	}
+	if got := len(svc.calls()); got != want {
+		t.Errorf("the services were told %d times, want only the first apply's %d", got, want)
+	}
+	if saved, _ := st.Load(); saved.System.Hostname != "saved" {
+		t.Errorf("saved hostname = %q", saved.System.Hostname)
+	}
+}
+
+// A window that ran out and an apply of the configuration that is already
+// saved look alike on disk, and only a confirm marks the record.
+func TestRecoverOfAnUnmarkedApplyOfTheSavedConfigurationTellsNobody(t *testing.T) {
+	t.Parallel()
+	e, svc, st := committingEngine(t)
+	ctx := context.Background()
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	e.pending.timer.Stop()
+	if r := readRecordOf(t, st); r.Confirmed {
+		t.Fatal("a pending apply carries the mark")
+	}
+	woken := 0
+	next := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler)).WithServices(svc).OnCommit(func() { woken++ })
+	if undone, err := next.Recover(ctx); err != nil || undone {
+		t.Fatalf("Recover = %v, %v", undone, err)
+	}
+	if got := len(svc.calls()); got != 1 {
+		t.Errorf("the services were told %d times, want only the first apply's", got)
+	}
+	if woken != 0 {
+		t.Error("OnCommit ran for a record that was not committed")
+	}
+	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("the record stayed: %v", err)
+	}
+}
+
+// The mark goes onto the record before the save, so a confirm whose save
+// fails leaves a marked record whose configuration is not the saved one.
+// That is undone as it always was, and nobody is told.
+func TestAConfirmWhoseSaveFailsLeavesTheMarkAndIsUndone(t *testing.T) {
+	t.Parallel()
+	e, svc, st := committingEngine(t)
+	ctx := context.Background()
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Apply(ctx, cfg("next"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	e.pending.cfg.Version = 0 // the store refuses it
+	if _, err := e.Confirm(ctx, tester); err == nil {
+		t.Fatal("a confirm that cannot be saved succeeded")
+	}
+	if r := readRecordOf(t, st); !r.Confirmed {
+		t.Error("the record was not marked before the save")
+	}
+	next := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+	if undone, err := next.Recover(ctx); err != nil || !undone {
+		t.Fatalf("Recover = %v, %v", undone, err)
+	}
+	if got := len(svc.calls()); got != 1 {
+		t.Errorf("the services were told %d times, want only the first apply's", got)
+	}
+	if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "saved"}) {
+		t.Errorf("services after the recovery = %v", got)
+	}
+}
+
+// A services backend that cannot take the news does not undo the commit; the
+// audit event says so.
+func TestAServicesBackendThatRefusesTheNewsDoesNotFailTheCommit(t *testing.T) {
+	t.Parallel()
+	e, svc, st := committingEngine(t)
+	l := audit.Open(st.Dir)
+	e.WithAudit(l)
+	svc.err = errors.New("no way")
+	ctx := context.Background()
+	if _, err := e.Apply(ctx, cfg("one"), ApplyOptions{By: alice}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if _, err := e.Apply(ctx, cfg("two"), ApplyOptions{ConfirmTimeout: time.Hour, By: alice}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Confirm(ctx, alice); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	if saved, _ := st.Load(); saved.System.Hostname != "two" {
+		t.Errorf("saved hostname = %q", saved.System.Hostname)
+	}
+	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("the record stayed: %v", err)
+	}
+	var got []string
+	for _, ev := range actions(t, l) {
+		got = append(got, ev.Action+": "+ev.Detail)
+	}
+	want := []string{"apply: the services were not told of it: no way", "apply: 3600", "confirm: the services were not told of it: no way"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("audit = %q, want %q", got, want)
+	}
+}
+
+// Without a services backend, or one that does not want to hear, a commit is
+// what it was.
+func TestACommitNeedsNoCommitter(t *testing.T) {
+	t.Parallel()
+	st := store.New(t.TempDir())
+	e := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler)).WithServices(&fakeNet{files: network.Files{}})
+	woken := 0
+	e.OnCommit(func() { woken++ })
+	if _, err := e.Apply(context.Background(), cfg("one"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if woken != 1 {
+		t.Errorf("OnCommit ran %d times, want 1", woken)
+	}
+}
+
+// OnCommit runs after a commit, with the store's lock let go, and not after
+// an apply that is only pending or was undone.
+func TestOnCommitRunsAfterTheCommitOutsideTheStoresLock(t *testing.T) {
+	t.Parallel()
+	e, _, st := committingEngine(t)
+	ctx := context.Background()
+	var woken, held int
+	e.OnCommit(func() {
+		woken++
+		if storeHeld(t, st) {
+			held++
+		}
+	})
+	if _, err := e.Apply(ctx, cfg("one"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Apply(ctx, cfg("two"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if woken != 1 {
+		t.Fatalf("OnCommit ran %d times while an apply was pending, want 1", woken)
+	}
+	if err := e.Revert(ctx, tester); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Apply(ctx, cfg("three"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Confirm(ctx, tester); err != nil {
+		t.Fatal(err)
+	}
+	if woken != 2 || held != 0 {
+		t.Errorf("OnCommit ran %d times, %d of them under the store's lock; want 2 and 0", woken, held)
+	}
+}
+
+// committedRecord writes the record of an apply that was confirmed and saved
+// and then lost the process that was to clear it.
+func committedRecord(t *testing.T, st *store.Store, pid int, before network.Files) record {
+	t.Helper()
+	saved, err := st.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := record{ID: "x", PID: pid, Boot: bootID(), Config: digest(saved), Confirmed: true, Services: before, By: alice}
+	raw, _ := json.Marshal(r)
+	if err := st.WriteState(store.PendingFile, raw); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// A confirmed and saved apply whose record was left behind is finished by
+// the next start: the services hear of it once, with the record's files as
+// before and the files they hold now as after, under the store's lock.
+func TestRecoverTellsTheServicesOfACommittedRecord(t *testing.T) {
+	t.Parallel()
+	e, svc, st := committingEngine(t)
+	ctx := context.Background()
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	committedRecord(t, st, os.Getpid(), network.Files{"host": "older"})
+	held, woken := false, 0
+	svc.during = func() { held = storeHeld(t, st) }
+	next := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler)).WithServices(svc).OnCommit(func() { woken++ })
+	if undone, err := next.Recover(ctx); err != nil || undone {
+		t.Fatalf("Recover = %v, %v", undone, err)
+	}
+	got := svc.calls()
+	if len(got) != 2 {
+		t.Fatalf("%d calls, want the apply's and the settle's", len(got))
+	}
+	if !reflect.DeepEqual(got[1].before, network.Files{"host": "older"}) || !reflect.DeepEqual(got[1].after, network.Files{"host": "saved"}) {
+		t.Errorf("told before %#v and after %#v", got[1].before, got[1].after)
+	}
+	if c := got[1].commit; c.By != "alice" || c.Sum == "" || c.At.IsZero() {
+		t.Errorf("commit = %+v", c)
+	}
+	if !held {
+		t.Error("the services were told without the store's lock")
+	}
+	if woken != 1 {
+		t.Errorf("OnCommit ran %d times, want 1", woken)
+	}
+	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("the record stayed: %v", err)
+	}
+	if again, err := next.Recover(ctx); err != nil || again || len(svc.calls()) != 2 {
+		t.Errorf("a second Recover = %v, %v with %d calls", again, err, len(svc.calls()))
+	}
+}
+
+// A record from an engine that did not drive the services has nothing to say
+// to them, but it is just as committed.
+func TestRecoverOfACommittedRecordWithNullServicesTellsNobody(t *testing.T) {
+	t.Parallel()
+	e, svc, st := committingEngine(t)
+	ctx := context.Background()
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	committedRecord(t, st, os.Getpid(), nil)
+	woken := 0
+	e.OnCommit(func() { woken++ })
+	if undone, err := e.Recover(ctx); err != nil || undone {
+		t.Fatalf("Recover = %v, %v", undone, err)
+	}
+	if got := len(svc.calls()); got != 1 {
+		t.Errorf("the services were told %d times, want only the first apply's", got)
+	}
+	if woken != 1 {
+		t.Errorf("OnCommit ran %d times, want 1", woken)
+	}
+	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("the record stayed: %v", err)
+	}
+}
+
+// The next apply does not take the files from before a committed apply as
+// its own "before": reverting it would undo the committed one.
+func TestAnApplySettlesACommittedRecordAndStartsFromWhatTheRouterHolds(t *testing.T) {
+	t.Parallel()
+	e, svc, st := committingEngine(t)
+	e.alive = func(int) bool { return false }
+	ctx := context.Background()
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	committedRecord(t, st, os.Getpid()+1, network.Files{"host": "older"})
+	woken := 0
+	e.OnCommit(func() { woken++ })
+
+	if _, err := e.Apply(ctx, cfg("next"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	got := svc.calls()
+	if len(got) != 2 || !reflect.DeepEqual(got[1].before, network.Files{"host": "older"}) || !reflect.DeepEqual(got[1].after, network.Files{"host": "saved"}) {
+		t.Fatalf("calls = %+v, want the apply's and the settle's", got)
+	}
+	if woken != 1 {
+		t.Errorf("OnCommit ran %d times, want 1", woken)
+	}
+	if want := (network.Files{"host": "saved"}); !reflect.DeepEqual(e.pending.previousSvc, want) {
+		t.Errorf("the apply's before = %v, want %v", e.pending.previousSvc, want)
+	}
+	if err := e.Revert(ctx, tester); err != nil {
+		t.Fatal(err)
+	}
+	if now, _ := svc.Snapshot(); !reflect.DeepEqual(now, network.Files{"host": "saved"}) {
+		t.Errorf("services after the revert = %v, want the committed apply's", now)
+	}
+}
+
+// A record that was never confirmed is still inherited as it was: the
+// next apply keeps its "before", and nobody is told.
+func TestAnApplyStillInheritsAnUnconfirmedRecord(t *testing.T) {
+	t.Parallel()
+	e, svc, st := committingEngine(t)
+	e.alive = func(int) bool { return false }
+	ctx := context.Background()
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	r := committedRecord(t, st, os.Getpid()+1, network.Files{"host": "older"})
+	r.Confirmed = false
+	raw, _ := json.Marshal(r)
+	if err := st.WriteState(store.PendingFile, raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Apply(ctx, cfg("next"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if want := (network.Files{"host": "older"}); !reflect.DeepEqual(e.pending.previousSvc, want) {
+		t.Errorf("the apply's before = %v, want the record's %v", e.pending.previousSvc, want)
+	}
+	if got := len(svc.calls()); got != 1 {
+		t.Errorf("the services were told %d times, want only the first apply's", got)
 	}
 }

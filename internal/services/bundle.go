@@ -68,6 +68,30 @@ func (b *Bundle) Preflight(ctx context.Context, files network.Files) error {
 	return nil
 }
 
+// Committer is a backend that is told when an apply was committed. It is
+// the same shape as the engine's, declared here so the services do not have
+// to import it.
+type Committer interface {
+	Committed(before, after network.Files, c network.Commit) error
+}
+
+// Committed implements the engine's Committer, handing each backend that
+// wants to know its own files. The first error is returned once every
+// backend was told.
+func (b *Bundle) Committed(before, after network.Files, c network.Commit) error {
+	var first error
+	for _, back := range b.backends {
+		cm, ok := back.(Committer)
+		if !ok {
+			continue
+		}
+		if err := cm.Committed(split(before, back.Name()), split(after, back.Name()), c); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
 // NewBundleOf composes the given backends, in apply order.
 func NewBundleOf(backends ...network.Backend) *Bundle {
 	return &Bundle{backends: backends}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"time"
 
 	"ostiole/internal/model"
 )
@@ -37,6 +38,15 @@ func (f Files) String() string {
 		}
 	}
 	return b.String()
+}
+
+// Commit says which configuration became the confirmed one, when and by whom.
+type Commit struct {
+	// Sum is the saved configuration's sum, as the store reports it.
+	Sum string
+	At  time.Time
+	// By is the name of whoever made the apply.
+	By string
 }
 
 // Backend turns the model into system network configuration.

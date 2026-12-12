@@ -109,6 +109,8 @@ type Engine struct {
 	// refused holds, by backend, the render it last refused to follow, so
 	// that the same files are not tried again.
 	refused map[string]network.Files
+	// onCommit is told after each commit and each settled record.
+	onCommit func()
 }
 
 type pendingApply struct {
@@ -194,6 +196,30 @@ func (e *Engine) WithShaping(b network.Backend) *Engine {
 // work has quietly not happened.
 type Preflighter interface {
 	Preflight(ctx context.Context, files network.Files) error
+}
+
+// Committer is a services backend that is told when an apply was committed:
+// by a confirm, or at once when it had no window. before is what the backend
+// held when that apply began, after what the apply gave it. It is never
+// called for an apply that is pending, reverted, expired, failed or undone,
+// nor for a configuration saved without an apply. Declared like Preflighter:
+// the bundle satisfies it without importing the engine.
+type Committer interface {
+	Committed(before, after network.Files, c network.Commit) error
+}
+
+// OnCommit sets a function the engine calls after each commit and each
+// settled record, outside the store's lock. It runs with the engine's own
+// lock held, so it must only signal. The daemon passes the runner's Wake.
+func (e *Engine) OnCommit(fn func()) *Engine {
+	e.onCommit = fn
+	return e
+}
+
+func (e *Engine) wake() {
+	if e.onCommit != nil {
+		e.onCommit()
+	}
 }
 
 // FeedSource supplies the entries of aliases that are fetched rather than
@@ -603,14 +629,14 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 	e.log.Info("configuration applied", "rules", len(cfg.Rules), "networkUnits", len(plan.Network), "confirmTimeout", opts.ConfirmTimeout)
 
 	if opts.ConfirmTimeout <= 0 {
-		archived, err := e.commit(cfg, plan, store.Author{By: opts.By})
+		archived, told, err := e.commit(cfg, plan, rec.Services, store.Author{By: opts.By})
 		if err != nil {
 			// The record stays, so the next start puts the rest back to
 			// match the saved configuration, as a reboot does the firewall.
 			return nil, err
 		}
 		e.clearRecord()
-		e.audit.Add(audit.Event{Action: audit.Apply, By: opts.By})
+		e.audit.Add(audit.Event{Action: audit.Apply, By: opts.By, Detail: told})
 		return &ApplyResult{Plan: *plan, Archived: archived}, nil
 	}
 
@@ -645,8 +671,14 @@ func (e *Engine) begin(cfg *model.Config, from string, by audit.Actor) (rec, bas
 	if err != nil {
 		return nil, nil, err
 	}
-	defer unlock()
-	if base, err = e.leftover(); err != nil {
+	var settled bool
+	defer func() {
+		unlock()
+		if settled {
+			e.wake()
+		}
+	}()
+	if base, settled, err = e.leftover(); err != nil {
 		return nil, nil, err
 	}
 	if err = e.fresh(from); err != nil {
@@ -694,7 +726,7 @@ func (e *Engine) Confirm(_ context.Context, by audit.Actor) (*store.Revision, er
 	if !by.Same(p.by) {
 		author.ConfirmedBy = &by
 	}
-	archived, err := e.commit(p.cfg, p.plan, author)
+	archived, told, err := e.commit(p.cfg, p.plan, p.previousSvc, author)
 	if err != nil {
 		// Kernel has the new ruleset but the store does not. Leave it: a
 		// reboot loads the old one and the record has the next start put
@@ -703,7 +735,7 @@ func (e *Engine) Confirm(_ context.Context, by audit.Actor) (*store.Revision, er
 	}
 	e.clearRecord()
 	e.log.Info("apply confirmed")
-	e.audit.Add(audit.Event{Action: audit.Confirm, By: by, Target: p.by.Name})
+	e.audit.Add(audit.Event{Action: audit.Confirm, By: by, Target: p.by.Name, Detail: told})
 	return archived, nil
 }
 
@@ -875,15 +907,30 @@ func minutes(d time.Duration) string {
 	}
 }
 
-func (e *Engine) commit(cfg *model.Config, plan *Plan, author store.Author) (*store.Revision, error) {
+// commit saves cfg as the confirmed configuration. before is what the
+// services held when the apply began. told is what an audit event says of
+// services that could not be told of the commit, which does not undo it.
+func (e *Engine) commit(cfg *model.Config, plan *Plan, before network.Files, author store.Author) (*store.Revision, string, error) {
+	archived, told, err := e.save(cfg, plan, before, author)
+	if err == nil {
+		e.wake()
+	}
+	return archived, told, err
+}
+
+// save is commit under the store's lock. The mark that this apply was
+// confirmed goes onto its record first: a record without it was never
+// confirmed, whatever the saved configuration says.
+func (e *Engine) save(cfg *model.Config, plan *Plan, before network.Files, author store.Author) (*store.Revision, string, error) {
 	unlock, err := e.store.Lock()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer unlock()
+	e.markConfirmed()
 	archived, err := e.store.Save(cfg, plan.Ruleset, author)
 	if err != nil {
-		return archived, err
+		return archived, "", err
 	}
 	e.saveRendered(plan)
 	// The kernel runs a confirmed ruleset again, so neither note applies.
@@ -891,7 +938,7 @@ func (e *Engine) commit(cfg *model.Config, plan *Plan, author store.Author) (*st
 	e.recovered = nil
 	// What was just rendered is what runs, so nothing differs.
 	e.drifted = &driftState{at: time.Now(), stamp: e.store.Stamp()}
-	return archived, nil
+	return archived, e.tellServices(before, plan.Services, author.By.Name), nil
 }
 
 // Effective returns the configuration the kernel is actually running: the

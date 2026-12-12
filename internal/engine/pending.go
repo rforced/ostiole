@@ -35,8 +35,9 @@ type record struct {
 	Boot  string    `json:"boot"`
 	Since time.Time `json:"since"`
 	// Config is the SHA-256 of the configuration being applied. Finding it
-	// saved means the apply was committed and only the record was left
-	// behind. Not the ruleset: many changes leave that as it was.
+	// saved, with Confirmed set, means the apply was committed and only the
+	// record was left behind. Not the ruleset: many changes leave that as
+	// it was.
 	Config string `json:"config"`
 	// The files before the apply. Null and empty differ: null is a backend
 	// the engine that wrote this did not drive, empty is one with no files.
@@ -48,6 +49,10 @@ type record struct {
 	Kernel *sysctl.Settings `json:"kernel,omitempty"`
 	// By is who made the apply.
 	By audit.Actor `json:"by,omitzero"`
+	// Confirmed is set by commit, under the store's lock, before it saves.
+	// A record without it was never confirmed, whatever the saved
+	// configuration says.
+	Confirmed bool `json:"confirmed,omitempty"`
 }
 
 // Recovered describes an apply that Recover undid.
@@ -140,16 +145,90 @@ func (e *Engine) elsewhere(r *record) bool {
 // leftover returns the record an earlier apply left unfinished. It was
 // never confirmed, so what it holds as "before" is still the last
 // confirmed state, and the next apply keeps it as its own. An apply
-// another process is still making is ErrPending.
-func (e *Engine) leftover() (*record, error) {
-	r, err := e.readRecord()
+// another process is still making is ErrPending. A record that was
+// committed is settled instead, and the next apply starts from what the
+// router holds now; settled says so, for the caller to wake the OnCommit
+// function once it lets go of the store's lock.
+func (e *Engine) leftover() (r *record, settled bool, err error) {
+	r, err = e.readRecord()
 	if err != nil || r == nil {
-		return nil, err
+		return nil, false, err
 	}
 	if e.elsewhere(r) {
-		return nil, fmt.Errorf("%w (ostiole process %d is applying)", ErrPending, r.PID)
+		return nil, false, fmt.Errorf("%w (ostiole process %d is applying)", ErrPending, r.PID)
 	}
-	return r, nil
+	if e.settle(r) {
+		return nil, true, nil
+	}
+	return r, false, nil
+}
+
+// markConfirmed puts the mark of a confirm on the record of the apply being
+// committed. The caller holds the store's lock. A record that cannot be
+// marked is logged and the commit goes on: the services are still told, and
+// only a crash in the next instant would lose that, which fails safe.
+func (e *Engine) markConfirmed() {
+	r, err := e.readRecord()
+	if err != nil {
+		e.log.Warn("could not read the record of the apply to mark it confirmed", "err", err)
+		return
+	}
+	if r == nil {
+		return
+	}
+	r.Confirmed = true
+	if err := e.writeRecord(r); err != nil {
+		e.log.Warn("could not mark the record of the apply confirmed", "err", err)
+	}
+}
+
+// committed reports whether r records an apply that somebody confirmed and
+// whose configuration is the saved one, so that only its clean-up was left
+// undone.
+func (e *Engine) committed(r *record) bool {
+	if !r.Confirmed {
+		return false
+	}
+	saved, err := e.store.Load()
+	return err == nil && digest(saved) == r.Config
+}
+
+// settle finishes a committed record found on disk: the services are told,
+// with what the record held as before and what they hold now, which after a
+// finished apply is that apply's files, and the record goes. It reports
+// whether the record was committed; an uncommitted one is left to the
+// caller. The caller holds the engine's lock and the store's, and calls
+// wake once it lets go of the store's.
+func (e *Engine) settle(r *record) bool {
+	if !e.committed(r) {
+		return false
+	}
+	if _, ok := e.svc.(Committer); ok && r.Services != nil {
+		if after, err := e.svc.Snapshot(); err != nil {
+			e.log.Warn("could not read the services to tell them of a committed apply", "err", err)
+		} else {
+			e.tellServices(r.Services, after, r.By.Name)
+		}
+	}
+	e.clearRecord()
+	return true
+}
+
+// tellServices hands the services backend what a commit changed, when it
+// wants to know and has a "before". It says what an audit event should
+// carry when the backend refused, which does not undo the commit.
+func (e *Engine) tellServices(before, after network.Files, by string) string {
+	c, ok := e.svc.(Committer)
+	if !ok || before == nil {
+		return ""
+	}
+	sum, _ := e.store.Sum()
+	err := c.Committed(before, after, network.Commit{Sum: sum, At: time.Now(), By: by})
+	if err == nil {
+		return ""
+	}
+	e.log.Error("the services could not be told that an apply was committed", "err", err)
+	return "the services were not told of it: " + err.Error()
 }
 
 // snapshot fills in the "before" of every backend this engine drives that
@@ -200,12 +279,27 @@ func (e *Engine) Recover(ctx context.Context) (bool, error) {
 	if e.pending != nil {
 		return false, nil
 	}
+	unlock, err := e.store.Lock()
+	if err != nil {
+		return false, err
+	}
+	var settled bool
+	defer func() {
+		unlock()
+		if settled {
+			e.wake()
+		}
+	}()
 	r, err := e.readRecord()
 	if err != nil || r == nil || e.elsewhere(r) {
 		return false, err
 	}
+	if settled = e.settle(r); settled {
+		return false, nil
+	}
 	if saved, err := e.store.Load(); err == nil && digest(saved) == r.Config {
-		// Committed; only the record was left behind.
+		// Saved but never marked as confirmed, so the services are not told;
+		// only the record was left behind.
 		e.clearRecord()
 		return false, nil
 	}

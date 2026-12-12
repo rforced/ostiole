@@ -249,3 +249,20 @@ func TestDnsmasqForwardsTailnetNames(t *testing.T) {
 		}
 	}
 }
+
+// Until the package follows the setting, a commit is no business of the
+// backend's: no order, no command.
+func TestTailscaleCommittedDoesNothingYet(t *testing.T) {
+	t.Parallel()
+	ts, cmd, _ := tailscaleBackend(t)
+	before := network.Files{"env": "TS_PORT=41641\n"}
+	if err := ts.Committed(before, network.Files{}, network.Commit{Sum: "abc"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(cmd.calls) != 0 {
+		t.Errorf("commands run: %v", cmd.calls)
+	}
+	if entries, err := os.ReadDir(ts.Dir); err == nil && len(entries) != 0 {
+		t.Errorf("files written: %v", entries)
+	}
+}

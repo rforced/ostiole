@@ -50,6 +50,7 @@ type Tailscale struct {
 var (
 	_ network.Backend = (*Tailscale)(nil)
 	_ Preflighter     = (*Tailscale)(nil)
+	_ Committer       = (*Tailscale)(nil)
 )
 
 // NewTailscale returns a backend writing under configDir.
@@ -136,6 +137,9 @@ func (t *Tailscale) Preflight(ctx context.Context, files network.Files) error {
 	}
 	return nil
 }
+
+// Committed implements Committer. It does nothing yet.
+func (t *Tailscale) Committed(network.Files, network.Files, network.Commit) error { return nil }
 
 // Apply implements network.Backend: write what changed, keep the unit in
 // step, and push the preferences.
