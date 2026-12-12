@@ -360,6 +360,50 @@ func TestTailscalePackageRetry(t *testing.T) {
 	})
 }
 
+// The order to remove or install Tailscale comes from what the router runs,
+// so an operator may not apply a configuration that differs from it on
+// Tailscale, whatever the saved configuration says (D16).
+func TestOperatorMayNotApplyWhatTurnsTailscaleOnOrOff(t *testing.T) {
+	t.Parallel()
+	off := model.Starter(model.StarterOptions{Hostname: "fw", LAN: "eth1", LANAddress: "10.0.0.1/24", WAN: "eth0"})
+	for _, tc := range []struct {
+		name    string
+		saved   *model.Config
+		applied bool
+		next    *model.Config
+		as      string
+		refused bool
+	}{
+		{"saved off, running, keeps it off", off, true, off, "carol", true},
+		{"saved on, not running, keeps it on", tailscaleConfig(), false, tailscaleConfig(), "carol", true},
+		{"saved off, not running, turns it on", off, false, tailscaleConfig(), "carol", true},
+		{"saved on, running, turns it off", tailscaleConfig(), true, off, "carol", true},
+		{"saved on, running, keeps it on", tailscaleConfig(), true, tailscaleConfig(), "carol", false},
+		{"saved off, not running, keeps it off", off, false, off, "carol", false},
+		{"an administrator, saved off, running, keeps it off", off, true, off, "alice", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rig := newPkgRig(t, pkgOptions{cfg: tc.saved})
+			if tc.applied {
+				if err := writeTSEnv(rig.dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rec := rig.send(tc.as, "192.0.2.1", http.MethodPost, "/api/v1/check", configRequest{Config: (*draftConfig)(tc.next)})
+			if !tc.refused {
+				if rec.Code != http.StatusOK {
+					t.Fatalf("check: %d %s", rec.Code, rec.Body)
+				}
+				return
+			}
+			if rec.Code != http.StatusForbidden || strings.Count(rec.Body.String(), "Tailscale on or off") != 1 {
+				t.Fatalf("check: %d %s, want 403 naming Tailscale on or off once", rec.Code, rec.Body)
+			}
+		})
+	}
+}
+
 // pendingApply leaves an apply waiting for its confirm.
 func pendingApply(t *testing.T, rig *pkgRig) {
 	t.Helper()

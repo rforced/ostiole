@@ -1373,11 +1373,21 @@ func (a *api) mayChange(r *http.Request, next *model.Config) error {
 	} else if err != nil {
 		return err
 	}
-	if parts := model.AdminChanges(old, next); len(parts) > 0 {
+	parts := model.AdminChanges(old, next)
+	// The order to log out and remove Tailscale, or to install it, comes
+	// from what the router runs, which the saved configuration need not
+	// match after `ostiole init --force` or a hand edit.
+	if a.tailscale != nil && a.tailscale.Applied() != next.TailscaleEnabled() && !slices.Contains(parts, adminTailscale) {
+		parts = append(parts, adminTailscale)
+	}
+	if len(parts) > 0 {
 		return fmt.Errorf("%w: only an administrator can change %s", errForbidden, strings.Join(parts, ", "))
 	}
 	return nil
 }
+
+// adminTailscale is how model.AdminChanges names turning Tailscale on or off.
+const adminTailscale = "Tailscale on or off"
 
 func (a *api) apply(w http.ResponseWriter, r *http.Request) error {
 	var req applyRequest
