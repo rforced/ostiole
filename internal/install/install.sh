@@ -557,6 +557,23 @@ if [ -n "${OSTIOLE_REMOVE:-}" ]; then
 	exit 0
 fi
 
+### the repositories this script adds
+
+# One id per line, read by the updater: security mode takes every update
+# from a repository listed here, because these publish no advisories, and
+# never from one somebody added by hand. The path is literal on purpose:
+# --config-dir moves the configuration, not this. On a first install the
+# script gets here before `ostiole install` has made the directory.
+ADDED_REPOS=/etc/ostiole/added-repos
+
+added_repo() {
+	[ -d "${ADDED_REPOS%/*}" ] || (umask 077 && mkdir -p "${ADDED_REPOS%/*}") || return 1
+	if [ -f "$ADDED_REPOS" ] && grep -qxF "$1" "$ADDED_REPOS"; then
+		return 0
+	fi
+	(umask 077 && echo "$1" >>"$ADDED_REPOS") && chmod 0600 "$ADDED_REPOS"
+}
+
 ### what the last uninstall kept
 
 # `ostiole uninstall` renames config.json, users.json and tokens.json to
@@ -1075,6 +1092,8 @@ openvpn_install() {
 			{ echo "warning: could not import ELRepo's signing key; no kmod-ovpn" >&2; return 0; }
 		pkg_install "https://www.elrepo.org/elrepo-release-$major.el$major.elrepo.noarch.rpm" ||
 			{ echo "warning: elrepo-release did not install; no kmod-ovpn" >&2; return 0; }
+		added_repo elrepo ||
+			echo "warning: could not record ELRepo in $ADDED_REPOS; security mode will not install its updates" >&2
 		pkg_explicit elrepo-release
 	fi
 	pkg_install kmod-ovpn || { echo "warning: kmod-ovpn did not install; OpenVPN runs its data channel in userspace" >&2; return 0; }

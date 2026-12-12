@@ -207,6 +207,14 @@ assert_openvpn() {
 	case "$(distro_id)" in
 	rocky | rhel | almalinux | centos)
 		pkg_present kmod-ovpn || elrepo_behind || fail "kmod-ovpn was not installed"
+		grep -qxF elrepo /etc/ostiole/added-repos 2>/dev/null ||
+			fail "ELRepo is not in the registry of repositories the installer added"
+		[ "$(stat -c %a /etc/ostiole/added-repos)" = 600 ] ||
+			fail "the registry is mode $(stat -c %a /etc/ostiole/added-repos), want 600"
+		;;
+	*)
+		[ ! -f /etc/ostiole/added-repos ] || ! grep -qxF elrepo /etc/ostiole/added-repos ||
+			fail "the registry names ELRepo on a router that has none"
 		;;
 	esac
 	# Connecting is an apply, not an install: nothing here starts one.
