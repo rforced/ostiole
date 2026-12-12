@@ -300,7 +300,19 @@ describe('WizardView single interface', () => {
     )
     const w = await page([eth0])
     await preview(w)
-    expect(w.text()).toContain('stay open on eth0, from 198.51.100.7, 203.0.113.0/24.')
+    expect(w.text()).toContain(
+      'stay open on eth0, from 198.51.100.7, 203.0.113.0/24 (IPv6 closed).',
+    )
+  })
+
+  it.each([
+    [['2001:db8::/32'], 'from 2001:db8::/32 (IPv4 closed).'],
+    [['198.51.100.7', '2001:db8::/32'], 'from 198.51.100.7, 2001:db8::/32.'],
+  ])('words a list of one family as the Rules page does: %j', async (sources, words) => {
+    vi.mocked(api.config.starter).mockResolvedValue(singleReply({}, sources))
+    const w = await page([eth0])
+    await preview(w)
+    expect(w.text()).toContain(words)
   })
 
   it('warns when SSH takes passwords', async () => {

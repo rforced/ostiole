@@ -209,7 +209,11 @@ const openOn = computed(() =>
 )
 const openFrom = computed(() => {
   if (guarded.value.some((z) => !z.antiLockout?.sources?.length)) return 'any address'
-  return [...new Set(guarded.value.flatMap((z) => z.antiLockout?.sources ?? []))].join(', ')
+  const sources = [...new Set(guarded.value.flatMap((z) => z.antiLockout?.sources ?? []))]
+  const v6 = sources.filter((s) => s.includes(':')).length
+  // As the Rules page words a list that holds one family only.
+  const closed = v6 === 0 ? ' (IPv6 closed)' : v6 === sources.length ? ' (IPv4 closed)' : ''
+  return sources.join(', ') + closed
 })
 </script>
 
