@@ -469,13 +469,23 @@ func TestPacmanNeverTakesAnOwnRepository(t *testing.T) {
 	}
 }
 
+const aptPolicyCmd = "apt-cache policy libssl3 tailscale tzdata"
+
+// aptRunner is an apt router whose upgrade lists what the fixture does, and
+// whose apt-cache policy says this.
+func aptRunner(t *testing.T, update, policy string) *fakeRunner {
+	t.Helper()
+	return &fakeRunner{out: map[string]string{
+		"apt-get -q -s upgrade --with-new-pkgs": fixture(t, "apt-simulate-tailscale.txt"),
+		"apt-get -q update":                     update,
+		aptPolicyCmd:                            policy,
+	}}
+}
+
 func TestAptMarksAndInstallsTailscaleInSecurityMode(t *testing.T) {
 	t.Parallel()
 	a := apt{}
-	run := &fakeRunner{out: map[string]string{
-		"apt-get -q -s upgrade --with-new-pkgs": fixture(t, "apt-simulate-tailscale.txt"),
-		"apt-get -q update":                     fixture(t, "apt-update-ok.txt"),
-	}}
+	run := aptRunner(t, fixture(t, "apt-update-ok.txt"), fixture(t, "apt-policy-tailscale.txt"))
 	got, err := a.checkOwn(t.Context(), run, []string{"ostiole-tailscale"})
 	if err != nil {
 		t.Fatal(err)
@@ -498,33 +508,119 @@ func TestAptMarksAndInstallsTailscaleInSecurityMode(t *testing.T) {
 	if argv := a.UpgradeArgv(true, []string{"tailscale", "libssl3"}, got); argv != nil {
 		t.Errorf("everything held = %v", argv)
 	}
-	// Without a registry line the same row is not ours.
+	// In "all" mode a held package is left out of the list the same way.
+	line = strings.Join(a.UpgradeArgv(false, []string{"tailscale"}, got), " ")
+	if !strings.HasSuffix(line, "install --only-upgrade libssl3 tzdata") {
+		t.Errorf("all mode, tailscale held = %q", line)
+	}
+	// Without a registry line the same row is not ours, and apt-cache is not asked.
+	run = aptRunner(t, fixture(t, "apt-update-ok.txt"), fixture(t, "apt-policy-tailscale.txt"))
 	got, err = a.Check(t.Context(), run)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.OwnRepo != 0 || strings.Contains(strings.Join(a.UpgradeArgv(true, nil, got), " "), "tailscale") {
-		t.Errorf("with no registry: %+v", got)
+	if got.OwnRepo != 0 || strings.Contains(strings.Join(a.UpgradeArgv(true, nil, got), " "), "tailscale") || run.ranMatching("apt-cache") {
+		t.Errorf("with no registry: %+v\n%s", got, run.transcript())
 	}
 }
 
-func TestAptAHandAddedTailscaleSourceUnmarksIt(t *testing.T) {
-	own := "Types: deb\nURIs: https://pkgs.tailscale.com/stable/debian\nSuites: bookworm\nComponents: main\nSigned-By: /usr/share/keyrings/ostiole-tailscale.asc\n"
-	hand := "deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/debian bookworm main\n"
+// What marks a package is the URI its candidate is served from, which a Release
+// file cannot choose: the simulated origin reads Tailscale:pkgs.tailscale.com
+// in every case below.
+func TestAptMarksOnlyWhatPkgsTailscaleComServes(t *testing.T) {
+	t.Parallel()
+	a := apt{}
+	base := fixture(t, "apt-policy-tailscale.txt")
+	const source = "https://pkgs.tailscale.com/stable/debian"
+	const candidate = "     1.106.5 500\n        500 " + source + " trixie/main amd64 Packages\n"
+	policyWith := func(candidateLines string) string {
+		if !strings.Contains(base, candidate) {
+			t.Fatal("the fixture changed")
+		}
+		return strings.Replace(base, candidate, "     1.106.5 500\n"+candidateLines, 1)
+	}
+	for _, tc := range []struct {
+		name, policy string
+		fail         bool
+		want         bool
+	}{
+		{"served by Tailscale", base, false, true},
+		{"served by a mirror", policyWith("        500 https://mirror.example.com/tailscale/debian trixie/main amd64 Packages\n"), false, false},
+		{"served by both", policyWith("        500 " + source + " trixie/main amd64 Packages\n        500 https://mirror.example.com/tailscale/debian trixie/main amd64 Packages\n"), false, false},
+		{"served over http", policyWith("        500 http://pkgs.tailscale.com/stable/debian trixie/main amd64 Packages\n"), false, false},
+		{"a longer host name", policyWith("        500 https://pkgs.tailscale.com.example.com/stable/debian trixie/main amd64 Packages\n"), false, false},
+		{"a user in front of the host", policyWith("        500 https://pkgs.tailscale.com@mirror.example.com/stable/debian trixie/main amd64 Packages\n"), false, false},
+		{"in capitals", policyWith("        500 HTTPS://PKGS.TAILSCALE.COM/stable/debian trixie/main amd64 Packages\n"), false, true},
+		{"no answer", "", false, false},
+		{"the command failed", base, true, false},
+	} {
+		run := aptRunner(t, fixture(t, "apt-update-ok.txt"), tc.policy)
+		if tc.fail {
+			run.code = map[string]int{aptPolicyCmd: 1}
+		}
+		got, err := a.checkOwn(t.Context(), run, []string{"ostiole-tailscale"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if own := byName(got.Packages)["tailscale"].OwnRepo; own != tc.want || got.OwnRepo != map[bool]int{true: 1}[tc.want] {
+			t.Errorf("%s: marked %v (count %d), want %v", tc.name, own, got.OwnRepo, tc.want)
+		}
+	}
+}
+
+func TestParseAptPolicyReadsEveryVersionsSources(t *testing.T) {
+	t.Parallel()
+	got := parseAptPolicy([]byte(fixture(t, "apt-policy-tailscale.txt") +
+		"N: a note from apt itself\nlibc6:i386:\n  Installed: (none)\n  Candidate: 2.41-1\n  Version table:\n     2.41-1 500\n        500 http://deb.example.com/debian trixie/main i386 Packages\n"))
+	const ts = "https://pkgs.tailscale.com/stable/debian"
+	for pkg, want := range map[string]map[string][]string{
+		"tailscale":  {"1.106.5": {ts}, "1.106.4": {ts}, "1.106.3": {ts, "/var/lib/dpkg/status"}},
+		"libssl3":    {"3.0.14-1~deb12u2": {"http://deb.debian.org/debian-security"}, "3.0.11-1~deb12u2": {"http://deb.debian.org/debian", "/var/lib/dpkg/status"}},
+		"libc6:i386": {"2.41-1": {"http://deb.example.com/debian"}},
+	} {
+		if len(got[pkg]) != len(want) {
+			t.Errorf("%s: %v, want %v", pkg, got[pkg], want)
+			continue
+		}
+		for version, uris := range want {
+			if !slices.Equal(got[pkg][version], uris) {
+				t.Errorf("%s %s: %v, want %v", pkg, version, got[pkg][version], uris)
+			}
+		}
+	}
+	if len(got) != 4 {
+		t.Errorf("packages = %d, want 4: %v", len(got), got)
+	}
+	if got := parseAptPolicy(nil); len(got) != 0 {
+		t.Errorf("nothing: %v", got)
+	}
+}
+
+func TestAptOwnsTailscaleOnlyWithItsOwnSourceAndNoOther(t *testing.T) {
+	own := "Types: deb\nURIs: https://pkgs.tailscale.com/stable/debian\nSuites: trixie\nComponents: main\nSigned-By: /usr/share/keyrings/ostiole-tailscale.asc\n"
+	hand := "deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/debian trixie main\n"
 	a := apt{}
 	ids := []string{"ostiole-tailscale", "elrepo"}
+	yes := []string{"ostiole-tailscale"}
 
 	for _, tc := range []struct {
 		name  string
 		files map[string]string
 		want  []string
 	}{
-		{"only Ostiole's own file", map[string]string{"ostiole-tailscale.sources": own}, []string{"ostiole-tailscale"}},
-		{"no sources at all", nil, []string{"ostiole-tailscale"}},
+		{"only Ostiole's own file", map[string]string{"ostiole-tailscale.sources": own}, yes},
+		{"no sources at all", nil, nil},
+		{"Ostiole's file is gone", map[string]string{"docker.list": "deb https://download.docker.com/linux/debian trixie stable\n"}, nil},
 		{"a list file by hand", map[string]string{"ostiole-tailscale.sources": own, "tailscale.list": hand}, nil},
-		{"the same, in capitals", map[string]string{"x.sources": "URIs: HTTPS://PKGS.TAILSCALE.COM/stable/debian\n"}, nil},
-		{"the main sources.list", map[string]string{"ostiole-tailscale.sources": own, "sources.list": "# deb https://pkgs.tailscale.com/stable/debian bookworm main\n"}, nil},
-		{"other sources", map[string]string{"ostiole-tailscale.sources": own, "docker.list": "deb https://download.docker.com/linux/debian bookworm stable\n"}, []string{"ostiole-tailscale"}},
+		{"a sources file by hand", map[string]string{"ostiole-tailscale.sources": own, "mine.sources": "URIs: https://pkgs.tailscale.com/stable/debian\n"}, nil},
+		{"the same, in capitals", map[string]string{"ostiole-tailscale.sources": own, "x.sources": "URIs: HTTPS://PKGS.TAILSCALE.COM/stable/debian\n"}, nil},
+		{"the main sources.list", map[string]string{"ostiole-tailscale.sources": own, "sources.list": "deb https://pkgs.tailscale.com/stable/debian trixie main\n"}, nil},
+		{"a comment in the main sources.list", map[string]string{"ostiole-tailscale.sources": own, "sources.list": "# deb https://pkgs.tailscale.com/stable/debian trixie main\n"}, yes},
+		{"a comment in a list file", map[string]string{"ostiole-tailscale.sources": own, "old.list": "  # " + hand + "deb http://deb.debian.org/debian trixie main\n"}, yes},
+		{"a comment in a sources file", map[string]string{"ostiole-tailscale.sources": own, "old.sources": "# URIs: https://pkgs.tailscale.com/stable/debian\nURIs: https://deb.debian.org/debian\n"}, yes},
+		{"the host after a comment line", map[string]string{"ostiole-tailscale.sources": own, "old.list": "# off\n" + hand}, nil},
+		{"a file apt does not read", map[string]string{"ostiole-tailscale.sources": own, "tailscale.list.bak": hand, "mine.disabled": hand, "mine.sources.save": hand}, yes},
+		{"other sources", map[string]string{"ostiole-tailscale.sources": own, "docker.list": "deb https://download.docker.com/linux/debian trixie stable\n"}, yes},
 	} {
 		aptSources(t, tc.files)
 		if got := a.ownIDs(ids); !slices.Equal(got, tc.want) {
@@ -534,24 +630,41 @@ func TestAptAHandAddedTailscaleSourceUnmarksIt(t *testing.T) {
 	if got := a.ownIDs(nil); got != nil {
 		t.Errorf("no registry: %v", got)
 	}
-	// A source that cannot be read might name it, so it counts.
-	aptSources(t, map[string]string{"locked.list": "deb http://example.com/debian bookworm main\n"})
-	if err := os.Chmod(filepath.Join(aptSourcesDir, "locked.list"), 0); err != nil {
+	if got := a.ownIDs([]string{"elrepo"}); got != nil {
+		t.Errorf("ELRepo alone: %v", got)
+	}
+
+	// Ostiole's file must be a file.
+	aptSources(t, nil)
+	if err := os.Mkdir(filepath.Join(aptSourcesDir, "ostiole-tailscale.sources"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if os.Geteuid() != 0 {
-		if got := a.ownIDs(ids); got != nil {
-			t.Errorf("an unreadable source: %v", got)
-		}
+	if got := a.ownIDs(ids); got != nil {
+		t.Errorf("a directory in its place: %v", got)
+	}
+
+	// A source that cannot be read might name Tailscale, so it counts. A link
+	// to a directory fails to read whoever the test runs as.
+	unreadable := t.TempDir()
+	aptSources(t, map[string]string{"ostiole-tailscale.sources": own})
+	if err := os.Symlink(unreadable, filepath.Join(aptSourcesDir, "locked.list")); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.ownIDs(ids); got != nil {
+		t.Errorf("an unreadable source: %v", got)
+	}
+	aptSources(t, map[string]string{"ostiole-tailscale.sources": own})
+	if err := os.Symlink(unreadable, aptSourcesList); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.ownIDs(ids); got != nil {
+		t.Errorf("an unreadable sources.list: %v", got)
 	}
 }
 
 func TestAptManagerMarksOnlyWhileTheRegistryAndSourcesAgree(t *testing.T) {
 	own := "URIs: https://pkgs.tailscale.com/stable/debian\n"
-	run := &fakeRunner{out: map[string]string{
-		"apt-get -q -s upgrade --with-new-pkgs": fixture(t, "apt-simulate-tailscale.txt"),
-		"apt-get -q update":                     fixture(t, "apt-update-ok.txt"),
-	}}
+	run := aptRunner(t, fixture(t, "apt-update-ok.txt"), fixture(t, "apt-policy-tailscale.txt"))
 	withSystemd(t, false)
 	newManager := func() *Manager {
 		return New(Options{PackageManager: "apt-get", StateDir: t.TempDir(), Run: run, Root: true, Direct: true, Log: discard()})
@@ -573,13 +686,19 @@ func TestAptManagerMarksOnlyWhileTheRegistryAndSourcesAgree(t *testing.T) {
 		t.Errorf("security install = %q, %v", out, err)
 	}
 
-	aptSources(t, map[string]string{"ostiole-tailscale.sources": own, "tailscale.list": "deb https://pkgs.tailscale.com/stable/debian bookworm main\n"})
-	m = newManager()
-	if _, err := m.CheckNow(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if st := m.Status(); st.Pending.OwnRepo != 0 || len(st.OwnRepos) != 0 {
-		t.Errorf("with a hand-added source: %+v %v", st.Pending, st.OwnRepos)
+	for name, files := range map[string]map[string]string{
+		"a hand-added source": {"ostiole-tailscale.sources": own, "tailscale.list": "deb https://pkgs.tailscale.com/stable/debian trixie main\n"},
+		"Ostiole's file gone": nil,
+	} {
+		aptSources(t, files)
+		run = aptRunner(t, fixture(t, "apt-update-ok.txt"), fixture(t, "apt-policy-tailscale.txt"))
+		m = newManager()
+		if _, err := m.CheckNow(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if st := m.Status(); st.Pending.OwnRepo != 0 || len(st.OwnRepos) != 0 || run.ranMatching("apt-cache") {
+			t.Errorf("%s: %+v %v\n%s", name, st.Pending, st.OwnRepos, run.transcript())
+		}
 	}
 }
 
@@ -598,29 +717,10 @@ func TestAptNotesATailscaleRepositoryItCouldNotRead(t *testing.T) {
 		{"another repository failed", "Err:2 http://deb.debian.org/debian bookworm InRelease\n  Could not resolve 'deb.debian.org'\nW: Failed to fetch http://deb.debian.org/debian/dists/bookworm/InRelease\n", []string{"ostiole-tailscale"}, ""},
 		{"not registered", fixture(t, "apt-update-tailscale-down.txt"), nil, ""},
 	} {
-		run := &fakeRunner{out: map[string]string{
-			"apt-get -q -s upgrade --with-new-pkgs": fixture(t, "apt-simulate-tailscale.txt"),
-			"apt-get -q update":                     tc.update,
-		}}
+		run := aptRunner(t, tc.update, fixture(t, "apt-policy-tailscale.txt"))
 		got, err := a.checkOwn(t.Context(), run, tc.ids)
 		if err != nil || got.Note != tc.want {
 			t.Errorf("%s: note %q, err %v, want %q", tc.name, got.Note, err, tc.want)
-		}
-	}
-}
-
-func TestFromAptLabelReadsEveryOrigin(t *testing.T) {
-	t.Parallel()
-	for repo, want := range map[string]bool{
-		"Tailscale:stable": true,
-		"Debian-Security:12/stable-security, Tailscale:stable": true,
-		"Debian:12.6/stable":  false,
-		"Tailscale":           false,
-		"NotTailscale:stable": false,
-		"":                    false,
-	} {
-		if got := fromAptLabel(repo, "Tailscale"); got != want {
-			t.Errorf("%q = %v, want %v", repo, got, want)
 		}
 	}
 }

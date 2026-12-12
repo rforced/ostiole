@@ -47,9 +47,7 @@ func (a apt) checkOwn(ctx context.Context, run Runner, ids []string) (Pending, e
 	pkgs := parseAptSimulate(out)
 	pending := Pending{}
 	if slices.Contains(ids, tailscaleRepo) {
-		for i := range pkgs {
-			pkgs[i].OwnRepo = fromAptLabel(pkgs[i].Repo, tailscaleLabel)
-		}
+		markTailscale(ctx, run, pkgs)
 		if failedFetch(refreshed, tailscaleHost) {
 			pending.Note = unreadableNote([]string{tailscaleRepo})
 		}
@@ -59,12 +57,9 @@ func (a apt) checkOwn(ctx context.Context, run Runner, ids []string) (Pending, e
 	return pending, nil
 }
 
-const (
-	// tailscaleLabel is the label in the Release file of Tailscale's
-	// repository, which is what apt prints before the colon.
-	tailscaleLabel = "Tailscale"
-	tailscaleHost  = "pkgs.tailscale.com"
-)
+// tailscaleHost is where Tailscale's repository lives. Ostiole's source file
+// reads https://pkgs.tailscale.com/stable/<distribution>.
+const tailscaleHost = "pkgs.tailscale.com"
 
 // Where apt reads its sources, swapped by tests.
 var (
@@ -76,15 +71,77 @@ var (
 // Tailscale's repository.
 const ostioleAptSource = "ostiole-tailscale.sources"
 
-// fromAptLabel reports whether one of the origins of an Inst line, written
-// "label:version/archive" and joined by commas, carries this label.
-func fromAptLabel(repo, label string) bool {
-	for origin := range strings.SplitSeq(repo, ",") {
-		if l, _, ok := strings.Cut(strings.TrimSpace(origin), ":"); ok && l == label {
-			return true
+// markTailscale flags the packages whose candidate version comes from
+// Tailscale's repository and from nowhere else. The origin in a simulated
+// upgrade names the Release file's label, which any repository can claim, so
+// the source is read from apt-cache policy, which prints the URI the version
+// is served from. When the command fails nothing is marked: a hand-added
+// repository must never be taken for Ostiole's.
+func markTailscale(ctx context.Context, run Runner, pkgs []Package) {
+	if len(pkgs) == 0 {
+		return
+	}
+	out, err := run.Run(ctx, "apt-cache", append([]string{"policy"}, names(pkgs)...)...)
+	if err != nil {
+		return
+	}
+	table := parseAptPolicy(out)
+	for i, p := range pkgs {
+		uris := table[p.Name][p.To]
+		pkgs[i].OwnRepo = len(uris) > 0 && !slices.ContainsFunc(uris, func(uri string) bool {
+			return !strings.HasPrefix(strings.ToLower(uri), "https://"+tailscaleHost+"/")
+		})
+	}
+}
+
+// parseAptPolicy reads `apt-cache policy`: for each package, the URIs each
+// version is served from, keyed by the version.
+//
+//	tailscale:
+//	  Installed: 1.106.3
+//	  Candidate: 1.106.5
+//	  Version table:
+//	     1.106.5 500
+//	        500 https://pkgs.tailscale.com/stable/debian trixie/main amd64 Packages
+//	 *** 1.106.3 500
+//	        500 https://pkgs.tailscale.com/stable/debian trixie/main amd64 Packages
+//	        100 /var/lib/dpkg/status
+//
+// A version line and its source lines differ in how far they are indented,
+// and the installed version's line has "***" in that space.
+func parseAptPolicy(out []byte) map[string]map[string][]string {
+	table := map[string]map[string][]string{}
+	var name, version string
+	versionCol, inTable := -1, false
+	for _, line := range lines(out) {
+		if line[0] != ' ' {
+			name, version, versionCol, inTable = "", "", -1, false
+			if head, ok := strings.CutSuffix(line, ":"); ok && !strings.ContainsAny(head, " \t") {
+				name = head
+			}
+			continue
+		}
+		rest := strings.TrimLeft(line, " ")
+		if !inTable {
+			inTable = rest == "Version table:"
+			continue
+		}
+		if r, ok := strings.CutPrefix(rest, "***"); ok {
+			rest = strings.TrimLeft(r, " ")
+		}
+		fields, col := strings.Fields(rest), len(line)-len(rest)
+		switch {
+		case name == "" || len(fields) == 0:
+		case versionCol < 0 || col == versionCol:
+			versionCol, version = col, fields[0]
+			if table[name] == nil {
+				table[name] = map[string][]string{}
+			}
+		case col > versionCol && len(fields) >= 2:
+			table[name][version] = append(table[name][version], fields[1])
 		}
 	}
-	return false
+	return table
 }
 
 // failedFetch reports whether apt-get update said it could not fetch or
@@ -101,18 +158,13 @@ func failedFetch(out []byte, host string) bool {
 }
 
 // otherTailscaleSource reports whether any apt source apart from Ostiole's
-// own names Tailscale's host. Such a source carries the same label, and an
-// update from a repository somebody added by hand is not Ostiole's to
-// install. A file that cannot be read counts, because it might.
+// own names Tailscale's host. Its updates are those of a repository somebody
+// added by hand, and not Ostiole's to install. It reads what apt reads and
+// what install.sh's tailscale_other_source reads, by the same rules: the main
+// file and the .list and .sources files beside it, the host in any case, and
+// no commented line. A file that cannot be read counts, because it might.
 func otherTailscaleSource() bool {
-	names := func(path string) bool {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return !errors.Is(err, fs.ErrNotExist)
-		}
-		return strings.Contains(strings.ToLower(string(raw)), tailscaleHost)
-	}
-	if names(aptSourcesList) {
+	if namesTailscale(aptSourcesList) {
 		return true
 	}
 	entries, err := os.ReadDir(aptSourcesDir)
@@ -120,18 +172,42 @@ func otherTailscaleSource() bool {
 		return !errors.Is(err, fs.ErrNotExist)
 	}
 	for _, e := range entries {
-		if e.Name() != ostioleAptSource && !e.IsDir() && names(filepath.Join(aptSourcesDir, e.Name())) {
+		name := e.Name()
+		if name == ostioleAptSource || e.IsDir() || (!strings.HasSuffix(name, ".list") && !strings.HasSuffix(name, ".sources")) {
+			continue
+		}
+		if namesTailscale(filepath.Join(aptSourcesDir, name)) {
 			return true
 		}
 	}
 	return false
 }
 
-func (apt) ownIDs(ids []string) []string {
-	if slices.Contains(ids, tailscaleRepo) && !otherTailscaleSource() {
-		return []string{tailscaleRepo}
+// namesTailscale reports whether a source file mentions Tailscale's host on a
+// line that is not a comment.
+func namesTailscale(path string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return !errors.Is(err, fs.ErrNotExist)
 	}
-	return nil
+	for line := range strings.SplitSeq(strings.ToLower(string(raw)), "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "#") && strings.Contains(line, tailscaleHost) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownIDs counts Tailscale's repository only while Ostiole's own source file is
+// there to be read from, and no other source names the same host.
+func (apt) ownIDs(ids []string) []string {
+	if !slices.Contains(ids, tailscaleRepo) || otherTailscaleSource() {
+		return nil
+	}
+	if st, err := os.Stat(filepath.Join(aptSourcesDir, ostioleAptSource)); err != nil || !st.Mode().IsRegular() {
+		return nil
+	}
+	return []string{tailscaleRepo}
 }
 
 func (apt) ownExcludes([]string) []string { return nil }

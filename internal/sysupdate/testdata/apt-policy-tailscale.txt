@@ -1,0 +1,30 @@
+# Made up, except the tailscale block, which is what apt-cache policy on Debian 13 printed on 2026-12-12, with its older versions left out.
+tailscale:
+  Installed: 1.106.3
+  Candidate: 1.106.5
+  Version table:
+     1.106.5 500
+        500 https://pkgs.tailscale.com/stable/debian trixie/main amd64 Packages
+     1.106.4 500
+        500 https://pkgs.tailscale.com/stable/debian trixie/main amd64 Packages
+ *** 1.106.3 500
+        500 https://pkgs.tailscale.com/stable/debian trixie/main amd64 Packages
+        100 /var/lib/dpkg/status
+libssl3:
+  Installed: 3.0.11-1~deb12u2
+  Candidate: 3.0.14-1~deb12u2
+  Version table:
+     3.0.14-1~deb12u2 500
+        500 http://deb.debian.org/debian-security bookworm-security/main amd64 Packages
+ *** 3.0.11-1~deb12u2 500
+        500 http://deb.debian.org/debian bookworm/main amd64 Packages
+        100 /var/lib/dpkg/status
+tzdata:
+  Installed: 2024a-0+deb12u1
+  Candidate: 2026c-0+deb12u1
+  Version table:
+     2026c-0+deb12u1 500
+        500 http://deb.debian.org/debian bookworm/main all Packages
+ *** 2024a-0+deb12u1 500
+        500 http://deb.debian.org/debian bookworm/main all Packages
+        100 /var/lib/dpkg/status
