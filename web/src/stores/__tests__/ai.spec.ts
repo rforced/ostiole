@@ -1166,7 +1166,6 @@ describe('AI store, status report summaries', () => {
   it.each([
     ['timeout', 'The summary could not be made. The endpoint did not answer in time.'],
     ['quota', 'The summary could not be made. The endpoint says the account is out of credit.'],
-    ['guard', 'The summary could not be made. Ostiole stopped the summary before sending it.'],
     ['bad_reply', "The summary could not be made. The model's answer could not be used."],
     [
       'truncated_reply',
@@ -1189,7 +1188,6 @@ describe('AI store, status report summaries', () => {
       'endpoint_refused',
       'unknown_host',
       'canceled',
-      'guard',
       'refused',
       'truncated_reply',
       'bad_reply',

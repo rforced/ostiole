@@ -211,7 +211,9 @@ describe('NotificationsPage', () => {
       )
       expect(text).toContain('the names of gateways, sites, certificates and drives')
       expect(text).toContain('the address of this web UI')
-      expect(text).toContain('It never carries client addresses or device names.')
+      expect(text).toContain(
+        'It never carries client addresses or device names, except in the AI summary when that is on, which is carried as written.',
+      )
     })
 
     it('asks the router about the time only while the report is on, and names the day', async () => {

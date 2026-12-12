@@ -8,13 +8,11 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
-
-	"ostiole/internal/ai/pseudo"
 )
 
-// argKind is the type of one template argument. A config, device or log
-// string has no kind here except aTitle, the one carve-out, so it cannot
-// travel into the digest.
+// argKind is the type of one template argument. No log or error string has a
+// kind here: aTitle is a title code built from config names, the one free
+// text, which the digest leaves empty, and aName is a name shown as it is.
 type argKind uint8
 
 const (
@@ -120,8 +118,7 @@ const (
 	nDevice
 )
 
-// class says whose a name is (section 3.1): the admin's or the kernel's, or a
-// person's.
+// class says whose a name is: the admin's or the kernel's, or a person's.
 type class uint8
 
 const (
@@ -130,44 +127,34 @@ const (
 )
 
 type nameInfo struct {
-	// pseudo is the kind the pseudonymiser's map is asked for; zero for a kind
-	// the map does not know.
-	pseudo pseudo.Kind
-	// prefix is the report-local stand-in's prefix, used when the map has none.
-	prefix string
-	class  class
+	class class
 	// noun stands for a personal name in a notice.
 	noun string
 }
 
 var nameInfos = map[nameKind]nameInfo{
-	nGateway: {pseudo.GW, "UPLINK", classConfig, ""},
-	nIface:   {pseudo.Iface, "LINK", classConfig, ""},
-	nZone:    {pseudo.Zone, "AREA", classConfig, ""},
-	nSite:    {pseudo.Domain, "SITE", classConfig, ""},
-	nDrive:   {0, "DRIVE", classConfig, ""},
-	nCert:    {0, "CERT", classConfig, ""},
-	nList:    {0, "LIST", classConfig, ""},
-	nCron:    {0, "CRON", classConfig, ""},
-	nClient:  {0, "CLIENT", classPersonal, "a client"},
-	nDevice:  {0, "DEVICE", classPersonal, "a device"},
+	nGateway: {classConfig, ""},
+	nIface:   {classConfig, ""},
+	nZone:    {classConfig, ""},
+	nSite:    {classConfig, ""},
+	nDrive:   {classConfig, ""},
+	nCert:    {classConfig, ""},
+	nList:    {classConfig, ""},
+	nCron:    {classConfig, ""},
+	nClient:  {classPersonal, "a client"},
+	nDevice:  {classPersonal, "a device"},
 }
 
-// nameArg is a name with its kind and class. label is what the full view shows,
-// cleaned and never empty for a name that is there.
+// nameArg is a name with its kind and class. label is what the full view and
+// the digest show, cleaned and never empty for a name that is there.
 type nameArg struct {
 	kind  nameKind
 	class class
 	label string
-
-	// raw is the name as given, which a stand-in lookup matches.
-	raw       string
-	mac, duid string
-	addrs     []netip.Addr
 }
 
 func nameOf(k nameKind, s string) arg {
-	return arg{kind: aName, name: nameArg{kind: k, class: nameInfos[k].class, label: cleanName(s), raw: s}}
+	return arg{kind: aName, name: nameArg{kind: k, class: nameInfos[k].class, label: cleanName(s)}}
 }
 
 func gateway(s string) arg { return nameOf(nGateway, s) }
@@ -196,9 +183,7 @@ func deviceArg(d Device) arg {
 	if label == "" {
 		label = "unnamed device"
 	}
-	return arg{kind: aName, name: nameArg{
-		kind: nDevice, class: classPersonal, label: label, raw: d.Name, mac: d.MAC, duid: d.DUID, addrs: d.Addrs,
-	}}
+	return arg{kind: aName, name: nameArg{kind: nDevice, class: classPersonal, label: label}}
 }
 
 func pickAddr(as []netip.Addr) netip.Addr {

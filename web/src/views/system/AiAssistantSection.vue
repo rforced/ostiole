@@ -624,13 +624,17 @@ const removeEndpointText = computed(() => {
           @update:model-value="setReport($event as boolean)"
         />
         <p class="text-sm">
-          When this is on, each daily status report and each summary asked for on the Dashboard
-          sends the endpoint counts, times, kinds of event and stand-ins for names, such as GW_1 for
-          a gateway.
+          When this is on, each daily status report, and each report you ask to have summarised on
+          the Dashboard, also goes to the endpoint, as the Dashboard shows it: counts, times and
+          events with the names of uplinks, interfaces, zones, sites, address lists and blocklists,
+          backup jobs, drives and certificates, the addresses of WAF clients, and each device first
+          seen by its name, or its address when it has none, or its MAC address or DHCP DUID when it
+          has neither. Nothing is replaced or hidden. An email or webhook notice carries the summary
+          as written, so it may name devices and WAF clients.
         </p>
         <p class="text-sm">
-          Never sent: addresses, MAC addresses, device and host names, this router's name, drive
-          models, account names, error messages, log text and version numbers.
+          Never sent: this router's name, drive models, account names, passwords and keys, error
+          messages, log text and version numbers.
         </p>
         <p class="text-sm">
           Ostiole cannot know what the endpoint keeps: whoever runs it can store and read what is

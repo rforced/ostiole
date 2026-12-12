@@ -394,7 +394,8 @@ const targetStates = computed(() =>
           <p class="max-w-3xl text-sm text-ink-muted">
             While it is on, the report replaces the daily count of what the web application firewall
             blocked. It carries counts, the names of gateways, sites, certificates and drives, and
-            the address of this web UI. It never carries client addresses or device names.
+            the address of this web UI. It never carries client addresses or device names, except in
+            the AI summary when that is on, which is carried as written.
           </p>
         </fieldset>
       </div>

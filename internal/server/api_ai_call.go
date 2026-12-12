@@ -45,13 +45,6 @@ type aiStale struct{ Body any }
 
 func (*aiStale) Error() string { return "what would be sent has changed since the preview" }
 
-// reasoned is a plan error that says why in a word, such as the report's
-// outgoing guard.
-type reasoned interface {
-	error
-	Reason() string
-}
-
 // aiReady is the assistant being on, with an endpoint, a model and a probed
 // request format saved, which every call needs first; nil when it is.
 func aiReady(s ai.Settings) *aiRefusal {
@@ -66,9 +59,8 @@ func aiReady(s ai.Settings) *aiRefusal {
 
 // aiCall runs job against one snapshot of the settings and returns the
 // endpoint's reply and the log entry, which the caller finishes with its
-// outcome and writes. A call that fails after the endpoint was reached, and a
-// plan error that carries a reason, have their line written already; the
-// refusals before that write none.
+// outcome and writes. A call that fails after the endpoint was reached has its
+// line written already; the refusals before that write none.
 func (a *api) aiCall(ctx context.Context, job aiJob) (endpoint.ChatReply, *askLog, error) {
 	var none endpoint.ChatReply
 	deadline, ok := a.assistant.deadline(job.kind)
@@ -94,7 +86,7 @@ func (a *api) aiCall(ctx context.Context, job aiJob) (endpoint.ChatReply, *askLo
 	defer release()
 	system, user, hash, err := job.plan(s.Mode)
 	if err != nil {
-		return none, nil, a.planFailed(ctx, job, s, err)
+		return none, nil, err
 	}
 	if job.previewHash != "" && job.previewHash != hash {
 		stale := &aiStale{}
@@ -123,20 +115,6 @@ func (a *api) aiCall(ctx context.Context, job aiJob) (endpoint.ChatReply, *askLo
 	}
 	log.in, log.out = reply.Usage.In, reply.Usage.Out
 	return reply, log, nil
-}
-
-// planFailed is what a job's plan error answers. An error with a reason is a
-// 502 refusal under that code, with the one log line a call that failed gets;
-// any other error goes through as it is, so a plan that refuses a question
-// says so in an error of its own.
-func (a *api) planFailed(ctx context.Context, job aiJob, s ai.Settings, err error) error {
-	why, ok := errors.AsType[reasoned](err)
-	if !ok {
-		return err
-	}
-	log := &askLog{kind: job.kind, user: job.user, host: s.Host(), model: s.Model, start: time.Now(), outcome: "failed", reason: why.Reason()}
-	log.write(ctx, a.assistant.Log)
-	return &aiRefusal{status: http.StatusBadGateway, code: why.Reason(), msg: why.Error(), model: s.Model}
 }
 
 var minuteWords = [...]string{"", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"}

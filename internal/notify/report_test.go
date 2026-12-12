@@ -12,6 +12,7 @@ import (
 	"net/mail"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -213,8 +214,8 @@ func TestAReportCountsTowardsTheHourlyLimit(t *testing.T) {
 	}
 }
 
-// The page's list holds a copy with the detail cut and no fitted texts; the
-// target is handed the whole event, and a retry gets it whole too.
+// The page's list holds a copy with no detail and no fitted texts; the target
+// is handed the whole event, and a retry gets it whole too.
 func TestTheRecordHoldsACutCopyAndTheTargetTheWholeReport(t *testing.T) {
 	t.Parallel()
 	send := &fakeSender{fail: map[string]int{TargetEmail: 1}}
@@ -237,8 +238,8 @@ func TestTheRecordHoldsACutCopyAndTheTargetTheWholeReport(t *testing.T) {
 		t.Fatalf("records = %+v", n.Status().Recent)
 	}
 	kept := rec.Events[0]
-	if kept.Fitted != nil || len(kept.Detail) > maxDetail+len("…") || !strings.HasPrefix(kept.Detail, "Uplink 0 was down") || !utf8.ValidString(kept.Detail) {
-		t.Errorf("recorded report: %d bytes of detail, fitted %v", len(kept.Detail), kept.Fitted)
+	if kept.Fitted != nil || kept.Detail != "" || kept.Title != report.Title || kept.Level != report.Level || kept.Time.IsZero() {
+		t.Errorf("recorded report: %d bytes of detail, fitted %v, %q %q", len(kept.Detail), kept.Fitted, kept.Title, kept.Level)
 	}
 	if raw, _ := json.Marshal(rec); strings.Contains(string(raw), "Fitted") || strings.Contains(string(raw), "fitted") {
 		t.Errorf("the record's JSON holds the fitted texts")
@@ -447,4 +448,104 @@ func TestALongRouterNameKeepsADiscordReportWhole(t *testing.T) {
 	if n := len(long.Subject()); n > maxRouterName+len("…")+len(": 2 notices") {
 		t.Errorf("a long name in a batch's subject is %d bytes", n)
 	}
+}
+
+// A Clear takes the report notices still waiting and leaves the others.
+func TestDropReportsTakesTheWaitingReports(t *testing.T) {
+	t.Parallel()
+	n := &Notifier{Config: func() *model.Config { return config() }}
+	n.Notify(Event{Kind: "gateway-down", Title: "Gateway wan is down"})
+	if err := n.QueueReport(aReport("Daily report: all quiet")); err != nil {
+		t.Fatal(err)
+	}
+	n.Notify(Event{Kind: "gateway-up", Title: "Gateway wan is up"})
+	n.DropReports()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.queue) != 2 || slices.ContainsFunc(n.queue, isReport) {
+		t.Errorf("queue = %+v", n.queue)
+	}
+}
+
+// A report taken from the queue and waiting to try again stops waiting at
+// once when DropReports runs: it is not tried again, it leaves no entry in the
+// history, a failure its target already had stays, and the notifier is free
+// for the next notice.
+func TestDropReportsEndsTheWaitAtOnce(t *testing.T) {
+	t.Parallel()
+	var tried atomic.Int32
+	send := &fakeSender{
+		fail:    map[string]int{TargetEmail: 10, TargetWebhook: 10},
+		sending: func(string) { tried.Add(1) },
+	}
+	cfg := config()
+	n := &Notifier{
+		Config:  func() *model.Config { return cfg },
+		Log:     slog.New(slog.DiscardHandler),
+		Sender:  send,
+		Gather:  time.Millisecond,
+		Retries: []time.Duration{time.Hour, time.Hour},
+	}
+	n.init()
+	n.mu.Lock()
+	n.failing[TargetEmail] = failure{settings: targetKey(cfg.Notifications, TargetEmail), err: "535 bad credentials"}
+	n.mu.Unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		n.Run(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	if err := n.QueueReport(aReport("Daily report: all quiet")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return tried.Load() == 2 })
+	if n.Status().Waiting != 1 {
+		t.Fatalf("waiting = %d while the report waits to try again", n.Status().Waiting)
+	}
+	n.DropReports()
+	waitFor(t, func() bool { return n.Status().Waiting == 0 })
+	if got := tried.Load(); got != 2 {
+		t.Errorf("%d attempts, want the two before the drop", got)
+	}
+	if recent := n.Status().Recent; len(recent) != 0 {
+		t.Errorf("a dropped report is in the history: %+v", recent)
+	}
+	if got := n.Failing(cfg.Notifications); len(got) != 1 || got[TargetEmail] != "535 bad credentials" {
+		t.Errorf("failing = %v, want the email failure it had and none new", got)
+	}
+
+	send.mu.Lock()
+	send.fail = nil
+	send.mu.Unlock()
+	n.Notify(Event{Kind: "gateway-down", Title: "Gateway wan is down"})
+	waitFor(t, func() bool { return len(send.messages(TargetEmail)) == 1 })
+	if m := send.messages(TargetEmail)[0]; len(m.Events) != 1 || m.Events[0].Kind != "gateway-down" {
+		t.Errorf("message = %+v", m)
+	}
+	if recent := n.Status().Recent; len(recent) != 1 || recent[0].Events[0].Kind != "gateway-down" {
+		t.Errorf("history = %+v", recent)
+	}
+}
+
+// A drop before a report is taken from the queue, and one after it has gone,
+// touch no other report.
+func TestDropReportsLeavesALaterReport(t *testing.T) {
+	t.Parallel()
+	send := &fakeSender{}
+	n, stop := notifier(t, config(), send)
+	defer stop()
+	if err := n.QueueReport(aReport("Daily report: first")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return len(send.messages(TargetEmail)) == 1 })
+	n.DropReports()
+	if err := n.QueueReport(aReport("Daily report: second")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return len(send.messages(TargetEmail)) == 2 && len(n.Status().Recent) == 2 })
 }

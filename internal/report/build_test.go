@@ -68,10 +68,10 @@ func TestBuildFullReport(t *testing.T) {
 		t.Errorf("sections = %s", got)
 	}
 	up := section(t, r, SecUplinks)
-	wantLine(t, up, "gateway backup-line went down 1 time, down 2 h in the window, down now")
-	wantLine(t, up, "gateway main-line went down 1 time, down 14 min in the window, up now")
-	wantLine(t, up, "default route of main-line set aside 1 time and put back 1 time")
-	wantLine(t, up, "gateway main-line was slow 1 time")
+	wantLine(t, up, "gateway backup_line went down 1 time, down 2 h in the window, down now")
+	wantLine(t, up, "gateway main_line went down 1 time, down 14 min in the window, up now")
+	wantLine(t, up, "default route of main_line set aside 1 time and put back 1 time")
+	wantLine(t, up, "gateway main_line was slow 1 time")
 	wantLine(t, up, "1 uplink up with no changes")
 	if up.Items[0].Level != LevelWarn || up.Items[len(up.Items)-1].Level != LevelOK {
 		t.Errorf("uplinks are not ordered by level:\n%s", texts(up))
@@ -103,7 +103,7 @@ func TestWarningsAppearOnce(t *testing.T) {
 	for _, it := range w.Items {
 		byText[it.Text] = it
 	}
-	for _, title := range []string{"Gateway backup-line is down", "Certificate site-cert expires 3 January"} {
+	for _, title := range []string{"Gateway backup_line is down", "Certificate site-cert expires 3 January"} {
 		it, ok := byText[title]
 		if !ok || !it.ref || it.Detail != "" {
 			t.Errorf("%q should be a title-only reference, got %+v", title, it)
@@ -591,13 +591,13 @@ func TestReferencesNeverPushOutAWarningOfItsOwn(t *testing.T) {
 		in.Warnings = append(in.Warnings, Warning{Kind: "certificate", Level: "warn", Title: fmt.Sprintf("Certificate c%d expires soon", i)})
 	}
 	in.Warnings = append(in.Warnings, Warning{Kind: "notify-failed", Level: "warn", Title: "A notice did not go out", Detail: "smtp down"})
-	in.Feeds = []Feed{{Name: "bad-hosts", Error: "fetch failed"}}
+	in.Feeds = []Feed{{Name: "bad_hosts", Error: "fetch failed"}}
 	r := Build(in, ago(24*time.Hour), at(9, 0))
 	s := section(t, r, SecWarnings)
 	if len(s.Items) != maxItems || s.More != 4 || s.moreDigest != 0 {
 		t.Fatalf("items %d, more %d, more in the digest %d", len(s.Items), s.More, s.moreDigest)
 	}
-	if s.Items[0].Text != "A notice did not go out" || s.Items[1].Text != "list bad-hosts is not refreshing" {
+	if s.Items[0].Text != "A notice did not go out" || s.Items[1].Text != "list bad_hosts is not refreshing" {
 		t.Errorf("the lines that stand for themselves are not first:\n%s", texts(s))
 	}
 	for i, it := range s.Items[2:] {

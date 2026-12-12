@@ -114,11 +114,15 @@ func TestRenderViewsOfOneTemplate(t *testing.T) {
 	for v, want := range map[view]string{
 		vFull:   "client 198.51.100.7 made 10 of the 40 blocked requests",
 		vNotice: "the busiest client made 10 of the 40 blocked requests",
-		vDigest: "client CLIENT_9 made 10 of the 40 blocked requests",
+		vDigest: "client 198.51.100.7 made 10 of the 40 blocked requests",
 	} {
-		c := rctx{view: v, to: at(9, 0), stand: func(nameArg) string { return "CLIENT_9" }}
+		var seen []nameArg
+		c := rctx{view: v, to: at(9, 0), seen: func(n nameArg) { seen = append(seen, n) }}
 		if got, ok := tm.text(c, args); !ok || got != want {
 			t.Errorf("view %d: %q, %v", v, got, ok)
+		}
+		if want := v == vDigest; (len(seen) == 1 && seen[0].label == "198.51.100.7" && seen[0].kind == nClient) != want || !want && len(seen) != 0 {
+			t.Errorf("view %d: names seen %+v", v, seen)
 		}
 	}
 	if _, ok := mustTmpl("waf.client").text(rctx{view: vNotice, to: at(9, 0)}, args); ok {

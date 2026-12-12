@@ -70,7 +70,7 @@ const summarised = (over: Partial<StatusReport['summary'] & object> = {}): Statu
       state: 'ok',
       model: 'acme/model-a',
       headline: 'One gateway needs a look',
-      text: 'GW_1 was down for a while. The rest is quiet.',
+      text: 'wan was down for a while. The rest is quiet.',
       picks: [{ item: 'warnings.1', why: 'The line was down and nobody was told.' }],
       ...over,
     },
@@ -87,7 +87,7 @@ const settings = (over: Partial<AiSettingsReply> = {}): AiSettingsReply => ({
 
 const outgoing = (over: Partial<ReportOutgoing> = {}): ReportOutgoing => ({
   system: 'You write short summaries of a router status report.',
-  user: 'window: 24 hours\n[uplinks.1 warn] gateway GW_1 went down 3 times',
+  user: 'window: 24 hours\n[uplinks.1 warn] gateway wan went down 3 times',
   hash: 'h1',
   ...over,
 })
@@ -189,7 +189,7 @@ describe('ReportDialog', () => {
       expect(block.text()).toContain('Written by the model acme/model-a.')
       expect(block.text()).toContain('The figures are in the lines below, written by Ostiole.')
       expect(block.text()).toContain('One gateway needs a look')
-      expect(block.text()).toContain('GW_1 was down for a while. The rest is quiet.')
+      expect(block.text()).toContain('wan was down for a while. The rest is quiet.')
     })
 
     it('shows a pick beside the line of the item it names, which code wrote', async () => {
@@ -211,7 +211,7 @@ describe('ReportDialog', () => {
       const headline = await open('viewer', summarised({ text: '' }))
       expect(headline.get('[data-summary]').text()).toContain('One gateway needs a look')
       const text = await open('viewer', summarised({ headline: '' }))
-      expect(text.get('[data-summary]').text()).toContain('GW_1 was down for a while.')
+      expect(text.get('[data-summary]').text()).toContain('wan was down for a while.')
     })
 
     it('says nothing of the model while there is no summary, and ignores picks of a failed one', async () => {

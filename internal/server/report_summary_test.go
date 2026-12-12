@@ -146,6 +146,59 @@ func TestReportOutgoing(t *testing.T) {
 	}
 }
 
+// keptReport puts a report with real names in the store, as the digest and the
+// prose rules meet them.
+func (h *reportHarness) keptReport(t *testing.T, devices ...string) report.Report {
+	t.Helper()
+	to := time.Now()
+	in := report.Input{
+		Uplinks: report.Uplinks{List: []report.Uplink{{Name: "wan0", Online: false, Since: to.Add(-time.Hour)}}},
+		WAF: report.WAF{Present: true, Blocked: 5, ClientsTotal: 1, Clients: []report.WAFClient{{Addr: "198.51.100.7", Count: 5}},
+			Sites: []report.WAFSite{{Site: "shop.example.com", Blocked: 5}}},
+		Devices: report.Devices{Present: true},
+	}
+	for i, n := range devices {
+		in.Devices.List = append(in.Devices.List, report.Device{Name: n, Zone: "lan", First: to.Add(-time.Duration(i+1) * time.Minute)})
+	}
+	rep := report.Build(in, to.Add(-24*time.Hour), to)
+	if !h.api.reports.Add(rep, h.api.reports.Gen(), to, h.api.memoryKeep()) {
+		t.Fatal("the report was not kept")
+	}
+	return rep
+}
+
+// The preview holds the names the Dashboard shows, with nothing put in their
+// place, and a summary that names them is kept as the model wrote it.
+func TestReportSummaryNamesThingsAsTheReportDoes(t *testing.T) {
+	t.Parallel()
+	h := newSummaryHarness(t)
+	rep := h.keptReport(t, "annas-phone", "42")
+	_, out, _ := h.outgoing(t, rep.ID)
+	for _, want := range []string{"gateway wan0 ", "client 198.51.100.7 ", "site shop.example.com ", "new device annas-phone in lan", "new device 42 in lan"} {
+		if !strings.Contains(out.User, want) {
+			t.Errorf("the preview lacks %q:\n%s", want, out.User)
+		}
+	}
+	if regexp.MustCompile(`[A-Z]+_[0-9]+`).MatchString(out.User + out.System) {
+		t.Errorf("a stand-in is in the preview:\n%s", out.User)
+	}
+	if !strings.Contains(out.System, "Name things exactly as the report does") || strings.Contains(out.System, "Stand-ins") {
+		t.Errorf("the system text: %s", out.System)
+	}
+
+	raw, _ := json.Marshal(map[string]any{
+		"headline": "wan0 is down", "summary": "annas-phone joined, and 198.51.100.7 is noisy; device 42 joined too.",
+		"picks": []map[string]string{{"item": "waf.3", "why": "198.51.100.7 made most of them."}},
+	})
+	h.say(string(raw))
+	status, body := h.summarise(t, rep.ID, reportSummaryRequest{PreviewHash: out.Hash})
+	wantStatus(t, "summary", status, http.StatusOK, body)
+	s := h.summaryOf(t, body).Summary
+	if s == nil || s.State != report.SummaryOK || s.Headline != "wan0 is down" || s.Text != "" || len(s.Picks) != 1 || s.Picks[0].Why != "198.51.100.7 made most of them." {
+		t.Errorf("summary = %+v: a name with a digit passes, a device named 42 does not", s)
+	}
+}
+
 // An operator may preview and summarise, a viewer may not, and what an
 // operator reads of the result does not say who built it.
 func TestReportSummaryByRole(t *testing.T) {
@@ -257,6 +310,7 @@ func TestReportSummaryFailures(t *testing.T) {
 	}{
 		{"the content filter", "", "content_filter", "refused"},
 		{"a reply cut off", `{"headline":"The router`, "length", "truncated_reply"},
+		{"a reply that ends inside its JSON", `{"headline":"The router`, "stop", "truncated_reply"},
 		{"not JSON", "All is well.", "stop", "bad_reply"},
 		{"nothing valid in it", `{"headline":"","picks":[{"item":"nothing.9","why":"x"}],"summary":""}`, "stop", "bad_reply"},
 		{"an extra field", `{"headline":"` + summaryHeadline + `","picks":[],"summary":"` + summaryText + `","note":"x"}`, "stop", "bad_reply"},
@@ -533,6 +587,13 @@ func TestDailyReportWithASummary(t *testing.T) {
 	if len(kept) != 1 || kept[0].Trigger != report.Daily || !kept[0].Summarised {
 		t.Errorf("kept = %+v", kept)
 	}
+	// The page's record of the notice holds its title and time, not its text,
+	// which can name devices and clients.
+	waitUntil(t, func() bool { return len(h.notifier.Status().Recent) == 1 })
+	recent, _ := json.Marshal(h.notifier.Status().Recent)
+	if strings.Contains(string(recent), summaryHeadline) || strings.Contains(string(recent), summaryText) || !strings.Contains(string(recent), `"kind":"report"`) {
+		t.Errorf("the notifier's record = %s", recent)
+	}
 	if by := h.summaryAudit(t); len(by) != 0 {
 		t.Errorf("a scheduled run left audit lines %q", by)
 	}
@@ -662,8 +723,8 @@ func TestDailyReportEndsAtShutdown(t *testing.T) {
 }
 
 // The preview is limited like the assistant's, a refusal does not count against
-// it, and a digest taken once is not built again.
-func TestReportOutgoingIsLimitedAndKept(t *testing.T) {
+// it, and a Clear takes the report it would have shown.
+func TestReportOutgoingIsLimitedAndCleared(t *testing.T) {
 	t.Parallel()
 	h := newReportHarness(t)
 	rep := h.build(t, "")
@@ -682,70 +743,116 @@ func TestReportOutgoingIsLimitedAndKept(t *testing.T) {
 	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" {
 		t.Errorf("the 31st preview in a minute: %d", resp.StatusCode)
 	}
-	// A kept digest needs no configuration and no stand-in map.
-	kept, err := h.api.reportDigest(&rep, nil, h.api.reports.Gen())
-	if err != nil || kept.Text == "" {
-		t.Errorf("the kept digest = %q %v", kept.Text, err)
-	}
 	h.api.clearReports()
-	if _, ok := h.api.digests.get(rep.ID); ok {
-		t.Error("a Clear left a digest")
+	if status, _, _ := h.outgoing(t, rep.ID); status != http.StatusNotFound {
+		t.Errorf("a preview after a Clear = %d, want 404", status)
 	}
 }
 
-// A digest taken for a report that was read before a Clear is not kept, and a
-// report built across a Clear is not kept either.
+// A report built across a Clear is not kept, not queued as a notice and not
+// marked as sent, so the next scheduled run is not skipped.
 func TestClearDuringAReportKeepsNothing(t *testing.T) {
 	t.Parallel()
 	h := newSummaryHarness(t)
-	built := h.build(t, "")
-	rep, ok := h.api.reports.Get(built.ID, time.Now(), h.api.memoryKeep())
-	if !ok {
-		t.Fatal("the report is not kept")
-	}
-	gen := h.api.reports.Gen()
-	h.api.clearReports()
-	cfg := h.api.engine.Effective()
-	if _, err := h.api.reportDigest(&rep, cfg, gen); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := h.api.digests.get(rep.ID); ok {
-		t.Error("a digest of a report read before a Clear was kept")
-	}
-	if _, err := h.api.reportDigest(&rep, cfg, h.api.reports.Gen()); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := h.api.digests.get(rep.ID); !ok {
-		t.Error("a digest of a report read after the Clear was not kept")
-	}
+	clock := time.Date(2026, 12, 11, 7, 30, 5, 0, time.UTC)
+	h.holder.clock = func() time.Time { return clock }
 
 	// The daily run: a Clear while it waits on the endpoint takes the report.
 	release := holdAt(t, h.fake)
-	done := make(chan string, 1)
-	go func() {
-		line, _ := h.holder.Run(t.Context())
-		done <- line
-	}()
+	h.runner.Tick(t.Context(), scheduledAt(t, clock))
 	endpointtest.Await(t, h.fake.Held(), 1)
 	h.api.clearReports()
 	release()
-	select {
-	case line := <-done:
-		if !strings.HasPrefix(line, "queued") {
-			t.Errorf("run = %q", line)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the run did not end")
+	if r := h.waitRun(t); r.err != nil || r.line != reportCleared {
+		t.Fatalf("run = %+v", r)
 	}
-	h.waitMail(t, 1)
+	h.holder.mu.Lock()
+	marked := h.holder.marked
+	h.holder.mu.Unlock()
+	if marked {
+		t.Error("a cleared report marked the day as sent")
+	}
+	time.Sleep(200 * time.Millisecond)
+	h.box.mu.Lock()
+	sent := len(h.box.sent)
+	h.box.mu.Unlock()
+	if sent != 0 || h.notifier.Status().Waiting != 0 {
+		t.Errorf("a notice of a cleared report: %d sent, %d waiting", sent, h.notifier.Status().Waiting)
+	}
 	if kept := h.list(t); len(kept) != 0 {
 		t.Errorf("a report built across a Clear was kept: %+v", kept)
 	}
+
+	// The next run of the day is not skipped, and sends its notice.
+	h.fake.Set(func(c *endpointtest.Config) { c.Gate = nil })
+	h.runner.Tick(t.Context(), scheduledAt(t, clock))
+	if r := h.waitRun(t); r.err != nil || !strings.HasPrefix(r.line, "queued") {
+		t.Fatalf("the run after = %+v", r)
+	}
+	h.waitMail(t, 1)
 }
 
-// The preview takes the Clear count before it reads the report, so a Clear
-// that comes during the request leaves no digest of the report it took.
-func TestReportOutgoingAcrossAClearKeepsNoDigest(t *testing.T) {
+// A Clear and the commit of a report are ordered: whichever comes first, no
+// notice of a cleared report is queued or marked as sent, and the commit
+// waits for a Clear that is under way.
+func TestClearAndTheCommitOfAReportInBothOrders(t *testing.T) {
+	t.Parallel()
+	h := newReportHarness(t, func(d *Deps) { d.Notify.Gather = time.Hour })
+	now := time.Now()
+	build := func() report.Report { return report.Build(report.Input{}, now.Add(-24*time.Hour), now) }
+	marked := func() bool {
+		h.holder.mu.Lock()
+		defer h.holder.mu.Unlock()
+		return h.holder.marked
+	}
+	waiting := func() int { return h.notifier.Status().Waiting }
+
+	// The Clear first.
+	gen := h.api.reports.Gen()
+	h.api.clearReports()
+	cleared, err := h.api.commitReport(h.holder, build(), gen, now, time.UTC, true)
+	if err != nil || !cleared || waiting() != 0 || marked() || len(h.list(t)) != 0 {
+		t.Errorf("commit after a Clear: cleared %v, %v, %d waiting, marked %v, kept %d", cleared, err, waiting(), marked(), len(h.list(t)))
+	}
+
+	// The commit first: the Clear takes the report and its notice.
+	gen = h.api.reports.Gen()
+	cleared, err = h.api.commitReport(h.holder, build(), gen, now, time.UTC, true)
+	if err != nil || cleared || waiting() != 1 || !marked() || len(h.list(t)) != 1 {
+		t.Fatalf("commit: cleared %v, %v, %d waiting, marked %v, kept %d", cleared, err, waiting(), marked(), len(h.list(t)))
+	}
+	h.api.clearReports()
+	if waiting() != 0 || len(h.list(t)) != 0 {
+		t.Errorf("a Clear after the commit left %d waiting and %d kept", waiting(), len(h.list(t)))
+	}
+
+	// A commit that meets a Clear under way waits for it, then finds the count moved.
+	gen = h.api.reports.Gen()
+	h.api.clearMu.Lock()
+	type result struct {
+		cleared bool
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		c, e := h.api.commitReport(h.holder, build(), gen, now, time.UTC, true)
+		done <- result{c, e}
+	}()
+	select {
+	case r := <-done:
+		t.Fatalf("the commit did not wait for the Clear: %+v", r)
+	case <-time.After(100 * time.Millisecond):
+	}
+	h.api.reports.Clear()
+	h.api.notifier.DropReports()
+	h.api.clearMu.Unlock()
+	if r := <-done; r.err != nil || !r.cleared || waiting() != 0 || len(h.list(t)) != 0 {
+		t.Errorf("commit across a Clear: %+v, %d waiting, %d kept", r, waiting(), len(h.list(t)))
+	}
+}
+
+// A Clear that comes during a preview leaves nothing of the report it took.
+func TestReportOutgoingAcrossAClear(t *testing.T) {
 	t.Parallel()
 	h := newSummaryHarness(t)
 	rep := h.build(t, "")
@@ -758,9 +865,6 @@ func TestReportOutgoingAcrossAClearKeepsNoDigest(t *testing.T) {
 	}
 	if status, _, raw := h.outgoing(t, rep.ID); status != http.StatusOK {
 		t.Fatalf("the preview: %d %s", status, raw)
-	}
-	if _, ok := h.api.digests.get(rep.ID); ok {
-		t.Error("the digest of a report a Clear took was kept")
 	}
 	if status, _, _ := h.outgoing(t, rep.ID); status != http.StatusNotFound {
 		t.Errorf("a preview of the cleared report = %d, want 404", status)

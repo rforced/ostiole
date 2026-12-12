@@ -208,7 +208,6 @@ const SUMMARY_FAILED: Record<string, string> = {
   endpoint_refused: "This router does not send to the endpoint's address.",
   unknown_host: "The endpoint's name does not resolve.",
   canceled: 'The request was cancelled.',
-  guard: 'Ostiole stopped the summary before sending it.',
   refused: "The model's provider declined to answer.",
   truncated_reply: 'The model ran out of room before it finished.',
   bad_reply: "The model's answer could not be used.",

@@ -185,9 +185,10 @@ const (
 
 // rctx is what a render needs besides the arguments.
 type rctx struct {
-	view  view
-	to    time.Time
-	stand func(nameArg) string
+	view view
+	to   time.Time
+	// seen is told of each name a digest line shows.
+	seen func(nameArg)
 }
 
 func (c rctx) value(a arg) string {
@@ -214,7 +215,9 @@ func (c rctx) value(a arg) string {
 	case aName:
 		switch c.view {
 		case vDigest:
-			return c.stand(a.name)
+			if c.seen != nil {
+				c.seen(a.name)
+			}
 		case vNotice:
 			return a.name.notice()
 		}

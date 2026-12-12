@@ -24,11 +24,6 @@ func callJob(kind string) aiJob {
 	}
 }
 
-type guardStop struct{}
-
-func (guardStop) Error() string  { return "the text to send was stopped by a check" }
-func (guardStop) Reason() string { return "guard" }
-
 func callStatus(t *testing.T, err error) (int, string) {
 	t.Helper()
 	if err == nil {
@@ -156,28 +151,6 @@ func TestAICallRefusesBeforeItCalls(t *testing.T) {
 	h.api.limits.mu.Unlock()
 	if held != 0 {
 		t.Errorf("%d places still held", held)
-	}
-}
-
-// A plan error that says why is a 502 under that code and one log line; the
-// call is never made.
-func TestAICallPlanErrorWithAReason(t *testing.T) {
-	t.Parallel()
-	h := newAskHarness(t)
-	job := callJob("report")
-	job.plan = func(endpoint.Mode) (string, string, string, error) { return "", "", "", guardStop{} }
-	_, log, err := h.api.aiCall(t.Context(), job)
-	if status, code := callStatus(t, err); status != http.StatusBadGateway || code != "guard" || log != nil {
-		t.Errorf("a guard stop = %d %q %v, want 502 guard", status, code, err)
-	}
-	line := h.log.String()
-	for _, want := range []string{`msg="ai ask"`, "kind=report", "user=system", "outcome=failed reason=guard"} {
-		if !strings.Contains(line, want) {
-			t.Errorf("the log lacks %q: %s", want, line)
-		}
-	}
-	if strings.Count(line, "ai ask") != 1 || len(h.fake.Requests()) != 0 {
-		t.Errorf("%q, %d calls", line, len(h.fake.Requests()))
 	}
 }
 

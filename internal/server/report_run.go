@@ -133,10 +133,33 @@ func (a *api) runReport(parent context.Context, h *Reports) (string, error) {
 	to := now.In(loc)
 	gen := a.reports.Gen()
 	rep := a.buildReport(ctx, cfg, trigger, to.AddDate(0, 0, -1), to, by)
-	line := a.dailySummary(ctx, cfg, &rep, gen)
-	a.reports.Add(rep, gen, now, a.memoryKeep())
-	if err := a.notifier.QueueReport(reportNotice(rep, now)); err != nil {
+	line := a.dailySummary(ctx, &rep)
+	cleared, err := a.commitReport(h, rep, gen, now, loc, scheduled)
+	if err != nil {
 		return "", err
+	}
+	if cleared {
+		return reportCleared, nil
+	}
+	return "queued, " + line, nil
+}
+
+// commitReport keeps rep and queues its notice, and for a scheduled run marks
+// the day as sent. A Clear since gen was read took what the report holds, so
+// nothing is kept, queued or marked, and the WAF count notice, which a sent
+// report replaces, goes out as it would without one. The Clear and this block
+// never overlap, so a notice is never queued after the Clear that should have
+// taken it.
+func (a *api) commitReport(h *Reports, rep report.Report, gen uint64, now time.Time, loc *time.Location, scheduled bool) (cleared bool, err error) {
+	notice := reportNotice(rep, now)
+	a.clearMu.Lock()
+	defer a.clearMu.Unlock()
+	if a.reports.Gen() != gen {
+		return true, nil
+	}
+	a.reports.Add(rep, gen, now, a.memoryKeep())
+	if err := a.notifier.QueueReport(notice); err != nil {
+		return false, err
 	}
 	if scheduled {
 		h.mark(now, loc)
@@ -144,8 +167,11 @@ func (a *api) runReport(parent context.Context, h *Reports) (string, error) {
 			a.wafNotice.markSent(now, loc)
 		}
 	}
-	return "queued, " + line, nil
+	return false, nil
 }
+
+// reportCleared is what a run says when a Clear came during it.
+const reportCleared = "not sent: the logs were cleared during the run"
 
 // reportNotice is the report as a notice: its code title, and its text cut for
 // each class of target.

@@ -44,7 +44,7 @@ const (
 
 // Notice renders the report the way email and webhooks get it: numbers and
 // config names, personal names as counts or nouns, no detail text, and the
-// model's words with their names put in for this view.
+// model's words as it wrote them.
 func (r *Report) Notice() View {
 	c := rctx{view: vNotice, to: r.To}
 	v := View{Title: r.Title}
@@ -73,22 +73,19 @@ func (r *Report) Notice() View {
 		}
 	}
 	if s := r.Summary; s != nil && s.State == SummaryOK {
-		r.st.mu.Lock()
-		table := r.st.table
-		r.st.mu.Unlock()
-		if h := substitute(s.raw.headline, vNotice, table); h != "" {
-			v.AI = append(v.AI, clipBytes(h, maxLine))
+		if s.Headline != "" {
+			v.AI = append(v.AI, clipBytes(s.Headline, maxLine))
 		}
-		if t := substitute(s.raw.text, vNotice, table); t != "" {
-			v.AI = append(v.AI, clipBytes(t, 2*maxLine))
+		if s.Text != "" {
+			v.AI = append(v.AI, clipBytes(s.Text, 2*maxLine))
 		}
-		for _, p := range s.raw.picks {
+		for _, p := range s.Picks {
 			it, ok := byID[p.Item]
 			if !ok || p.Why == "" {
 				continue
 			}
 			if t, ok := line(it); ok {
-				v.AI = append(v.AI, "- "+t+": "+clipBytes(substitute(p.Why, vNotice, table), maxLine))
+				v.AI = append(v.AI, "- "+t+": "+clipBytes(p.Why, maxLine))
 			}
 		}
 	}
@@ -218,68 +215,7 @@ func (v View) fit(budget int) string {
 	}
 }
 
-func isUpper(c byte) bool { return c >= 'A' && c <= 'Z' }
-func isDigit(c byte) bool { return c >= '0' && c <= '9' }
-
-// proseBoundary are the characters a stand-in may touch.
+// proseBoundary are the characters a name in the model's prose may touch.
 func proseBoundary(c byte) bool {
 	return c == ' ' || c == ',' || c == ';' || c == ':' || c == '(' || c == ')' || c == '\'' || c == '-' || c == '.'
-}
-
-// standinSpans finds the stand-in-shaped words of s. ok is false when one is
-// joined to a letter, a digit, an underscore or a character outside the prose
-// punctuation.
-func standinSpans(s string) (spans [][2]int, ok bool) {
-	for i := 0; i < len(s); {
-		if !isUpper(s[i]) {
-			i++
-			continue
-		}
-		j := i
-		for j < len(s) && isUpper(s[j]) {
-			j++
-		}
-		if j+1 < len(s) && s[j] == '_' && isDigit(s[j+1]) {
-			k := j + 1
-			for k < len(s) && isDigit(s[k]) {
-				k++
-			}
-			if i > 0 && !proseBoundary(s[i-1]) || k < len(s) && !proseBoundary(s[k]) {
-				return nil, false
-			}
-			spans = append(spans, [2]int{i, k})
-			i = k
-			continue
-		}
-		i = j
-	}
-	return spans, true
-}
-
-// substitute puts a stand-in's display value for the view in its place, in one
-// pass: the result is never scanned again, so a name that looks like a
-// stand-in stays what it is.
-func substitute(s string, v view, table map[string]entry) string {
-	spans, ok := standinSpans(s)
-	if !ok {
-		return s
-	}
-	var b strings.Builder
-	at := 0
-	for _, sp := range spans {
-		tok := s[sp[0]:sp[1]]
-		e, known := table[tok]
-		if !known {
-			continue
-		}
-		b.WriteString(s[at:sp[0]])
-		if v == vNotice {
-			b.WriteString(e.notice)
-		} else {
-			b.WriteString(e.full)
-		}
-		at = sp[1]
-	}
-	b.WriteString(s[at:])
-	return b.String()
 }

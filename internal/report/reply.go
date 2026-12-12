@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -32,12 +33,12 @@ type wireReply struct {
 // item and loses its sentence, a headline falls back to the code's title, a
 // summary paragraph goes. A pick of an item the digest did not hold, or a
 // repeated one, is dropped. With nothing valid left the error's reason is
-// "bad_reply"; a reply cut short is "truncated_reply". Nothing is looked up in
-// any pseudonymiser: names go in later, from the report's own table.
+// "bad_reply"; a reply cut short is "truncated_reply". The prose may name what
+// the digest names, by the rules of newMasker.
 func Decode(reply []byte, r *Report) (*Summary, error) {
 	st := r.st
 	st.mu.Lock()
-	table, ids, built := st.table, st.ids, st.built && st.err == nil
+	labels, ids, built := st.labels, st.ids, st.built
 	st.mu.Unlock()
 	if !built {
 		return nil, &Error{Code: ReasonBadReply}
@@ -54,16 +55,17 @@ func Decode(reply []byte, r *Report) (*Summary, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, &Error{Code: ReasonBadReply}
 	}
-	raw := rawSummary{}
-	if checkProse(w.Headline, maxHeadline, table) {
-		raw.headline = strings.TrimSpace(w.Headline)
+	m := newMasker(labels)
+	s := &Summary{State: SummaryOK}
+	if checkProse(w.Headline, maxHeadline, m) {
+		s.Headline = strings.TrimSpace(w.Headline)
 	}
-	if checkProse(w.Summary, maxSummary, table) {
-		raw.text = strings.TrimSpace(w.Summary)
+	if checkProse(w.Summary, maxSummary, m) {
+		s.Text = strings.TrimSpace(w.Summary)
 	}
 	seen := map[string]bool{}
 	for _, p := range w.Picks {
-		if len(raw.picks) == maxPicks {
+		if len(s.Picks) == maxPicks {
 			break
 		}
 		if !ids[p.Item] || seen[p.Item] {
@@ -71,34 +73,22 @@ func Decode(reply []byte, r *Report) (*Summary, error) {
 		}
 		seen[p.Item] = true
 		pick := Pick{Item: p.Item}
-		if checkProse(p.Why, maxWhy, table) {
+		if checkProse(p.Why, maxWhy, m) {
 			pick.Why = strings.TrimSpace(p.Why)
 		}
-		raw.picks = append(raw.picks, pick)
+		s.Picks = append(s.Picks, pick)
 	}
-	if raw.headline == "" && raw.text == "" && len(raw.picks) == 0 {
+	if s.Headline == "" && s.Text == "" && len(s.Picks) == 0 {
 		return nil, &Error{Code: ReasonBadReply}
 	}
-	return &Summary{State: SummaryOK, raw: raw}, nil
+	return s, nil
 }
 
-// Merge puts a summary in the report: the prose with its names put in for the
-// full view, and the attention list in the model's order. A failed summary
-// leaves the list as code made it.
+// Merge puts a summary in the report, and the attention list in the model's
+// order. A failed summary leaves the list as code made it.
 func (r *Report) Merge(s *Summary) {
 	cp := *s
-	if s.State == SummaryOK {
-		st := r.st
-		st.mu.Lock()
-		table := st.table
-		st.mu.Unlock()
-		cp.Headline = substitute(s.raw.headline, vFull, table)
-		cp.Text = substitute(s.raw.text, vFull, table)
-		cp.Picks = make([]Pick, len(s.raw.picks))
-		for i, p := range s.raw.picks {
-			cp.Picks[i] = Pick{Item: p.Item, Why: substitute(p.Why, vFull, table)}
-		}
-	}
+	cp.Picks = slices.Clone(s.Picks)
 	r.Summary = &cp
 	r.Attention = r.attentionFor(&cp)
 }
@@ -109,7 +99,7 @@ func (r *Report) attentionFor(s *Summary) []string {
 	out := []string{}
 	have := map[string]bool{}
 	if s.State == SummaryOK {
-		for _, p := range s.raw.picks {
+		for _, p := range s.Picks {
 			out = append(out, p.Item)
 			have[p.Item] = true
 		}
@@ -123,40 +113,25 @@ func (r *Report) attentionFor(s *Summary) []string {
 }
 
 // checkProse applies the rules for one prose field of the reply, with the
-// stand-ins of the report's table masked out first. An empty field is fine.
-func checkProse(s string, limit int, table map[string]entry) bool {
+// names the report holds masked out first. An empty field is fine.
+func checkProse(s string, limit int, m masker) bool {
 	if s == "" {
 		return true
 	}
 	if utf8.RuneCountInString(s) > limit {
 		return false
 	}
-	spans, ok := standinSpans(s)
-	if !ok {
-		return false
-	}
-	var masked strings.Builder
-	at := 0
-	for _, sp := range spans {
-		if _, known := table[s[sp[0]:sp[1]]]; !known {
-			return false
-		}
-		masked.WriteString(s[at:sp[0]])
-		masked.WriteByte('x')
-		at = sp[1]
-	}
-	masked.WriteString(s[at:])
-	return plainProse(masked.String())
+	return plainProse(m.mask(s))
 }
 
-// plainProse applies rules 1 to 3 to text whose stand-ins are masked.
+// plainProse applies rules 1 to 3 to text whose names are masked.
 func plainProse(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
 		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == ' ':
-		case c == ',', c == ';', c == ':', c == '(', c == ')', c == '\'', c == '-':
-		case c == '.':
+		case c == ',', c == ';', c == '(', c == ')', c == '\'', c == '-':
+		case c == '.', c == ':':
 			if i+1 < len(s) && s[i+1] != ' ' {
 				return false
 			}

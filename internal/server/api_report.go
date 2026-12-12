@@ -109,11 +109,17 @@ func (a *api) buildReport(ctx context.Context, cfg *model.Config, trigger string
 	return rep
 }
 
-// clearReports empties the kept reports: they hold addresses and names that a
-// Clear of a log is meant to take.
+// clearReports empties the kept reports and drops the report notices that
+// have not got through: they hold addresses and names that a Clear of a log is
+// meant to take. One waiting in the queue goes, and one waiting to try again
+// is not tried again; an attempt already under way may finish.
 func (a *api) clearReports() {
+	a.clearMu.Lock()
+	defer a.clearMu.Unlock()
 	if a.reports != nil {
 		a.reports.Clear()
 	}
-	a.digests.clear()
+	if a.notifier != nil {
+		a.notifier.DropReports()
+	}
 }

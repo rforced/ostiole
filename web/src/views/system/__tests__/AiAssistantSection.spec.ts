@@ -606,16 +606,23 @@ describe('AiAssistantSection', () => {
     it('says what is sent, what never is, and that the endpoint keeps what it likes', async () => {
       const text = (await open(saved())).text()
       expect(text).toContain(
-        'sends the endpoint counts, times, kinds of event and stand-ins for names, such as GW_1 for a gateway.',
-      )
-      expect(text).toContain('each daily status report and each summary asked for on the Dashboard')
-      expect(text).toContain(
-        "Never sent: addresses, MAC addresses, device and host names, this router's name, drive models, account names, error messages, log text and version numbers.",
+        'each daily status report, and each report you ask to have summarised on the Dashboard, also goes to the endpoint, as the Dashboard shows it: counts, times and events with the names of uplinks, interfaces, zones, sites, address lists and blocklists, backup jobs, drives and certificates, the addresses of WAF clients, and each device first seen by its name, or its address when it has none, or its MAC address or DHCP DUID when it has neither. Nothing is replaced or hidden. An email or webhook notice carries the summary as written, so it may name devices and WAF clients.',
       )
       expect(text).toContain(
-        'Ostiole cannot know what the endpoint keeps: whoever runs it can store and read what is sent.',
+        "Never sent: this router's name, drive models, account names, passwords and keys, error messages, log text and version numbers.",
       )
       expect(text).toContain('the report goes out without a summary')
+      const card = text.slice(text.indexOf('Status reports'))
+      expect(card).not.toContain('stand-in')
+      expect(card).not.toContain('GW_1')
+    })
+
+    it('says the endpoint can store and read what is sent once in the report text', async () => {
+      const text = (await open(saved())).text()
+      const card = text.slice(text.indexOf('Status reports'))
+      const sentence =
+        'Ostiole cannot know what the endpoint keeps: whoever runs it can store and read what is sent.'
+      expect(card.split(sentence)).toHaveLength(2)
     })
 
     it('turns on by the saved settings alone, keeping the assistant as it is', async () => {

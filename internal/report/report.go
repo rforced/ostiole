@@ -137,9 +137,6 @@ type Summary struct {
 	Text     string    `json:"text,omitempty"`
 	Picks    []Pick    `json:"picks,omitempty"`
 	At       time.Time `json:"at"`
-
-	// raw is the prose with its stand-ins, which the notice fills in its own way.
-	raw rawSummary
 }
 
 // Pick is an item the model thought matters, with one sentence why.
@@ -148,37 +145,30 @@ type Pick struct {
 	Why  string `json:"why,omitempty"`
 }
 
-type rawSummary struct {
-	headline, text string
-	picks          []Pick
-}
-
 // The two states of a Summary.
 const (
 	SummaryOK     = "ok"
 	SummaryFailed = "failed"
 )
 
-// entry is what a stand-in stands for: its class and the two display values.
-type entry struct {
-	class  class
-	full   string
-	notice string
+// labelKind is a name a digest shows, with what it names.
+type labelKind struct {
+	text string
+	kind nameKind
 }
 
 // state is what a report freezes when its digest is built, so the preview and
-// the summary are of the same facts. The table is what a notice fills a
-// summary's stand-ins from.
+// the summary are of the same facts. The labels are the names the digest
+// holds, which a reply's prose may use.
 type state struct {
-	mu    sync.Mutex
-	table map[string]entry
+	mu sync.Mutex
 
-	// What the digest keeps: whether it was built, its text or the guard's
-	// refusal, and the item ids a pick may name.
-	built bool
-	text  string
-	err   error
-	ids   map[string]bool
+	// What the digest keeps: whether it was built, its text, the labels of the
+	// lines it kept and the item ids a pick may name.
+	built  bool
+	text   string
+	labels []labelKind
+	ids    map[string]bool
 }
 
 // Failed is a summary that did not come about.

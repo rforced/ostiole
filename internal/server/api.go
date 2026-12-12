@@ -176,8 +176,11 @@ type api struct {
 	reports   *report.Store
 	began     time.Time
 	wafNotice *wafNoticer
-	// digests keeps the digest of each report that has one.
-	digests reportDigests
+	// clearMu orders a Clear of the reports against the run that commits one:
+	// the run checks the Clear count, keeps the report, queues its notice and
+	// marks the day under it, and clearReports works under it. It is taken
+	// around nothing slower, and nothing holding another lock takes it.
+	clearMu sync.Mutex
 	// requests keeps what the proxy answered; nil answers 503.
 	requests *requestlog.Log
 	// dhcplog keeps what the DHCP server says of its clients; nil answers

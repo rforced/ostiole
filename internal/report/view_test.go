@@ -134,52 +134,15 @@ func TestNoticeLineIsClipped(t *testing.T) {
 	}
 }
 
-func TestStandinSpans(t *testing.T) {
-	spans, ok := standinSpans("GW_1 and CLIENT_1, then HOST_22.")
-	if !ok || len(spans) != 3 {
-		t.Fatalf("spans = %v, %v", spans, ok)
-	}
-	for _, s := range []string{"GW_1x", "xGW_1", "GW_1_", "_GW_1", "GW_1GW_2", "GW_1/", "<GW_1>", "GW_1é"} {
-		if _, ok := standinSpans(s); ok {
-			t.Errorf("%q was bounded", s)
-		}
-	}
-	if sp, ok := standinSpans("no names here, GW and _1"); !ok || len(sp) != 0 {
-		t.Errorf("spans = %v, %v", sp, ok)
-	}
-}
-
-func TestSubstitutionIsOnePass(t *testing.T) {
-	table := map[string]entry{
-		"HOST_1":   {class: classPersonal, full: "CLIENT_2", notice: "a device"},
-		"CLIENT_2": {class: classPersonal, full: "198.51.100.7", notice: "a client"},
-		"GW_1":     {full: "wan", notice: "wan"},
-	}
-	got := substitute("HOST_1 and CLIENT_2 spoke to GW_1.", vFull, table)
-	if got != "CLIENT_2 and 198.51.100.7 spoke to wan." {
-		t.Errorf("full: %q", got)
-	}
-	if got := substitute("HOST_1 and CLIENT_2 spoke to GW_1.", vNotice, table); got != "a device and a client spoke to wan." {
-		t.Errorf("notice: %q", got)
-	}
-	if got := substitute("nothing here", vFull, table); got != "nothing here" {
-		t.Errorf("plain text changed: %q", got)
-	}
-	if got := substitute("HOST_9 stays", vFull, table); got != "HOST_9 stays" {
-		t.Errorf("an unknown stand-in was replaced: %q", got)
-	}
-}
-
 func TestNoticeHasNoEmptyAIBlock(t *testing.T) {
 	r := buildFull()
-	r.st.table = map[string]entry{}
 	// Only the notice-hidden client line has a sentence, and nothing else is left.
-	r.Summary = &Summary{State: SummaryOK, raw: rawSummary{picks: []Pick{{Item: "waf.6", Why: "A noisy client."}, {Item: "uplinks.1"}}}}
+	r.Summary = &Summary{State: SummaryOK, Picks: []Pick{{Item: "waf.6", Why: "A noisy client."}, {Item: "uplinks.1"}}}
 	v := r.Notice()
 	if len(v.AI) != 0 || strings.Contains(v.Text(), "AI summary") || strings.Contains(Fit(v)["long"], "AI summary") {
 		t.Errorf("an AI block with nothing in it:\n%s", v.Text())
 	}
-	r.Summary.raw.headline = "A headline"
+	r.Summary.Headline = "A headline"
 	if v := r.Notice(); len(v.AI) != 1 || !strings.Contains(v.Text(), aiHeading+"\nA headline") {
 		t.Errorf("the block lost its body:\n%s", v.Text())
 	}

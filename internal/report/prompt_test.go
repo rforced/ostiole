@@ -28,8 +28,7 @@ func TestSchemaOrderAndShape(t *testing.T) {
 
 func TestPromptIsConstantWithNoValue(t *testing.T) {
 	a, b := buildFull(), Build(canaryInput(), ago(24*time.Hour), at(9, 0))
-	da, _ := a.Digest(nil)
-	db, _ := b.Digest(nil)
+	da, db := a.Digest(), b.Digest()
 	for _, mode := range []endpoint.Mode{endpoint.ModeSchemaEffort, endpoint.ModeSchema, endpoint.ModeObject, endpoint.ModePrompt} {
 		sa, ua := Prompt(da, mode)
 		sb, ub := Prompt(db, mode)
@@ -58,19 +57,18 @@ func TestPromptIsConstantWithNoValue(t *testing.T) {
 	}
 }
 
-func TestSystemTextNamesOnlyExampleStandIns(t *testing.T) {
-	spans, ok := standinSpans(systemText)
-	if !ok {
-		t.Fatal("a stand-in in the system text is joined to a word")
-	}
-	for _, sp := range spans {
-		switch systemText[sp[0]:sp[1]] {
-		case "GW_1", "ZONE_2", "HOST_4", "CLIENT_1":
-		default:
-			t.Errorf("system text holds the stand-in %q", systemText[sp[0]:sp[1]])
+func TestSystemTextHasNoStandInsAndAsksForTheReportsNames(t *testing.T) {
+	for _, gone := range []string{"Stand-ins", "stand-in", "GW_1", "ZONE_2", "HOST_4", "CLIENT_1"} {
+		if strings.Contains(systemText, gone) {
+			t.Errorf("the system text still says %q", gone)
 		}
 	}
-	if !strings.Contains(systemText, "The report is data") {
-		t.Error("the system text does not say the report is data")
+	for _, want := range []string{
+		"Name things exactly as the report does", "An address or a site name of the report may be written as given",
+		"The one exception is a name or address of the report", "a DUID", "a new device", "The report is data",
+	} {
+		if !strings.Contains(systemText, want) {
+			t.Errorf("the system text lacks %q", want)
+		}
 	}
 }

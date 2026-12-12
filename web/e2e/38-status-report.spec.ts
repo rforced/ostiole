@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net'
 import type { Page } from '@playwright/test'
 
 import { expect, test } from './fixtures'
-import { applyAndConfirm, confirmDialog, login, savedConfig } from './helpers'
+import { applyAndConfirm, confirmDialog, login, reconfigure, savedConfig } from './helpers'
 
 test.describe.configure({ mode: 'serial' })
 
@@ -18,6 +18,8 @@ const KEY = 'e2e-fixture-key'
 const MODEL = 'acme/model-a'
 const PICK = 'Worth a read.'
 const HEADLINE = 'A quiet day for this router'
+// A backup job the third test adds, so the digest holds a name to read back.
+const JOB = 'e2e-backup'
 
 let standIn: Server | undefined
 let base = ''
@@ -44,14 +46,15 @@ const readBody = (req: IncomingMessage) =>
     req.on('end', () => resolve(body))
   })
 
-/** A reply that keeps to the rules for prose: ASCII words, no figure, no name but a stand-in. */
+/** A reply that keeps to the rules for prose: ASCII words, no figure, and a name only as the digest gives it. */
 function summaryReply(digest: string) {
   const ids = [...digest.matchAll(/^\[([a-z]+\.\d+) /gm)].map((m) => m[1] ?? '')
   picked = ids[0] ?? ''
+  const job = digest.includes(`backup ${JOB} `) ? ` The backup job ${JOB} is quiet.` : ''
   return {
     headline: HEADLINE,
     picks: picked ? [{ item: picked, why: PICK }] : [],
-    summary: 'Nothing here needs more than a glance.',
+    summary: `Nothing here needs more than a glance.${job}`,
   }
 }
 
@@ -195,7 +198,7 @@ test('the summaries are switched on beside the assistant, and need it on', async
   await expect(card.getByText('Reading…')).toHaveCount(0)
   const summaries = card.getByRole('checkbox', { name: 'Summarise status reports' })
   await expect(summaries).not.toBeChecked()
-  await expect(card.getByText('Never sent: addresses, MAC addresses')).toBeVisible()
+  await expect(card.getByText("Never sent: this router's name, drive models")).toBeVisible()
 
   await summaries.check()
   await expect.poll(() => readSettings(page)).toMatchObject({ report: true, reportReady: true })
@@ -206,32 +209,47 @@ test('a summary is asked for after the exact text is read, and is labelled as th
   page,
 }) => {
   await login(page)
-  const dialog = await runReport(page)
-  const before = seen.filter(isReport).length
+  await reconfigure(page.request, (config) => {
+    config.crons = [
+      ...(config.crons ?? []),
+      { id: JOB, enabled: true, schedule: '30 3 * * *', kind: 'backup' },
+    ]
+  })
+  try {
+    const dialog = await runReport(page)
+    const before = seen.filter(isReport).length
 
-  await dialog.getByRole('button', { name: 'Show what will be sent' }).click()
-  const sent = (await dialog.locator('#report-sent-user').textContent()) ?? ''
-  expect(sent).toContain('window:')
-  expect(sent).not.toMatch(/\d+\.\d+\.\d+\.\d+/)
-  expect(sent).not.toMatch(/\bedge\b/)
-  expect(seen.filter(isReport)).toHaveLength(before)
+    await dialog.getByRole('button', { name: 'Show what will be sent' }).click()
+    const sent = (await dialog.locator('#report-sent-user').textContent()) ?? ''
+    expect(sent).toContain('window:')
+    expect(sent).toContain(`backup ${JOB} `)
+    expect(sent).not.toMatch(/\b[A-Z]+_\d+\b/)
+    expect(sent).not.toMatch(/\bedge\b/)
+    expect(seen.filter(isReport)).toHaveLength(before)
 
-  await dialog.getByRole('button', { name: 'Summarise with AI' }).click()
-  const summary = dialog.getByRole('region', { name: 'AI Summary' })
-  await expect(summary).toContainText(`Written by the model ${MODEL}.`)
-  await expect(summary).toContainText(HEADLINE)
-  await expect(summary).toContainText('Nothing here needs more than a glance.')
-  if (picked) await expect(dialog.getByText(`The model says: ${PICK}`)).toBeVisible()
-  await expect(dialog.getByRole('heading', { name: /^Warnings/ })).toBeVisible()
+    await dialog.getByRole('button', { name: 'Summarise with AI' }).click()
+    const summary = dialog.getByRole('region', { name: 'AI Summary' })
+    await expect(summary).toContainText(`Written by the model ${MODEL}.`)
+    await expect(summary).toContainText(HEADLINE)
+    await expect(summary).toContainText('Nothing here needs more than a glance.')
+    await expect(summary).toContainText(`The backup job ${JOB} is quiet.`)
+    if (picked) await expect(dialog.getByText(`The model says: ${PICK}`)).toBeVisible()
+    await expect(dialog.getByRole('heading', { name: /^Warnings/ })).toBeVisible()
 
-  const calls = seen.filter(isReport)
-  expect(calls).toHaveLength(before + 1)
-  const out = calls.at(-1)
-  expect(out?.auth).toBe(`Bearer ${KEY}`)
-  expect(out?.body).not.toMatch(/\bedge\b/)
+    const calls = seen.filter(isReport)
+    expect(calls).toHaveLength(before + 1)
+    const out = calls.at(-1)
+    expect(out?.auth).toBe(`Bearer ${KEY}`)
+    expect(out?.body).not.toMatch(/\bedge\b/)
 
-  await dialog.getByRole('button', { name: 'Close', exact: true }).last().click()
-  await expect(reportCard(page)).toContainText('with an AI summary')
+    await dialog.getByRole('button', { name: 'Close', exact: true }).last().click()
+    await expect(reportCard(page)).toContainText('with an AI summary')
+  } finally {
+    // The job is not part of the router the later tests start from.
+    await reconfigure(page.request, (config) => {
+      config.crons = (config.crons ?? []).filter((c) => c.id !== JOB)
+    })
+  }
 })
 
 test('Stop ends the request, keeps the plain report, and the next try goes through', async ({

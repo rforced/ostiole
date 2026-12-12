@@ -163,13 +163,17 @@ type Notifier struct {
 	sending int
 	sent    []time.Time
 	status  Status
-	wake    chan struct{}
-	once    sync.Once
+	// reportDrop is closed by DropReports and replaced, so a report taken from
+	// the queue before one stops waiting and is not tried again after it.
+	reportDrop chan struct{}
+	wake       chan struct{}
+	once       sync.Once
 }
 
 func (n *Notifier) init() {
 	n.once.Do(func() {
 		n.wake = make(chan struct{}, 1)
+		n.reportDrop = make(chan struct{})
 		n.status.Targets = map[string]TargetStatus{}
 		n.failing = map[string]failure{}
 		if n.Gather == 0 {
@@ -289,6 +293,20 @@ func (n *Notifier) QueueReport(e Event) error {
 	return nil
 }
 
+// DropReports forgets the report notices that have not got through. A Clear of
+// the logs a report was made from takes them, since their text can name devices
+// and clients. A notice waiting in the queue goes at once. One being sent stops
+// waiting to try again and is not tried at a target again, though an attempt
+// already under way may finish. Nothing of a dropped report is recorded.
+func (n *Notifier) DropReports() {
+	n.init()
+	n.mu.Lock()
+	n.queue = slices.DeleteFunc(n.queue, isReport)
+	close(n.reportDrop)
+	n.reportDrop = make(chan struct{})
+	n.mu.Unlock()
+}
+
 // Run sends what is queued until ctx ends.
 func (n *Notifier) Run(ctx context.Context) {
 	n.init()
@@ -346,6 +364,10 @@ func (n *Notifier) flush(ctx context.Context) (more bool, wait time.Duration) {
 	}
 	events := slices.Clone(n.queue[:take])
 	n.queue = n.queue[take:]
+	var cleared <-chan struct{}
+	if isReport(events[0]) {
+		cleared = n.reportDrop
+	}
 	dropped := n.dropped
 	n.dropped = 0
 	n.sent = append(n.sent, now)
@@ -354,12 +376,14 @@ func (n *Notifier) flush(ctx context.Context) (more bool, wait time.Duration) {
 	n.mu.Unlock()
 
 	m := Message{Router: router, Events: events, Dropped: dropped, Location: loc}
-	rec := n.deliver(ctx, settings, m)
+	rec, wasCleared := n.deliver(ctx, settings, m, cleared)
 	n.mu.Lock()
 	n.sending -= len(events)
-	n.status.Recent = append([]Record{rec}, n.status.Recent...)
-	if len(n.status.Recent) > kept {
-		n.status.Recent = n.status.Recent[:kept]
+	if !wasCleared {
+		n.status.Recent = append([]Record{rec}, n.status.Recent...)
+		if len(n.status.Recent) > kept {
+			n.status.Recent = n.status.Recent[:kept]
+		}
 	}
 	n.mu.Unlock()
 	return more, 0
@@ -380,23 +404,32 @@ func targets(settings model.Notifications) []string {
 }
 
 // deliver sends m to every target at once, each trying again on its own
-// until its attempts run out.
-func (n *Notifier) deliver(ctx context.Context, settings model.Notifications, m Message) Record {
+// until its attempts run out. cleared, when there is one, is closed when m is
+// dropped, and no target is tried after that. The second result says a target
+// was given up on that way.
+func (n *Notifier) deliver(ctx context.Context, settings model.Notifications, m Message, cleared <-chan struct{}) (Record, bool) {
 	rec := Record{Time: time.Now(), Events: recorded(m.Events), Sent: []string{}, Dropped: m.Dropped}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	wasCleared := false
 	for _, target := range targets(settings) {
 		wg.Go(func() {
-			used, err := n.attempts(ctx, target, settings, m)
+			used, err := n.attempts(ctx, target, settings, m, cleared)
 			n.mu.Lock()
-			if err == nil || errors.Is(err, errStopped) {
+			switch {
+			case errors.Is(err, errCleared):
+				// The target is as it was: a failure it had stays, and none is made.
+			case err == nil || errors.Is(err, errStopped):
 				delete(n.failing, target)
-			} else {
+			default:
 				n.failing[target] = failure{settings: targetKey(used, target), err: err.Error()}
 			}
 			n.mu.Unlock()
 			mu.Lock()
 			defer mu.Unlock()
+			if errors.Is(err, errCleared) {
+				wasCleared = true
+			}
 			if err == nil {
 				rec.Sent = append(rec.Sent, target)
 				return
@@ -405,19 +438,20 @@ func (n *Notifier) deliver(ctx context.Context, settings model.Notifications, m 
 				rec.Failed = map[string]string{}
 			}
 			rec.Failed[target] = err.Error()
-			if !errors.Is(err, errStopped) {
+			if !errors.Is(err, errStopped) && !errors.Is(err, errCleared) {
 				n.log().Warn("could not send a notification", "target", target, "err", err)
 			}
 		})
 	}
 	wg.Wait()
 	slices.Sort(rec.Sent)
-	return rec
+	return rec, wasCleared
 }
 
 // recorded is what the page's list keeps of a message's events. A report is
-// kept as a copy with its detail cut and its fitted texts left off, since
-// eight of them would hold pages each; the delivered event stays whole.
+// kept as a copy with its detail and fitted texts left off: they hold pages
+// each, and the AI summary in them can name devices and clients. The delivered
+// event stays whole.
 func recorded(events []Event) []Event {
 	if !slices.ContainsFunc(events, isReport) {
 		return events
@@ -425,7 +459,7 @@ func recorded(events []Event) []Event {
 	out := slices.Clone(events)
 	for i, e := range out {
 		if e.Kind == KindReport {
-			e.Detail, e.Fitted = clip(e.Detail, maxDetail), nil
+			e.Detail, e.Fitted = "", nil
 			out[i] = e
 		}
 	}
@@ -436,15 +470,34 @@ func recorded(events []Event) []Event {
 // off while it waited to try again.
 var errStopped = errors.New("not sent: switched off before it got through")
 
+// errCleared is a report given up on because DropReports ran while it waited.
+var errCleared = errors.New("not sent: cleared before it got through")
+
 // attempts tries a target until it takes the message or the attempts run
 // out. Each attempt goes where the configuration says at the time, so a
-// target put right is used and one switched off is not tried again. It
-// returns the settings the last attempt used.
-func (n *Notifier) attempts(ctx context.Context, target string, settings model.Notifications, m Message) (model.Notifications, error) {
+// target put right is used and one switched off is not tried again, nor one
+// whose message cleared says was dropped. It returns the settings the last
+// attempt used.
+func (n *Notifier) attempts(ctx context.Context, target string, settings model.Notifications, m Message, cleared <-chan struct{}) (model.Notifications, error) {
 	for i := 0; ; i++ {
+		select {
+		case <-cleared:
+			return settings, errCleared
+		default:
+		}
 		err := n.attempt(ctx, target, settings, m)
-		if err == nil || i == len(n.Retries) || !sleep(ctx, n.Retries[i]) {
+		if err == nil || i == len(n.Retries) {
 			return settings, err
+		}
+		t := time.NewTimer(n.Retries[i])
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return settings, err
+		case <-cleared:
+			t.Stop()
+			return settings, errCleared
+		case <-t.C:
 		}
 		now, _, _, on := n.settings()
 		if !on || !slices.Contains(targets(now), target) {

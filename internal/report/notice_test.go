@@ -8,8 +8,8 @@ import (
 )
 
 // The canaries are unique markers in every slot a config, device, log or
-// error string can reach. None may leave the router in the digest; none of the
-// personal or error ones may be in a notice.
+// error string can reach. No error one may be in the digest; none of the
+// personal or error ones may be in the lines code writes for a notice.
 var (
 	canaryPersonal = []string{"203.0.113.77", "198.51.100.66", "00:00:5e:00:53:99", "cnrylease1", "cnrylease2", "2001:db8:ab::5", "00:03:00:01:00:00:5e:00:53:98"}
 	canaryErrors   = []string{"cnryerr1", "cnryerr2", "cnryerr3", "cnryerr4", "cnryerr5", "cnryerr6", "cnryver1", "cnrytitle1", "cnryfail1"}
@@ -94,5 +94,36 @@ func TestFullViewShowsWhatTheNoticeHides(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(details, "|"), "cnryerr3") {
 		t.Errorf("the full view lacks the error strings: %v", details)
+	}
+}
+
+func TestNoticeCarriesTheSummaryAsWritten(t *testing.T) {
+	r := reportWithDigest(t)
+	s, err := Decode(reply("backup_line is down", "Look at backup_line and 198.51.100.7, then annas-phone.", Pick{"uplinks.1", "It is down."}, Pick{"waf.6", "A noisy client."}), &r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Merge(s)
+	for k, v := range Fit(r.Notice()) {
+		for _, want := range []string{"AI summary (written by the model)", "backup_line is down\n", "Look at backup_line and 198.51.100.7, then annas-phone."} {
+			if !strings.Contains(v, want) {
+				t.Errorf("%s lacks %q:\n%s", k, want, v)
+			}
+		}
+		if strings.Index(v, "Needs attention") > strings.Index(v, "AI summary") {
+			t.Errorf("%s: the attention list comes after the AI block", k)
+		}
+		// waf.6 is a client the notice does not list, so its sentence stays out.
+		if strings.Contains(v, "A noisy client.") {
+			t.Errorf("%s: a pick on a line the notice hides:\n%s", k, v)
+		}
+	}
+	// The lines code writes keep leaving device names and client addresses out.
+	v := r.Notice()
+	v.AI = nil
+	for _, banned := range []string{"198.51.100.7", "203.0.113.5", "198.51.100.8", "annas-phone", "00:00:5e:00:53:02"} {
+		if strings.Contains(v.Text(), banned) {
+			t.Errorf("a line written by code holds %q:\n%s", banned, v.Text())
+		}
 	}
 }
