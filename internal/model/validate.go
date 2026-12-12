@@ -2069,13 +2069,25 @@ func (v *validator) antiLockout(path string, a AntiLockout) {
 	for i, e := range a.Sources {
 		epath := fmt.Sprintf("%s[%d]", spath, i)
 		p, err := ParseAddress(e)
+		// What the list is matched against is the packet's source address,
+		// which carries no zone and is never mapped, so these never match.
+		host, _, _ := strings.Cut(strings.TrimSpace(e), "/")
+		written, _ := netip.ParseAddr(host)
 		switch {
+		case strings.Contains(host, "%"):
+			v.add(epath, "%q names an interface; a source address has no zone, so write it without one", e)
 		case err != nil:
 			v.add(epath, "%v", err)
 		case p.Bits() == 0:
 			v.add(epath, "%q is every address; leave the list empty to allow any address", e)
-		case p.Addr().Is4In6():
-			v.add(epath, "%q is an IPv4-mapped address; write it as %s", e, p.Addr().Unmap())
+		case p.Addr().Is4In6() || written.Is4In6():
+			v.add(epath, "%q is an IPv4-mapped address; write it as %s", e, written.Unmap())
+		case p.Addr().IsLoopback():
+			v.add(epath, "%q is a loopback address, which no remote admin connects from", e)
+		case p.Addr().IsUnspecified() && p.Bits() >= 8:
+			v.add(epath, "%q is the unspecified address, which no packet comes from", e)
+		case p.Addr().IsMulticast():
+			v.add(epath, "%q is a multicast address, which no admin connects from", e)
 		}
 	}
 }

@@ -38,6 +38,26 @@ func TestValidateAntiLockoutSources(t *testing.T) {
 		{"every IPv6 address", func(c *Config) { c.Zones[0].AntiLockout.Sources = []string{"::/0"} }, true, "every address"},
 		{"an IPv4-mapped address", func(c *Config) { c.Zones[0].AntiLockout.Sources = []string{"::ffff:198.51.100.7"} }, true, "IPv4-mapped"},
 		{"an IPv4-mapped network", func(c *Config) { c.Zones[0].AntiLockout.Sources = []string{"::ffff:198.51.100.0/120"} }, true, "IPv4-mapped"},
+		{"an IPv4-mapped network shorter than the mapped range", func(c *Config) {
+			c.Zones[0].AntiLockout.Sources = []string{"::ffff:198.51.100.0/64"}
+		}, true, "IPv4-mapped"},
+		{"the IPv4 loopback", func(c *Config) { c.Zones[0].AntiLockout.Sources = []string{"127.0.0.1"} }, true, "loopback"},
+		{"the IPv4 loopback network", func(c *Config) { c.Zones[0].AntiLockout.Sources = []string{"127.0.0.0/8"} }, true, "loopback"},
+		{"the IPv6 loopback", func(c *Config) { c.Zones[0].AntiLockout.Sources = []string{"::1"} }, true, "loopback"},
+		{"the unspecified IPv4 address", func(c *Config) { c.Zones[0].AntiLockout.Sources = []string{"0.0.0.0"} }, true, "unspecified"},
+		{"the unspecified IPv6 address", func(c *Config) { c.Zones[0].AntiLockout.Sources = []string{"::"} }, true, "unspecified"},
+		{"this network", func(c *Config) { c.Zones[0].AntiLockout.Sources = []string{"0.0.0.0/8"} }, true, "unspecified"},
+		{"an IPv4 multicast address", func(c *Config) { c.Zones[0].AntiLockout.Sources = []string{"224.0.0.1"} }, true, "multicast"},
+		{"the IPv4 multicast range", func(c *Config) { c.Zones[0].AntiLockout.Sources = []string{"224.0.0.0/4"} }, true, "multicast"},
+		{"an IPv6 multicast address", func(c *Config) { c.Zones[0].AntiLockout.Sources = []string{"ff02::1"} }, true, "multicast"},
+		{"an address with a zone", func(c *Config) { c.Zones[0].AntiLockout.Sources = []string{"fe80::1%eth0"} }, true, "names an interface"},
+		{"a network with a zone", func(c *Config) { c.Zones[0].AntiLockout.Sources = []string{"fe80::%eth0/64"} }, true, "names an interface"},
+		{"link-local without a zone, for an admin on the same link", func(c *Config) {
+			c.Zones[0].AntiLockout.Sources = []string{"fe80::1", "169.254.1.1"}
+		}, false, ""},
+		{"a range that only starts at the unspecified address", func(c *Config) {
+			c.Zones[0].AntiLockout.Sources = []string{"0.0.0.0/1", "::/1"}
+		}, false, ""},
 		{"not an address", func(c *Config) { c.Zones[0].AntiLockout.Sources = []string{"office"} }, true, "invalid address"},
 		{"an alias name", func(c *Config) {
 			c.Aliases = []Alias{{Name: "office", Type: AliasHosts, Entries: []string{"198.51.100.7"}}}
