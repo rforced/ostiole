@@ -138,7 +138,7 @@ want of --yes.`,
 				fmt.Fprintf(out, "  stop and mask:        %s\n", strings.Join(firewalls, ", "))
 			}
 			fmt.Fprintln(out, "  clear:                whatever an older firewall left in the kernel")
-			fmt.Fprintln(out, addressingPlan(ctx, g.configDir, sc))
+			fmt.Fprintln(out, addressingPlan(ctx, g, sc))
 			if dryRun {
 				return nil
 			}
@@ -343,19 +343,38 @@ func conflictingFirewalls(ctx context.Context, sc install.Systemctl) []string {
 
 // addressingPlan is the plan's line about the router's addresses, saying
 // what installHandover will do: hand them to networkd, leave them with it,
-// or leave a handover that is waiting or was reverted as it is.
-func addressingPlan(ctx context.Context, dir string, sc install.Systemctl) string {
-	rec, err := install.LoadTakeoverRecord(dir)
+// leave a handover that is waiting, running its revert or reverted as it
+// is, or stop because the record of one cannot be read.
+func addressingPlan(ctx context.Context, g *globals, sc install.Systemctl) string {
+	if g.netBackend == "none" {
+		return "  leave alone:          addressing, with --network-backend none"
+	}
+	rec, err := install.LoadTakeoverRecord(g.configDir)
 	switch {
-	case err != nil || rec == nil:
+	case err != nil:
+		return fmt.Sprintf("  stop at the handover: the takeover record cannot be read: %v", err)
+	case rec == nil:
 		return "  hand to networkd:     this router's addresses, keeping the ones it has now, last"
+	case install.RevertRunning(ctx, sc):
+		return fmt.Sprintf("  leave alone:          addressing, while a revert gives it back to %s", previousManagers(rec))
 	case install.RevertInFlight(ctx, sc):
 		return "  leave alone:          addressing, with a handover waiting to be confirmed (ostiole takeover --network --confirm)"
 	case !install.HandoverHolds(ctx, sc, rec.Managers):
+		if len(rec.Managers) == 0 {
+			return "  leave alone:          addressing, because systemd-networkd is no longer running (ostiole takeover --network hands it over)"
+		}
 		return fmt.Sprintf("  leave alone:          addressing, which %s has again after a revert (ostiole takeover --network hands it over)",
 			strings.Join(rec.Managers, ", "))
 	}
 	return "  leave alone:          addressing, which systemd-networkd already has"
+}
+
+// previousManagers names the managers a handover replaced.
+func previousManagers(rec *install.TakeoverRecord) string {
+	if len(rec.Managers) == 0 {
+		return "the previous network manager"
+	}
+	return strings.Join(rec.Managers, ", ")
 }
 
 // addressesKept polls until every global address that was there before is
@@ -834,6 +853,10 @@ func installHandover(cmd *cobra.Command, g *globals, remove []string) error {
 			return nil
 		}
 		if !install.HandoverHolds(ctx, handoverSystemctl, rec.Managers) {
+			if len(rec.Managers) == 0 {
+				fmt.Fprintln(out, "systemd-networkd is no longer running; `ostiole takeover --network` hands the addresses over")
+				return nil
+			}
 			fmt.Fprintf(out, "%s has the network again, as a revert left it; `ostiole takeover --network` hands it over\n",
 				strings.Join(rec.Managers, ", "))
 			return nil
