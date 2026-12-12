@@ -39,6 +39,10 @@ const (
 	tailscalePackageDoc = "package.json"
 )
 
+// tsPackageEuid is who the hidden command thinks it runs as; a test sets it,
+// so the refusal of anyone else is checked wherever the tests run.
+var tsPackageEuid = os.Geteuid
+
 func newTailscalePackageCmd(g *globals) *cobra.Command {
 	actions := map[string]func(*tsPackage, context.Context) error{
 		"install": (*tsPackage).install,
@@ -53,8 +57,8 @@ func newTailscalePackageCmd(g *globals) *cobra.Command {
 		// Fixed, so a job's argv never carries a word from anywhere else.
 		ValidArgs: []string{"install", "remove", "repo"},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := requireRoot(); err != nil {
-				return err
+			if tsPackageEuid() != 0 {
+				return errors.New("this command must run as root")
 			}
 			return actions[args[0]](newTSPackage(g, cmd), cmd.Context())
 		},

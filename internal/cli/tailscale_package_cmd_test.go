@@ -679,15 +679,18 @@ func TestTailscalePackageCommand(t *testing.T) {
 		}
 	}
 
-	if os.Geteuid() == 0 {
-		t.Skip("running as root")
-	}
-	c := newRootCmd()
-	c.SetArgs([]string{"tailscale-package", "remove"})
-	c.SetOut(io.Discard)
-	c.SetErr(io.Discard)
-	if err := c.Execute(); err == nil || !strings.Contains(err.Error(), "must run as root") {
-		t.Errorf("as a plain user: %v", err)
+	// Whoever runs the tests, a plain user is refused before anything runs.
+	prev := tsPackageEuid
+	t.Cleanup(func() { tsPackageEuid = prev })
+	tsPackageEuid = func() int { return 1000 }
+	for _, action := range []string{"install", "remove", "repo"} {
+		c := newRootCmd()
+		c.SetArgs([]string{"tailscale-package", action})
+		c.SetOut(io.Discard)
+		c.SetErr(io.Discard)
+		if err := c.Execute(); err == nil || !strings.Contains(err.Error(), "must run as root") {
+			t.Errorf("%s as a plain user: %v", action, err)
+		}
 	}
 }
 
@@ -697,7 +700,7 @@ func TestSpawnedTailscaledIsStoppedWithABoundedWait(t *testing.T) {
 	ready := filepath.Join(t.TempDir(), "ready")
 	child, err := spawnTailscaled(t.Context(), io.Discard, "/bin/sh", "-c", "trap '' TERM; : > "+ready+"; exec sleep 60")
 	if err != nil {
-		t.Skipf("no shell: %v", err)
+		t.Fatal(err)
 	}
 	for range 500 {
 		if _, err := os.Stat(ready); err == nil {
