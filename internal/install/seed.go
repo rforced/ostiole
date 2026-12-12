@@ -94,8 +94,13 @@ func seedInterface(l network.Link, gw4, gw6 netip.Addr) (*model.Interface, []mod
 	for _, a := range l.TransientAddresses {
 		transient[a] = true
 	}
-	var v4, v6, live6 []string
-	anyDynamic4, anyDynamic6 := false, false
+	// static6 are the IPv6 addresses a file put there. live6 are the ones a
+	// router advertisement did and are still in use, and slaac64 those of
+	// them that could be kept by a token. A dynamic address that is deprecated
+	// or failed DAD is left over: it neither makes the interface SLAAC nor
+	// counts against a static address beside it.
+	var v4, static6, live6, slaac64, leftover6 []string
+	anyDynamic4 := false
 	for _, a := range l.Addresses {
 		p, err := netip.ParsePrefix(a)
 		if err != nil || !p.Addr().IsGlobalUnicast() {
@@ -105,14 +110,20 @@ func seedInterface(l network.Link, gw4, gw6 netip.Addr) (*model.Interface, []mod
 			v4 = append(v4, a)
 			anyDynamic4 = anyDynamic4 || dynamic[a]
 		} else {
-			v6 = append(v6, a)
-			anyDynamic6 = anyDynamic6 || dynamic[a]
-			if dynamic[a] && !transient[a] && p.Bits() == 64 {
+			switch {
+			case !dynamic[a]:
+				static6 = append(static6, a)
+			case transient[a]:
+				leftover6 = append(leftover6, a)
+			default:
 				live6 = append(live6, a)
+				if p.Bits() == 64 {
+					slaac64 = append(slaac64, a)
+				}
 			}
 		}
 	}
-	if len(v4) == 0 && len(v6) == 0 {
+	if len(v4) == 0 && len(static6) == 0 && len(live6) == 0 && len(leftover6) == 0 {
 		return nil, nil
 	}
 	in := &model.Interface{
@@ -140,21 +151,21 @@ func seedInterface(l network.Link, gw4, gw6 netip.Addr) (*model.Interface, []mod
 		}
 	}
 	switch {
-	case anyDynamic6:
+	case len(live6) > 0:
 		in.IPv6.Mode = model.AddrSLAAC
 		// networkd completes an advertised prefix with a suffix of its own
 		// choosing unless told which one the host has now, and a handover
 		// that changes the address is one the revert check refuses.
-		if len(live6) == 1 {
-			in.IPv6.Token = suffixToken(live6[0], l.MAC)
-		}
-	case len(v6) > 0:
-		in.IPv6.Mode, in.IPv6.Address = model.AddrStatic, v6[0]
+		in.IPv6.Token = sharedToken(slaac64, l.MAC)
+	case len(static6) > 0:
+		in.IPv6.Mode, in.IPv6.Address = model.AddrStatic, static6[0]
 		if gw6.IsValid() {
 			gws = append(gws, model.Gateway{
 				Name: gatewayName(l.Name, "v6"), Enabled: true, Interface: l.Name, Address: gw6.String(),
 			})
 		}
+	case len(leftover6) > 0:
+		in.IPv6.Mode = model.AddrSLAAC
 	}
 	return in, gws
 }
@@ -171,6 +182,21 @@ func routedAddress(addrs []string, gw netip.Addr) string {
 		}
 	}
 	return addrs[0]
+}
+
+// sharedToken is the token the addresses agree on: the one suffix they all
+// carry, as with a global and a unique-local address of one host. It is
+// empty when they differ or there are none.
+func sharedToken(addrs []string, mac string) string {
+	token := ""
+	for i, a := range addrs {
+		t := suffixToken(a, mac)
+		if t == "" || (i > 0 && t != token) {
+			return ""
+		}
+		token = t
+	}
+	return token
 }
 
 // suffixToken is the token that keeps the host part of a SLAAC address:

@@ -205,3 +205,78 @@ func TestSeedRendersAnOnLinkGateway(t *testing.T) {
 		t.Errorf("the route is not marked on-link:\n%s", unit)
 	}
 }
+
+// A deprecated or DAD-failed dynamic address beside a file's address is
+// somebody's leftover, and the interface stays what the file made it, with
+// its gateway.
+func TestSeedInterfaceKeepsAStaticIPv6AddressBesideALeftover(t *testing.T) {
+	t.Parallel()
+	const (
+		static   = "2001:db8:1::2/64"
+		leftover = "2001:db8:1:0:aaaa:bbbb:cccc:dddd/64"
+		live     = "2001:db8:1:0:1234:5678:9abc:def0/64"
+	)
+	gw6 := netip.MustParseAddr("fe80::1")
+	for _, c := range []struct {
+		name         string
+		dynamic      []string
+		transient    []string
+		addrs        []string
+		wantMode     model.AddrMode
+		wantAddress  string
+		wantGateways int
+	}{
+		{"a deprecated leftover first", []string{leftover}, []string{leftover}, []string{leftover, static}, model.AddrStatic, static, 1},
+		{"a deprecated leftover last", []string{leftover}, []string{leftover}, []string{static, leftover}, model.AddrStatic, static, 1},
+		{"a live advertised address", []string{live}, nil, []string{static, live}, model.AddrSLAAC, "", 0},
+		{"only the leftover", []string{leftover}, []string{leftover}, []string{leftover}, model.AddrSLAAC, "", 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			in, gws := seedInterface(network.Link{
+				Name: "eth0", Kind: "ethernet",
+				Addresses: c.addrs, DynamicAddresses: c.dynamic, TransientAddresses: c.transient,
+			}, netip.Addr{}, gw6)
+			if in == nil {
+				t.Fatal("not seeded")
+			}
+			if in.IPv6.Mode != c.wantMode || in.IPv6.Address != c.wantAddress || len(gws) != c.wantGateways {
+				t.Errorf("ipv6 = %+v with %d gateways, want %s %q with %d", in.IPv6, len(gws), c.wantMode, c.wantAddress, c.wantGateways)
+			}
+		})
+	}
+}
+
+// One host with a global and a unique-local address made from the same
+// suffix has one suffix to keep; two suffixes leave none to choose.
+func TestSeedInterfaceCountsAgreeingSuffixesAsOne(t *testing.T) {
+	t.Parallel()
+	const (
+		mac     = "00:00:5e:00:53:01"
+		global  = "2001:db8:0:1:200:5eff:fe00:5301/64"
+		ula     = "fd00:db8:0:1:200:5eff:fe00:5301/64"
+		stable  = "2001:db8:0:1:1234:5678:9abc:def0/64"
+		stable2 = "fd00:db8:0:1:1234:5678:9abc:def0/64"
+		other   = "fd00:db8:0:1:1111:2222:3333:4444/64"
+	)
+	for _, c := range []struct {
+		name  string
+		addrs []string
+		want  string
+	}{
+		{"both made from the MAC", []string{global, ula}, "eui64"},
+		{"both with a suffix of their own", []string{stable, stable2}, "::1234:5678:9abc:def0"},
+		{"two suffixes", []string{global, other}, ""},
+		{"one of them from the MAC", []string{global, stable2}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			in, _ := seedInterface(network.Link{
+				Name: "eth0", Kind: "ethernet", MAC: mac, Addresses: c.addrs, DynamicAddresses: c.addrs,
+			}, netip.Addr{}, netip.Addr{})
+			if in == nil || in.IPv6.Token != c.want {
+				t.Errorf("token = %+v, want %q", in, c.want)
+			}
+		})
+	}
+}
