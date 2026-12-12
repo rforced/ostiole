@@ -847,6 +847,21 @@ dnf)
 		fail "the key file is not the one the release carries after the retry"
 	rm -rf "$rot"
 	;;
+apt-get)
+	step "a rotated key is replaced, and apt reads the repository again"
+	cat /tmp/other-key.asc >/usr/share/keyrings/ostiole-tailscale.asc
+	# Held to a W: or E: line that names the host, as apt words it.
+	apt-get update >/tmp/ts-apt-swapped.log 2>&1 || true
+	grep -qE '^(W|E): .*pkgs\.tailscale\.com' /tmp/ts-apt-swapped.log ||
+		{ cat /tmp/ts-apt-swapped.log; fail "a key that does not verify went unnoticed by apt"; }
+	ostiole tailscale-package repo >/tmp/ts-repo.log 2>&1 ||
+		{ cat /tmp/ts-repo.log; fail "ostiole tailscale-package repo failed"; }
+	[ "$(cat /usr/share/keyrings/ostiole-tailscale.asc)" = "$(script_key TAILSCALE_KEY)" ] ||
+		fail "the key file is not the one the release carries"
+	apt-get update >/tmp/ts-apt-fixed.log 2>&1 || { cat /tmp/ts-apt-fixed.log; fail "apt-get update failed after the key was replaced"; }
+	! grep -qE '^(W|E): .*pkgs\.tailscale\.com' /tmp/ts-apt-fixed.log ||
+		{ cat /tmp/ts-apt-fixed.log; fail "apt still complains about the repository after the key was replaced"; }
+	;;
 esac
 
 step "a removal the package manager refuses fails and keeps tailscaled.service masked"
