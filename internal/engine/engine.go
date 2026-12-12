@@ -577,12 +577,12 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 	if err != nil {
 		return nil, fmt.Errorf("load previous ruleset: %w", err)
 	}
-	rec, base, err := e.begin(cfg, opts.Base, opts.By)
+	rec, base, err := e.begin(ctx, cfg, opts.Base, opts.By)
 	if err != nil {
 		return nil, err
 	}
-	// Waiting for the store's lock and taking the snapshots can outlast the
-	// caller. Only the record has been written by now.
+	// begin looks as well, so this is only for a caller that leaves in the
+	// instant after the record is written, when only the record has been.
 	if err := ctx.Err(); err != nil {
 		e.keep(base)
 		return nil, err
@@ -672,8 +672,11 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 // begin writes the record of an apply before it changes anything. It takes
 // the store lock so that two processes cannot both find no record and both
 // apply. It returns the record, and the one an unfinished earlier apply
-// left, whose "before" this apply inherits.
-func (e *Engine) begin(cfg *model.Config, from string, by audit.Actor) (rec, base *record, err error) {
+// left, whose "before" this apply inherits. A caller that left while it
+// waited for the lock, or while the snapshots were taken, has nothing
+// written for it: ctx is looked at once the lock is held and again just
+// before the record goes down.
+func (e *Engine) begin(ctx context.Context, cfg *model.Config, from string, by audit.Actor) (rec, base *record, err error) {
 	unlock, err := e.store.Lock()
 	if err != nil {
 		return nil, nil, err
@@ -685,6 +688,9 @@ func (e *Engine) begin(cfg *model.Config, from string, by audit.Actor) (rec, bas
 			e.wake()
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if base, settled, err = e.leftover(); err != nil {
 		return nil, nil, err
 	}
@@ -696,6 +702,9 @@ func (e *Engine) begin(cfg *model.Config, from string, by audit.Actor) (rec, bas
 		rec.Network, rec.Services, rec.Shaping, rec.Kernel = base.Network, base.Services, base.Shaping, base.Kernel
 	}
 	if err := e.snapshot(rec); err != nil {
+		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
 	if err := e.writeRecord(rec); err != nil {
