@@ -43,9 +43,9 @@ func (s *slowRunner) Apply(ctx context.Context, rs string) error {
 // At the deadline `ostiole apply` waits for the engine to go back before it
 // returns, since the process exits right after. It used to return half a
 // second after the deadline, which left a slow revert half done and its
-// record behind.
+// record behind. Not parallel: the wait ignores the signals that end a
+// session, for the whole process.
 func TestTheConfirmDeadlineWaitsForTheRevert(t *testing.T) {
-	t.Parallel()
 	st := store.New(t.TempDir())
 	run := &slowRunner{Fake: &nfttest.Fake{}}
 	eng := engine.New(st, run, nil, slog.New(slog.DiscardHandler))
@@ -66,9 +66,13 @@ func TestTheConfirmDeadlineWaitsForTheRevert(t *testing.T) {
 
 	nobody, typing := io.Pipe()
 	defer func() { _ = typing.Close() }()
-	err = waitForConfirmation(ctx, eng, audit.ShellActor(), res.Deadline, nobody, io.Discard)
+	var said strings.Builder
+	err = waitForConfirmation(ctx, eng, audit.ShellActor(), res.Deadline, nobody, &said)
 	if err == nil || !strings.Contains(err.Error(), "not confirmed in time; reverted") {
 		t.Fatalf("err = %v", err)
+	}
+	if !strings.Contains(said.String(), "not confirmed in time; reverting...") {
+		t.Errorf("the wait said %q before the revert, which takes seconds", said.String())
 	}
 	applied := run.Applied()
 	if len(applied) != 3 || applied[2] != applied[0] {
@@ -101,7 +105,9 @@ func (c *checkRunner) Check(ctx context.Context, _ string) error {
 	return ctx.Err()
 }
 
-// onApply runs as each ruleset goes in, after the apply has been recorded.
+// applyHook runs onApply as each ruleset goes in, after the apply has been
+// recorded, and refuses to load one on a context that is cancelled, as nft
+// run with it would.
 type applyHook struct {
 	*slowRunner
 	onApply func()
@@ -110,6 +116,9 @@ type applyHook struct {
 func (a *applyHook) Apply(ctx context.Context, rs string) error {
 	if a.onApply != nil {
 		a.onApply()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return a.slowRunner.Apply(ctx, rs)
 }
@@ -144,13 +153,6 @@ func wantReverted(t *testing.T, run *slowRunner, st *store.Store, err error) {
 	}
 }
 
-// resetSignals gives the signals goBack ignored back to their default
-// action once the test is over.
-func resetSignals(t *testing.T) {
-	t.Helper()
-	t.Cleanup(func() { signal.Reset(sessionSignals...) })
-}
-
 // signalling is a reader that says when something has started reading it,
 // and then waits for its input to close.
 type signalling struct {
@@ -167,9 +169,10 @@ func (s *signalling) Read(p []byte) (int, error) {
 // A dropped session sends SIGHUP to a process that sits in the window. It
 // has to go back, finish going back, and not trip on the terminal being
 // gone: neither the line it prints nor the engine's log can be written.
-// Not parallel: the signal goes to the whole test process.
+// Not parallel: the signal goes to the whole test process. The revert leaves
+// the signals ignored, for good, as os/signal has no way back; the tests
+// that follow do not depend on them.
 func TestASignalInTheConfirmWindowRevertsBeforeReturning(t *testing.T) {
-	resetSignals(t)
 	run := &slowRunner{Fake: &nfttest.Fake{}}
 	gone := &brokenWriter{}
 	eng, st := confirmedRouter(t, run, gone)
@@ -214,7 +217,6 @@ func TestASignalInTheConfirmWindowRevertsBeforeReturning(t *testing.T) {
 // Enter was typed, or is waiting in the terminal, when the signal came: the
 // apply is not confirmed. Not parallel for the same reason as above.
 func TestAnEnterBehindASignalDoesNotConfirm(t *testing.T) {
-	resetSignals(t)
 	run := &slowRunner{Fake: &nfttest.Fake{}}
 	eng, st := confirmedRouter(t, run, io.Discard)
 	res, err := eng.Apply(context.Background(), routerConfig("unconfirmed"), engine.ApplyOptions{ConfirmTimeout: time.Minute})
@@ -230,12 +232,52 @@ func TestAnEnterBehindASignalDoesNotConfirm(t *testing.T) {
 	}
 }
 
+// lateCtx reports its cancellation through Err and never through Done, which
+// is the instant in waitForConfirmation between the Enter being read and the
+// apply being confirmed: the signal has come, and the select has already
+// chosen the Enter.
+type lateCtx struct {
+	context.Context
+	cancelled atomic.Bool
+}
+
+func (c *lateCtx) Err() error {
+	if c.cancelled.Load() {
+		return context.Canceled
+	}
+	return nil
+}
+
+// cancelling cancels its context as it is read, and then has Enter come.
+type cancelling struct{ ctx *lateCtx }
+
+func (c cancelling) Read(p []byte) (int, error) {
+	c.ctx.cancelled.Store(true)
+	return copy(p, "\n"), nil
+}
+
+// A signal that comes between the Enter and the confirmation is not
+// overruled by the Enter. Not parallel, for the same reason as above.
+func TestASignalAfterTheEnterDoesNotConfirm(t *testing.T) {
+	run := &slowRunner{Fake: &nfttest.Fake{}}
+	eng, st := confirmedRouter(t, run, io.Discard)
+	res, err := eng.Apply(context.Background(), routerConfig("unconfirmed"), engine.ApplyOptions{ConfirmTimeout: time.Minute})
+	if err != nil || !res.Pending {
+		t.Fatalf("apply with a window: %+v, %v", res, err)
+	}
+	ctx := &lateCtx{Context: context.Background()}
+	err = waitForConfirmation(ctx, eng, audit.ShellActor(), res.Deadline, cancelling{ctx}, io.Discard)
+	wantReverted(t, run, st, err)
+	if cfg, err := st.Load(); err != nil || cfg.System.Hostname != "saved" {
+		t.Errorf("the saved configuration = %v, %v; the unconfirmed one was committed", cfg, err)
+	}
+}
+
 // Once the router is being changed the apply finishes whatever the context
 // does, so a signal that comes then leaves the window open, and the wait
-// that follows reverts it.
+// that follows reverts it. Not parallel, as the wait ignores the signals
+// that end a session for the whole process.
 func TestASignalAfterTheApplyBeganStillReverts(t *testing.T) {
-	t.Parallel()
-	resetSignals(t)
 	hook := &applyHook{slowRunner: &slowRunner{Fake: &nfttest.Fake{}}}
 	eng, st := confirmedRouter(t, hook, io.Discard)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -251,45 +293,79 @@ func TestASignalAfterTheApplyBeganStillReverts(t *testing.T) {
 	wantReverted(t, hook.slowRunner, st, err)
 }
 
-// failingRevert loads rulesets like the fake until it is told to fail them.
+// failingRevert loads the first two rulesets like the fake, which are the
+// confirmed one and the unconfirmed one, and refuses every one after, which
+// is how the window's own undo fails.
 type failingRevert struct {
 	*slowRunner
-	fail atomic.Bool
+	loads atomic.Int32
 }
 
 func (f *failingRevert) Apply(ctx context.Context, rs string) error {
-	if f.fail.Load() {
+	if f.loads.Add(1) > 2 {
 		return errors.New("nft refused the ruleset")
 	}
 	return f.slowRunner.Apply(ctx, rs)
+}
+
+// lapsedAndFailed is an engine whose window has closed and whose undo
+// failed, the unconfirmed ruleset still loaded.
+func lapsedAndFailed(t *testing.T) (*engine.Engine, time.Time) {
+	t.Helper()
+	run := &failingRevert{slowRunner: &slowRunner{Fake: &nfttest.Fake{}}}
+	eng, _ := confirmedRouter(t, run, io.Discard)
+	res, err := eng.Apply(context.Background(), routerConfig("unconfirmed"), engine.ApplyOptions{ConfirmTimeout: 20 * time.Millisecond})
+	if err != nil || !res.Pending {
+		t.Fatalf("apply with a window: %+v, %v", res, err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if st, _ := eng.Status(context.Background()); st.Pending == nil {
+			return eng, res.Deadline
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the window never lapsed")
+		}
+	}
 }
 
 // The window's own timer got to the revert first and it failed: a signal
 // that finds nothing pending reports that, and does not say the router went
 // back.
 func TestASignalAfterAFailedExpiryReportsTheFailure(t *testing.T) {
-	t.Parallel()
-	resetSignals(t)
-	run := &failingRevert{slowRunner: &slowRunner{Fake: &nfttest.Fake{}}}
+	eng, deadline := lapsedAndFailed(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := waitForConfirmation(ctx, eng, audit.ShellActor(), deadline, strings.NewReader(""), io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "going back failed") || strings.Contains(err.Error(), "reverted to the previous") {
+		t.Errorf("err = %v, want the failed revert reported", err)
+	}
+}
+
+// Enter pressed as the window's undo failed finds nothing to confirm; what
+// comes back is how the undo went, not that nothing is pending. The
+// deadline given is an hour away, so only the Enter can end the wait.
+func TestAnEnterAfterAFailedExpiryReportsTheFailure(t *testing.T) {
+	eng, _ := lapsedAndFailed(t)
+	err := waitForConfirmation(context.Background(), eng, audit.ShellActor(), time.Now().Add(time.Hour), strings.NewReader("\n"), io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "not confirmed in time, and going back failed") {
+		t.Errorf("err = %v, want the failed revert reported", err)
+	}
+}
+
+// And when the undo had worked, Enter is told it was too late.
+func TestAnEnterAfterTheWindowLapsedSaysSo(t *testing.T) {
+	run := &slowRunner{Fake: &nfttest.Fake{}}
 	eng, _ := confirmedRouter(t, run, io.Discard)
-	res, err := eng.Apply(context.Background(), routerConfig("unconfirmed"), engine.ApplyOptions{ConfirmTimeout: 150 * time.Millisecond})
+	res, err := eng.Apply(context.Background(), routerConfig("unconfirmed"), engine.ApplyOptions{ConfirmTimeout: 20 * time.Millisecond})
 	if err != nil || !res.Pending {
 		t.Fatalf("apply with a window: %+v, %v", res, err)
 	}
-	run.fail.Store(true)
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if st, _ := eng.Status(context.Background()); st.Pending == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the window never lapsed")
-		}
+	if err := eng.Lapse(); err != nil {
+		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	err = waitForConfirmation(ctx, eng, audit.ShellActor(), res.Deadline, strings.NewReader(""), io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "going back failed") || strings.Contains(err.Error(), "reverted to the previous") {
-		t.Errorf("err = %v, want the failed revert reported", err)
+	err = waitForConfirmation(context.Background(), eng, audit.ShellActor(), time.Now().Add(time.Hour), strings.NewReader("\n"), io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "not confirmed in time; reverted") {
+		t.Errorf("err = %v", err)
 	}
 }
 
@@ -359,10 +435,13 @@ func TestCtrlZDoesNotStopTheWindow(t *testing.T) {
 		fmt.Println("still running")
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCtrlZDoesNotStopTheWindow$")
 	cmd.Env = append(os.Environ(), "OSTIOLE_TEST_STOP_CHILD=1")
+	// In a group of its own, so that it is not in an orphaned one, where the
+	// kernel throws SIGTSTP away and the test would pass with no watch at all.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "still running") {
 		t.Fatalf("the child did not run on after SIGTSTP: %v\n%s", err, out)

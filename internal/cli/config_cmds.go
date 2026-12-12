@@ -237,8 +237,9 @@ var sessionSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, 
 // unconfirmed. An apply whose context is cancelled before it has changed
 // anything stops there; one that has begun finishes whatever the context
 // does, and the commands it runs are in process groups of their own, out
-// of reach of the terminal's signals. stop gives the signals back to the
-// default action.
+// of reach of the terminal's signals. stop ends the watch. It cannot undo
+// what goBack ignores, since os/signal has no way back from Ignore, which is
+// fine for a command that exits as soon as the revert is over.
 func signalContext(parent context.Context) (ctx context.Context, stop context.CancelFunc) {
 	ctx, stopSignals := signal.NotifyContext(parent, sessionSignals...)
 	// Watched and never read, which keeps their default action from
@@ -254,14 +255,20 @@ func signalContext(parent context.Context) (ctx context.Context, stop context.Ca
 	}
 }
 
-// goBack puts the router back now and returns once it has, with why as the
-// line that tells the user to wait. The signals that cut a session are
-// ignored from here on, so a second Ctrl-C or the hangup that follows the
-// first cannot end the revert, and the commands it starts inherit that.
-// Nobody may be reading the terminal, so the line is best effort.
-func goBack(eng *engine.Engine, by audit.Actor, out io.Writer, why string) error {
+// hold ignores the signals that cut a session for what is left of the
+// process, so a second Ctrl-C or the hangup that follows the first cannot
+// end a revert, and the commands it starts inherit that. It then says what
+// is going on. Nobody may be reading the terminal, so the line is best
+// effort.
+func hold(out io.Writer, line string) {
 	signal.Ignore(sessionSignals...)
-	fmt.Fprintln(out, why+"; reverting...")
+	fmt.Fprintln(out, line)
+}
+
+// goBack puts the router back now and returns once it has, with why as the
+// line that tells the user to wait.
+func goBack(eng *engine.Engine, by audit.Actor, out io.Writer, why string) error {
+	hold(out, why+"; reverting...")
 	err := eng.Revert(context.Background(), by)
 	if errors.Is(err, engine.ErrNothingPending) {
 		// The window's own timer undid it first. Lapse waits for that to
@@ -284,6 +291,13 @@ func waitForConfirmation(ctx context.Context, eng *engine.Engine, by audit.Actor
 		}
 		return errors.New("interrupted; reverted to the previous ruleset")
 	}
+	// lapsed is the window's own undo, which Lapse waits for.
+	lapsed := func() error {
+		if err := eng.Lapse(); err != nil {
+			return fmt.Errorf("not confirmed in time, and going back failed: %w", err)
+		}
+		return errors.New("not confirmed in time; reverted to the previous ruleset")
+	}
 	if ctx.Err() != nil {
 		return interrupted()
 	}
@@ -305,15 +319,17 @@ func waitForConfirmation(ctx context.Context, eng *engine.Engine, by audit.Actor
 			return interrupted()
 		}
 		if _, err := eng.Confirm(ctx, by); err != nil {
+			if errors.Is(err, engine.ErrNothingPending) {
+				// Enter came after the window's timer had begun to undo.
+				return lapsed()
+			}
 			return err
 		}
 		fmt.Fprintln(out, "confirmed and committed")
 		return nil
 	case <-time.After(time.Until(deadline)):
-		if err := eng.Lapse(); err != nil {
-			return fmt.Errorf("not confirmed in time, and going back failed: %w", err)
-		}
-		return errors.New("not confirmed in time; reverted to the previous ruleset")
+		hold(out, "not confirmed in time; reverting...")
+		return lapsed()
 	case <-ctx.Done():
 		return interrupted()
 	}
