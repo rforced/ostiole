@@ -627,7 +627,7 @@ func networkTakeover(cmd *cobra.Command, g *globals, o networkTakeoverOptions) e
 	run := install.ExecRunner{}
 
 	if o.confirm {
-		return confirmHandover(ctx, g, out)
+		return confirmHandover(cmd, g)
 	}
 	if o.finish {
 		return finishInstall(cmd, g)
@@ -898,8 +898,11 @@ func keepHandover(ctx context.Context, g *globals, out io.Writer) error {
 }
 
 // confirmHandover keeps a handover that is waiting, and finishes the
-// install with it.
-func confirmHandover(ctx context.Context, g *globals, out io.Writer) error {
+// install with it. When no account exists yet it ends with the install's
+// closing: the session that began the install may have dropped in the
+// handover, and never saw it.
+func confirmHandover(cmd *cobra.Command, g *globals) error {
+	ctx, out := cmd.Context(), cmd.OutOrStdout()
 	armed, reverting := settleRevert(ctx)
 	switch {
 	// The revert's first step stops its own timer, so a revert that is
@@ -912,7 +915,18 @@ func confirmHandover(ctx context.Context, g *globals, out io.Writer) error {
 		return nil
 	}
 	fmt.Fprintln(out, "confirmed: systemd-networkd stays in charge; revert timer disarmed")
-	return finishHandover(ctx, g, out)
+	if err := finishHandover(ctx, g, out); err != nil {
+		return err
+	}
+	svc, err := g.accounts()
+	if err != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "warning: could not read the accounts: %v\n", err)
+		return nil
+	}
+	if !svc.NeedsSetup() {
+		return nil
+	}
+	return setupClosing(cmd, g)
 }
 
 // handoverWaiting says why nothing was removed while a revert can still

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -28,7 +29,7 @@ func TestAHandoverThatLostTheRaceIsNotConfirmed(t *testing.T) {
 			w := &handoverWorld{active: c.active}
 			g := handoverRouter(t, w)
 			cmd, out := handoverCmd()
-			if err := confirmHandover(cmd.Context(), g, out); err != nil {
+			if err := confirmHandover(cmd, g); err != nil {
 				t.Fatal(err)
 			}
 			if !strings.Contains(out.String(), c.says) {
@@ -76,6 +77,83 @@ func TestAnInstallThatLostTheRaceDoesNotSayAddressesWereKept(t *testing.T) {
 			}
 			if finished := len(w.started) != 0; finished != c.removes {
 				t.Errorf("started %v, want the finish unit only when this install confirmed: %v", w.started, c.removes)
+			}
+		})
+	}
+}
+
+// A confirm that finishes the install of a router with no account prints
+// the install's ending, which the session that dropped in the handover
+// never saw. It shows the code to a terminal and only the pointer to
+// anything else, so no code reaches a journal.
+func TestAConfirmClosesTheInstallWhenNoAccountExists(t *testing.T) {
+	for _, tty := range []bool{true, false} {
+		t.Run(map[bool]string{true: "a terminal", false: "no terminal"}[tty], func(t *testing.T) {
+			asTerminal(t, tty)
+			w := &handoverWorld{active: map[string]bool{install.NetworkdUnit: true, revertTimer: true}}
+			g := handoverRouter(t, w)
+			cmd, out := handoverCmd()
+			if err := confirmHandover(cmd, g); err != nil {
+				t.Fatal(err)
+			}
+			text := out.String()
+			code := codeInOutput.FindString(text)
+			for _, want := range []string{
+				"confirmed: systemd-networkd stays in charge",
+				"web UI (self-signed certificate):",
+				"run the setup wizard in the web UI",
+			} {
+				if !strings.Contains(text, want) {
+					t.Errorf("output lacks %q:\n%s", want, text)
+				}
+			}
+			if tty {
+				if code == "" || !strings.Contains(text, "/setup#code="+code) {
+					t.Errorf("no code and link in the output:\n%s", text)
+				}
+				if _, err := os.Stat(codeFile(g.configDir)); err != nil {
+					t.Errorf("no code on file: %v", err)
+				}
+				return
+			}
+			if code != "" || strings.Contains(text, "#code=") || !strings.Contains(text, "run `ostiole setup-code` for the setup code") {
+				t.Errorf("want the pointer and no code:\n%s", text)
+			}
+			if _, err := os.Stat(codeFile(g.configDir)); !os.IsNotExist(err) {
+				t.Errorf("a code was made with nobody to show it: %v", err)
+			}
+		})
+	}
+}
+
+// With an account there is no account step to point at, and a confirm that
+// did not confirm closes nothing.
+func TestAConfirmClosesNothingWithAnAccountOrWithoutAConfirm(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		active  map[string]bool
+		account bool
+	}{
+		{"an account exists", map[string]bool{install.NetworkdUnit: true, revertTimer: true}, true},
+		{"the revert had started", map[string]bool{install.NetworkdUnit: true, install.RevertTimerUnit + ".service": true}, false},
+		{"nothing was armed", map[string]bool{install.NetworkdUnit: true}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			asTerminal(t, true)
+			w := &handoverWorld{active: c.active}
+			g := handoverRouter(t, w)
+			if c.account {
+				makeAccount(t, g.configDir)
+			}
+			cmd, out := handoverCmd()
+			if err := confirmHandover(cmd, g); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out.String(), "web UI") || codeInOutput.MatchString(out.String()) {
+				t.Errorf("a closing was printed:\n%s", out)
+			}
+			if _, err := os.Stat(codeFile(g.configDir)); !os.IsNotExist(err) {
+				t.Errorf("a code was made: %v", err)
 			}
 		})
 	}
