@@ -174,6 +174,15 @@ func TestOpenAPIStatesTheRequiredRole(t *testing.T) {
 	}
 }
 
+// An operator's apply is refused for what only an administrator may change,
+// and a client reads the list in the apply's description.
+func TestOpenAPIApplyNamesTurningTailscaleOnOrOff(t *testing.T) {
+	t.Parallel()
+	if got := routeDocs["POST /api/v1/apply"].summary; !strings.Contains(got, "turning Tailscale on or off") {
+		t.Errorf("the apply summary does not name turning Tailscale on or off: %s", got)
+	}
+}
+
 func TestMetricsAreScrapableWithAToken(t *testing.T) {
 	t.Parallel()
 	srv, _, _ := roleServer(t)
