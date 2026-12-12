@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -575,13 +576,86 @@ func TestKeepsClientInLeavesUnmanagedLinksAlone(t *testing.T) {
 	}
 }
 
-func TestKeepsClientInPassesWhenLinksCannotBeRead(t *testing.T) {
+// With nothing to say which interface the client came in on, the guard does
+// not let the apply through: the client has to be in the list of every zone
+// that has one and an interface.
+func TestKeepsClientInJudgesEveryZoneWhenItCannotTellTheInterface(t *testing.T) {
 	t.Parallel()
-	a := &api{links: func() ([]network.Link, error) { return nil, errors.New("no netlink") }}
-	cfg := guardConfig(on("203.0.113.0/28"), model.AntiLockout{Enabled: true})
-	if err := a.keepsClientIn(applyFrom("203.0.113.99:4000", guardWAN), cfg); err != nil {
-		t.Errorf("refused with no links to judge by: %v", err)
+	open := model.AntiLockout{Enabled: true}
+	broken := errors.New("no netlink")
+	blind := func() *api {
+		return &api{
+			links:       func() ([]network.Link, error) { return nil, broken },
+			guardRoutes: &guardTable{toErr: broken},
+		}
 	}
+	unknown := "could not tell which interface you came in on"
+	paths := func(err error) []string {
+		var ve *model.ValidationError
+		if !errors.As(err, &ve) {
+			return nil
+		}
+		var out []string
+		for _, is := range ve.Issues {
+			if !strings.Contains(is.Message, unknown) || !strings.Contains(is.Message, "your address 203.0.113.99 is not in zone") {
+				t.Errorf("issue = %+v, want it to say the check %s", is, unknown)
+			}
+			out = append(out, is.Path)
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name string
+		cfg  *model.Config
+		want []string
+	}{
+		{"one zone leaves the client out", guardConfig(on("203.0.113.0/28"), open), []string{"zones[0].antiLockout.sources"}},
+		{"both leave the client out", guardConfig(on("203.0.113.0/28"), on("192.0.2.0/30")), []string{"zones[0].antiLockout.sources", "zones[1].antiLockout.sources"}},
+		{"only the one that does is named", guardConfig(on("203.0.113.0/24"), on("192.0.2.0/30")), []string{"zones[1].antiLockout.sources"}},
+		{"every list holds the client", guardConfig(on("203.0.113.0/24"), on("203.0.113.0/25")), nil},
+		{"no list", guardConfig(open, open), nil},
+		{"anti-lockout off", guardConfig(model.AntiLockout{}, model.AntiLockout{}), nil},
+		{"a list on a zone with no interface", func() *model.Config {
+			c := guardConfig(on("203.0.113.0/28"), open)
+			for i := range c.Interfaces {
+				c.Interfaces[i].Enabled = c.Interfaces[i].Name != "eth0"
+			}
+			return c
+		}(), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := blind().keepsClientIn(applyFrom("203.0.113.99:4000", guardWAN), tc.cfg)
+			if got := paths(err); !slices.Equal(got, tc.want) {
+				t.Errorf("issues at %v (%v), want %v", got, err, tc.want)
+			}
+			if err != nil && statusFor(err) != http.StatusUnprocessableEntity {
+				t.Errorf("status = %d, want 422", statusFor(err))
+			}
+		})
+	}
+
+	t.Run("the loopback and the router's own address are not judged", func(t *testing.T) {
+		t.Parallel()
+		cfg := guardConfig(on("203.0.113.0/28"), on("192.0.2.0/30"))
+		if err := blind().keepsClientIn(applyFrom("127.0.0.1:4000", "127.0.0.1"), cfg); err != nil {
+			t.Errorf("loopback: %v", err)
+		}
+		a := &api{links: guardLinks, guardRoutes: &guardTable{toErr: broken}}
+		if err := a.keepsClientIn(applyFrom(guardWAN+":4000", guardWAN), cfg); err != nil {
+			t.Errorf("the router's own address: %v", err)
+		}
+	})
+
+	t.Run("a route still names the interface when the links cannot be read", func(t *testing.T) {
+		t.Parallel()
+		a := &api{links: blind().links, guardRoutes: guardRouting()}
+		err := a.keepsClientIn(applyFrom("203.0.113.99:4000", guardWAN), guardConfig(on("203.0.113.0/28"), open))
+		var ve *model.ValidationError
+		if !errors.As(err, &ve) || len(ve.Issues) != 1 || strings.Contains(ve.Issues[0].Message, unknown) {
+			t.Errorf("err = %v, want zone wan's refusal without the doubt", err)
+		}
+	})
 }
 
 // guardServer is an API on a fake firewall with one administrator signed

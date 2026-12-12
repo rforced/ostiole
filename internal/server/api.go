@@ -1425,17 +1425,18 @@ func (a *api) keepsClientIn(r *http.Request, next *model.Config) error {
 	if a.links != nil {
 		discover = a.links
 	}
-	links, err := discover()
-	if err != nil {
-		return nil
-	}
+	// Without the links the route to the client can still name one.
+	links, _ := discover()
 	var routes routeReader = kernelRoutes{}
 	if a.guardRoutes != nil {
 		routes = a.guardRoutes
 	}
 	name, self := arrivalLink(links, routes, client, localAddr(r), arrivalScope(r))
-	if self || name == "" {
+	switch {
+	case self:
 		return nil
+	case name == "":
+		return refuseUnknownArrival(next, client)
 	}
 	zone := arrivalZone(next, name)
 	zi := slices.IndexFunc(next.Zones, func(z model.Zone) bool { return z.Name == zone })
@@ -1449,6 +1450,27 @@ func (a *api) keepsClientIn(r *http.Request, next *model.Config) error {
 		Path:    fmt.Sprintf("zones[%d].antiLockout.sources", zi),
 		Message: fmt.Sprintf("your address %s is not in zone %s's management sources, so this apply would cut you off", client, zone),
 	}}}
+}
+
+// refuseUnknownArrival is the guard when it cannot tell which interface the
+// client came in on. It does not let the apply through on that: the client
+// has to be in every list the draft sets on a zone that has an interface.
+func refuseUnknownArrival(next *model.Config, client netip.Addr) error {
+	var issues []model.Issue
+	for zi, z := range next.Zones {
+		if !z.AntiLockout.Enabled || len(z.AntiLockout.Sources) == 0 || len(next.ZoneInterfaces(z.Name)) == 0 || next.ManagementAdmitsOn(z.Name, client) {
+			continue
+		}
+		issues = append(issues, model.Issue{
+			Path: fmt.Sprintf("zones[%d].antiLockout.sources", zi),
+			Message: fmt.Sprintf("your address %s is not in zone %s's management sources, and this check could not tell which interface you came in on, so this apply could cut you off",
+				client, z.Name),
+		})
+	}
+	if len(issues) == 0 {
+		return nil
+	}
+	return &model.ValidationError{Issues: issues}
 }
 
 // arrivalZone is the zone of the link a connection arrives on once the draft
