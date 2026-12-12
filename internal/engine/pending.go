@@ -167,22 +167,34 @@ func (e *Engine) leftover() (r *record, settled bool, err error) {
 	return r, false, nil
 }
 
-// markConfirmed puts the mark of a confirm on the record of the apply being
-// committed. The caller holds the store's lock. A record that cannot be
-// marked is logged and the commit goes on: the services are still told, and
-// only a crash in the next instant would lose that, which fails safe.
-func (e *Engine) markConfirmed() {
+// markConfirmed puts the mark of a confirm on the record of the apply id that
+// is being committed, and unmarkConfirmed takes it off again when the save
+// that followed did not land, so that a marked record is always one whose
+// apply was confirmed and saved, or whose process died in between. A record
+// that is another apply's is left as it is. The caller holds the store's
+// lock. A record that cannot be marked is logged and the commit goes on: the
+// services are still told, and only a crash in the next instant would lose
+// that, which fails safe.
+func (e *Engine) markConfirmed(id string) { e.setMark(id, true) }
+
+func (e *Engine) unmarkConfirmed(id string) { e.setMark(id, false) }
+
+func (e *Engine) setMark(id string, on bool) {
 	r, err := e.readRecord()
 	if err != nil {
-		e.log.Warn("could not read the record of the apply to mark it confirmed", "err", err)
+		e.log.Warn("could not read the record of the apply to change its mark", "err", err)
 		return
 	}
-	if r == nil {
+	if r == nil || r.Confirmed == on {
 		return
 	}
-	r.Confirmed = true
+	if r.ID != id {
+		e.log.Warn("the record on disk is not the committing apply's; its mark is left as it was", "record", r.ID, "apply", id)
+		return
+	}
+	r.Confirmed = on
 	if err := e.writeRecord(r); err != nil {
-		e.log.Warn("could not mark the record of the apply confirmed", "err", err)
+		e.log.Warn("could not change the mark on the record of the apply", "err", err)
 	}
 }
 

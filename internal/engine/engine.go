@@ -637,7 +637,7 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 	e.log.Info("configuration applied", "rules", len(cfg.Rules), "networkUnits", len(plan.Network), "confirmTimeout", opts.ConfirmTimeout)
 
 	if opts.ConfirmTimeout <= 0 {
-		archived, told, err := e.commit(cfg, plan, rec.Services, store.Author{By: opts.By})
+		archived, told, err := e.commit(rec.ID, cfg, plan, rec.Services, store.Author{By: opts.By})
 		if err != nil {
 			// The record stays, so the next start puts the rest back to
 			// match the saved configuration, as a reboot does the firewall.
@@ -742,7 +742,7 @@ func (e *Engine) Confirm(_ context.Context, by audit.Actor) (*store.Revision, er
 	if !by.Same(p.by) {
 		author.ConfirmedBy = &by
 	}
-	archived, told, err := e.commit(p.cfg, p.plan, p.previousSvc, author)
+	archived, told, err := e.commit(p.id, p.cfg, p.plan, p.previousSvc, author)
 	if err != nil {
 		// Kernel has the new ruleset but the store does not. Leave it: a
 		// reboot loads the old one and the record has the next start put
@@ -922,11 +922,11 @@ func minutes(d time.Duration) string {
 	}
 }
 
-// commit saves cfg as the confirmed configuration. before is what the
-// services held when the apply began. told is what an audit event says of
+// commit saves cfg as the confirmed configuration of the apply id. before is
+// what the services held when the apply began. told is what an audit event says of
 // services that could not be told of the commit, which does not undo it.
-func (e *Engine) commit(cfg *model.Config, plan *Plan, before network.Files, author store.Author) (*store.Revision, string, error) {
-	archived, told, err := e.save(cfg, plan, before, author)
+func (e *Engine) commit(id string, cfg *model.Config, plan *Plan, before network.Files, author store.Author) (*store.Revision, string, error) {
+	archived, told, err := e.save(id, cfg, plan, before, author)
 	if err == nil {
 		e.wake()
 	}
@@ -937,17 +937,18 @@ func (e *Engine) commit(cfg *model.Config, plan *Plan, before network.Files, aut
 // confirmed goes onto its record first: a record without it was never
 // confirmed, whatever the saved configuration says. Once the services are
 // told, the record goes.
-func (e *Engine) save(cfg *model.Config, plan *Plan, before network.Files, author store.Author) (*store.Revision, string, error) {
+func (e *Engine) save(id string, cfg *model.Config, plan *Plan, before network.Files, author store.Author) (*store.Revision, string, error) {
 	unlock, err := e.store.Lock()
 	if err != nil {
 		return nil, "", err
 	}
 	defer unlock()
-	e.markConfirmed()
+	e.markConfirmed(id)
 	archived, err := e.store.Save(cfg, plan.Ruleset, author)
 	pruned := ""
 	if err != nil {
 		if !e.landed(cfg, plan) {
+			e.unmarkConfirmed(id)
 			return archived, "", err
 		}
 		// The configuration is saved and its record says it was confirmed,

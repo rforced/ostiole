@@ -608,10 +608,11 @@ func TestRecoverOfAnUnmarkedApplyOfTheSavedConfigurationTellsNobody(t *testing.T
 	}
 }
 
-// The mark goes onto the record before the save, so a confirm whose save
-// fails leaves a marked record whose configuration is not the saved one.
-// That is undone as it always was, and nobody is told.
-func TestAConfirmWhoseSaveFailsLeavesTheMarkAndIsUndone(t *testing.T) {
+// A confirm whose save does not land leaves a record that was never
+// committed, whatever it was marked as: the mark comes off, so that no later
+// save of that configuration by other means makes a commit of it. The apply
+// is undone as it always was, and nobody is told.
+func TestAConfirmWhoseSaveFailsTakesTheMarkOffAndIsUndone(t *testing.T) {
 	t.Parallel()
 	e, svc, st := committingEngine(t)
 	ctx := context.Background()
@@ -625,8 +626,8 @@ func TestAConfirmWhoseSaveFailsLeavesTheMarkAndIsUndone(t *testing.T) {
 	if _, err := e.Confirm(ctx, tester); err == nil {
 		t.Fatal("a confirm that cannot be saved succeeded")
 	}
-	if r := readRecordOf(t, st); !r.Confirmed {
-		t.Error("the record was not marked before the save")
+	if r := readRecordOf(t, st); r.Confirmed {
+		t.Error("the record is marked as confirmed, and nothing was saved")
 	}
 	next := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
 	if undone, err := next.Recover(ctx); err != nil || !undone {
@@ -637,6 +638,72 @@ func TestAConfirmWhoseSaveFailsLeavesTheMarkAndIsUndone(t *testing.T) {
 	}
 	if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "saved"}) {
 		t.Errorf("services after the recovery = %v", got)
+	}
+}
+
+// A record that another apply wrote is not the committing apply's to mark,
+// nor to unmark.
+func TestTheMarkIsOnlyOnTheCommittingAppliesRecord(t *testing.T) {
+	t.Parallel()
+	e, _, st := committingEngine(t)
+	write := func(r record) {
+		t.Helper()
+		raw, _ := json.Marshal(r)
+		if err := st.WriteState(store.PendingFile, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(record{ID: "other", PID: os.Getpid()})
+	e.markConfirmed("mine")
+	if r := readRecordOf(t, st); r.Confirmed {
+		t.Error("another apply's record was marked")
+	}
+	write(record{ID: "mine", PID: os.Getpid()})
+	e.markConfirmed("mine")
+	if r := readRecordOf(t, st); !r.Confirmed {
+		t.Error("the apply's own record was not marked")
+	}
+	e.unmarkConfirmed("other")
+	if r := readRecordOf(t, st); !r.Confirmed {
+		t.Error("another apply's unmark took the mark off")
+	}
+	e.unmarkConfirmed("mine")
+	if r := readRecordOf(t, st); r.Confirmed {
+		t.Error("the mark stayed on after its own apply took it off")
+	}
+	if err := st.RemoveState(store.PendingFile); err != nil {
+		t.Fatal(err)
+	}
+	e.markConfirmed("mine") // no record: nothing to mark, nothing written
+	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("a record appeared: %v", err)
+	}
+}
+
+// An apply that stops before it changes anything puts back the record it
+// inherited, and that never carries a mark a failed save left.
+func TestAnInheritedRecordIsPutBackUnmarked(t *testing.T) {
+	t.Parallel()
+	st := store.New(t.TempDir())
+	fr := &fakeRunner{}
+	e := New(st, fr, nil, slog.New(slog.DiscardHandler))
+	ctx := context.Background()
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Apply(ctx, cfg("next"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	e.pending.cfg.Version = 0
+	if _, err := e.Confirm(ctx, tester); err == nil {
+		t.Fatal("a confirm that cannot be saved succeeded")
+	}
+	fr.applyErr = errors.New("the kernel refuses it")
+	if _, err := e.Apply(ctx, cfg("again"), ApplyOptions{}); err == nil {
+		t.Fatal("an apply the kernel refuses succeeded")
+	}
+	if r := readRecordOf(t, st); r.Confirmed || r.Config != digest(cfg("next")) {
+		t.Errorf("the record put back = %+v, want the failed confirm's, unmarked", r)
 	}
 }
 
