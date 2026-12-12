@@ -48,12 +48,13 @@ func TestAutoTellsAStoppedNetworkdFromAFailedCheck(t *testing.T) {
 		{"activating", "activating\n", exit3, true, false},
 		{"inactive", "inactive\n", exit3, false, false},
 		{"failed", "failed\n", exit3, false, false},
-		{"deactivating", "deactivating\n", exit3, false, false},
+		{"deactivating", "deactivating\n", exit3, false, true},
 		{"maintenance", "maintenance\n", exit3, false, false},
 		{"warning before active", warning + "active\n", nil, true, false},
 		{"warning before inactive", warning + "inactive\n", exit3, false, false},
 		{"killed", "", errors.New("signal: interrupt"), false, true},
 		{"timed out", "", context.DeadlineExceeded, false, true},
+		{"warning before deactivating", warning + "deactivating\n", exit3, false, true},
 		{"no bus", "Failed to connect to bus: No such file or directory\n", errors.New("exit status 1"), false, true},
 		{"only a warning", warning, exit3, false, true},
 		{"active but failing", "active\n", exit3, false, true},
@@ -91,6 +92,34 @@ func TestAutoSnapshotNilWhenStoppedAndAnErrorWhenUnknown(t *testing.T) {
 		if files, err := a.Snapshot(); err != nil || files == nil {
 			t.Errorf("%q: Snapshot = %#v, %v; want the (empty) set, not nil", state, files, err)
 		}
+	}
+}
+
+// A networkd that is stopping, as in a restart, has no answer yet: the
+// apply stops before it changes anything, and neither an apply nor a revert
+// takes the units for written, or for gone, behind the restart's back.
+func TestAutoStoppingNetworkdStopsTheApply(t *testing.T) {
+	t.Parallel()
+	a, cmd := autoWith(t, "deactivating\n", errors.New("exit status 3"))
+	if files, err := a.Snapshot(); err == nil || files != nil {
+		t.Errorf("Snapshot = %#v, %v; want an error", files, err)
+	}
+	if err := a.Apply(context.Background(), Files{"00-ostiole-eth0.network": "x"}); err == nil {
+		t.Error("Apply returned nil, which a revert takes for the units being put back")
+	}
+	if err := a.Renew(context.Background(), "eth0", false); err == nil || errors.Is(err, ErrNotRunning) {
+		t.Errorf("Renew = %v, want an error that is not ErrNotRunning", err)
+	}
+	if a.Name() != "none" {
+		t.Errorf("Name = %q while networkd is stopping", a.Name())
+	}
+	for _, c := range cmd.calls {
+		if c[0] == "networkctl" {
+			t.Errorf("networkctl called while networkd was stopping: %v", c)
+		}
+	}
+	if snap, _ := a.Networkd.Snapshot(); len(snap) != 0 {
+		t.Error("units written while networkd was stopping")
 	}
 }
 

@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -25,10 +26,13 @@ func NewAuto() *Auto {
 }
 
 // Active reports whether systemd-networkd is running, one that is coming up
-// or reloading its units included. The error says the check itself failed,
-// which is not an answer: a systemctl that was killed or timed out printed
-// no state, and treating that as "stopped" would have a revert wipe the
-// units of a networkd that is running.
+// or reloading its units included. The error says there is no answer. A
+// systemctl that was killed or timed out printed no state, and treating that
+// as "stopped" would have a revert wipe the units of a networkd that is
+// running. One that is stopping is on its way down, perhaps for a restart,
+// and either answer would be wrong a moment later: the units go where the
+// restart does not read them, or stay when a revert thought it had taken
+// them off.
 func (a *Auto) Active(ctx context.Context) (bool, error) {
 	out, err := a.Networkd.cmd().Run(ctx, "systemctl", "is-active", "systemd-networkd.service")
 	state := lastLine(string(out))
@@ -39,8 +43,10 @@ func (a *Auto) Active(ctx context.Context) (bool, error) {
 		}
 	case "activating", "reloading", "refreshing":
 		return true, nil
-	case "inactive", "failed", "deactivating", "maintenance":
+	case "inactive", "failed", "maintenance":
 		return false, nil
+	case "deactivating":
+		return false, errors.New("systemd-networkd is stopping; try again once it has settled")
 	}
 	switch {
 	case err == nil:
