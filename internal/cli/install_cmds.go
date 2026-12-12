@@ -218,12 +218,12 @@ want of --yes.`,
 					fmt.Fprintf(out, "%s restarted\n", install.DaemonUnit)
 				}
 			}
-			fmt.Fprintf(out, "\nweb UI (self-signed certificate):\n")
-			for _, u := range uiURLs(opts.Listen) {
-				fmt.Fprintf(out, "  %s\n", u)
+			// The install script ends with `ostiole setup-code --closing`,
+			// so the closing is printed once, after the handover.
+			if networkLater {
+				return nil
 			}
-			fmt.Fprintf(out, "\nnext:\n  1. create the admin account in the web UI, or: ostiole reset-password\n  2. run the setup wizard in the web UI, or: ostiole init --lan ... && ostiole apply\n")
-			return nil
+			return setupClosing(cmd, g)
 		},
 	}
 	cmd.Flags().StringVar(&opts.Listen, "listen", "", "address the web UI listens on (default: what the installed unit has, else "+install.DefaultListen+")")

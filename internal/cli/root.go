@@ -352,6 +352,7 @@ func newRootCmd() *cobra.Command {
 		newDiffCmd(g),
 		newUnusedCmd(g),
 		newResetPasswordCmd(g),
+		newSetupCodeCmd(g),
 		newUsersCmd(g),
 		newTokensCmd(g),
 		newMFACmd(g),

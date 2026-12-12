@@ -94,8 +94,8 @@ type routeDoc struct {
 // description honest.
 var routeDocs = map[string]routeDoc{
 	"GET /api/v1/health":         {summary: "Report that the server is up, with its version.", public: true},
-	"GET /api/v1/setup":          {summary: "Report whether the first account still has to be created.", public: true},
-	"POST /api/v1/setup":         {summary: "Create the first administrator account.", public: true},
+	"GET /api/v1/setup":          {summary: "Report whether the first account still has to be created (needed), and whether a setup code that works is on file (code).", public: true},
+	"POST /api/v1/setup":         {summary: "Create the first administrator account. The body's code is the setup code, which every caller needs, the loopback included, and which ostiole setup-code makes. A wrong, missing or expired code is 403 with one message; an address that sent five wrong codes in 15 minutes is 429; an account that exists is 409.", public: true},
 	"GET /api/v1/auth/login":     {summary: "Report the hostname the sign-in page shows, and whether an account has a passkey made on the host name the page was opened at.", public: true},
 	"POST /api/v1/auth/login":    {summary: "Sign in and receive a session cookie.", public: true},
 	"POST /api/v1/auth/logout":   {summary: "End the current session.", role: auth.RoleViewer, session: true},

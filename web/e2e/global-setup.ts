@@ -6,7 +6,7 @@ import { request } from '@playwright/test'
 
 import type { LiveLink } from '../src/lib/types.gen'
 
-import { PASSWORD } from './helpers'
+import { PASSWORD, setupCode } from './helpers'
 import { startServer } from './server'
 
 /**
@@ -22,7 +22,7 @@ export default async function globalSetup() {
   try {
     const server = await startServer({ port: 18099, dir })
     try {
-      const wan = await configure(server.url)
+      const wan = await configure(server.url, dir)
       writeFileSync(
         join(dir, 'probes.json'),
         JSON.stringify({ hops: { [wan]: { ipv4: '192.0.2.1' } } }),
@@ -38,7 +38,7 @@ export default async function globalSetup() {
   return remove
 }
 
-async function configure(baseURL: string) {
+async function configure(baseURL: string, dir: string) {
   const api = await request.newContext({
     baseURL,
     extraHTTPHeaders: { 'X-Requested-With': 'ostiole' },
@@ -49,7 +49,7 @@ async function configure(baseURL: string) {
     const body = await res.text()
     return body ? JSON.parse(body) : null
   }
-  await call('POST', '/setup', { username: 'admin', password: PASSWORD })
+  await call('POST', '/setup', { username: 'admin', password: PASSWORD, code: setupCode(dir) })
   const links = (await call('GET', '/interfaces/live')) as LiveLink[]
   const wired = links.filter((l) => l.kind !== 'loopback' && !l.wireless)
   const [lan, wan] = wired

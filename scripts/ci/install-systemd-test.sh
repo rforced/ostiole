@@ -307,6 +307,26 @@ no_warnings /tmp/install.log
 
 assert_router "install"
 
+step "the install ends with a pointer to the setup code, never the code"
+# The log is no terminal, as a detached unit or cloud-init is none, so the
+# closing points at the command and leaves the code out of the journal.
+tail -n 20 /tmp/install.log | grep -qF 'ostiole setup-code' ||
+	fail "the install's last lines do not point at ostiole setup-code"
+# C locale so the character class means upper-case Crockford only.
+if LC_ALL=C grep -Eqw '[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){2}' /tmp/install.log ||
+	grep -qF '#code=' /tmp/install.log; then
+	fail "the install log carries a setup code"
+fi
+
+step "ostiole setup-code prints a code and a link that carries it"
+ostiole setup-code >/tmp/setup-code.log 2>&1 ||
+	{ cat /tmp/setup-code.log; fail "ostiole setup-code failed"; }
+cat /tmp/setup-code.log
+code=$(LC_ALL=C grep -Ewo '[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){2}' /tmp/setup-code.log | head -1)
+[ -n "$code" ] || fail "ostiole setup-code printed no XXXX-XXXX-XXXX code"
+grep -qF "/setup#code=$code" /tmp/setup-code.log ||
+	fail "ostiole setup-code printed no /setup#code= link with that code"
+
 step "ostiole repair puts it all back"
 ostiole repair --yes >/tmp/repair.log 2>&1 ||
 	{ cat /tmp/repair.log; fail "ostiole repair failed"; }

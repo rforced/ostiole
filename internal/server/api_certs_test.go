@@ -42,7 +42,7 @@ func certServer(t *testing.T) (*httptest.Server, *certs.Manager, *certs.Store) {
 	jar, _ := cookiejar.New(nil)
 	srv.Client().Jar = jar
 	t.Cleanup(srv.Close)
-	resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword})
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir))
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("setup: %d %s", resp.StatusCode, raw)
 	}

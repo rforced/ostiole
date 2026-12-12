@@ -68,7 +68,7 @@ func TestRunEndsStreamsWhenItStops(t *testing.T) {
 	}
 	// The server is up once it answers.
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		resp, err := send(http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword})
+		resp, err := send(http.MethodPost, "/api/v1/setup", setupBody(t, dir))
 		if err == nil {
 			// Read to the end so the stream reuses this connection: one
 			// dialled meanwhile would sit unused, and Shutdown waits five

@@ -164,7 +164,7 @@ func remoteServerIn(t *testing.T, dir string) (*httptest.Server, *s3test.Bucket,
 	srv.Client().Jar = jar
 	t.Cleanup(srv.Close)
 	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup",
-		credentials{Username: "admin", Password: testPassword}); resp.StatusCode != http.StatusCreated {
+		setupBody(t, dir)); resp.StatusCode != http.StatusCreated {
 		t.Fatalf("setup: %d %s", resp.StatusCode, raw)
 	}
 

@@ -119,7 +119,7 @@ func newServicesRig(t *testing.T, dnsmasq string, control bool) *servicesRig {
 	jar, _ := cookiejar.New(nil)
 	rig.srv.Client().Jar = jar
 	t.Cleanup(rig.srv.Close)
-	if resp, raw := do(t, rig.srv, http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword}); resp.StatusCode != http.StatusCreated {
+	if resp, raw := do(t, rig.srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir)); resp.StatusCode != http.StatusCreated {
 		t.Fatalf("setup: %d %s", resp.StatusCode, raw)
 	}
 	return rig

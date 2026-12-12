@@ -116,6 +116,8 @@ type Service struct {
 	now      func() time.Time
 	sessions *sessionStore
 	limiter  *limiter
+	// setupLimit counts the wrong setup codes.
+	setupLimit *setupLimiter
 	// hashing holds a token for each argon2 computation running.
 	hashing  chan struct{}
 	hashWait time.Duration
@@ -175,6 +177,7 @@ func openService(dir string, offline bool) (*Service, error) {
 	s.sessions = newSessionStore(dir, func() time.Time { return s.now() })
 	s.sessions.offline = offline
 	s.limiter = newLimiter(dir, func() time.Time { return s.now() })
+	s.setupLimit = newSetupLimiter(func() time.Time { return s.now() })
 	s.mu.Lock()
 	err := s.reloadLocked(true)
 	s.mu.Unlock()
@@ -524,6 +527,7 @@ func (s *Service) restoreLocked(users []User, carry carry) (cleared, err error) 
 		s.users, s.epoch = old, oldEpoch
 		return nil, undone(err, undo)
 	}
+	removeSetupCode(filepath.Dir(s.path))
 	cleared = s.sessions.clear()
 	s.mfa.dropAll()
 	return cleared, nil
@@ -576,7 +580,7 @@ func (s *Service) Setup(username, password string) error {
 	if err != nil {
 		return err
 	}
-	return s.exclusive(func() error { return s.setupLocked(username, hash, nil) })
+	return s.exclusive(func() error { return s.setupLocked(username, hash, nil, nil) })
 }
 
 // setupHash is what Setup does before it takes a lock: the cheap checks first,
@@ -592,10 +596,16 @@ func (s *Service) setupHash(username, password string) (string, error) {
 }
 
 // setupLocked makes the first account with s.mu held. carry is as for
-// renameLocked, except that what it did is never undone.
-func (s *Service) setupLocked(username, hash string, carry carry) error {
+// renameLocked, except that what it did is never undone. admit, when set, runs
+// after the check that no account exists and decides whether to go on.
+func (s *Service) setupLocked(username, hash string, carry carry, admit func() error) error {
 	if len(s.users) > 0 {
 		return ErrSetupDone
+	}
+	if admit != nil {
+		if err := admit(); err != nil {
+			return err
+		}
 	}
 	return s.bornLocked(User{Username: username, Hash: hash, Role: RoleAdmin}, carry)
 }
@@ -612,6 +622,7 @@ func (s *Service) bornLocked(u User, carry carry) error {
 	if err := s.putLocked(nil, u); err != nil {
 		return err
 	}
+	removeSetupCode(filepath.Dir(s.path))
 	s.endAccessLocked(u.Username)
 	return nil
 }

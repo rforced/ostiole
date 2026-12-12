@@ -1,5 +1,5 @@
 import { expect, test } from './fixtures'
-import { enterUsername, signOut } from './helpers'
+import { enterUsername, setupCode, signOut } from './helpers'
 
 const PASSWORD = 'correct horse battery'
 const shot = (name: string) => `e2e/screenshots/${name}.png`
@@ -9,9 +9,43 @@ test.describe.configure({ mode: 'serial' })
 // one global-setup.ts made the way this file does.
 test.use({ seeded: false })
 
-test('a fresh router asks for an admin account, then runs the wizard', async ({ page }) => {
+test('a fresh router refuses an account without its setup code', async ({ page, request }) => {
+  const headers = { 'X-Requested-With': 'ostiole' }
   await page.goto('/')
   await expect(page).toHaveURL(/\/setup$/)
+  await expect(page.getByRole('note')).toContainText('ostiole setup-code')
+  expect(await (await request.get('/api/v1/setup')).json()).toEqual({ needed: true, code: false })
+
+  const refused = await request.post('/api/v1/setup', {
+    headers,
+    data: { username: 'admin', password: PASSWORD },
+  })
+  expect(refused.status()).toBe(403)
+  expect(await refused.json()).toMatchObject({ error: 'setup code is wrong or missing' })
+
+  await page.getByLabel('Password', { exact: true }).fill(PASSWORD)
+  await page.getByLabel('Repeat password').fill(PASSWORD)
+  const create = page.getByRole('button', { name: 'Create account and sign in' })
+  await expect(create).toBeDisabled()
+  await page.getByLabel('Setup code').fill('0000-0000-0000')
+  await create.click()
+  await expect(page.getByRole('alert')).toContainText('setup code is wrong or missing')
+  await expect(page).toHaveURL(/\/setup$/)
+  expect((await request.get('/api/v1/auth/me', { headers })).status()).toBe(401)
+})
+
+test('a fresh router asks for an admin account, then runs the wizard', async ({ page, server }) => {
+  await page.goto('/')
+  await expect(page).toHaveURL(/\/setup$/)
+  await expect(page.getByRole('note')).toContainText('ostiole setup-code')
+
+  // The link the router prints carries the code after a #, into a tab that
+  // already shows the page; the fragment goes from the address.
+  const code = setupCode(server.dir)
+  await page.goto(`/setup#code=${code}`)
+  await expect(page.getByLabel('Setup code')).toHaveValue(code)
+  await expect(page).toHaveURL(/\/setup$/)
+  await expect(page.getByRole('note')).toHaveCount(0)
   await page.screenshot({ path: shot('01-setup'), fullPage: true })
 
   await page.getByLabel('Username').fill('admin')

@@ -88,7 +88,7 @@ func newDrivesServer(t *testing.T, client *smart.Client) (*httptest.Server, stri
 	srv.Client().Jar = jar
 	t.Cleanup(srv.Close)
 	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup",
-		credentials{Username: "admin", Password: testPassword}); resp.StatusCode != http.StatusCreated {
+		setupBody(t, dir)); resp.StatusCode != http.StatusCreated {
 		t.Fatalf("setup: %d %s", resp.StatusCode, raw)
 	}
 	return srv, mintToken(t, srv, "look", string(auth.RoleViewer))

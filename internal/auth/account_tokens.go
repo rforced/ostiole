@@ -62,19 +62,30 @@ func CreateAccount(svc *Service, tokens *Tokens, username, password string, role
 }
 
 // SetupAccount makes the first account as Service.Setup does, and revokes the
-// tokens that name it as their owner, as CreateAccount does. A setup after
-// setup is refused before it costs a hash, and again under the locks. tokens
-// may be nil.
-func SetupAccount(svc *Service, tokens *Tokens, username, password string) error {
-	if tokens == nil {
-		return svc.Setup(username, password)
+// tokens that name it as their owner, as CreateAccount does. It needs the setup
+// code, which every caller owes, the loopback too. A setup after setup is
+// refused before it costs anything. Then the address's limit, the code and the
+// count of a wrong one are checked in one step, before the password is hashed
+// and whether or not tokens is nil, and the code is checked again under the
+// locks that save the account, so a code rotated while the password was hashing
+// is dead. remote is the client's address. tokens may be nil.
+func SetupAccount(svc *Service, tokens *Tokens, username, password, code, remote string) error {
+	if !svc.NeedsSetup() {
+		return ErrSetupDone
+	}
+	if err := svc.admitSetup(code, remote); err != nil {
+		return err
 	}
 	hash, err := svc.setupHash(username, password)
 	if err != nil {
 		return err
 	}
+	admit := func() error { return svc.setupCodeHolds(code) }
+	if tokens == nil {
+		return svc.exclusive(func() error { return svc.setupLocked(username, hash, nil, admit) })
+	}
 	return lockBoth(svc, tokens, func() error {
-		return svc.setupLocked(username, hash, tokens.revokeStraysLocked(username))
+		return svc.setupLocked(username, hash, tokens.revokeStraysLocked(username), admit)
 	})
 }
 

@@ -140,6 +140,7 @@ import type {
   SessionRow,
   SetUserPasswordRequest,
   SetUserRoleRequest,
+  SetupRequest,
   SetupStatusReply,
   ShapingStatus,
   StarterRequest,
@@ -376,8 +377,8 @@ export const api = {
   health: () => get<HealthResponse>('/health'),
   setup: {
     status: () => get<SetupStatusReply>('/setup'),
-    create: (username: string, password: string) =>
-      post<SessionResponse>('/setup', { username, password } satisfies Credentials),
+    create: (username: string, password: string, code: string) =>
+      post<SessionResponse>('/setup', { username, password, code } satisfies SetupRequest),
   },
   auth: {
     /**

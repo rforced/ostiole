@@ -160,7 +160,7 @@ at your own.`,
 				return err
 			}
 			if as.NeedsSetup() {
-				slog.Warn("no admin account yet; open the web UI to create one or run `ostiole reset-password`")
+				slog.Warn("no admin account yet; run `ostiole setup-code` for the code the web UI asks for, or `ostiole reset-password`")
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()

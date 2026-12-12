@@ -144,7 +144,7 @@ func newTestServerWith(t *testing.T, adjust func(*Deps)) *httptest.Server {
 	jar, _ := cookiejar.New(nil)
 	srv.Client().Jar = jar
 	t.Cleanup(srv.Close)
-	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword}); resp.StatusCode != http.StatusCreated {
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir)); resp.StatusCode != http.StatusCreated {
 		t.Fatalf("setup: %d %s", resp.StatusCode, raw)
 	}
 	return srv

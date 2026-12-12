@@ -41,7 +41,7 @@ func TestAccountBirthAnswers503WhileTheTokensCannotBeRead(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword})
+		resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir))
 		unreadableAnswer(t, resp, raw, dir, auth.TokensFile)
 		if now, _ := os.ReadFile(path); !bytes.Equal(now, brokenTokens) {
 			t.Errorf("the broken file was written over: %q", now)

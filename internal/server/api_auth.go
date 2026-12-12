@@ -129,16 +129,25 @@ func (a *api) describe(sess *auth.Session) sessionResponse {
 	return res
 }
 
-// setupStatusReply says whether the first account is still to be made.
+// setupStatusReply says whether the first account is still to be made, and
+// whether a setup code that works is on file.
 type setupStatusReply struct {
 	Needed bool `json:"needed"`
+	Code   bool `json:"code"`
+}
+
+// setupRequest is the first account and the setup code that allows it.
+type setupRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Code     string `json:"code"`
 }
 
 func (a *api) setupStatus(w http.ResponseWriter, _ *http.Request) error {
 	if a.auth == nil {
 		return &unavailable{errors.New("authentication not available")}
 	}
-	writeJSON(w, http.StatusOK, setupStatusReply{Needed: a.auth.NeedsSetup()})
+	writeJSON(w, http.StatusOK, setupStatusReply{Needed: a.auth.NeedsSetup(), Code: a.auth.SetupCodeReady()})
 	return nil
 }
 
@@ -147,12 +156,16 @@ func (a *api) setup(w http.ResponseWriter, r *http.Request) error {
 	if a.auth == nil {
 		return &unavailable{errors.New("authentication not available")}
 	}
-	var c credentials
+	var c setupRequest
 	if err := decodeJSON(r, &c); err != nil {
 		return err
 	}
-	if err := auth.SetupAccount(a.auth, a.tokens, c.Username, c.Password); err != nil {
+	if err := auth.SetupAccount(a.auth, a.tokens, c.Username, c.Password, c.Code, remoteIP(r)); err != nil {
 		if storeUnreadable(w, err) {
+			return nil
+		}
+		if errors.Is(err, auth.ErrSetupCode) {
+			writeError(w, http.StatusForbidden, err)
 			return nil
 		}
 		return err

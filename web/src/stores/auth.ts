@@ -31,6 +31,8 @@ export const useAuthStore = defineStore('auth', () => {
   const user = ref<Session | null>(null)
   /** Null until known. */
   const setupNeeded = ref<boolean | null>(null)
+  /** Whether a setup code is on file, as the router last said. Null until known. */
+  const setupCodeOnFile = ref<boolean | null>(null)
   const ready = ref(false)
   /**
    * A sign-in whose password was right and which waits for MFA:
@@ -68,7 +70,9 @@ export const useAuthStore = defineStore('auth', () => {
       user.value = null
       if (e instanceof ApiError && e.status === 401) {
         try {
-          setupNeeded.value = (await api.setup.status()).needed
+          const status = await api.setup.status()
+          setupNeeded.value = status.needed
+          setupCodeOnFile.value = status.code
         } catch {
           setupNeeded.value = null
         }
@@ -144,9 +148,18 @@ export const useAuthStore = defineStore('auth', () => {
     return session
   }
 
-  async function setup(username: string, password: string) {
-    user.value = await api.setup.create(username, password)
+  async function setup(username: string, password: string, code: string) {
+    user.value = await api.setup.create(username, password, code)
     setupNeeded.value = false
+  }
+
+  /** Asks again whether a setup code is on file, for a code made while the page was open. */
+  async function refreshSetupCode() {
+    try {
+      setupCodeOnFile.value = (await api.setup.status()).code
+    } catch {
+      // The old answer stands; the router answers a wrong code on submit.
+    }
   }
 
   async function logout() {
@@ -173,6 +186,7 @@ export const useAuthStore = defineStore('auth', () => {
   return {
     user,
     setupNeeded,
+    setupCodeOnFile,
     ready,
     pending,
     loggedIn,
@@ -186,6 +200,7 @@ export const useAuthStore = defineStore('auth', () => {
     loginPasskeyAlone,
     cancelPending,
     setup,
+    refreshSetupCode,
     logout,
     invalidate,
   }

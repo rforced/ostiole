@@ -823,7 +823,17 @@ func stepHeld(s *Service, token string) bool {
 // birthSetup, birthCreate and birthRename give a name its birth in the three
 // places a name comes to exist outside a restore.
 func birthSetup(s *Service, tk *Tokens, name string) error {
-	return SetupAccount(s, tk, name, goodPassword)
+	return setupWithCode(s, tk, name)
+}
+
+// setupWithCode makes the first account through SetupAccount with a code it
+// has just made.
+func setupWithCode(s *Service, tk *Tokens, name string) error {
+	code, err := newSetupCode(filepath.Dir(s.path), s.now())
+	if err != nil {
+		return err
+	}
+	return SetupAccount(s, tk, name, goodPassword, code, "192.0.2.1")
 }
 
 func birthCreate(s *Service, tk *Tokens, name string) error {
@@ -1796,7 +1806,7 @@ func TestSetupAfterTheUsersFileWasRemovedStartsWithoutAnEpoch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := SetupAccount(r.daemon, r.tk, "carol", goodPassword); err != nil {
+	if err := setupWithCode(r.daemon, r.tk, "carol"); err != nil {
 		t.Fatal(err)
 	}
 

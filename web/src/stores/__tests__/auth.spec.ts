@@ -1,15 +1,19 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { api, type Session } from '@/lib/api'
+import { ApiError, api, type Session } from '@/lib/api'
 import * as webauthn from '@/lib/webauthn'
 import { useAiStore } from '@/stores/ai'
 import { ADMIN_ONLY, adminOnly, useAuthStore } from '@/stores/auth'
 
 vi.mock('@/lib/api', () => ({
-  ApiError: class ApiError extends Error {},
+  ApiError: class ApiError extends Error {
+    status = 0
+  },
   api: {
+    setup: { status: vi.fn(), create: vi.fn() },
     auth: {
+      me: vi.fn(),
       loginStart: vi.fn(),
       login: vi.fn(),
       loginTOTP: vi.fn(),
@@ -186,5 +190,58 @@ describe('ending a session', () => {
     auth.invalidate()
     expect(ai.settings).toBeNull()
     expect(ai.models).toBeNull()
+  })
+})
+
+describe('first-run setup', () => {
+  const session: Session = {
+    username: 'admin',
+    role: 'admin',
+    created: '',
+    lastSeen: '',
+    expires: '',
+    mfa: false,
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    const signedOut = new ApiError(401, 'not signed in')
+    signedOut.status = 401
+    vi.mocked(api.auth.me).mockRejectedValue(signedOut)
+  })
+
+  it('learns at start whether a setup code is on file', async () => {
+    vi.mocked(api.setup.status).mockResolvedValue({ needed: true, code: false })
+    const auth = useAuthStore()
+    expect(auth.setupCodeOnFile).toBeNull()
+    await auth.bootstrap()
+    expect(auth.setupNeeded).toBe(true)
+    expect(auth.setupCodeOnFile).toBe(false)
+  })
+
+  it('asks again, and keeps its last answer when the router does not answer', async () => {
+    vi.mocked(api.setup.status).mockResolvedValue({ needed: true, code: false })
+    const auth = useAuthStore()
+    await auth.bootstrap()
+    vi.mocked(api.setup.status).mockResolvedValue({ needed: true, code: true })
+    await auth.refreshSetupCode()
+    expect(auth.setupCodeOnFile).toBe(true)
+    vi.mocked(api.setup.status).mockRejectedValue(new Error('down'))
+    await auth.refreshSetupCode()
+    expect(auth.setupCodeOnFile).toBe(true)
+  })
+
+  it('sends the code with the account and signs in', async () => {
+    vi.mocked(api.setup.create).mockResolvedValue(session)
+    const auth = useAuthStore()
+    await auth.setup('admin', 'correct horse battery', 'ABCD-EFGH-JKMN')
+    expect(api.setup.create).toHaveBeenCalledWith(
+      'admin',
+      'correct horse battery',
+      'ABCD-EFGH-JKMN',
+    )
+    expect(auth.loggedIn).toBe(true)
+    expect(auth.setupNeeded).toBe(false)
   })
 })

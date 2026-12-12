@@ -84,7 +84,7 @@ func updateServerWith(t *testing.T, root bool, run sysupdate.Runner) (*httptest.
 	jar, _ := cookiejar.New(nil)
 	srv.Client().Jar = jar
 	t.Cleanup(srv.Close)
-	resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword})
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir))
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("setup: %d %s", resp.StatusCode, raw)
 	}
@@ -228,7 +228,7 @@ func TestSystemUpdatesAreHiddenWithoutAPackageManager(t *testing.T) {
 	jar, _ := cookiejar.New(nil)
 	srv.Client().Jar = jar
 	t.Cleanup(srv.Close)
-	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword}); resp.StatusCode != http.StatusCreated {
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir)); resp.StatusCode != http.StatusCreated {
 		t.Fatalf("setup: %d %s", resp.StatusCode, raw)
 	}
 	if resp, _ := do(t, srv, http.MethodGet, "/api/v1/system/updates", nil); resp.StatusCode != http.StatusServiceUnavailable {

@@ -1,9 +1,29 @@
+import { execFileSync } from 'node:child_process'
+import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
 import { expect, type APIRequestContext, type Page } from '@playwright/test'
 
 import type { Config } from '../src/lib/types.gen'
 
 export const PASSWORD = 'correct horse battery'
 export const shot = (name: string) => `e2e/screenshots/${name}.png`
+
+/**
+ * Makes a setup code in a server's configuration directory, the way an admin
+ * does on the router, and returns it. The binary is serve.sh's: OSTIOLE_BIN,
+ * which is relative to web/, or bin/ostiole.
+ */
+export function setupCode(dir: string) {
+  const web = fileURLToPath(new URL('..', import.meta.url))
+  const bin = resolve(web, process.env.OSTIOLE_BIN ?? '../bin/ostiole')
+  const out = execFileSync(bin, ['--config-dir', dir, 'setup-code'], {
+    encoding: 'utf8',
+  })
+  const code = /^setup code: ([0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4})$/m.exec(out)?.[1]
+  if (!code) throw new Error('ostiole setup-code printed no setup code')
+  return code
+}
 
 /** Signs in as the admin global-setup.ts created, as 01-first-run.spec.ts does. */
 export async function login(page: Page) {
@@ -53,7 +73,9 @@ export async function sidebar(page: Page, ...pages: string[]) {
  * keeps what is open per browser, so a group already open stays open.
  */
 export async function showSystemRules(page: Page) {
-  const summary = page.getByRole('button', { name: /system rules? (before|after) yours/ })
+  const summary = page.getByRole('button', {
+    name: /system rules? (before|after) yours/,
+  })
   await expect(summary.first()).toBeVisible()
   for (const button of await summary.all()) {
     if ((await button.getAttribute('aria-expanded')) === 'false') await button.click()

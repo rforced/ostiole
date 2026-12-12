@@ -58,7 +58,7 @@ func newFactorSite(t *testing.T) *factorSite {
 	srv := httptest.NewServer(Handler(Deps{Engine: eng, Auth: as, Audit: log}))
 	t.Cleanup(srv.Close)
 	s := &factorSite{srv: srv, as: as, log: log, dir: dir}
-	s.expect(t, http.StatusCreated, "", http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword})
+	s.expect(t, http.StatusCreated, "", http.MethodPost, "/api/v1/setup", setupBody(t, dir))
 	return s
 }
 

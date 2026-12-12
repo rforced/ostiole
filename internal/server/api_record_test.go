@@ -58,7 +58,7 @@ func recordServerWith(t *testing.T, change func(*Deps)) *recordSite {
 		change(&deps)
 	}
 	s.h = Handler(deps)
-	rec := s.do(t, http.MethodPost, "/api/v1/setup", credentials{Username: "alice", Password: testPassword}, "192.0.2.1", nil)
+	rec := s.do(t, http.MethodPost, "/api/v1/setup", setupBodyAs(t, dir, "alice"), "192.0.2.1", nil)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("setup: %d %s", rec.Code, rec.Body)
 	}

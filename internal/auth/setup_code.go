@@ -1,0 +1,259 @@
+package auth
+
+import (
+	"container/list"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"ostiole/internal/atomicfile"
+)
+
+// SetupCodeFile is the hash of the setup code, in the configuration directory.
+const SetupCodeFile = "setup-code.json"
+
+// SetupCodeLife is how long a setup code works.
+const SetupCodeLife = 7 * 24 * time.Hour
+
+// Errors the first account's setup returns for its code.
+var (
+	// ErrSetupCode is one answer for a code that is wrong, missing, expired or
+	// not on file.
+	ErrSetupCode = errors.New("setup code is wrong or missing")
+	// ErrSetupLimited is an address that sent too many wrong setup codes. It is
+	// an ErrRateLimited.
+	ErrSetupLimited error = setupLimited{}
+)
+
+type setupLimited struct{}
+
+func (setupLimited) Error() string {
+	return "too many wrong setup codes from this address; try again later"
+}
+
+func (setupLimited) Is(target error) bool { return target == ErrRateLimited }
+
+const (
+	// setupCodeChars is Crockford's base32: no I, L, O or U.
+	setupCodeChars = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+	setupCodeLen   = 12
+	// setupTableMax bounds the setup limiter's table.
+	setupTableMax = 10000
+	// setupSweepEvery is the least time between two sweeps of expired entries.
+	setupSweepEvery = time.Minute
+	// setupGuardAt is how many wrong codes from everywhere in one window make
+	// the guard log.
+	setupGuardAt = 10000
+)
+
+type setupCodeRecord struct {
+	Hash    string    `json:"hash"`
+	Created time.Time `json:"created"`
+}
+
+// NewSetupCode makes a new setup code in dir, replacing the one there, and
+// returns it as XXXX-XXXX-XXXX. Only its hash is kept.
+func NewSetupCode(dir string) (string, error) { return newSetupCode(dir, time.Now()) }
+
+func newSetupCode(dir string, now time.Time) (string, error) {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	bits := binary.BigEndian.Uint64(raw[:])
+	var code [setupCodeLen]byte
+	for i := range code {
+		code[i] = setupCodeChars[bits&31]
+		bits >>= 5
+	}
+	plain := string(code[:])
+	sum := sha256.Sum256([]byte(plain))
+	rec, err := json.Marshal(setupCodeRecord{Hash: hex.EncodeToString(sum[:]), Created: now.UTC()})
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	if err := atomicfile.Write(filepath.Join(dir, SetupCodeFile), append(rec, '\n'), 0o600); err != nil {
+		return "", err
+	}
+	return plain[0:4] + "-" + plain[4:8] + "-" + plain[8:12], nil
+}
+
+// removeSetupCode deletes the code once an account exists. A failure is
+// harmless: with an account, setup is refused before the code is read.
+func removeSetupCode(dir string) {
+	_ = os.Remove(filepath.Join(dir, SetupCodeFile))
+}
+
+// normalizeSetupCode is the code as typed, read as Crockford writes it.
+func normalizeSetupCode(code string) string {
+	var b strings.Builder
+	for _, r := range strings.ToUpper(code) {
+		switch r {
+		case '-', ' ':
+			continue
+		case 'O':
+			r = '0'
+		case 'I', 'L':
+			r = '1'
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// storedSetupCode is the hash on file, and false when there is no code that
+// works now: none, one that does not read, one older than SetupCodeLife and
+// one made in the future.
+func storedSetupCode(dir string, now time.Time) (hash []byte, ok bool) {
+	raw, err := os.ReadFile(filepath.Join(dir, SetupCodeFile))
+	if err != nil {
+		return nil, false
+	}
+	var rec setupCodeRecord
+	if json.Unmarshal(raw, &rec) != nil {
+		return nil, false
+	}
+	hash, err = hex.DecodeString(rec.Hash)
+	if err != nil || len(hash) != sha256.Size {
+		return nil, false
+	}
+	if rec.Created.After(now) || now.Sub(rec.Created) > SetupCodeLife {
+		return nil, false
+	}
+	return hash, true
+}
+
+func setupCodeMatches(hash []byte, code string) bool {
+	sum := sha256.Sum256([]byte(normalizeSetupCode(code)))
+	return subtle.ConstantTimeCompare(sum[:], hash) == 1
+}
+
+// SetupCodeReady reports whether a setup code is on file and has not expired.
+func (s *Service) SetupCodeReady() bool {
+	_, ok := storedSetupCode(filepath.Dir(s.path), s.now())
+	return ok
+}
+
+// admitSetup checks code for a setup from remote. A wrong code is counted
+// against the address, and the limit, the code and the count are one step.
+// Nothing is counted while no code works.
+func (s *Service) admitSetup(code, remote string) error {
+	hash, ok := storedSetupCode(filepath.Dir(s.path), s.now())
+	return s.setupLimit.attempt(remote, hash, ok, code)
+}
+
+// setupCodeHolds is admitSetup's check again, under the lock that saves the
+// account and with no count: a code rotated since is dead.
+func (s *Service) setupCodeHolds(code string) error {
+	hash, ok := storedSetupCode(filepath.Dir(s.path), s.now())
+	if !ok || !setupCodeMatches(hash, code) {
+		return ErrSetupCode
+	}
+	return nil
+}
+
+// setupLimiter counts wrong setup codes per address, as the sign-in limiter
+// counts failures, in a table of bounded size.
+type setupLimiter struct {
+	mu  sync.Mutex
+	now func() time.Time
+	max int
+	// byKey holds the elements of order. order is kept by window start, the
+	// oldest first, so a sweep and an eviction both start at the front.
+	byKey map[string]*list.Element
+	order *list.List
+	swept time.Time
+	// all is the wrong codes from every address in the window, for the guard.
+	all bucket
+}
+
+type setupHits struct {
+	key      string
+	failures int
+	start    time.Time
+}
+
+func newSetupLimiter(now func() time.Time) *setupLimiter {
+	return &setupLimiter{now: now, max: setupTableMax, byKey: map[string]*list.Element{}, order: list.New()}
+}
+
+// attempt is one try from remote. An address over its limit is refused without
+// looking at the code.
+func (l *setupLimiter) attempt(remote string, hash []byte, ok bool, code string) error {
+	key := limitKey(remote)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if el, found := l.byKey[key]; found {
+		h := el.Value.(*setupHits)
+		if now.Sub(h.start) <= FailureWindow && h.failures >= MaxFailures {
+			return ErrSetupLimited
+		}
+	}
+	if !ok {
+		return ErrSetupCode
+	}
+	if setupCodeMatches(hash, code) {
+		return nil
+	}
+	l.countLocked(key, now)
+	return ErrSetupCode
+}
+
+func (l *setupLimiter) countLocked(key string, now time.Time) {
+	if now.Sub(l.all.start) > FailureWindow {
+		l.all = bucket{start: now}
+	}
+	l.all.failures++
+	if l.all.failures == setupGuardAt+1 {
+		slog.Warn("many wrong setup codes from many addresses", "count", l.all.failures, "window", FailureWindow.String())
+	}
+	if el, found := l.byKey[key]; found {
+		h := el.Value.(*setupHits)
+		if now.Sub(h.start) <= FailureWindow {
+			h.failures++
+			return
+		}
+		h.failures, h.start = 1, now
+		l.order.MoveToBack(el)
+		return
+	}
+	l.sweepLocked(now)
+	if l.order.Len() >= l.max {
+		l.dropLocked(l.order.Front())
+	}
+	l.byKey[key] = l.order.PushBack(&setupHits{key: key, failures: 1, start: now})
+}
+
+// sweepLocked drops the entries whose window has passed, at most once in
+// setupSweepEvery.
+func (l *setupLimiter) sweepLocked(now time.Time) {
+	if now.Sub(l.swept) < setupSweepEvery {
+		return
+	}
+	l.swept = now
+	for el := l.order.Front(); el != nil; el = l.order.Front() {
+		if now.Sub(el.Value.(*setupHits).start) <= FailureWindow {
+			return
+		}
+		l.dropLocked(el)
+	}
+}
+
+func (l *setupLimiter) dropLocked(el *list.Element) {
+	delete(l.byKey, el.Value.(*setupHits).key)
+	l.order.Remove(el)
+}

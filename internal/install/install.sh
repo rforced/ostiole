@@ -1314,6 +1314,7 @@ if [ -n "$NETWORK_PKGS" ]; then
 else
 	"$BIN_DIR/ostiole" takeover --network --for-install
 fi
+"$BIN_DIR/ostiole" setup-code --closing
 }
 
 main "$@"

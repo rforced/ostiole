@@ -86,7 +86,7 @@ func TestSetupAnswers503WhileTheFileCannotBeRead(t *testing.T) {
 	if err := os.WriteFile(path, brokenUsers, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword})
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir))
 	unreadableAnswer(t, resp, raw, dir, auth.UsersFile)
 	if now, _ := os.ReadFile(path); !bytes.Equal(now, brokenUsers) {
 		t.Errorf("the broken file was written over: %q", now)
@@ -360,7 +360,7 @@ func newStoreSite(t *testing.T, withTokens bool) (s *factorSite, root string) {
 	srv := httptest.NewServer(Handler(deps))
 	t.Cleanup(srv.Close)
 	s = &factorSite{srv: srv, as: as, log: log, dir: dir}
-	s.expect(t, http.StatusCreated, "", http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword})
+	s.expect(t, http.StatusCreated, "", http.MethodPost, "/api/v1/setup", setupBody(t, dir))
 	return s, root
 }
 
@@ -401,14 +401,22 @@ func TestSetupAnswers500WhileTheStoreCannotBeSaved(t *testing.T) {
 	t.Cleanup(srv.Close)
 	logged := captureLog(t)
 
-	mend := breakStore(t, dir)
-	resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword})
-	mend()
+	// The setup code has to stay readable, so the directory stays and the
+	// lock the save takes is the part that fails: a link to nowhere.
+	body := setupBody(t, dir)
+	lock := filepath.Join(dir, ".users.lock")
+	if err := os.Symlink(filepath.Join(dir, "gone", "lock"), lock); err != nil {
+		t.Fatal(err)
+	}
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", body)
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
 	unsavedAnswer(t, resp, raw, root, auth.UsersFile, logged.String())
 	if !as.NeedsSetup() {
 		t.Error("an account was made")
 	}
-	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword}); resp.StatusCode != http.StatusCreated {
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", body); resp.StatusCode != http.StatusCreated {
 		t.Errorf("setup after the directory was back: %d %s", resp.StatusCode, raw)
 	}
 }

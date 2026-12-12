@@ -32,15 +32,30 @@ const testPassword = "correct horse battery"
 // "admin" and sends the CSRF header.
 func newTestServer(t *testing.T) (*httptest.Server, *nfttest.Fake) {
 	t.Helper()
-	srv, fake := newUnauthenticatedServer(t)
-	resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword})
+	srv, fake, dir := newServerIn(t)
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir))
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("setup: %d %s", resp.StatusCode, raw)
 	}
 	return srv, fake
 }
 
-func newUnauthenticatedServer(t *testing.T) (*httptest.Server, *nfttest.Fake) {
+// setupBody is the first account's request, admin with a setup code just made
+// in dir, which is where the server under test keeps its accounts.
+func setupBody(t *testing.T, dir string) setupRequest { return setupBodyAs(t, dir, "admin") }
+
+func setupBodyAs(t *testing.T, dir, name string) setupRequest {
+	t.Helper()
+	code, err := auth.NewSetupCode(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return setupRequest{Username: name, Password: testPassword, Code: code}
+}
+
+// newServerIn returns a server with no account yet, and the directory it keeps
+// its files in.
+func newServerIn(t *testing.T) (*httptest.Server, *nfttest.Fake, string) {
 	t.Helper()
 	dir := t.TempDir()
 	fake := &nfttest.Fake{TableJSON: `{"nftables":[{"rule":{"chain":"zone_lan","comment":"id:allow-lan","expr":[{"counter":{"packets":1,"bytes":2}}]}}]}`}
@@ -53,7 +68,7 @@ func newUnauthenticatedServer(t *testing.T) (*httptest.Server, *nfttest.Fake) {
 	jar, _ := cookiejar.New(nil)
 	srv.Client().Jar = jar
 	t.Cleanup(srv.Close)
-	return srv, fake
+	return srv, fake, dir
 }
 
 func do(t *testing.T, srv *httptest.Server, method, path string, body any) (*http.Response, []byte) {
@@ -206,7 +221,7 @@ func TestEngineEndpointsWithoutDeps(t *testing.T) {
 
 func TestAuthFlow(t *testing.T) {
 	t.Parallel()
-	srv, _ := newUnauthenticatedServer(t)
+	srv, _, dir := newServerIn(t)
 
 	resp, raw := do(t, srv, http.MethodGet, "/api/v1/setup", nil)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"needed":true`) {
@@ -218,10 +233,12 @@ func TestAuthFlow(t *testing.T) {
 	if resp, _ := do(t, srv, http.MethodPost, "/api/v1/auth/login", credentials{Username: "admin", Password: testPassword}); resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("login before setup: %d, want 401", resp.StatusCode)
 	}
-	if resp, _ := do(t, srv, http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: "short"}); resp.StatusCode != http.StatusUnprocessableEntity {
+	weak := setupBody(t, dir)
+	weak.Password = "short"
+	if resp, _ := do(t, srv, http.MethodPost, "/api/v1/setup", weak); resp.StatusCode != http.StatusUnprocessableEntity {
 		t.Fatalf("weak password: %d, want 422", resp.StatusCode)
 	}
-	resp, _ = do(t, srv, http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword})
+	resp, _ = do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir))
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("setup: %d", resp.StatusCode)
 	}
@@ -234,7 +251,7 @@ func TestAuthFlow(t *testing.T) {
 	if cookie == nil || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != "/" {
 		t.Fatalf("session cookie = %+v", cookie)
 	}
-	if resp, _ := do(t, srv, http.MethodPost, "/api/v1/setup", credentials{Username: "x", Password: testPassword}); resp.StatusCode != http.StatusConflict {
+	if resp, _ := do(t, srv, http.MethodPost, "/api/v1/setup", setupBodyAs(t, dir, "x")); resp.StatusCode != http.StatusConflict {
 		t.Errorf("second setup: %d, want 409", resp.StatusCode)
 	}
 
@@ -888,7 +905,7 @@ func TestFirewallLogEndpoints(t *testing.T) {
 	jar, _ := cookiejar.New(nil)
 	srv.Client().Jar = jar
 	t.Cleanup(srv.Close)
-	if resp, _ := do(t, srv, http.MethodPost, "/api/v1/setup", credentials{Username: "admin", Password: testPassword}); resp.StatusCode != http.StatusCreated {
+	if resp, _ := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir)); resp.StatusCode != http.StatusCreated {
 		t.Fatal("setup")
 	}
 

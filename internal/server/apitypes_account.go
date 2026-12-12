@@ -22,6 +22,7 @@ var accountAPITypes = []reflect.Type{
 	reflect.TypeFor[credentials](),
 	reflect.TypeFor[sessionResponse](),
 	reflect.TypeFor[setupStatusReply](),
+	reflect.TypeFor[setupRequest](),
 	reflect.TypeFor[loginPageResponse](),
 	reflect.TypeFor[pendingSignInReply](),
 	reflect.TypeFor[passwordChange](),

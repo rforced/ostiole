@@ -1822,6 +1822,13 @@ export type Role = 'admin' | 'operator' | 'viewer'
 
 export interface SetupStatusReply {
   needed: boolean
+  code: boolean
+}
+
+export interface SetupRequest {
+  username: string
+  password: string
+  code: string
 }
 
 export interface LoginPageResponse {

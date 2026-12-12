@@ -171,7 +171,13 @@ refused() {
 }
 
 PASSWORD="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
-jq -n --arg password "$PASSWORD" '{username: "smoke", password: $password}' | call POST /setup
+# The first account needs a setup code.
+SETUP_OUT="$(env -u OSTIOLE_AI_LIVE_KEY "$BIN" --config-dir "$DIR" setup-code)" ||
+  { echo "could not make a setup code for the scratch daemon" >&2; exit 1; }
+SETUP_CODE="$(sed -n 's/^setup code: //p' <<<"$SETUP_OUT")"
+[ -n "$SETUP_CODE" ] || { echo "the scratch daemon printed no setup code" >&2; exit 1; }
+jq -n --arg password "$PASSWORD" --arg code "$SETUP_CODE" \
+  '{username: "smoke", password: $password, code: $code}' | call POST /setup
 ok || refused "could not set up the scratch daemon"
 jq -n --arg password "$PASSWORD" '{username: "smoke", password: $password}' | call POST /auth/login
 ok || refused "could not sign in to the scratch daemon"
