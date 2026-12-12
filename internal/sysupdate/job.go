@@ -57,14 +57,16 @@ func (m *Manager) updateUnitActive(ctx context.Context) bool {
 	return m.unit.state(ctx).Active
 }
 
-// claimJob takes the package manager for a job. An update running is
-// ErrBusy; another job, or a guarded unit, is ErrManagerBusy.
+// claimJob takes the package manager for a job. An update running, in this
+// daemon or in its unit, is ErrBusy; another job, or a guarded unit, is
+// ErrManagerBusy.
 func (m *Manager) claimJob(ctx context.Context, unit string) error {
 	guarded := m.guardActive(ctx, "")
+	updating := m.updateUnitActive(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch {
-	case m.running:
+	case m.running || updating:
 		return ErrBusy
 	case guarded || len(m.jobs) > 0:
 		return ErrManagerBusy

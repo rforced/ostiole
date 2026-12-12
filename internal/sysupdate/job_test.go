@@ -330,6 +330,9 @@ func TestNothingStartsBesideAnUpdateUnitTheDaemonDoesNotKnow(t *testing.T) {
 		if err := m.Start(false, nil); !errors.Is(err, ErrBusy) {
 			t.Errorf("%s: Start = %v, want ErrBusy", name, err)
 		}
+		if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); !errors.Is(err, ErrBusy) || errors.Is(err, ErrManagerBusy) {
+			t.Errorf("%s: StartJob = %v, want ErrBusy", name, err)
+		}
 		if run.ranMatching("check-update") || run.ranMatching("systemd-run") || m.Status().Running {
 			t.Errorf("%s: something ran beside the update unit:\n%s", name, run.transcript())
 		}
