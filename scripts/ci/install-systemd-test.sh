@@ -816,7 +816,8 @@ dnf)
 	bystander_kept "the key rotation"
 
 	swap_in_old_key
-	echo '192.0.2.1 pkgs.tailscale.com' >>/etc/hosts
+	# Both families, since a resolver may ask for either first.
+	printf '192.0.2.1 pkgs.tailscale.com\n2001:db8::1 pkgs.tailscale.com\n' >>/etc/hosts
 	if ostiole tailscale-package repo >/tmp/ts-repo2.log 2>&1; then
 		cat /tmp/ts-repo2.log
 		fail "a repo job that could not reach Tailscale succeeded"
