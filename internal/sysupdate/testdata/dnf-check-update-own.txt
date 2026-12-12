@@ -1,3 +1,4 @@
+# Made up from the shapes the plan describes, not captured from a run.
 bash.x86_64                     5.2.26-4.el10                   baseos
 kmod-ovpn.x86_64                0.9.1-1.el10                    elrepo
 openssl-libs.x86_64             1:3.2.2-12.el10                 baseos

@@ -1,6 +1,13 @@
-Hit:1 http://deb.debian.org/debian bookworm InRelease
-Err:2 https://pkgs.tailscale.com/stable/debian bookworm InRelease
-  Could not resolve 'pkgs.tailscale.com'
+# Captured from apt-get -q update on Debian 13 (apt 3.0) on 2026-12-12, with Ostiole's source and pkgs.tailscale.com pointed at 127.0.0.1.
+Ign:1 https://pkgs.tailscale.com/stable/debian trixie InRelease
+Hit:2 http://deb.debian.org/debian trixie InRelease
+Hit:3 http://deb.debian.org/debian trixie-updates InRelease
+Hit:4 http://deb.debian.org/debian-security trixie-security InRelease
+Ign:1 https://pkgs.tailscale.com/stable/debian trixie InRelease
+Ign:1 https://pkgs.tailscale.com/stable/debian trixie InRelease
+Err:1 https://pkgs.tailscale.com/stable/debian trixie InRelease
+  Could not connect to pkgs.tailscale.com:443 (127.0.0.1). - connect (111: Connection refused)
+  Unable to connect to pkgs.tailscale.com:https:
 Reading package lists...
-W: Failed to fetch https://pkgs.tailscale.com/stable/debian/dists/bookworm/InRelease  Could not resolve 'pkgs.tailscale.com'
+W: Failed to fetch https://pkgs.tailscale.com/stable/debian/dists/trixie/InRelease  Unable to connect to pkgs.tailscale.com:https:
 W: Some index files failed to download. They have been ignored, or old ones used instead.

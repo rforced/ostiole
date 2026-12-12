@@ -61,6 +61,34 @@ func aptSources(t *testing.T, files map[string]string) {
 	}
 }
 
+// A fixture that is not a capture says so on its first line, a comment no
+// parser reads, so nobody takes it for what a package manager prints.
+func TestFixturesSayWhereTheyCameFrom(t *testing.T) {
+	t.Parallel()
+	const madeUp, captured = "# Made up", "# Captured"
+	for name, prefix := range map[string]string{
+		"apt-simulate-tailscale.txt":               madeUp,
+		"apt-policy-tailscale.txt":                 madeUp,
+		"apt-update-ok.txt":                        madeUp,
+		"apt-update-tailscale-down.txt":            captured,
+		"apt-update-tailscale-unsigned.txt":        captured,
+		"dnf-check-update-own.txt":                 madeUp,
+		"dnf-check-update-own-security.txt":        madeUp,
+		"dnf-check-update-tailscale-down-dnf4.txt": madeUp,
+		"dnf-check-update-tailscale-down-dnf5.txt": madeUp,
+	} {
+		if text := fixture(t, name); !strings.HasPrefix(text, prefix) {
+			t.Errorf("%s does not open with %q", name, prefix)
+		}
+	}
+	// The repository path is the one install.sh writes for Rocky and RHEL 10.
+	for _, name := range []string{"dnf-check-update-tailscale-down-dnf4.txt", "dnf-check-update-tailscale-down-dnf5.txt"} {
+		if text := fixture(t, name); !strings.Contains(text, "pkgs.tailscale.com/stable/rhel/10/x86_64") || strings.Contains(text, "centos") {
+			t.Errorf("%s names another repository path:\n%s", name, text)
+		}
+	}
+}
+
 func TestAddedReposKeepsOnlyWhatIsOnTheCompiledList(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
@@ -107,8 +135,8 @@ const (
 	dnfSecurity = "dnf -q --setopt=*.countme=0 --cacheonly check-update --security"
 )
 
-// The fixtures behind these are made up from the shapes the plan describes:
-// the outage and signature output waits on the lead's containers.
+// The dnf fixtures behind these are made up from the shapes the plan
+// describes: dnf's outage and signature output has not been captured.
 func dnfOwn(refresh, security string) *fakeRunner {
 	run := &fakeRunner{
 		out:  map[string]string{dnfRefresh: refresh, dnfSecurity: security},

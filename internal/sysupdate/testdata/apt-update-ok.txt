@@ -1,3 +1,4 @@
+# Made up from the shapes the plan describes, not captured from a run.
 Hit:1 http://deb.debian.org/debian bookworm InRelease
 Get:2 https://pkgs.tailscale.com/stable/debian bookworm InRelease
 Ign:3 https://pkgs.tailscale.com/stable/debian bookworm/main amd64 Packages

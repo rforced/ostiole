@@ -1,7 +1,10 @@
-Hit:1 http://deb.debian.org/debian bookworm InRelease
-Get:2 https://pkgs.tailscale.com/stable/debian bookworm InRelease [6000 B]
-Err:2 https://pkgs.tailscale.com/stable/debian bookworm InRelease
-  The following signatures couldn't be verified because the public key is not available: NO_PUBKEY 0000000000000000
+# Captured from apt-get -q update on Debian 13 (apt 3.0) on 2026-12-12, with Ostiole's source and no key for it.
+Hit:1 http://deb.debian.org/debian trixie InRelease
+Hit:2 http://deb.debian.org/debian trixie-updates InRelease
+Hit:3 http://deb.debian.org/debian-security trixie-security InRelease
+Get:4 https://pkgs.tailscale.com/stable/debian trixie InRelease
+Err:4 https://pkgs.tailscale.com/stable/debian trixie InRelease
+  Sub-process /usr/bin/sqv returned an error code (1), error message is: Missing key 2596A99EAAB33821893C0A79458CA832957F5868, which is needed to verify signature.
 Reading package lists...
-W: GPG error: https://pkgs.tailscale.com/stable/debian bookworm InRelease: The following signatures couldn't be verified because the public key is not available: NO_PUBKEY 0000000000000000
-E: The repository 'https://pkgs.tailscale.com/stable/debian bookworm InRelease' is not signed.
+W: OpenPGP signature verification failed: https://pkgs.tailscale.com/stable/debian trixie InRelease: Sub-process /usr/bin/sqv returned an error code (1), error message is: Missing key 2596A99EAAB33821893C0A79458CA832957F5868, which is needed to verify signature.
+E: The repository 'https://pkgs.tailscale.com/stable/debian trixie InRelease' is not signed.

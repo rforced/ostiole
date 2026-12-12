@@ -1,1 +1,2 @@
+# Made up from the shapes the plan describes, not captured from a run.
 openssl-libs.x86_64             1:3.2.2-12.el10                 baseos
