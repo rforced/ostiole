@@ -1,12 +1,11 @@
 // Package propose turns a model's reply into a proposal the server can
-// check and show: the prompt and schema that go out, the strict decode that
-// maps stand-ins back, the validation against a copy of the draft and the
-// risk flags the server computes itself.
+// check and show: the context, prompt and schema that go out, the strict
+// decode that reads names against the draft, the validation against a copy of
+// the draft and the risk flags the server computes itself.
 package propose
 
 import (
 	"fmt"
-	"net/netip"
 
 	"ostiole/internal/model"
 )
@@ -34,9 +33,7 @@ type Reason string
 const (
 	// ReasonBadReply is a reply that is not the schema's shape or holds a value in the wrong slot.
 	ReasonBadReply Reason = "bad_reply"
-	// ReasonUnknownStandin is a stand-in that is not in the map or is the wrong kind for its slot.
-	ReasonUnknownStandin Reason = "unknown_standin"
-	// ReasonBadReference is a NEW_k that is undeclared or declared twice, or a placeAfter in another zone.
+	// ReasonBadReference is a name that is not in the draft, a NEW_k that is undeclared or declared twice, or a placeAfter in another zone.
 	ReasonBadReference Reason = "bad_reference"
 	// ReasonTruncated is a reply that ends before its JSON does.
 	ReasonTruncated Reason = "truncated_reply"
@@ -85,18 +82,10 @@ type Item struct {
 	// PlaceAfter is where a rule goes in its zone: empty for the end, "top",
 	// or the id of an existing rule in the same zone.
 	PlaceAfter string
-	// Invented lists the literals the model wrote where it was given none.
+	// Invented lists the addresses and prefixes the model wrote that are in
+	// neither the context nor the question. Flags fills it.
 	Invented []string
 	Flags    []Flag
-
-	hosts []string
-	owned []ownedAddr
-}
-
-// ownedAddr is a typed address that belongs to a known host.
-type ownedAddr struct {
-	host string
-	addr netip.Addr
 }
 
 // Value is the model type the editor dialog is prefilled with.
@@ -114,8 +103,8 @@ func (it *Item) Value() any {
 	return nil
 }
 
-// Proposal is a decoded reply, every stand-in mapped back. No items means
-// the model asked back or declined.
+// Proposal is a decoded reply. No items means the model asked back or
+// declined.
 type Proposal struct {
 	Explanation string
 	Warnings    []string

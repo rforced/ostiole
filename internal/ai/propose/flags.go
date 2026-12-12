@@ -5,20 +5,26 @@ import (
 	"slices"
 	"strings"
 
-	"ostiole/internal/ai/pseudo"
 	"ostiole/internal/model"
 )
 
-// Flags sets each item's risk flags from the mapped items and the draft.
-// The model's own claims are never read. It replaces any earlier flags.
-func Flags(draft *model.Config, p *Proposal, m *pseudo.Map) {
+// Flags sets each item's risk flags from the proposed items, the draft, the
+// leased devices, the addresses the context held and the question as typed.
+// The model's own claims are never read. It replaces any earlier flags and
+// fills each item's Invented list.
+func Flags(draft *model.Config, p *Proposal, devs []Device, addrs AddrSet, question string) {
 	if p == nil {
 		return
 	}
+	if draft == nil {
+		draft = &model.Config{}
+	}
 	static := staticAddrs(draft)
+	leases := leasesOf(devs)
+	typed, typedAs := questionLiterals(question)
 	for i := range p.Items {
 		it := &p.Items[i]
-		it.Flags = nil
+		it.Flags, it.Invented = nil, nil
 		add := func(code, text string) { it.Flags = append(it.Flags, Flag{Code: code, Text: text}) }
 		switch it.Kind {
 		case KindRule:
@@ -27,27 +33,41 @@ func Flags(draft *model.Config, p *Proposal, m *pseudo.Map) {
 			forwardFlags(draft, it.Forward, add)
 		}
 		var dynamic, named []Flag
-		for _, tok := range it.hosts {
-			v, err := m.Resolve(tok, pseudo.Host)
-			if err != nil {
+		seen := map[netip.Prefix]bool{}
+		for _, lit := range itemAddrs(it) {
+			if strings.TrimSpace(lit) == "" {
 				continue
 			}
-			who := hostLabel(v.Name, v.Addrs...)
-			if !slices.ContainsFunc(v.Addrs, static.has) {
-				dynamic = append(dynamic, Flag{FlagDynamicTarget, who + " has no static mapping, so this breaks when its address changes."})
+			invent := func() {
+				if !slices.Contains(it.Invented, lit) {
+					it.Invented = append(it.Invented, lit)
+				}
 			}
-			if m.LeaseNamed(tok) {
-				named = append(named, Flag{FlagSelfNamedDevice, who + " is known only by a name the device chose for itself."})
-			}
-		}
-		for _, o := range it.owned {
-			v, err := m.Resolve(o.host, pseudo.Host)
-			if err != nil || static.has(o.addr) {
+			c, ok := canon(lit)
+			if !ok {
+				invent()
 				continue
 			}
-			text := hostLabel(v.Name, o.addr) + " has no static mapping, so this breaks when its address changes."
-			if !slices.ContainsFunc(dynamic, func(f Flag) bool { return f.Text == text }) {
-				dynamic = append(dynamic, Flag{FlagDynamicTarget, text})
+			// A prefix written with host bits names its network, but the
+			// editor shows the host, so the question must have typed it so.
+			if p, err := netip.ParsePrefix(strings.TrimSpace(lit)); err == nil && p != p.Masked() && !typedAs[p] {
+				invent()
+			}
+			if seen[c] {
+				continue
+			}
+			seen[c] = true
+			if !addrs[c] && !typed[c] {
+				invent()
+			}
+			a := c.Addr()
+			lease, leased := leases[a]
+			if !c.IsSingleIP() || !leased || static.has(a) {
+				continue
+			}
+			dynamic = append(dynamic, Flag{FlagDynamicTarget, a.String() + " is a leased address with no static mapping, so this breaks when it changes."})
+			if lease != "" && !typed[c] {
+				named = append(named, Flag{FlagSelfNamedDevice, a.String() + " is leased to a device that calls itself " + lease + ". No static mapping or host override names this address."})
 			}
 		}
 		it.Flags = append(append(it.Flags, dynamic...), named...)
@@ -58,6 +78,50 @@ func Flags(draft *model.Config, p *Proposal, m *pseudo.Map) {
 			add(FlagNoEffect, "Outbound rules are only read in hybrid and manual mode; this router has outbound NAT disabled.")
 		}
 	}
+}
+
+// leasesOf maps each leased address to the name its client chose, empty when
+// it chose none.
+func leasesOf(devs []Device) map[netip.Addr]string {
+	out := map[netip.Addr]string{}
+	for _, d := range devs {
+		name := bound(d.Name, maxDeviceName)
+		for _, a := range d.Addrs {
+			c, ok := canonAddr(a)
+			if !ok {
+				continue
+			}
+			if old, dup := out[c.Addr()]; !dup || old == "" {
+				out[c.Addr()] = name
+			}
+		}
+	}
+	return out
+}
+
+// itemAddrs are the addresses and prefixes an item holds, as written.
+func itemAddrs(it *Item) []string {
+	var out []string
+	switch it.Kind {
+	case KindAlias:
+		if it.Alias.Type == model.AliasHosts {
+			for _, e := range it.Alias.Entries {
+				if !model.IsURLEntry(e) {
+					out = append(out, e)
+				}
+			}
+		}
+	case KindRule:
+		out = append(slices.Clone(it.Rule.Source.Addresses), it.Rule.Destination.Addresses...)
+	case KindPortForward:
+		out = []string{it.Forward.Target}
+	case KindOutboundRule:
+		out = append(slices.Clone(it.Outbound.Source), it.Outbound.Destination...)
+		if it.Outbound.Address != "" {
+			out = append(out, it.Outbound.Address)
+		}
+	}
+	return out
 }
 
 // forwardFlags: a forward translates every packet that enters its zone on
@@ -144,7 +208,9 @@ func aliasOf(draft *model.Config, p *Proposal, name string) *model.Alias {
 }
 
 // namesRouter reports whether a destination is the router or lists one of
-// its interface addresses, alone or inside a prefix. A /0 prefix is any.
+// its interface addresses, alone or inside a prefix. A /0 prefix is any. A
+// zone is dropped, as the ruleset drops it, so a draft entry written with
+// one still names the router.
 func namesRouter(draft *model.Config, p *Proposal, d model.Endpoint) bool {
 	if d.Self {
 		return !d.NotAddresses
@@ -161,7 +227,7 @@ func namesRouter(draft *model.Config, p *Proposal, d model.Endpoint) bool {
 			return slices.ContainsFunc(routers, pf.Contains)
 		}
 		a, err := netip.ParseAddr(s)
-		return err == nil && slices.Contains(routers, a)
+		return err == nil && slices.Contains(routers, a.WithZone(""))
 	})
 }
 
@@ -259,7 +325,7 @@ func staticAddrs(c *model.Config) staticSet {
 	out := staticSet{}
 	add := func(s string) {
 		if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil {
-			out[a.Unmap()] = true
+			out[a.WithZone("").Unmap()] = true
 		}
 	}
 	for _, l := range c.Services.DHCP.StaticLeases {
@@ -272,18 +338,4 @@ func staticAddrs(c *model.Config) staticSet {
 		add(h.IP)
 	}
 	return out
-}
-
-func hostLabel(name string, addrs ...netip.Addr) string {
-	var addr string
-	if len(addrs) > 0 {
-		addr = addrs[0].Unmap().String()
-	}
-	switch {
-	case name == "":
-		return addr
-	case addr == "":
-		return name
-	}
-	return name + " (" + addr + ")"
 }

@@ -13,7 +13,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"ostiole/internal/ai/pseudo"
 	"ostiole/internal/model"
 )
 
@@ -81,30 +80,15 @@ type wireOutbound struct {
 	Description string   `json:"description"`
 }
 
-// looseRe finds token-shaped text with any digits, as pseudo's Text does, so
-// a stand-in that is not in the map is refused rather than passed on.
-var looseRe = regexp.MustCompile(`(?:ZONE|IFACE|NET|HOST|ADDR|MAC|DUID|ALIAS|DOMAIN|NAME|SCHED|GW|PEER|RULE|FWD|ONAT|NEW)_[0-9]+`)
-
 var refRe = regexp.MustCompile(`^NEW_[1-9][0-9]{0,3}$`)
 
-// tokenSpans are the token-shaped runs in s that no ASCII letter or digit
-// precedes. An underscore may.
-func tokenSpans(s string) [][]int {
-	var out [][]int
-	for _, loc := range looseRe.FindAllStringIndex(s, -1) {
-		if loc[0] > 0 && isASCIIAlnum(s[loc[0]-1]) {
-			continue
-		}
-		out = append(out, loc)
-	}
-	return out
-}
+// newRe finds what free text may name an alias of the same reply by.
+var newRe = regexp.MustCompile(`NEW_[0-9]+`)
 
-func isASCIIAlnum(c byte) bool {
-	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+// isNameByte is a byte of a name: a ref inside a longer word is no ref.
+func isNameByte(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
 }
-
-func hasToken(s string) bool { return len(tokenSpans(s)) > 0 }
 
 func fail(r Reason, at string) error { return &Error{Reason: r, Path: at} }
 
@@ -117,15 +101,15 @@ var (
 )
 
 type decoder struct {
-	m     *pseudo.Map
+	draft *model.Config
 	names map[string]string
-	cur   *Item
 }
 
-// Decode reads a reply strictly and maps every stand-in back through m. Any
-// unknown or wrong-kind stand-in, undeclared NEW_k or value in the wrong slot
-// refuses the whole reply with an *Error: there is no partial proposal.
-func Decode(reply []byte, m *pseudo.Map) (*Proposal, error) {
+// Decode reads a reply strictly against the draft. A name that is not in the
+// draft, an undeclared NEW_k in an alias slot, a zoned address or a value in
+// the wrong slot refuses the whole reply with an *Error: there is no partial
+// proposal. An undeclared NEW_k in free text is plain text.
+func Decode(reply []byte, draft *model.Config) (*Proposal, error) {
 	var w wireReply
 	dec := json.NewDecoder(bytes.NewReader(reply))
 	dec.DisallowUnknownFields()
@@ -138,7 +122,10 @@ func Decode(reply []byte, m *pseudo.Map) (*Proposal, error) {
 	if _, err := dec.Token(); err != io.EOF || w.Items == nil || len(w.Items) > MaxItems {
 		return nil, fail(ReasonBadReply, "")
 	}
-	d := &decoder{m: m, names: map[string]string{}}
+	if draft == nil {
+		draft = &model.Config{}
+	}
+	d := &decoder{draft: draft, names: map[string]string{}}
 	for i, it := range w.Items {
 		at := fmt.Sprintf("items[%d]", i)
 		if !it.valid() {
@@ -154,11 +141,7 @@ func Decode(reply []byte, m *pseudo.Map) (*Proposal, error) {
 		if _, dup := d.names[ref]; dup {
 			return nil, fail(ReasonBadReference, at+".alias.ref")
 		}
-		name, bad := d.aliasName(it.Alias.Name)
-		if bad != nil {
-			bad.Path = at + ".alias.name"
-			return nil, bad
-		}
+		name := tidy(it.Alias.Name, false)
 		if name == "" {
 			return nil, fail(ReasonBadReply, at+".alias.name")
 		}
@@ -176,43 +159,13 @@ func Decode(reply []byte, m *pseudo.Map) (*Proposal, error) {
 		}
 		p.Items = append(p.Items, item)
 	}
-	var err error
-	if p.Explanation, err = d.free(w.Explanation, "explanation", true); err != nil {
-		return nil, err
-	}
-	for i, s := range w.Warnings {
-		s, err = d.free(s, fmt.Sprintf("warnings[%d]", i), false)
-		if err != nil {
-			return nil, err
-		}
-		if s != "" && len(p.Warnings) < MaxItems {
+	p.Explanation = d.free(w.Explanation, true)
+	for _, s := range w.Warnings {
+		if s = d.free(s, false); s != "" && len(p.Warnings) < MaxItems {
 			p.Warnings = append(p.Warnings, s)
 		}
 	}
 	return p, nil
-}
-
-// aliasName maps a new alias's name. A withheld word is accepted only as the
-// whole name, lower-cased since alias names are; the validator judges it.
-func (d *decoder) aliasName(s string) (string, *Error) {
-	whole := strings.TrimSpace(s)
-	if _, ok := pseudo.ParseToken(whole); ok && d.m.Withheld(whole) {
-		word, err := d.m.Text(whole)
-		if err != nil {
-			return "", &Error{Reason: ReasonUnknownStandin}
-		}
-		return tidy(strings.ToLower(word), false), nil
-	}
-	for _, loc := range tokenSpans(s) {
-		if d.m.Withheld(s[loc[0]:loc[1]]) {
-			return "", &Error{Reason: ReasonBadReference}
-		}
-	}
-	name, err := d.m.Text(s)
-	if err != nil {
-		return "", &Error{Reason: ReasonUnknownStandin}
-	}
-	return tidy(name, false), nil
 }
 
 func (it *wireItem) valid() bool {
@@ -228,7 +181,6 @@ func (it *wireItem) valid() bool {
 
 func (d *decoder) item(w wireItem) (Item, error) {
 	item := Item{Kind: w.Kind}
-	d.cur = &item
 	var err error
 	switch w.Kind {
 	case KindAlias:
@@ -260,8 +212,8 @@ func (d *decoder) alias(w *wireAlias) (*model.Alias, error) {
 	if a.Entries == nil {
 		a.Entries = []string{}
 	}
-	a.Description, err = d.free(w.Description, "alias.description", false)
-	return a, err
+	a.Description = d.free(w.Description, false)
+	return a, nil
 }
 
 func (d *decoder) endpoint(w wireEndpoint, at string) (e model.Endpoint, err error) {
@@ -282,15 +234,15 @@ func (d *decoder) endpoint(w wireEndpoint, at string) (e model.Endpoint, err err
 }
 
 func (d *decoder) rule(w *wireRule) (*model.Rule, string, error) {
-	zone, err := d.stand(w.Zone, pseudo.Zone, "rule.zone")
+	zone, err := d.name(w.Zone, d.hasZone, "rule.zone")
 	if err != nil {
 		return nil, "", err
 	}
-	r := &model.Rule{Enabled: true, Zone: zone.Name, Log: w.Log}
-	if r.DestZone, err = d.optStand(w.DestZone, pseudo.Zone, "rule.destZone"); err != nil {
+	r := &model.Rule{Enabled: true, Zone: zone, Log: w.Log}
+	if r.DestZone, err = d.optName(w.DestZone, d.hasZone, "rule.destZone"); err != nil {
 		return nil, "", err
 	}
-	if r.Schedule, err = d.optStand(w.Schedule, pseudo.Sched, "rule.schedule"); err != nil {
+	if r.Schedule, err = d.optName(w.Schedule, d.hasSchedule, "rule.schedule"); err != nil {
 		return nil, "", err
 	}
 	if !slices.Contains(actions, model.Action(w.Action)) {
@@ -306,22 +258,20 @@ func (d *decoder) rule(w *wireRule) (*model.Rule, string, error) {
 	if r.Destination, err = d.endpoint(w.Destination, "rule.destination"); err != nil {
 		return nil, "", err
 	}
-	if r.Description, err = d.free(w.Description, "rule.description", false); err != nil {
-		return nil, "", err
-	}
-	place, err := d.place(w.PlaceAfter, zone.Name, "rule.placeAfter")
+	r.Description = d.free(w.Description, false)
+	place, err := d.place(w.PlaceAfter, zone, "rule.placeAfter")
 	return r, place, err
 }
 
 func (d *decoder) forward(w *wireForward) (*model.PortForward, error) {
-	zone, err := d.stand(w.Zone, pseudo.Zone, "portForward.zone")
+	zone, err := d.name(w.Zone, d.hasZone, "portForward.zone")
 	if err != nil {
 		return nil, err
 	}
 	if !slices.Contains(fwdProtocols, model.Protocol(w.Protocol)) {
 		return nil, fail(ReasonBadReply, "portForward.protocol")
 	}
-	f := &model.PortForward{Enabled: true, Zone: zone.Name, Protocol: model.Protocol(w.Protocol), Reflection: w.Reflection}
+	f := &model.PortForward{Enabled: true, Zone: zone, Protocol: model.Protocol(w.Protocol), Reflection: w.Reflection}
 	if f.Ports, err = d.clearList(w.Ports, maxAddresses, "portForward.ports"); err != nil {
 		return nil, err
 	}
@@ -331,16 +281,16 @@ func (d *decoder) forward(w *wireForward) (*model.PortForward, error) {
 	if f.TargetPort, err = d.clear(w.TargetPort, "portForward.targetPort"); err != nil {
 		return nil, err
 	}
-	f.Description, err = d.free(w.Description, "portForward.description", false)
-	return f, err
+	f.Description = d.free(w.Description, false)
+	return f, nil
 }
 
 func (d *decoder) outbound(w *wireOutbound) (*model.OutboundRule, error) {
-	zone, err := d.stand(w.Zone, pseudo.Zone, "outboundRule.zone")
+	zone, err := d.name(w.Zone, d.hasZone, "outboundRule.zone")
 	if err != nil {
 		return nil, err
 	}
-	o := &model.OutboundRule{Enabled: true, Zone: zone.Name, NoNAT: w.NoNAT}
+	o := &model.OutboundRule{Enabled: true, Zone: zone, NoNAT: w.NoNAT}
 	if o.Source, err = d.addresses(w.Source, maxAddresses, false, "outboundRule.source"); err != nil {
 		return nil, err
 	}
@@ -352,50 +302,53 @@ func (d *decoder) outbound(w *wireOutbound) (*model.OutboundRule, error) {
 			return nil, err
 		}
 	}
-	o.Description, err = d.free(w.Description, "outboundRule.description", false)
-	return o, err
+	o.Description = d.free(w.Description, false)
+	return o, nil
 }
 
-func (d *decoder) stand(s string, want pseudo.Kind, at string) (pseudo.Value, error) {
-	s = strings.TrimSpace(s)
-	if _, ok := pseudo.ParseToken(s); !ok {
-		if hasToken(s) {
-			return pseudo.Value{}, fail(ReasonBadReply, at)
-		}
-		return pseudo.Value{}, fail(ReasonUnknownStandin, at)
-	}
-	if d.m.Withheld(s) {
-		return pseudo.Value{}, fail(ReasonBadReference, at)
-	}
-	v, err := d.m.Resolve(s, want)
-	if err != nil {
-		return v, fail(ReasonUnknownStandin, at)
-	}
-	return v, nil
+func (d *decoder) hasZone(s string) bool {
+	_, ok := d.draft.Zone(s)
+	return ok
 }
 
-func (d *decoder) optStand(s string, want pseudo.Kind, at string) (string, error) {
+func (d *decoder) hasSchedule(s string) bool {
+	_, ok := d.draft.Schedule(s)
+	return ok
+}
+
+// name reads a slot that takes the name of something in the draft.
+func (d *decoder) name(s string, has func(string) bool, at string) (string, error) {
+	if s = strings.TrimSpace(s); !has(s) {
+		return "", fail(ReasonBadReference, at)
+	}
+	return s, nil
+}
+
+func (d *decoder) optName(s string, has func(string) bool, at string) (string, error) {
 	if strings.TrimSpace(s) == "" {
 		return "", nil
 	}
-	v, err := d.stand(s, want, at)
-	return v.Name, err
+	return d.name(s, has, at)
 }
 
+// aliasSlot reads the ref of an alias of this reply, which wins over a draft
+// alias of the same name, or else the name of one in the draft.
 func (d *decoder) aliasSlot(s, at string) (string, error) {
 	s = strings.TrimSpace(s)
-	if refRe.MatchString(s) {
-		name, ok := d.names[s]
-		if !ok {
-			return "", fail(ReasonBadReference, at)
-		}
+	if s == "" {
+		return "", nil
+	}
+	if name, ok := d.names[s]; ok && refRe.MatchString(s) {
 		return name, nil
 	}
-	return d.optStand(s, pseudo.Alias, at)
+	if _, ok := d.draft.Alias(s); ok {
+		return s, nil
+	}
+	return "", fail(ReasonBadReference, at)
 }
 
-// place maps placeAfter: a rule in another zone has no place in this zone's
-// order. A rule whose id is "top" would read as the keyword, so it is refused.
+// place reads placeAfter: a rule in another zone has no place in this zone's
+// order. The words top and bottom are the keywords, never a rule's id.
 func (d *decoder) place(s, zone, at string) (string, error) {
 	switch s = strings.TrimSpace(s); s {
 	case "", "bottom":
@@ -403,14 +356,12 @@ func (d *decoder) place(s, zone, at string) (string, error) {
 	case "top":
 		return "top", nil
 	}
-	v, err := d.stand(s, pseudo.Rule, at)
-	if err != nil {
-		return "", err
+	for _, r := range d.draft.Rules {
+		if r.ID == s && r.Zone == zone {
+			return s, nil
+		}
 	}
-	if v.Zone != zone || v.Name == "top" || v.Name == "bottom" {
-		return "", fail(ReasonBadReference, at)
-	}
-	return v.Name, nil
+	return "", fail(ReasonBadReference, at)
 }
 
 func (d *decoder) addresses(list []string, limit int, urls bool, at string) ([]string, error) {
@@ -419,77 +370,22 @@ func (d *decoder) addresses(list []string, limit int, urls bool, at string) ([]s
 	}
 	var out []string
 	for _, s := range list {
-		got, err := d.address(s, pseudo.Address, urls, at)
-		if err != nil {
-			return nil, err
+		s = strings.TrimSpace(s)
+		if !parsesAsLiteral(s, urls) {
+			return nil, fail(ReasonBadReply, at)
 		}
-		for _, g := range got {
-			if !slices.Contains(out, g) {
-				out = append(out, g)
-			}
+		if !slices.Contains(out, s) {
+			out = append(out, s)
 		}
 	}
 	return out, nil
 }
 
-// address maps one address slot: exactly one stand-in, or a literal that
-// parses. A token is never looked for inside a longer value.
-func (d *decoder) address(s string, want pseudo.Kind, urls bool, at string) ([]string, error) {
-	s = strings.TrimSpace(s)
-	if hasToken(s) {
-		if _, ok := pseudo.ParseToken(s); !ok {
-			return nil, fail(ReasonBadReply, at)
-		}
-		if d.m.Withheld(s) {
-			return nil, fail(ReasonBadReference, at)
-		}
-		v, err := d.m.Resolve(s, want)
-		if err != nil {
-			return nil, fail(ReasonUnknownStandin, at)
-		}
-		if v.Kind != pseudo.Host {
-			if v.Literal == "" {
-				return nil, fail(ReasonBadReply, at)
-			}
-			if v.Kind == pseudo.Addr && len(v.Addrs) == 1 {
-				d.own(v)
-			}
-			return []string{v.Literal}, nil
-		}
-		if len(v.Addrs) == 0 {
-			return nil, fail(ReasonBadReply, at)
-		}
-		d.note(s)
-		out := make([]string, len(v.Addrs))
-		for i, a := range v.Addrs {
-			out[i] = a.Unmap().String()
-		}
-		return out, nil
-	}
-	if !parsesAsLiteral(s, urls) {
-		return nil, fail(ReasonBadReply, at)
-	}
-	if !slices.Contains(d.cur.Invented, s) {
-		d.cur.Invented = append(d.cur.Invented, s)
-	}
-	return []string{s}, nil
-}
-
-func (d *decoder) note(host string) {
-	if host != "" && !slices.Contains(d.cur.hosts, host) {
-		d.cur.hosts = append(d.cur.hosts, host)
-	}
-}
-
-func (d *decoder) own(v pseudo.Value) {
-	if host := d.m.Owner(v.Token); host != "" {
-		d.cur.owned = append(d.cur.owned, ownedAddr{host, v.Addrs[0]})
-	}
-}
-
+// parsesAsLiteral lets an address or a prefix through, and a URL where the
+// slot is an alias entry, so that Check can refuse it with its own words.
 func parsesAsLiteral(s string, urls bool) bool {
-	if _, err := netip.ParseAddr(s); err == nil {
-		return true
+	if a, err := netip.ParseAddr(s); err == nil {
+		return a.Zone() == ""
 	}
 	if _, err := netip.ParsePrefix(s); err == nil {
 		return true
@@ -497,28 +393,17 @@ func parsesAsLiteral(s string, urls bool) bool {
 	return urls && model.IsURLEntry(s) && utf8.RuneCountInString(s) <= maxText
 }
 
-// single maps a slot that takes one address. A host with several gives its
-// first IPv4 address, else its first.
+// single reads a slot that takes one address.
 func (d *decoder) single(s, at string) (string, error) {
-	list, err := d.address(s, pseudo.Host|pseudo.Addr, false, at)
-	if err != nil {
-		return "", err
-	}
-	pick := list[0]
-	for _, a := range list {
-		if p, err := netip.ParseAddr(a); err == nil && p.Unmap().Is4() {
-			pick = a
-			break
-		}
-	}
-	if _, err := netip.ParseAddr(pick); err != nil {
+	s = strings.TrimSpace(s)
+	if a, err := netip.ParseAddr(s); err != nil || a.Zone() != "" {
 		return "", fail(ReasonBadReply, at)
 	}
-	return pick, nil
+	return s, nil
 }
 
 func (d *decoder) clear(s, at string) (string, error) {
-	if s = strings.TrimSpace(s); hasToken(s) || utf8.RuneCountInString(s) > maxText {
+	if s = strings.TrimSpace(s); utf8.RuneCountInString(s) > maxText {
 		return "", fail(ReasonBadReply, at)
 	}
 	return s, nil
@@ -539,35 +424,31 @@ func (d *decoder) clearList(list []string, limit int, at string) ([]string, erro
 	return out, nil
 }
 
-// free maps the stand-ins and NEW_k refs in free text to real names in one
-// pass, so a name put in is never scanned again, then strips control
-// characters and caps the length.
-func (d *decoder) free(s, at string, multiline bool) (string, error) {
+// free replaces each NEW_k the reply declared with its alias's name, in one
+// pass so a name put in is never read again, then tidies the text. Any other
+// NEW_k is plain text.
+func (d *decoder) free(s string, multiline bool) string {
 	var b strings.Builder
 	done := 0
-	for _, loc := range tokenSpans(s) {
-		tok := s[loc[0]:loc[1]]
-		shown := ""
-		if strings.HasPrefix(tok, "NEW_") {
-			name, ok := d.names[tok]
-			if !ok {
-				return "", fail(ReasonBadReference, at)
-			}
-			shown = name
-		} else {
-			var err error
-			if shown, err = d.m.Text(tok); err != nil {
-				return "", fail(ReasonUnknownStandin, at)
-			}
+	for _, loc := range newRe.FindAllStringIndex(s, -1) {
+		if loc[0] > 0 && isNameByte(s[loc[0]-1]) || loc[1] < len(s) && isNameByte(s[loc[1]]) {
+			continue
+		}
+		name, ok := d.names[s[loc[0]:loc[1]]]
+		if !ok {
+			continue
 		}
 		b.WriteString(s[done:loc[0]])
-		b.WriteString(shown)
+		b.WriteString(name)
 		done = loc[1]
 	}
 	b.WriteString(s[done:])
-	return tidy(b.String(), multiline), nil
+	return tidy(b.String(), multiline)
 }
 
+// tidy removes control characters, format characters, the line and paragraph
+// separators and invalid UTF-8, since a device's own name can come back in
+// the model's text, then caps the length.
 func tidy(s string, multiline bool) string {
 	s = strings.Map(func(r rune) rune {
 		switch {
@@ -575,12 +456,11 @@ func tidy(s string, multiline bool) string {
 			return r
 		case r == '\n' || r == '\t':
 			return ' '
-		case unicode.IsControl(r), r == '\u200e', r == '\u200f',
-			r >= '\u202a' && r <= '\u202e', r >= '\u2066' && r <= '\u2069':
+		case unicode.IsControl(r), unicode.Is(unicode.Cf, r), r == '\u2028', r == '\u2029':
 			return -1
 		}
 		return r
-	}, s)
+	}, strings.ToValidUTF8(s, ""))
 	s = strings.TrimSpace(s)
 	if utf8.RuneCountInString(s) > maxText {
 		s = string([]rune(s)[:maxText])

@@ -14,7 +14,6 @@ import (
 
 	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/ai/propose"
-	"ostiole/internal/ai/pseudo"
 	"ostiole/internal/audit"
 	"ostiole/internal/logging"
 	"ostiole/internal/model"
@@ -29,10 +28,13 @@ func (a *api) registerAIAsk(mux *router) {
 	mux.HandleFunc("POST /api/v1/ai/ask", a.write(a.needAI(a.aiAsk)))
 }
 
-// aiPlan is one question as it would go out: the map that stands for the
-// draft, the two messages and the text and hash the preview shows.
+// aiPlan is one question as it would go out: the devices, the addresses the
+// context held and the question, which the flags read, and the two messages
+// and the text and hash the preview shows.
 type aiPlan struct {
-	m            *pseudo.Map
+	devs         []propose.Device
+	addrs        propose.AddrSet
+	question     string
 	system, user string
 	preview      aiPreviewReply
 }
@@ -51,10 +53,8 @@ func aiInput(question string, draft *draftConfig) (string, *model.Config, error)
 // aiDevices is the live DHCP leases, each with the name its client chose and
 // when the lease was last renewed: its expiry less its pool's lease time, the
 // time the lease table shows. The static leases and the host overrides are in
-// the draft, which the map reads itself. An IPv6 lease carries the client's
-// DUID, and the map joins it to the host that owns the MAC inside it when
-// both were served on the same link.
-func (a *api) aiDevices() []pseudo.Device {
+// the draft, which the context reads itself.
+func (a *api) aiDevices() []propose.Device {
 	if a.services == nil {
 		return nil
 	}
@@ -72,70 +72,30 @@ func (a *api) aiDevices() []pseudo.Device {
 	}
 	links, _ := discover()
 	rows := leaseRows(cfg, file, links, nil, time.Now())
-	devs := make([]pseudo.Device, 0, len(rows))
+	devs := make([]propose.Device, 0, len(rows))
 	for _, l := range rows {
 		ip, err := netip.ParseAddr(l.IP)
 		if err != nil {
 			continue
 		}
-		d := pseudo.Device{Name: l.Hostname, Addrs: []netip.Addr{ip.Unmap()}, MAC: l.MAC, Source: pseudo.Lease, Iface: l.Interface, Seen: l.Renewed}
-		if l.Family == 6 {
-			d.DUID = l.ClientID
-		}
-		devs = append(devs, d)
+		devs = append(devs, propose.Device{Name: l.Hostname, Addrs: []netip.Addr{ip.Unmap()}, MAC: l.MAC, Iface: l.Interface, Seen: l.Renewed})
 	}
 	return devs
 }
 
-// aiPrivateNames are the account names and the API token names: words that
-// name somebody here but are in no draft. Only names, never the hashes.
-func (a *api) aiPrivateNames() []string {
-	var names []string
-	if a.auth != nil {
-		names = a.auth.Usernames()
-	}
-	if a.tokens != nil {
-		for _, t := range a.tokens.List() {
-			names = append(names, t.Name)
-		}
-	}
-	return names
-}
-
-// planAI builds the stand-ins for the draft and the question and the text
-// that would go out in the request shape mode. The same draft, devices,
-// question and mode give the same text, which is what the hash relies on. A
-// question the scanner will not send is a 400 with its message. It never
-// reads the settings, so the text and the request shape of one ask come from
-// one snapshot.
-func (a *api) planAI(cfg *model.Config, question string, mode endpoint.Mode) (*aiPlan, error) {
-	m := pseudo.Build(cfg, a.aiDevices())
-	m.AddPrivate(a.aiPrivateNames()...)
-	text, ambiguous, err := m.Question(question)
-	if ref, ok := errors.AsType[*pseudo.Refusal](err); ok {
-		return nil, &badRequest{errors.New(ref.Msg)}
-	}
-	if err != nil {
-		return nil, err
-	}
-	background, truncated := m.Context()
-	system, user := propose.Prompt(background, text, mode)
+// planAI builds the context for the draft and the text that would go out in
+// the request shape mode. The same draft, devices, question and mode give the
+// same text, which is what the hash relies on. It never reads the settings,
+// so the text and the request shape of one ask come from one snapshot.
+func (a *api) planAI(cfg *model.Config, question string, mode endpoint.Mode) *aiPlan {
+	devs := a.aiDevices()
+	background, addrs, truncated := propose.Context(cfg, devs)
+	system, user := propose.Prompt(background, question, mode)
 	outgoing := "System:\n" + system + "\n\nUser:\n" + user
 	sum := sha256.Sum256([]byte(outgoing))
-	if ambiguous == nil {
-		ambiguous = []string{}
-	}
-	over := m.DeviceOver()
-	if over == nil {
-		over = []string{}
-	}
-	masked := []aiMasked{}
-	for _, w := range m.Masked() {
-		masked = append(masked, aiMasked{Word: w.Word, StandIn: w.StandIn})
-	}
-	return &aiPlan{m: m, system: system, user: user, preview: aiPreviewReply{
-		Text: outgoing, Hash: hex.EncodeToString(sum[:]), Truncated: truncated, Ambiguous: ambiguous, DeviceOver: over, Masked: masked,
-	}}, nil
+	return &aiPlan{devs: devs, addrs: addrs, question: question, system: system, user: user, preview: aiPreviewReply{
+		Text: outgoing, Hash: hex.EncodeToString(sum[:]), Truncated: truncated,
+	}}
 }
 
 // aiPreview sends nothing.
@@ -151,15 +111,12 @@ func (a *api) aiPreview(w http.ResponseWriter, r *http.Request) error {
 	if err := a.limits.take("preview", a.limiterKey(r)); err != nil {
 		return err
 	}
-	plan, err := a.planAI(cfg, question, a.assistant.Store.Get().Mode)
-	if err != nil {
-		return err
-	}
+	plan := a.planAI(cfg, question, a.assistant.Store.Get().Mode)
 	writeJSON(w, http.StatusOK, plan.preview)
 	return nil
 }
 
-// aiAsk sends the pseudonymised question to the model and answers with the
+// aiAsk sends the question and the context to the model and answers with the
 // proposal the server checked, or why there is none. It calls the endpoint
 // only for the feature that is on with an endpoint, a model and a probed mode
 // saved, after every local check, and makes one call in the stored mode: a
@@ -179,12 +136,8 @@ func (a *api) aiAsk(w http.ResponseWriter, r *http.Request) error {
 		who:  a.limiterKey(r),
 		user: a.actor(r).Name,
 		plan: func(mode endpoint.Mode) (string, string, string, error) {
-			p, err := a.planAI(cfg, question, mode)
-			if err != nil {
-				return "", "", "", err
-			}
-			plan = p
-			return p.system, p.user, p.preview.Hash, nil
+			plan = a.planAI(cfg, question, mode)
+			return plan.system, plan.user, plan.preview.Hash, nil
 		},
 		schema:      propose.Schema(),
 		previewHash: req.PreviewHash,
@@ -205,7 +158,7 @@ func (a *api) aiAsk(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	defer log.write(r.Context(), a.assistant.Log)
-	out := aiAskReply{Model: log.model, Truncated: plan.preview.Truncated, Masked: plan.preview.Masked, Usage: &aiUsage{In: reply.Usage.In, Out: reply.Usage.Out}}
+	out := aiAskReply{Model: log.model, Truncated: plan.preview.Truncated, Usage: &aiUsage{In: reply.Usage.In, Out: reply.Usage.Out}}
 	finish := func(status aiAskStatus, reason string) error {
 		out.Status, out.Reason = status, reason
 		log.outcome, log.reason = string(status), reason
@@ -218,7 +171,7 @@ func (a *api) aiAsk(w http.ResponseWriter, r *http.Request) error {
 	case reply.Truncated:
 		return finish(aiAskFailed, string(propose.ReasonTruncated))
 	}
-	p, err := propose.Decode([]byte(reply.Text), plan.m)
+	p, err := propose.Decode([]byte(reply.Text), cfg)
 	if err != nil {
 		reason := propose.ReasonBadReply
 		if pe, ok := errors.AsType[*propose.Error](err); ok {
@@ -235,7 +188,7 @@ func (a *api) aiAsk(w http.ResponseWriter, r *http.Request) error {
 		return finish(aiAskInvalid, "")
 	}
 	out.Explanation, out.Warnings = p.Explanation, p.Warnings
-	propose.Flags(cfg, p, plan.m)
+	propose.Flags(cfg, p, plan.devs, plan.addrs, plan.question)
 	out.Items = make([]aiItem, len(p.Items))
 	for i := range p.Items {
 		it := &p.Items[i]
@@ -253,7 +206,7 @@ func (a *api) aiAsk(w http.ResponseWriter, r *http.Request) error {
 
 // askLog is the daemon's line for one ask: who, which endpoint host and model,
 // how many tokens it counted and how it ended. It never holds the question,
-// the outgoing text, the reply, the map or the endpoint's path.
+// the outgoing text, the reply or the endpoint's path.
 type askLog struct {
 	kind, user, host, model string
 	start                   time.Time

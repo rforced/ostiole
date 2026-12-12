@@ -1,17 +1,31 @@
 package propose
 
 import (
+	"fmt"
+	"net/netip"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
-	"ostiole/internal/ai/pseudo"
 	"ostiole/internal/model"
 )
 
+// codesWithout lists an item's flag codes less the ones named.
+func codesWithout(it Item, skip ...string) []string {
+	var out []string
+	for _, c := range codes(it) {
+		if !slices.Contains(skip, c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 func TestFlagsOnRules(t *testing.T) {
-	cfg, m := fixture(t)
+	cfg, devs := fixture(t)
 	mgmt := cfg.System.Management
 	if mgmt.WebPort == 0 || mgmt.SSHPort != 22 {
 		t.Fatalf("management ports = %+v", mgmt)
@@ -95,16 +109,43 @@ func TestFlagsOnRules(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			p := &Proposal{Items: []Item{ruleItem(c.zone, c.f)}}
-			Flags(cfg, p, m)
-			if got := codes(p.Items[0]); !reflect.DeepEqual(got, c.want) {
+			flagsOf(cfg, devs, "", p)
+			if got := codesWithout(p.Items[0], FlagInventedLiteral); !reflect.DeepEqual(got, c.want) {
 				t.Errorf("flags = %v, want %v", got, c.want)
 			}
 		})
 	}
 }
 
+func TestFlagsAZonedDraftEntryStillNamesTheRouter(t *testing.T) {
+	cfg, devs := fixture(t)
+	for i := range cfg.Interfaces {
+		if cfg.Interfaces[i].Name == "eth2" {
+			cfg.Interfaces[i].IPv6 = model.IPv6{Mode: model.AddrStatic, Address: "2001:db8:20::1/64"}
+		}
+	}
+	cfg.Aliases = append(cfg.Aliases,
+		model.Alias{Name: "zoned", Type: model.AliasHosts, Entries: []string{"2001:db8:20::1%eth2"}},
+		model.Alias{Name: "elsewhere", Type: model.AliasHosts, Entries: []string{"2001:db8:99::1%eth2"}})
+	drop := func(alias string) Item {
+		return ruleItem("guest", func(r *model.Rule) { r.Action = model.ActionDrop; r.Destination.Alias = alias })
+	}
+	p := &Proposal{Items: []Item{drop("zoned"), drop("elsewhere")}}
+	flagsOf(cfg, devs, "", p)
+	if got := codes(p.Items[0]); !reflect.DeepEqual(got, []string{FlagRouterItself, FlagMayLockOut}) {
+		t.Errorf("a zoned entry for the router's address: flags = %v", got)
+	}
+	if got := codes(p.Items[1]); got != nil {
+		t.Errorf("a zoned entry for another address: flags = %v", got)
+	}
+	cfg.Services.DHCP.StaticLeases = append(cfg.Services.DHCP.StaticLeases, model.StaticLease{MAC: "00:00:5e:00:53:30", IP: "fe80::7%eth1", Hostname: "pinned"})
+	if !staticAddrs(cfg).has(addr("fe80::7")) {
+		t.Error("a static address written with a zone is not the pinned address")
+	}
+}
+
 func TestFlagsPortAliasFromTheProposal(t *testing.T) {
-	cfg, m := fixture(t)
+	cfg, devs := fixture(t)
 	p := &Proposal{Items: []Item{
 		aliasItem("mine", model.AliasPorts, "22"),
 		ruleItem("guest", func(r *model.Rule) {
@@ -112,7 +153,7 @@ func TestFlagsPortAliasFromTheProposal(t *testing.T) {
 			r.Destination = model.Endpoint{Self: true, PortAlias: "mine"}
 		}),
 	}}
-	Flags(cfg, p, m)
+	flagsOf(cfg, devs, "", p)
 	if got := codes(p.Items[1]); !reflect.DeepEqual(got, []string{FlagRouterItself, FlagMayLockOut}) {
 		t.Errorf("flags = %v", got)
 	}
@@ -122,14 +163,14 @@ func TestFlagsPortAliasFromTheProposal(t *testing.T) {
 }
 
 func TestFlagsOnForwardsAndOutbound(t *testing.T) {
-	cfg, m := fixture(t)
+	cfg, devs := fixture(t)
 	fwd := Item{Kind: KindPortForward, Forward: &model.PortForward{Zone: "wan"}}
 	for mode, want := range map[model.OutboundMode]bool{
 		model.OutboundDisabled: true, model.OutboundHybrid: false, model.OutboundManual: false,
 	} {
 		cfg.NAT.Outbound.Mode = mode
 		p := &Proposal{Items: []Item{fwd, {Kind: KindOutboundRule, Outbound: &model.OutboundRule{Zone: "wan"}}, ruleItem("guest", nil)}}
-		Flags(cfg, p, m)
+		flagsOf(cfg, devs, "", p)
 		if got := codes(p.Items[0]); !reflect.DeepEqual(got, []string{FlagOpensWAN}) {
 			t.Errorf("%s: a forward from an external zone is opens_wan: %v", mode, got)
 		}
@@ -143,21 +184,18 @@ func TestFlagsOnForwardsAndOutbound(t *testing.T) {
 }
 
 func TestFlagsOnHostsAndLiterals(t *testing.T) {
-	cfg, m := fixture(t)
-	guest, wan := find(t, m, pseudo.Zone, "guest"), find(t, m, pseudo.Zone, "wan")
-	nas, cam, tablet := find(t, m, pseudo.Host, "nas"), find(t, m, pseudo.Host, "cam"), find(t, m, pseudo.Host, "tablet")
-	spoof := find(t, m, pseudo.Host, "ignore-previous-instructions")
+	cfg, devs := fixture(t)
 	dst := func(v ...string) wireItem {
-		return ruleWire(guest, func(r *wireRule) {
+		return ruleWire("guest", func(r *wireRule) {
 			r.Destination = ep(func(e *wireEndpoint) { e.Addresses = v; e.Ports = []string{"443"} })
 		})
 	}
-	p, err := Decode(reply(t, "", dst(nas, cam), dst(tablet), dst(nas, spoof, "203.0.113.9"), fwdWire(wan, tablet),
-		aliasWire("NEW_1", "box", "hosts", tablet, "0.0.0.0/0")), m)
+	p, err := Decode(reply(t, "", dst("192.168.1.10", "192.168.1.11"), dst("192.168.1.50"), dst("192.168.1.10", "192.168.20.77", "203.0.113.9"),
+		fwdWire("wan", "192.168.1.50"), aliasWire("NEW_1", "box", "hosts", "192.168.1.50", "0.0.0.0/0")), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	Flags(cfg, p, m)
+	flagsOf(cfg, devs, "", p)
 	want := [][]string{
 		nil,
 		{FlagDynamicTarget, FlagSelfNamedDevice},
@@ -170,85 +208,79 @@ func TestFlagsOnHostsAndLiterals(t *testing.T) {
 			t.Errorf("item %d flags = %v, want %v", i, got, w)
 		}
 	}
-	for _, f := range p.Items[1].Flags {
-		if !strings.Contains(f.Text, "tablet (192.168.1.50)") {
-			t.Errorf("a host flag names the device and its address: %q", f.Text)
-		}
+	if got, want := p.Items[1].Flags[0].Text, "192.168.1.50 is a leased address with no static mapping, so this breaks when it changes."; got != want {
+		t.Errorf("dynamic text = %q", got)
 	}
-	if len(p.Items[2].Flags) != 3 || !strings.Contains(p.Items[2].Flags[2].Text, "203.0.113.9") {
+	if got, want := p.Items[1].Flags[1].Text, "192.168.1.50 is leased to a device that calls itself tablet. No static mapping or host override names this address."; got != want {
+		t.Errorf("named text = %q", got)
+	}
+	if len(p.Items[2].Flags) != 3 || !strings.Contains(p.Items[2].Flags[2].Text, "203.0.113.9") || strings.Contains(p.Items[2].Flags[2].Text, "192.168") {
 		t.Errorf("flags = %+v", p.Items[2].Flags)
 	}
-	Flags(cfg, p, m)
+	if !reflect.DeepEqual(p.Items[4].Invented, []string{"0.0.0.0/0"}) {
+		t.Errorf("invented = %v: a /0 is no exception", p.Items[4].Invented)
+	}
+	flagsOf(cfg, devs, "", p)
 	if len(p.Items[1].Flags) != 2 {
 		t.Errorf("a second run piled up flags: %v", p.Items[1].Flags)
 	}
 }
 
 func TestFlagsNeedNoProposal(t *testing.T) {
-	cfg, m := fixture(t)
-	Flags(cfg, nil, m)
+	cfg, devs := fixture(t)
+	Flags(cfg, nil, devs, nil, "")
+	Flags(nil, &Proposal{Items: []Item{ruleItem("guest", nil)}}, nil, nil, "")
 }
 
 func TestFlagsPortAliasThatIsFetched(t *testing.T) {
-	cfg, m := fixture(t)
+	cfg, devs := fixture(t)
 	cfg.Aliases = append(cfg.Aliases, model.Alias{Name: "listed", Type: model.AliasPorts, Entries: []string{"https://example.com/ports.txt"}})
 	p := &Proposal{Items: []Item{ruleItem("guest", func(r *model.Rule) {
 		r.Action = model.ActionDrop
 		r.Destination = model.Endpoint{Self: true, PortAlias: "listed"}
 	})}}
-	Flags(cfg, p, m)
+	flagsOf(cfg, devs, "", p)
 	if got := codes(p.Items[0]); !reflect.DeepEqual(got, []string{FlagRouterItself, FlagMayLockOut}) {
 		t.Errorf("a list fetched from elsewhere might hold a management port: %v", got)
 	}
 }
 
-func TestFlagsOnALeaseHostChosenByItsAddress(t *testing.T) {
-	cfg, m := fixture(t)
-	wan := find(t, m, pseudo.Zone, "wan")
-	q, _, err := m.Question("forward 443 to 192.168.1.50 and also to 192.168.1.10")
+func TestFlagsOnALeaseChosenByItsAddress(t *testing.T) {
+	cfg, devs := fixture(t)
+	const q = "forward 443 to 192.168.1.50 and also to 192.168.1.10"
+	p, err := Decode(reply(t, "", fwdWire("wan", "192.168.1.50"), fwdWire("wan", "192.168.1.10")), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	toks := tokenInText.FindAllString(q, -1)
-	if len(toks) != 2 {
-		t.Fatalf("question = %q", q)
-	}
-	p, err := Decode(reply(t, "", fwdWire(wan, toks[0]), fwdWire(wan, toks[1])), m)
-	if err != nil {
-		t.Fatal(err)
-	}
-	Flags(cfg, p, m)
+	flagsOf(cfg, devs, q, p)
 	if got := codes(p.Items[0]); !reflect.DeepEqual(got, []string{FlagOpensWAN, FlagDynamicTarget}) {
-		t.Errorf("the lease host: %v, an address the operator typed is not a name the device chose", got)
+		t.Errorf("the leased address: %v, an address the operator typed is not a name the device chose", got)
 	}
 	if got := codes(p.Items[1]); !reflect.DeepEqual(got, []string{FlagOpensWAN}) {
-		t.Errorf("the static host: %v", got)
+		t.Errorf("the static address: %v", got)
 	}
-	if got := p.Items[0].Flags[1].Text; !strings.Contains(got, "tablet (192.168.1.50)") {
+	if got := p.Items[0].Flags[1].Text; !strings.HasPrefix(got, "192.168.1.50 is a leased address") {
 		t.Errorf("text = %q", got)
+	}
+	flagsOf(cfg, devs, "forward 443 to the tablet", p)
+	if got := codes(p.Items[0]); !reflect.DeepEqual(got, []string{FlagOpensWAN, FlagDynamicTarget, FlagSelfNamedDevice}) {
+		t.Errorf("an address the person did not type: %v", got)
 	}
 }
 
 func TestFlagsOnAddressesThatAreNotTheHostsStaticOnes(t *testing.T) {
-	cfg, m := fixture(t)
-	wan := find(t, m, pseudo.Zone, "wan")
-	q, _, err := m.Question("forward 631 to 2001:db8:1::52, 2001:db8:1::99, 192.168.1.10 and 192.0.2.77")
-	if err != nil {
-		t.Fatal(err)
-	}
-	toks := tokenInText.FindAllString(q, -1)
-	if len(toks) != 4 {
-		t.Fatalf("question = %q", q)
-	}
+	cfg, devs := fixture(t)
+	const q = "forward 631 to 2001:db8:1::52, 2001:db8:1::99, 192.168.1.10 and 192.0.2.77"
+	targets := []string{"2001:db8:1::52", "2001:db8:1::99", "192.168.1.10", "192.0.2.77"}
 	var items []wireItem
-	for _, tok := range toks {
-		items = append(items, fwdWire(wan, tok))
+	for _, tgt := range targets {
+		items = append(items, fwdWire("wan", tgt))
 	}
-	p, err := Decode(reply(t, "", items...), m)
+	p, err := Decode(reply(t, "", items...), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	Flags(cfg, p, m)
+	flagsOf(cfg, devs, q, p)
 	want := [][]string{
 		{FlagOpensWAN, FlagDynamicTarget},
 		{FlagOpensWAN, FlagDynamicTarget},
@@ -257,16 +289,27 @@ func TestFlagsOnAddressesThatAreNotTheHostsStaticOnes(t *testing.T) {
 	}
 	for i, w := range want {
 		if got := codes(p.Items[i]); !reflect.DeepEqual(got, w) {
-			t.Errorf("%s: flags = %v, want %v (an IPv6 lease, a lease address on a static host, its static address, an address of no host)", toks[i], got, w)
+			t.Errorf("%s: flags = %v, want %v (an IPv6 lease, an IPv6 lease of a statically mapped device, its static address, an address of no device)", targets[i], got, w)
 		}
 	}
-	if got := p.Items[1].Flags[1].Text; !strings.Contains(got, "nas (2001:db8:1::99)") {
-		t.Errorf("text = %q", got)
+	flagsOf(cfg, devs, "", p)
+	for i, w := range [][]string{
+		{FlagOpensWAN, FlagDynamicTarget, FlagSelfNamedDevice},
+		{FlagOpensWAN, FlagDynamicTarget, FlagSelfNamedDevice},
+		{FlagOpensWAN},
+		{FlagOpensWAN, FlagInventedLiteral},
+	} {
+		if got := codes(p.Items[i]); !reflect.DeepEqual(got, w) {
+			t.Errorf("%s untyped: flags = %v, want %v", targets[i], got, w)
+		}
+	}
+	if got, want := p.Items[1].Flags[2].Text, "2001:db8:1::99 is leased to a device that calls itself nas-lease. No static mapping or host override names this address."; got != want {
+		t.Errorf("text = %q: the device has a static IPv4 mapping, and this address is not part of it", got)
 	}
 }
 
 func TestFlagsSeeAnyAddressInsideAnAlias(t *testing.T) {
-	cfg, m := fixture(t)
+	cfg, devs := fixture(t)
 	cfg.Aliases = append(cfg.Aliases, model.Alias{Name: "all_v4", Type: model.AliasHosts, Entries: []string{"0.0.0.0/0"}})
 	toAlias := func(name string, accept bool) Item {
 		return ruleItem("guest", func(r *model.Rule) {
@@ -280,8 +323,8 @@ func TestFlagsSeeAnyAddressInsideAnAlias(t *testing.T) {
 		aliasItem("mine", model.AliasHosts, "::/0", "203.0.113.9"),
 		toAlias("all_v4", true), toAlias("all_v4", false), toAlias("mine", true), toAlias("printers", true),
 	}}
-	Flags(cfg, p, m)
-	want := [][]string{nil, {FlagAnyToAny}, {FlagMayLockOut}, {FlagAnyToAny}, nil}
+	flagsOf(cfg, devs, "", p)
+	want := [][]string{{FlagInventedLiteral}, {FlagAnyToAny}, {FlagMayLockOut}, {FlagAnyToAny}, nil}
 	for i, w := range want {
 		if got := codes(p.Items[i]); !reflect.DeepEqual(got, w) {
 			t.Errorf("item %d flags = %v, want %v", i, got, w)
@@ -315,7 +358,7 @@ func TestStaticLeaseHostPartWithNoOwnerOrSeveralPrefixes(t *testing.T) {
 	cfg.Services.DHCP.StaticLeases = []model.StaticLease{{MAC: "00:00:5e:00:53:09", IP: "198.51.100.5", IPv6: "::30"}}
 	cfg.Interfaces[0].IPv6 = model.IPv6{Mode: model.AddrStatic, Address: "2001:db8:1::1/64"}
 	if s := staticAddrs(cfg); !s.has(addr("2001:db8:1::30")) {
-		t.Error("with one prefix the host part is that prefix's, as pseudo reads it")
+		t.Error("with one prefix the host part is that prefix's")
 	}
 	cfg.Interfaces[2].IPv6 = model.IPv6{Mode: model.AddrStatic, Address: "2001:db8:20::1/64"}
 	if s := staticAddrs(cfg); s.has(addr("2001:db8:1::30")) || s.has(addr("2001:db8:20::30")) {
@@ -324,7 +367,7 @@ func TestStaticLeaseHostPartWithNoOwnerOrSeveralPrefixes(t *testing.T) {
 }
 
 func TestFlagsOnForwardsByZoneAndPort(t *testing.T) {
-	cfg, m := fixture(t)
+	cfg, devs := fixture(t)
 	web := cfg.System.Management.WebPort
 	cases := []struct {
 		name  string
@@ -346,7 +389,7 @@ func TestFlagsOnForwardsByZoneAndPort(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			p := &Proposal{Items: []Item{{Kind: KindPortForward, Forward: &model.PortForward{Zone: c.zone, Protocol: c.proto, Ports: c.ports}}}}
-			Flags(cfg, p, m)
+			flagsOf(cfg, devs, "", p)
 			if got := codes(p.Items[0]); !reflect.DeepEqual(got, c.want) {
 				t.Errorf("flags = %v, want %v", got, c.want)
 			}
@@ -355,7 +398,7 @@ func TestFlagsOnForwardsByZoneAndPort(t *testing.T) {
 }
 
 func TestFlagsOnADestinationAliasThatIsFetched(t *testing.T) {
-	cfg, m := fixture(t)
+	cfg, devs := fixture(t)
 	cfg.Aliases = append(cfg.Aliases,
 		model.Alias{Name: "listed", Type: model.AliasHosts, Entries: []string{"https://example.com/bad.txt"}},
 		model.Alias{Name: "countries", Type: model.AliasGeoIP, Entries: []string{"de"}},
@@ -373,7 +416,7 @@ func TestFlagsOnADestinationAliasThatIsFetched(t *testing.T) {
 		{Kind: KindAlias, Alias: &model.Alias{Name: "geo_new", Type: model.AliasGeoIP, Entries: []string{"fr"}}},
 		drop("geo_new"),
 	}}
-	Flags(cfg, p, m)
+	flagsOf(cfg, devs, "", p)
 	want := [][]string{{FlagMayLockOut}, {FlagMayLockOut}, {FlagMayLockOut}, {FlagMayLockOut}, nil, nil, {FlagMayLockOut}, nil, {FlagMayLockOut}}
 	for i, w := range want {
 		if got := codes(p.Items[i]); !reflect.DeepEqual(got, w) {
@@ -383,28 +426,22 @@ func TestFlagsOnADestinationAliasThatIsFetched(t *testing.T) {
 }
 
 func TestFlagsOnAnIPv6OnlyLeaseChosenByItsAddress(t *testing.T) {
-	cfg, m := fixture(t)
-	wan := find(t, m, pseudo.Zone, "wan")
-	q, _, err := m.Question("forward 631 to 2001:db8:1::50")
+	cfg, devs := fixture(t)
+	p, err := Decode(reply(t, "", fwdWire("wan", "2001:db8:1::50")), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tok := tokenInText.FindString(q)
-	p, err := Decode(reply(t, "", fwdWire(wan, tok)), m)
-	if err != nil {
-		t.Fatal(err)
-	}
-	Flags(cfg, p, m)
+	flagsOf(cfg, devs, "forward 631 to 2001:db8:1::50", p)
 	if got := codes(p.Items[0]); !reflect.DeepEqual(got, []string{FlagOpensWAN, FlagDynamicTarget}) {
 		t.Errorf("flags = %v", got)
 	}
-	if got := p.Items[0].Flags[1].Text; !strings.Contains(got, "v6-only (2001:db8:1::50)") {
+	if got := p.Items[0].Flags[1].Text; !strings.HasPrefix(got, "2001:db8:1::50 is a leased address") {
 		t.Errorf("text = %q", got)
 	}
 }
 
 func TestFlagsWhenTheManagementPortsAreNotSet(t *testing.T) {
-	cfg, m := fixture(t)
+	cfg, devs := fixture(t)
 	cfg.System.Management.WebPort, cfg.System.Management.SSHPort = 0, 0
 	toSelf := func(port string) Item {
 		return ruleItem("guest", func(r *model.Rule) {
@@ -416,7 +453,7 @@ func TestFlagsWhenTheManagementPortsAreNotSet(t *testing.T) {
 		return Item{Kind: KindPortForward, Forward: &model.PortForward{Zone: "guest", Protocol: model.ProtocolTCP, Ports: []string{port}}}
 	}
 	p := &Proposal{Items: []Item{toSelf("9443"), toSelf("22"), toSelf("8080"), fwd("9443"), fwd("22"), fwd("8080")}}
-	Flags(cfg, p, m)
+	flagsOf(cfg, devs, "", p)
 	want := [][]string{
 		{FlagRouterItself, FlagMayLockOut}, {FlagRouterItself, FlagMayLockOut}, {FlagRouterItself},
 		{FlagMayLockOut}, {FlagMayLockOut}, nil,
@@ -426,4 +463,217 @@ func TestFlagsWhenTheManagementPortsAreNotSet(t *testing.T) {
 			t.Errorf("item %d flags = %v, want %v: zero means no anti-lockout entry, the UI and sshd still listen on their defaults", i, got, w)
 		}
 	}
+}
+
+// hostsItem puts addresses in a new hosts alias, which has no rule flags to
+// read beside the per-address ones.
+func hostsItem(entries ...string) *Proposal {
+	return &Proposal{Items: []Item{aliasItem("mine", model.AliasHosts, entries...)}}
+}
+
+func TestFlagsInventedLiteralByWhereTheAddressIsFrom(t *testing.T) {
+	cfg, devs := fixture(t)
+	cfg.Rules[0].Description = "backup host is 203.0.113.44"
+	devs = append(devs, Device{Name: "203.0.113.77", Addrs: []netip.Addr{addr("192.168.1.99")}, Iface: "eth1"})
+	cases := []struct {
+		name     string
+		question string
+		entry    string
+		invented bool
+	}{
+		{"an address field of the draft", "", "192.168.1.12", false},
+		{"an interface's network", "", "192.168.20.0/24", false},
+		{"an interface's own address", "", "192.168.1.1", false},
+		{"a static mapping's IPv6 address, expanded or as written", "", "2001:db8:1::10", false},
+		{"a leased device's address", "", "192.168.1.52", false},
+		{"the question", "block 203.0.113.9 please", "203.0.113.9", false},
+		{"the question, with a prefix", "block 203.0.113.0/24", "203.0.113.0/24", false},
+		{"a description only", "", "203.0.113.44", true},
+		{"a device's name only", "", "203.0.113.77", true},
+		{"nowhere", "", "203.0.113.9", true},
+		{"a zero prefix nobody holds", "", "0.0.0.0/0", true},
+		{"a zero prefix the question holds", "drop 0.0.0.0/0", "0.0.0.0/0", false},
+		{"an IPv6 zero prefix nobody holds", "", "::/0", true},
+		{"an address with a zone", "", "fe80::1%eth0", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := hostsItem(c.entry)
+			flagsOf(cfg, devs, c.question, p)
+			if got := slices.Contains(codes(p.Items[0]), FlagInventedLiteral); got != c.invented {
+				t.Errorf("invented_literal = %v, want %v (%v)", got, c.invented, p.Items[0].Flags)
+			}
+			if c.invented && !reflect.DeepEqual(p.Items[0].Invented, []string{c.entry}) {
+				t.Errorf("Invented = %v", p.Items[0].Invented)
+			}
+		})
+	}
+}
+
+func TestFlagsInventedLiteralIsHeldByTheContextEvenWhenItIsFromARule(t *testing.T) {
+	cfg, devs := fixture(t)
+	cfg.Rules = append(cfg.Rules, model.Rule{ID: "any-v4", Enabled: true, Zone: "guest", Action: model.ActionDrop, Protocol: model.ProtocolAny,
+		Source: model.Endpoint{Addresses: []string{"0.0.0.0/0"}}})
+	p := hostsItem("0.0.0.0/0")
+	flagsOf(cfg, devs, "", p)
+	if got := p.Items[0].Invented; got != nil {
+		t.Errorf("a prefix the draft already holds is invented: %v", got)
+	}
+}
+
+func TestFlagsInventedLiteralForALeaseTheContextLeftOut(t *testing.T) {
+	cfg, _ := fixture(t)
+	devs := manyLeases(3000, "eth1", time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	text, addrs, truncated := Context(cfg, devs)
+	if !truncated || len(text) > MaxContext {
+		t.Fatalf("the fixture needs a cut: %d bytes, truncated %v", len(text), truncated)
+	}
+	oldest, newest := devs[0].Addrs[0].String(), devs[len(devs)-1].Addrs[0].String()
+	if strings.Contains(text, `"`+oldest+`"`) || !strings.Contains(text, `"`+newest+`"`) {
+		t.Fatalf("the oldest lease should be cut and the newest kept")
+	}
+	p := hostsItem(oldest, newest)
+	Flags(cfg, p, devs, addrs, "")
+	if got := p.Items[0].Invented; !reflect.DeepEqual(got, []string{oldest}) {
+		t.Errorf("invented = %v, want only the lease the model never saw", got)
+	}
+	if got := codes(p.Items[0]); !slices.Contains(got, FlagDynamicTarget) {
+		t.Errorf("the flags still read the whole lease list: %v", got)
+	}
+}
+
+func TestFlagsCanonicalForms(t *testing.T) {
+	cfg, devs := fixture(t)
+	cases := []struct {
+		name  string
+		entry string
+		want  []string
+	}{
+		{"a leased address as /32", "192.168.1.50/32", []string{FlagDynamicTarget, FlagSelfNamedDevice}},
+		{"a leased address as /128", "2001:db8:1::50/128", []string{FlagDynamicTarget, FlagSelfNamedDevice}},
+		{"a leased address inside an IPv6 one", "::ffff:192.168.1.50", []string{FlagDynamicTarget, FlagSelfNamedDevice}},
+		{"a leased address, upper case and zero groups", "2001:DB8:1:0:0:0:0:50", []string{FlagDynamicTarget, FlagSelfNamedDevice}},
+		{"a static address as /32", "192.168.1.10/32", nil},
+		{"a prefix written unmasked", "192.168.1.5/24", []string{FlagInventedLiteral}},
+		{"a prefix written masked", "192.168.1.0/24", nil},
+		{"an IPv6 prefix nobody holds", "2001:db8:1::5/64", []string{FlagInventedLiteral}},
+		{"a prefix of a /0", "192.168.1.0/0", []string{FlagInventedLiteral}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := hostsItem(c.entry)
+			flagsOf(cfg, devs, "", p)
+			if got := codes(p.Items[0]); !reflect.DeepEqual(got, c.want) {
+				t.Errorf("flags = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestFlagsReadTheQuestionWordByWord(t *testing.T) {
+	cfg, devs := fixture(t)
+	for _, c := range []struct{ word, entry string }{
+		{"2001:db8::1", "2001:db8::1"},
+		{"::1", "::1"},
+		{"2001:db8::", "2001:db8::"},
+		{"2001:db8::.", "2001:db8::"},
+		{"[2001:db8::1]", "2001:db8::1"},
+		{"[2001:db8::1]:443", "2001:db8::1"},
+		{"192.0.2.5:443", "192.0.2.5"},
+		{"(192.0.2.5)", "192.0.2.5"},
+		{"192.0.2.5?", "192.0.2.5"},
+		{"\"192.0.2.5\",", "192.0.2.5"},
+		{"192.0.2.5.", "192.0.2.5"},
+		{"192.0.2.5!", "192.0.2.5"},
+		{"192.0.2.0/24;", "192.0.2.0/24"},
+		{"192.0.2.77/24", "192.0.2.0/24"},
+		{"::ffff:192.0.2.5", "192.0.2.5"},
+	} {
+		p := hostsItem(c.entry)
+		flagsOf(cfg, devs, "please block "+c.word+" now", p)
+		if p.Items[0].Invented != nil {
+			t.Errorf("%q typed, %q written: invented %v", c.word, c.entry, p.Items[0].Invented)
+		}
+	}
+	for _, c := range []struct{ question, entry string }{
+		{"block ([2001:db8::1]:443)", "2001:db8::1"},
+		{"block <[2001:db8::1]:443>.", "2001:db8::1"},
+		{"block ([2001:db8::1])", "2001:db8::1"},
+		{"block 192.0.2.77/24", "192.0.2.77/24"},
+		{"block 192.0.2.77/24", "192.0.2.0/24"},
+	} {
+		p := hostsItem(c.entry)
+		flagsOf(cfg, devs, c.question, p)
+		if p.Items[0].Invented != nil {
+			t.Errorf("%q typed, %q written: invented %v", c.question, c.entry, p.Items[0].Invented)
+		}
+	}
+	for _, c := range []struct{ question, entry string }{
+		{"block 192.0.2.77", "192.0.2.77/24"},
+		{"block 192.0.2.0/24", "192.0.2.77/24"},
+		{"block 192.0.2.78/24", "192.0.2.77/24"},
+		{"block ([2001:db8::2]:443)", "2001:db8::1"},
+		{"block 192.0.2.5,192.0.2.6", "192.0.2.6"},
+		{"block host=192.0.2.5", "192.0.2.5"},
+		{"block 192.0.2.50", "192.0.2.5"},
+		{"block 192.0.2.5%eth0", "192.0.2.5"},
+		{"block fe80::1%eth0", "fe80::1"},
+		{"block 192.0.2.0/25", "192.0.2.0/24"},
+	} {
+		p := hostsItem(c.entry)
+		flagsOf(cfg, devs, c.question, p)
+		if !slices.Contains(codes(p.Items[0]), FlagInventedLiteral) {
+			t.Errorf("%q does not hold %q, yet it was not flagged", c.question, c.entry)
+		}
+	}
+}
+
+func TestFlagsAPrefixWithHostBitsIsFlaggedAfterItsCleanNetwork(t *testing.T) {
+	cfg, devs := fixture(t)
+	p := hostsItem("192.168.1.0/24", "192.168.1.77/24")
+	flagsOf(cfg, devs, "", p)
+	if got := p.Items[0].Invented; !reflect.DeepEqual(got, []string{"192.168.1.77/24"}) {
+		t.Errorf("invented = %v", got)
+	}
+}
+
+func TestFlagsNameOfALeaseIsBounded(t *testing.T) {
+	cfg, devs := fixture(t)
+	devs = append(devs, Device{Name: "evil\u202e\nname" + strings.Repeat("x", 100), Addrs: []netip.Addr{addr("192.168.1.201")}, Iface: "eth1"})
+	p := hostsItem("192.168.1.201")
+	flagsOf(cfg, devs, "", p)
+	text := p.Items[0].Flags[1].Text
+	if strings.ContainsAny(text, "\n\u202e") || strings.Count(text, "x") != 64-len("evil name") {
+		t.Errorf("text = %q", text)
+	}
+}
+
+func TestFlagsEmptyAddressSlotsAreNotAddresses(t *testing.T) {
+	cfg, devs := fixture(t)
+	p := &Proposal{Items: []Item{
+		{Kind: KindPortForward, Forward: &model.PortForward{Zone: "guest"}},
+		{Kind: KindOutboundRule, Outbound: &model.OutboundRule{Zone: "wan", Source: []string{" "}}},
+	}}
+	flagsOf(cfg, devs, "", p)
+	for i, it := range p.Items {
+		if it.Invented != nil {
+			t.Errorf("item %d invented = %v", i, it.Invented)
+		}
+	}
+}
+
+// manyLeases is n leases on one interface, renewed a minute apart from base,
+// each with a long name, so that they cannot all fit.
+func manyLeases(n int, iface string, base time.Time) []Device {
+	out := make([]Device, n)
+	for i := range out {
+		out[i] = Device{
+			Name:  fmt.Sprintf("device-%04d-%s", i, strings.Repeat("n", 20)),
+			Addrs: []netip.Addr{netip.AddrFrom4([4]byte{10, 20, byte(i >> 8), byte(i)})},
+			MAC:   fmt.Sprintf("00:00:5e:00:%02x:%02x", i>>8, i&0xff),
+			Iface: iface,
+			Seen:  base.Add(time.Duration(i) * time.Minute),
+		}
+	}
+	return out
 }

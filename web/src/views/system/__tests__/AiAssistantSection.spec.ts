@@ -98,17 +98,30 @@ describe('AiAssistantSection', () => {
   it('says what a question sends, to whom, and where the settings are kept', async () => {
     const wrapper = await open()
     const text = wrapper.text()
-    expect(text).toContain('each question is sent to the endpoint below')
-    expect(text).toContain(
-      'Ostiole cannot know what the endpoint keeps: whoever runs it can store and read what is sent.',
+    const card = text.slice(0, text.indexOf('Endpoint'))
+    expect(card).toContain(
+      "each question goes to the endpoint below as you typed it, with this router's configuration: zones, interfaces, aliases, schedules, gateways, VPN peers with their names and addresses, the firewall and NAT rules, the management ports, and every description written on them.",
     )
-    expect(text).toContain(
-      "The endpoint sees this router's address, and a key is billed by its provider.",
+    expect(card).toContain(
+      'The devices this router knows go too, with their names, addresses and MAC addresses. Nothing is replaced or hidden, with two exceptions.',
     )
-    expect(text).toContain('only common English words, firewall terms and product names are sent')
-    expect(text).toContain('Every other word is replaced with a stand-in')
-    expect(text).toContain('any word that is part of a name on this router')
-    expect(text).toContain('Questions in other languages are mostly withheld and get poor answers.')
+    expect(card).toContain(
+      'Passwords, keys and tokens in their own fields are never sent; anything typed into a description or the question goes as written. Of a list fetched from a URL only the host name is sent.',
+    )
+    expect(card).toContain('“Show what will be sent” shows the exact text first.')
+    expect(card).toContain('Whoever runs the endpoint can store and read what is sent.')
+    expect(card).toContain(
+      "The endpoint sees this router's public address, and a key is billed by its provider.",
+    )
+    for (const gone of [
+      'stand-in',
+      'common English',
+      'other languages',
+      'withheld',
+      'replaced with',
+    ]) {
+      expect(card).not.toContain(gone)
+    }
     expect(text).toContain('save at once, outside Apply and History')
     expect(text).toContain('holds the key')
   })

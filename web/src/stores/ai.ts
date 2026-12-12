@@ -6,7 +6,6 @@ import { errorMessage } from '@/lib/async'
 import { useConfigStore } from '@/stores/config'
 import type {
   AiAskReply,
-  AiMasked,
   AiModelsReply,
   AiPreviewReply,
   AiSettingsReply,
@@ -56,13 +55,12 @@ export type Outcome =
       truncated: boolean
       usage?: AiUsage
     }
-  | { status: 'empty'; explanation: string; model: string }
+  | { status: 'empty'; explanation: string; model: string; truncated: boolean; usage?: AiUsage }
   | { status: 'invalid'; issues: Issue[] }
   | { status: 'failed' | 'error'; text: string }
 
 const FAILED: Record<string, string> = {
   bad_reply: "The model's answer could not be read.",
-  unknown_standin: 'The model named something that is not in this configuration.',
   bad_reference: "The model's answer pointed at something that does not exist.",
   truncated_reply: 'The model ran out of room before it finished.',
   refused: "The model's provider declined to answer.",
@@ -257,8 +255,6 @@ export const useAiStore = defineStore('ai', () => {
   const question = ref('')
   const outcome = ref<Outcome | null>(null)
   const items = ref<ProposedItem[]>([])
-  /** The words of the question that went out as stand-ins. Local only: the router never sends them. */
-  const masked = ref<AiMasked[]>([])
 
   /** On, with an endpoint, a model and a reply format that worked. */
   const ready = computed(() => settings.value?.ready === true)
@@ -387,7 +383,6 @@ export const useAiStore = defineStore('ai', () => {
 
   function take(r: AiAskReply) {
     items.value = []
-    masked.value = r.masked ?? []
     switch (r.status) {
       case 'proposal':
         items.value = (r.items ?? []).map((it) => ({
@@ -410,7 +405,13 @@ export const useAiStore = defineStore('ai', () => {
         }
         return
       case 'empty':
-        outcome.value = { status: 'empty', explanation: r.explanation ?? '', model: r.model }
+        outcome.value = {
+          status: 'empty',
+          explanation: r.explanation ?? '',
+          model: r.model,
+          truncated: r.truncated,
+          usage: r.usage,
+        }
         return
       case 'invalid':
         outcome.value = { status: 'invalid', issues: r.issues ?? [] }
@@ -446,7 +447,6 @@ export const useAiStore = defineStore('ai', () => {
         return (e.body as AiStaleReply).preview
       }
       items.value = []
-      masked.value = []
       outcome.value = {
         status: 'error',
         text: e instanceof ApiError ? refusal(e) : sentence(errorMessage(e)),
@@ -459,7 +459,6 @@ export const useAiStore = defineStore('ai', () => {
   function clearOutcome() {
     outcome.value = null
     items.value = []
-    masked.value = []
   }
 
   /** Whether the draft holds the item now: the alias by its name, the others by the id they were saved with. */
@@ -601,7 +600,6 @@ export const useAiStore = defineStore('ai', () => {
     question.value = ''
     outcome.value = null
     items.value = []
-    masked.value = []
   }
 
   return {
@@ -610,7 +608,6 @@ export const useAiStore = defineStore('ai', () => {
     question,
     outcome,
     items,
-    masked,
     ready,
     reportReady,
     loadSettings,

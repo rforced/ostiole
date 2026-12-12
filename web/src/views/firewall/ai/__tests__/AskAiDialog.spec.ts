@@ -52,12 +52,9 @@ const button = (wrapper: ReturnType<typeof mount>, label: string) =>
   must(wrapper.findAll('button').find((b) => b.text() === label))
 
 const preview = (over: Partial<AiPreviewReply> = {}): AiPreviewReply => ({
-  text: 'System:\nrules\n\nUser:\nlet ZONE_1 reach ALIAS_1 on 631',
+  text: 'System:\nrules\n\nUser:\n{"zones":[{"name":"lan"}]}\n\nRequest:\nlet lan reach printers on 631',
   hash: 'h1',
   truncated: false,
-  ambiguous: [],
-  deviceOver: [],
-  masked: [],
   ...over,
 })
 
@@ -89,7 +86,6 @@ const proposal = (items: AiItem[], over: Partial<AiAskReply> = {}): AiAskReply =
   status: 'proposal',
   model: 'acme/model-a',
   truncated: false,
-  masked: [],
   explanation: 'Lets lan print.',
   items,
   usage: { in: 1200, out: 80 },
@@ -144,135 +140,46 @@ describe('AskAiDialog question', () => {
     expect(wrapper.find('#ai-preview').exists()).toBe(false)
   })
 
-  it('says what was cut and which names matched twice', async () => {
-    vi.spyOn(api.ai, 'preview').mockResolvedValue(preview({ truncated: true, ambiguous: ['lan'] }))
+  it('says what was cut, and nothing of the stand-ins that are gone', async () => {
+    vi.spyOn(api.ai, 'preview').mockResolvedValue(preview({ truncated: true }))
     const { wrapper } = mountDialog()
     await type(wrapper)
+    expect(wrapper.text()).not.toContain('Part of the configuration is cut to fit')
     await button(wrapper, 'Show what will be sent').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('Part of the configuration is cut to fit')
-    expect(wrapper.text()).toContain('matched more than one thing')
-    expect(wrapper.text()).toContain('picked by a fixed order of kinds')
-    expect(wrapper.text()).not.toContain('the first was used')
-    expect(wrapper.text()).toContain('lan')
-  })
-
-  it('says which stretches were read as a device and not as the name set here', async () => {
-    vi.spyOn(api.ai, 'preview').mockResolvedValue(
-      preview({ deviceOver: ['kids-tablet', 'guest lan'] }),
+    expect(wrapper.text()).toContain(
+      'Part of the configuration is cut to fit, so the model sees only the rest.',
     )
-    const { wrapper } = mountDialog()
-    await type(wrapper)
-    expect(wrapper.text()).not.toContain('read as the device')
-    await button(wrapper, 'Show what will be sent').trigger('click')
-    await flushPromises()
-    const line = wrapper.findAll('p').find((p) => p.text().includes('read as the device'))
-    expect(must(line).text()).toContain('kids-tablet, guest lan')
-    expect(must(line).text()).toContain('not as the name set here')
-    expect(must(line).text()).toContain('the device chose its own name')
-    expect(wrapper.text()).not.toContain('picked by a fixed order of kinds')
-  })
-
-  describe('the words withheld from the model', () => {
-    const some = [
-      { word: 'rose', standIn: 'NAME_7' },
-      { word: 'bedtime', standIn: 'NAME_8' },
-    ]
-    const many = ['rose', 'bedtime', 'garden', 'pluto', 'anna'].map((word, i) => ({
-      word,
-      standIn: `NAME_${i + 1}`,
-    }))
-
-    async function previewed(masked: typeof some) {
-      vi.spyOn(api.ai, 'preview').mockResolvedValue(preview({ masked }))
-      const made = mountDialog()
-      await type(made.wrapper)
-      await button(made.wrapper, 'Show what will be sent').trigger('click')
-      await flushPromises()
-      return made.wrapper
+    for (const gone of [
+      'matched more than one thing',
+      'read as the device',
+      'Withheld from',
+      'Most of this question',
+    ]) {
+      expect(wrapper.text()).not.toContain(gone)
     }
-
-    it('are listed under the preview, with the stand-in each went out as', async () => {
-      const wrapper = await previewed(some)
-      const line = must(wrapper.findAll('p').find((p) => p.text().includes('Withheld from')))
-      expect(line.text()).toBe('Withheld from the model: rose (NAME_7), bedtime (NAME_8).')
-      expect(wrapper.text()).not.toContain('Most of this question was withheld')
-    })
-
-    it('say nothing when there are none', async () => {
-      const wrapper = await previewed([])
-      expect(wrapper.text()).not.toContain('Withheld from')
-      expect(wrapper.text()).not.toContain('Most of this question')
-    })
-
-    it('add that most of the question went at five or more', async () => {
-      const wrapper = await previewed(many.slice(0, 4))
-      expect(wrapper.text()).not.toContain('Most of this question')
-      const five = await previewed(many)
-      expect(five.text()).toContain(
-        'Most of this question was withheld. The assistant reads common English and firewall terms.',
-      )
-    })
-
-    it('are shown as text, never as markup', async () => {
-      const wrapper = await previewed([{ word: '<b>x</b>', standIn: 'NAME_1' }])
-      expect(wrapper.find('b').exists()).toBe(false)
-      expect(wrapper.text()).toContain('<b>x</b> (NAME_1)')
-    })
-
-    it('are listed in the result too, whatever the answer was', async () => {
-      vi.spyOn(api.ai, 'ask').mockResolvedValue(proposal([], { masked: many }))
-      const { wrapper } = mountDialog()
-      await type(wrapper)
-      await ask(wrapper)
-      expect(wrapper.text()).toContain(
-        'Withheld from the model: rose (NAME_1), bedtime (NAME_2), garden (NAME_3), pluto (NAME_4), anna (NAME_5).',
-      )
-      expect(wrapper.text()).toContain('Most of this question was withheld.')
-    })
-
-    it('are listed beside a refusal of what the model said', async () => {
-      vi.spyOn(api.ai, 'ask').mockResolvedValue({
-        status: 'failed',
-        model: 'm',
-        truncated: false,
-        masked: some,
-        reason: 'bad_reference',
-      })
-      const { wrapper } = mountDialog()
-      await type(wrapper)
-      await ask(wrapper)
-      expect(wrapper.text()).toContain('Withheld from the model: rose (NAME_7), bedtime (NAME_8).')
-      expect(wrapper.text()).not.toContain('Most of this question')
-    })
-
-    it('are not listed in the result when none were withheld', async () => {
-      vi.spyOn(api.ai, 'ask').mockResolvedValue(proposal([]))
-      const { wrapper } = mountDialog()
-      await type(wrapper)
-      await ask(wrapper)
-      expect(wrapper.text()).not.toContain('Withheld from')
-    })
   })
 
-  it('says nothing of devices when none was read over a name', async () => {
-    vi.spyOn(api.ai, 'preview').mockResolvedValue(preview({ deviceOver: [] }))
+  it('says the question and the configuration go as they are', () => {
     const { wrapper } = mountDialog()
-    await type(wrapper)
-    await button(wrapper, 'Show what will be sent').trigger('click')
-    await flushPromises()
-    expect(wrapper.text()).not.toContain('read as the device')
+    const text = wrapper.text()
+    expect(text).toContain(
+      "Your question goes as you typed it, with this router's configuration and device list as they are.",
+    )
+    for (const gone of ['stand-ins', 'common English words', 'product names']) {
+      expect(text).not.toContain(gone)
+    }
   })
 
   it('shows why a question was refused before anything was sent', async () => {
     vi.spyOn(api.ai, 'preview').mockRejectedValue(
-      new ApiError(400, 'The question contains ZONE_1, a reserved stand-in name. Reword it.'),
+      new ApiError(400, 'the question must be 1 to 1000 characters'),
     )
     const { wrapper } = mountDialog()
-    await type(wrapper, 'allow ZONE_1')
+    await type(wrapper, 'allow dns')
     await button(wrapper, 'Show what will be sent').trigger('click')
     await flushPromises()
-    expect(wrapper.get('[role=alert]').text()).toContain('reserved stand-in name')
+    expect(wrapper.get('[role=alert]').text()).toContain('1 to 1000 characters')
   })
 
   it('sends the hash of the preview that was read, and none otherwise', async () => {
@@ -604,7 +511,9 @@ describe('AskAiDialog answer', () => {
     const card = wrapper.get('li[aria-label]')
     expect(card.get('[data-flag=opens_wan]').text()).toBe('Lets traffic in from an external zone.')
     expect(card.get('[data-flag=self_named_device]').text()).toContain('nas (192.0.2.10)')
-    expect(card.text()).toContain('Written by the model, not from this configuration: 203.0.113.7')
+    expect(card.text()).toContain(
+      'Written by the model, not from this configuration or your question: 203.0.113.7',
+    )
     const text = card.text()
     expect(text.indexOf('Lets traffic in')).toBeLessThan(text.indexOf('accept tcp'))
   })
@@ -649,11 +558,38 @@ describe('AskAiDialog answer', () => {
       status: 'empty',
       model: 'm',
       truncated: false,
-      masked: [],
       explanation: 'Which zone do you mean?',
     })
     expect(wrapper.text()).toContain('Which zone do you mean?')
     expect(wrapper.find('li[aria-label]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Part of the configuration was cut')
+  })
+
+  const CUT = 'Part of the configuration was cut to fit, so the model did not see all of it.'
+
+  it('says part of the configuration was cut when the model asks back', async () => {
+    const { wrapper } = await answered({
+      status: 'empty',
+      model: 'acme/model-a',
+      truncated: true,
+      explanation: 'Which printer do you mean?',
+      usage: { in: 900, out: 12 },
+    })
+    expect(wrapper.text()).toContain('Which printer do you mean?')
+    expect(wrapper.text()).toContain(CUT)
+    expect(wrapper.text()).toContain('acme/model-a: 900 tokens in, 12 out.')
+  })
+
+  it('says part of the configuration was cut when it proposes, and only then', async () => {
+    const { wrapper } = await answered(
+      proposal([item({ kind: 'alias', value: aliasValue() })], { truncated: true }),
+    )
+    expect(wrapper.text()).toContain(CUT)
+  })
+
+  it('says nothing of a cut when nothing was cut', async () => {
+    const { wrapper } = await answered(proposal([item({ kind: 'alias', value: aliasValue() })]))
+    expect(wrapper.text()).not.toContain(CUT)
   })
 
   it('lists what the validators refused in place of a proposal', async () => {
@@ -661,7 +597,6 @@ describe('AskAiDialog answer', () => {
       status: 'invalid',
       model: 'm',
       truncated: false,
-      masked: [],
       issues: [
         { path: 'items[0].destination.alias', message: 'alias printers is not defined' },
         { path: 'items[2].source.addresses[1]', message: 'not an address' },
@@ -686,7 +621,6 @@ describe('AskAiDialog answer', () => {
       status: 'failed',
       model: 'm',
       truncated: false,
-      masked: [],
       reason: 'bad_reply',
     })
     expect(wrapper.get('[role=alert]').text()).toBe("The model's answer could not be read.")

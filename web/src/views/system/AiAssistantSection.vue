@@ -424,14 +424,16 @@ const removeEndpointText = computed(() => {
 
     <div class="space-y-4">
       <p class="max-w-3xl">
-        When this is on, each question is sent to the endpoint below with a list of this router's
-        zones, devices, aliases and rules. Names and addresses are replaced with stand-ins first. Of
-        the words you type, only common English words, firewall terms and product names are sent.
-        Every other word is replaced with a stand-in, and so is any word that is part of a name on
-        this router. Questions in other languages are mostly withheld and get poor answers. “Show
-        what will be sent” shows the exact text first. Ostiole cannot know what the endpoint keeps:
-        whoever runs it can store and read what is sent. The endpoint sees this router's address,
-        and a key is billed by its provider.
+        When this is on, each question goes to the endpoint below as you typed it, with this
+        router's configuration: zones, interfaces, aliases, schedules, gateways, VPN peers with
+        their names and addresses, the firewall and NAT rules, the management ports, and every
+        description written on them. The devices this router knows go too, with their names,
+        addresses and MAC addresses. Nothing is replaced or hidden, with two exceptions. Passwords,
+        keys and tokens in their own fields are never sent; anything typed into a description or the
+        question goes as written. Of a list fetched from a URL only the host name is sent. “Show
+        what will be sent” shows the exact text first. Whoever runs the endpoint can store and read
+        what is sent. The endpoint sees this router's public address, and a key is billed by its
+        provider.
       </p>
       <ErrorLine v-if="failure">{{ failure }}</ErrorLine>
       <p v-if="!ai.settings && !load.error.value" class="text-ink-muted">Reading…</p>

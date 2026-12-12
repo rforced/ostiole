@@ -11,9 +11,11 @@
 # format it settled on), lists the endpoint's models, sends one invented
 # configuration and five questions through the real preview and ask endpoints,
 # and prints pass or fail for each, with tokens and latency. Every name and
-# address in it is made up. The key comes from the environment, is never
-# printed or passed on a command line, and goes with the scratch directory when
-# the script ends.
+# address in it is made up. The questions go as typed, with the configuration's
+# names and addresses as they are; what the script checks is that the secrets
+# planted in the configuration do not. The key comes from the environment, is
+# never printed or passed on a command line, and goes with the scratch
+# directory when the script ends.
 #
 # Required: OSTIOLE_AI_LIVE_URL, the endpoint up to and including /v1, and
 # OSTIOLE_AI_LIVE_MODEL.
@@ -57,12 +59,13 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 # The configuration the questions are asked of. It is posted as a draft and
-# never applied. Names the closed list of kind words does not hold (lobelia,
-# quartz, example.net) and the documentation ranges must not reach the endpoint.
+# never applied. It holds a PPPoE password, a WireGuard key, a peer's preshared
+# key and a list URL with a user, a path, a query and a fragment: none of them
+# may reach the endpoint, and of the list only its host name may.
 FIXTURE="$(
   jq -c . <<'JSON'
 {
-  "version": 16,
+  "version": 17,
   "system": {
     "hostname": "router",
     "management": {"webPort": 8443, "sshPort": 22, "sshPasswords": false}
@@ -75,10 +78,18 @@ FIXTURE="$(
      "ipv4": {"mode": "static", "address": "198.51.100.1/24"}, "ipv6": {"mode": "none"}},
     {"name": "wan0", "zone": "wan", "enabled": true,
      "ipv4": {"mode": "static", "address": "203.0.113.2/24", "gateway": "203.0.113.1"},
-     "ipv6": {"mode": "none"}}
+     "ipv6": {"mode": "none"}},
+    {"name": "ppp0", "zone": "wan", "enabled": true,
+     "pppoe": {"parent": "wan0", "username": "smoke-isp-user", "password": "smoke-pppoe-secret"}},
+    {"name": "wg0", "zone": "lan", "enabled": true,
+     "wireguard": {"privateKey": "smoke-wg-private-secret", "peers": [
+       {"name": "phone", "enabled": true, "publicKey": "smoke-wg-public",
+        "presharedKey": "smoke-wg-preshared-secret", "allowedIps": ["198.51.100.50/32"]}]}}
   ],
   "aliases": [
-    {"name": "lobelia_printers", "type": "hosts", "entries": ["192.0.2.30", "192.0.2.31"]}
+    {"name": "lobelia_printers", "type": "hosts", "entries": ["192.0.2.30", "192.0.2.31"]},
+    {"name": "blocklist", "type": "hosts", "entries": [
+      "https://smoke-list-user:smoke-list-pass-secret@lists.example.net/smoke-path-secret/ips.txt?apikey=smoke-query-secret#smoke-frag-secret"]}
   ],
   "rules": [
     {"id": "r1", "enabled": true, "zone": "lan", "action": "accept", "protocol": "any",
@@ -102,8 +113,13 @@ FIXTURE="$(
 JSON
 )"
 
-# What must not appear in the text that goes out, whatever the question says.
-LEAKS=(lobelia quartz example.net 192.0.2. 198.51.100. 203.0.113. 00:00:5e)
+# What must not appear in the text that goes out, whatever the question says:
+# the secrets planted above. The list's host name is the one thing of it that does.
+SECRETS=(
+  smoke-pppoe-secret smoke-wg-private-secret smoke-wg-preshared-secret smoke-list-user
+  smoke-list-pass-secret smoke-path-secret smoke-query-secret smoke-frag-secret
+)
+LIST_HOST=lists.example.net
 
 QUESTIONS=(
   'let guest reach lobelia_printers on port 631'
@@ -245,7 +261,7 @@ for i in "${!QUESTIONS[@]}"; do
   question="${QUESTIONS[$i]}" check="${CHECKS[$i]}"
   request="$(jq -n --arg q "$question" --argjson config "$FIXTURE" '{question: $q, config: $config}')"
 
-  # The text that would go out holds nothing of the fixture.
+  # The text that would go out holds none of the planted secrets, and the host of the list.
   printf '%s' "$request" | call POST /ai/preview
   if ! ok; then
     echo "FAIL  Q$n  preview refused: $(jq -r '.error // "no reason given"' "$OUT")"
@@ -255,11 +271,16 @@ for i in "${!QUESTIONS[@]}"; do
   hash="$(jq -r .hash "$OUT")"
   jq -r .text "$OUT" >"$DIR/text"
   leaked=""
-  for word in "${LEAKS[@]}"; do
+  for word in "${SECRETS[@]}"; do
     if grep -qiF -- "$word" "$DIR/text"; then leaked="$leaked $word"; fi
   done
   if [ -n "$leaked" ]; then
     echo "FAIL  Q$n  the text that goes out holds:$leaked"
+    failed=$((failed + 1))
+    continue
+  fi
+  if ! grep -qiF -- "$LIST_HOST" "$DIR/text" || ! grep -qiF -- "$question" "$DIR/text"; then
+    echo "FAIL  Q$n  the text that goes out lacks the list's host or the question as typed"
     failed=$((failed + 1))
     continue
   fi

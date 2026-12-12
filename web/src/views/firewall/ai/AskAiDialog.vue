@@ -11,14 +11,7 @@ import { useAsync } from '@/lib/async'
 import { describeEndpoint } from '@/lib/endpoint'
 import { formatCount } from '@/lib/format'
 import { someOf } from '@/lib/lists'
-import type {
-  AiMasked,
-  AiPreviewReply,
-  Alias,
-  OutboundRule,
-  PortForward,
-  Rule,
-} from '@/lib/types.gen'
+import type { AiPreviewReply, Alias, OutboundRule, PortForward, Rule } from '@/lib/types.gen'
 import {
   OFF_TEXT,
   useAiStore,
@@ -232,13 +225,6 @@ function placement(item: ProposedItem, index: number) {
   return 'The rule it was to follow is no longer in the draft, so it goes at the end.'
 }
 
-/** Five withheld words or more is most of a short question. */
-const MOSTLY = 5
-const MOSTLY_TEXT =
-  'Most of this question was withheld. The assistant reads common English and firewall terms.'
-const mostly = (list: AiMasked[]) => list.length >= MOSTLY
-const withheld = (list: AiMasked[]) => list.map((m) => `${m.word} (${m.standIn})`).join(', ')
-
 /** A path in the router's words: items[0].destination.alias is "Item 1, destination alias". */
 function plainPath(path: string) {
   const at = /^items\[(\d+)\]\.?(.*)$/.exec(path)
@@ -254,7 +240,7 @@ function plainPath(path: string) {
 const outcome = computed(() => ai.outcome)
 const usage = computed(() => {
   const o = ai.outcome
-  if (o?.status !== 'proposal' || !o.usage) return ''
+  if ((o?.status !== 'proposal' && o?.status !== 'empty') || !o.usage) return ''
   if (o.usage.in === 0 && o.usage.out === 0) return `${o.model}.`
   return `${o.model}: ${formatCount(o.usage.in)} tokens in, ${formatCount(o.usage.out)} out.`
 })
@@ -284,8 +270,8 @@ const usage = computed(() => {
           ></textarea>
         </FormField>
         <p class="text-sm text-ink-muted">
-          Names and addresses become stand-ins before the question is sent. Of the words you type,
-          only common English words, firewall terms and product names go as typed.
+          Your question goes as you typed it, with this router's configuration and device list as
+          they are.
           <template v-if="host && !off">Sent to {{ host }}.</template>
         </p>
         <p v-if="asking && elapsed >= WAIT_SHOWN" class="text-sm text-ink-muted">
@@ -317,33 +303,9 @@ const usage = computed(() => {
               id="ai-preview"
               class="max-h-72 overflow-auto rounded-lg border border-line bg-surface-2 p-3 font-mono text-code break-words whitespace-pre-wrap"
               >{{ preview.text }}</pre>
-            <div class="space-y-1">
-              <p v-if="preview.truncated" class="text-sm text-ink-muted">
-                Part of the configuration is cut to fit, so the model sees only the rest.
-              </p>
-              <p v-if="preview.ambiguous?.length" class="text-sm text-ink-muted">
-                These names matched more than one thing. Each went out as one of them, picked by a
-                fixed order of kinds:
-                <span class="font-mono">{{ preview.ambiguous.join(', ') }}</span
-                >.
-              </p>
-              <p v-if="preview.deviceOver?.length" class="text-sm text-ink-muted">
-                These were read as the device of that name, not as the name set here, because the
-                device chose its own name:
-                <span class="font-mono">{{ preview.deviceOver.join(', ') }}</span
-                >.
-              </p>
-              <template v-if="preview.masked?.length">
-                <p class="text-sm text-ink-muted">
-                  Withheld from the model:
-                  <span class="font-mono">{{ withheld(preview.masked) }}</span
-                  >.
-                </p>
-                <p v-if="mostly(preview.masked)" class="text-sm text-ink-muted">
-                  {{ MOSTLY_TEXT }}
-                </p>
-              </template>
-            </div>
+            <p v-if="preview.truncated" class="text-sm text-ink-muted">
+              Part of the configuration is cut to fit, so the model sees only the rest.
+            </p>
           </template>
         </div>
       </template>
@@ -374,10 +336,7 @@ const usage = computed(() => {
               <li v-for="(w, i) in outcome.warnings" :key="i">{{ w }}</li>
             </ul>
           </div>
-          <p
-            v-if="outcome.status === 'proposal' && outcome.truncated"
-            class="text-sm text-ink-muted"
-          >
+          <p v-if="outcome.truncated" class="text-sm text-ink-muted">
             Part of the configuration was cut to fit, so the model did not see all of it.
           </p>
           <ul v-if="outcome.status === 'proposal'" class="space-y-3">
@@ -405,7 +364,7 @@ const usage = computed(() => {
                     {{ placement(item, i) }}
                   </p>
                   <p v-if="item.invented.length && !ai.isAdded(item)" class="text-sm">
-                    Written by the model, not from this configuration:
+                    Written by the model, not from this configuration or your question:
                     <span class="font-mono">{{ item.invented.join(', ') }}</span
                     >.
                   </p>
@@ -433,15 +392,6 @@ const usage = computed(() => {
           </ul>
           <p v-if="usage" class="text-xs text-ink-muted">{{ usage }}</p>
         </template>
-
-        <div v-if="ai.masked.length" class="space-y-1">
-          <p class="text-sm text-ink-muted">
-            Withheld from the model:
-            <span class="font-mono">{{ withheld(ai.masked) }}</span
-            >.
-          </p>
-          <p v-if="mostly(ai.masked)" class="text-sm text-ink-muted">{{ MOSTLY_TEXT }}</p>
-        </div>
       </template>
     </div>
     <template #footer>

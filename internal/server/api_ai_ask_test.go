@@ -10,11 +10,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"os"
 	"path/filepath"
-	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,7 +22,7 @@ import (
 	"ostiole/internal/ai"
 	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/ai/endpoint/endpointtest"
-	"ostiole/internal/ai/pseudo"
+	"ostiole/internal/ai/propose"
 	"ostiole/internal/audit"
 	"ostiole/internal/auth"
 	"ostiole/internal/engine"
@@ -34,15 +33,21 @@ import (
 	"ostiole/internal/store"
 )
 
-// askPrivate are the values of the fixture router that must never leave it:
-// names, addresses, MACs and domains, all invented or in documentation
-// ranges.
+// askPrivate are the values of the fixture router that the audit log and the
+// daemon log never hold: names, addresses, MACs and domains, all invented or
+// in documentation ranges. They do go to the endpoint.
 var askPrivate = []string{
 	"gatehouse", "printer-upstairs", "tablet-of-anna", "office_hosts",
 	"00:00:5e:00:53:01", "00:00:5e:00:53:99",
 	"home.example.org", "example.org",
 	"192.0.2.1", "192.0.2.10", "192.0.2.50", "192.0.2.77",
 	"eth1",
+}
+
+// askSecrets are planted in the draft where a password, a key or a list's
+// credentials go, and never leave.
+var askSecrets = []string{
+	"hunter2-pppoe", "wg-private-secret", "wg-preshared-secret", "listpass-secret", "pathsecret", "apikey-secret", "fragsecret", "noschemesecret",
 }
 
 const askQuestion = "let tablet-of-anna and printer-upstairs reach 192.0.2.77 on port 631 for home.example.org"
@@ -61,20 +66,17 @@ func askFixture(t *testing.T) *model.Config {
 	return cfg
 }
 
-// askDevices is what the lease file below gives pseudo.Build, so a test can
-// number the same stand-ins the server does.
-func askDevices() []pseudo.Device {
-	return []pseudo.Device{{
-		Name: "tablet-of-anna", Addrs: addrs("192.0.2.50"), MAC: "00:00:5e:00:53:99", Source: pseudo.Lease,
-	}}
-}
-
-func addrs(s ...string) []netip.Addr {
-	var out []netip.Addr
-	for _, a := range s {
-		out = append(out, netip.MustParseAddr(a))
-	}
-	return out
+// plantSecrets puts a secret in each place the draft keeps one that a name,
+// an address or a description is not.
+func plantSecrets(cfg *model.Config) {
+	cfg.Interfaces = append(cfg.Interfaces,
+		model.Interface{Name: "ppp0", Zone: "wan", Enabled: true, PPPoE: &model.PPPoE{Parent: "eth0", Username: "anna-isp", Password: "hunter2-pppoe"}},
+		model.Interface{Name: "wg0", Zone: "lan", Enabled: true, WireGuard: &model.WireGuard{PrivateKey: "wg-private-secret",
+			Peers: []model.WireGuardPeer{{Name: "phone", PresharedKey: "wg-preshared-secret", AllowedIPs: []string{"198.51.100.2/32"}, Endpoint: "vpn.example.net:51820"}}}})
+	cfg.Aliases = append(cfg.Aliases, model.Alias{Name: "feeds", Type: model.AliasHosts, Entries: []string{
+		"https://listuser:listpass-secret@lists.example.net/pathsecret/ips.txt?apikey=apikey-secret#fragsecret",
+		"lists.example.net/noschemesecret",
+	}})
 }
 
 // askHarness is a server with the assistant on, a key saved, a lease from a
@@ -120,30 +122,6 @@ func (h *askHarness) previewReply(t *testing.T) aiPreviewReply {
 		t.Fatal(err)
 	}
 	return out
-}
-
-// tokens numbers the stand-ins the server will for askQuestion.
-func (h *askHarness) tokens(t *testing.T) *pseudo.Map {
-	t.Helper()
-	m := pseudo.Build(h.cfg, askDevices())
-	if _, _, err := m.Question(askQuestion); err != nil {
-		t.Fatal(err)
-	}
-	return m
-}
-
-var askPrefixes = map[pseudo.Kind]string{pseudo.Zone: "ZONE", pseudo.Host: "HOST"}
-
-func tokenOf(t *testing.T, m *pseudo.Map, kind pseudo.Kind, name string) string {
-	t.Helper()
-	for n := 1; n < 60; n++ {
-		tok := fmt.Sprintf("%s_%d", askPrefixes[kind], n)
-		if v, err := m.Resolve(tok, kind); err == nil && v.Name == name {
-			return tok
-		}
-	}
-	t.Fatalf("no stand-in for %q", name)
-	return ""
 }
 
 // completion is a chat reply holding content.
@@ -194,25 +172,29 @@ func j(t *testing.T, v any) string {
 	return string(raw)
 }
 
-// printerRule is a reply with one rule from the lan zone to the printer,
-// described with its stand-in.
-func (h *askHarness) printerRule(t *testing.T, ports ...string) string {
+// ruleReply is a reply with one rule from a zone to an address, described by
+// the name of the device that has it.
+func ruleReply(t *testing.T, zone string, addrs []string, ports ...string) string {
 	t.Helper()
-	m := h.tokens(t)
-	lan, printer := tokenOf(t, m, pseudo.Zone, "lan"), tokenOf(t, m, pseudo.Host, "printer-upstairs")
 	return j(t, map[string]any{
 		"items": []any{map[string]any{
 			"kind": "rule", "alias": nil, "portForward": nil, "outboundRule": nil,
 			"rule": map[string]any{
-				"zone": lan, "destZone": "", "action": "accept", "protocol": "tcp",
+				"zone": zone, "destZone": "", "action": "accept", "protocol": "tcp",
 				"source":      map[string]any{},
-				"destination": map[string]any{"addresses": []string{printer}, "ports": ports},
-				"schedule":    "", "log": false, "description": "print to " + printer, "placeAfter": "top",
+				"destination": map[string]any{"addresses": addrs, "ports": ports},
+				"schedule":    "", "log": false, "description": "print to printer-upstairs", "placeAfter": "top",
 			},
 		}},
-		"warnings":    []string{"Check " + printer + " first."},
-		"explanation": "Lets the lan reach " + printer + ".",
+		"warnings":    []string{"Check printer-upstairs first."},
+		"explanation": "Lets the lan reach printer-upstairs.",
 	})
+}
+
+// printerRule is a reply with one rule from the lan zone to the printer.
+func printerRule(t *testing.T, ports ...string) string {
+	t.Helper()
+	return ruleReply(t, "lan", []string{"192.0.2.10"}, ports...)
 }
 
 func (h *askHarness) auditAsks(t *testing.T) []audit.Event {
@@ -247,19 +229,26 @@ func TestAIPreviewShowsTheOutgoingTextAndSendsNothing(t *testing.T) {
 	t.Parallel()
 	h := newAskHarness(t)
 	got := h.previewReply(t)
-	if bad := containsAny(got.Text, askPrivate); bad != "" {
-		t.Errorf("the preview holds %q:\n%s", bad, got.Text)
-	}
 	sum := sha256.Sum256([]byte(got.Text))
 	if got.Hash != hex.EncodeToString(sum[:]) {
 		t.Errorf("hash %s is not the SHA-256 of the text", got.Hash)
 	}
-	if got.Ambiguous == nil || got.Truncated {
-		t.Errorf("preview = ambiguous %v, truncated %v", got.Ambiguous, got.Truncated)
+	if got.Truncated {
+		t.Error("a small draft was reported as cut")
 	}
-	for _, want := range []string{"ZONE_", "HOST_", "(lease", "Request:", "631"} {
+	for _, want := range []string{"printer-upstairs", "tablet-of-anna", "192.0.2.10", "192.0.2.50", "00:00:5e:00:53:99", "office_hosts",
+		"System:\n", "User:\n", "\n\nRequest:\n" + askQuestion} {
 		if !strings.Contains(got.Text, want) {
 			t.Errorf("the preview lacks %q:\n%s", want, got.Text)
+		}
+	}
+	// The router's own name is no part of the context.
+	if strings.Contains(got.Text, "gatehouse") {
+		t.Error("the router's name is in the context")
+	}
+	for _, gone := range []string{"ZONE_", "HOST_", "ADDR_", "NAME_"} {
+		if strings.Contains(got.Text, gone) {
+			t.Errorf("the preview still has stand-ins: %q", gone)
 		}
 	}
 	// The same draft and question give the same text and hash.
@@ -268,7 +257,8 @@ func TestAIPreviewShowsTheOutgoingTextAndSendsNothing(t *testing.T) {
 	}
 	// A different draft gives another.
 	h.cfg.Aliases = append(h.cfg.Aliases, model.Alias{Name: "extra", Type: model.AliasPorts, Entries: []string{"80"}})
-	if other := h.previewReply(t); other.Hash == got.Hash {
+	other := h.previewReply(t)
+	if other.Hash == got.Hash || !strings.Contains(other.Text, `"name":"extra"`) {
 		t.Error("a changed draft kept the hash")
 	}
 	if n := len(h.fake.Requests()); n != 0 {
@@ -279,6 +269,55 @@ func TestAIPreviewShowsTheOutgoingTextAndSendsNothing(t *testing.T) {
 	}
 }
 
+// The preview is three fields: the stand-in lists went with the stand-ins.
+func TestAIPreviewReplyHasItsThreeFields(t *testing.T) {
+	t.Parallel()
+	h := newAskHarness(t)
+	status, raw := h.preview(t, askQuestion)
+	wantStatus(t, "preview", status, http.StatusOK, raw)
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for k := range keys {
+		got = append(got, k)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"hash", "text", "truncated"}) {
+		t.Errorf("preview fields = %v", got)
+	}
+}
+
+// A password, a key, a list's credentials and the rest of a list's address
+// never leave, in the preview or in the request; the name of the host does.
+func TestAIOutgoingTextHoldsNoSecret(t *testing.T) {
+	t.Parallel()
+	h := newAskHarness(t)
+	plantSecrets(h.cfg)
+	h.say(`{"items":[],"warnings":[],"explanation":"?"}`)
+	pv := h.previewReply(t)
+	if bad := containsAny(pv.Text, askSecrets); bad != "" {
+		t.Errorf("the preview holds %q:\n%s", bad, pv.Text)
+	}
+	if !strings.Contains(pv.Text, `"listsFrom":["lists.example.net"]`) {
+		t.Errorf("the list's host is not in the preview:\n%s", pv.Text)
+	}
+	if strings.Contains(pv.Text, "51820") || strings.Contains(pv.Text, "anna-isp") {
+		t.Errorf("a peer's endpoint or a PPPoE user name is in the preview:\n%s", pv.Text)
+	}
+	if status, raw := h.ask(t, askQuestion, pv.Hash); status != http.StatusOK {
+		t.Fatalf("ask = %d %s", status, raw)
+	}
+	bodies := chatBodies(h.fake)
+	if len(bodies) != 1 {
+		t.Fatalf("%d chat requests", len(bodies))
+	}
+	if bad := containsAny(string(bodies[0]), askSecrets); bad != "" {
+		t.Errorf("the request holds %q:\n%s", bad, bodies[0])
+	}
+}
+
 func TestAIPreviewRefusals(t *testing.T) {
 	t.Parallel()
 	h := newAskHarness(t)
@@ -286,8 +325,6 @@ func TestAIPreviewRefusals(t *testing.T) {
 		name, question, want string
 		noConfig             bool
 	}{
-		{"a stand-in name", "let ZONE_1 reach the printer", "ZONE_1, a reserved stand-in name", false},
-		{"an address that cannot be read", "block 192.168.1 now", "looks like an address", false},
 		{"nothing", "   ", "1 to 1000 characters", false},
 		{"too long", strings.Repeat("a", 1001), "1 to 1000 characters", false},
 		{"no draft", "allow dns", "config is required", true},
@@ -301,9 +338,18 @@ func TestAIPreviewRefusals(t *testing.T) {
 			t.Errorf("%s: %d %s, want 400 with %q", tc.name, status, raw, tc.want)
 		}
 	}
-	// 1000 characters is the longest that goes.
-	if status, raw := h.preview(t, strings.Repeat("a", 1000)); status != http.StatusOK {
-		t.Errorf("1000 characters = %d %s", status, raw)
+	// 1000 characters is the longest that goes, and what the scanner used to
+	// refuse goes as typed.
+	for _, q := range []string{strings.Repeat("a", 1000), "let ZONE_1 reach the printer", "block 192.168.1 now"} {
+		status, raw := h.preview(t, q)
+		if status != http.StatusOK {
+			t.Errorf("%.30q = %d %s", q, status, raw)
+		}
+		var pv aiPreviewReply
+		_ = json.Unmarshal(raw, &pv)
+		if !strings.HasSuffix(pv.Text, "\n\nRequest:\n"+q) {
+			t.Errorf("%.30q did not go as typed", q)
+		}
 	}
 	if n := len(h.fake.Requests()); n != 0 {
 		t.Errorf("%d calls to the endpoint", n)
@@ -338,13 +384,14 @@ func TestAIPreviewIsLimitedAndForOperators(t *testing.T) {
 	}
 }
 
-// What leaves the box holds none of the fixture's names, addresses, MACs or
-// domains; what comes back is mapped to real names; the audit entry is the
-// actor and the time and the daemon log has the cost and no text.
-func TestAIAskSendsOnlyStandInsAndAnswersWithRealValues(t *testing.T) {
+// What leaves the box holds the question as typed and the fixture's names,
+// addresses and MACs as they are, and none of its secrets; the audit entry is
+// the actor and the time and the daemon log has the cost and no text.
+func TestAIAskSendsTheQuestionAndConfigurationAsTheyAre(t *testing.T) {
 	t.Parallel()
 	h := newAskHarness(t)
-	h.say(h.printerRule(t, "631"))
+	plantSecrets(h.cfg)
+	h.say(printerRule(t, "631"))
 	pv := h.previewReply(t)
 
 	status, raw := h.ask(t, askQuestion, pv.Hash)
@@ -353,7 +400,7 @@ func TestAIAskSendsOnlyStandInsAndAnswersWithRealValues(t *testing.T) {
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != aiAskProposal || got.Model != aiModelA || got.Truncated {
+	if got.Status != aiAskProposal || got.Model != aiModelA || got.Truncated || strings.Contains(string(raw), `"masked"`) {
 		t.Fatalf("reply = %s", raw)
 	}
 	if got.Explanation != "Lets the lan reach printer-upstairs." || len(got.Warnings) != 1 || got.Warnings[0] != "Check printer-upstairs first." {
@@ -390,7 +437,7 @@ func TestAIAskSendsOnlyStandInsAndAnswersWithRealValues(t *testing.T) {
 	if len(bodies) != 1 {
 		t.Fatalf("%d chat requests", len(bodies))
 	}
-	if bad := containsAny(string(bodies[0]), askPrivate); bad != "" {
+	if bad := containsAny(string(bodies[0]), askSecrets); bad != "" {
 		t.Errorf("the request holds %q:\n%s", bad, bodies[0])
 	}
 	var sent struct {
@@ -409,9 +456,14 @@ func TestAIAskSendsOnlyStandInsAndAnswersWithRealValues(t *testing.T) {
 	if sent.Model != aiModelA || len(sent.Messages) != 2 || sent.Format.Type != "json_schema" || !sent.Format.JSONSchema.Strict {
 		t.Errorf("request = %s", bodies[0])
 	}
-	// What was previewed is what was sent.
+	// What was previewed is what was sent, and it holds the names and the question as they are.
 	if "System:\n"+sent.Messages[0].Content+"\n\nUser:\n"+sent.Messages[1].Content != pv.Text {
 		t.Error("the request is not the text the preview showed")
+	}
+	for _, want := range []string{"printer-upstairs", "tablet-of-anna", "192.0.2.10", "00:00:5e:00:53:99", "home.example.org", "\n\nRequest:\n" + askQuestion} {
+		if !strings.Contains(sent.Messages[1].Content, want) {
+			t.Errorf("the request lacks %q", want)
+		}
 	}
 	if got := lastAuth(h.fake, aiChatPath); got != "Bearer "+aiKeyGood {
 		t.Errorf("authorization = %q", got)
@@ -458,7 +510,7 @@ func TestAIAskSendsOnlyStandInsAndAnswersWithRealValues(t *testing.T) {
 			t.Errorf("log line %q lacks %q", lines[0], want)
 		}
 	}
-	for _, s := range append([]string{askQuestion, aiKeyGood, "ZONE_", "HOST_", "Request", "reason=", "status=", "/v1", "cost"}, askPrivate...) {
+	for _, s := range append([]string{askQuestion, aiKeyGood, "Request", "reason=", "status=", "/v1", "cost"}, askPrivate...) {
 		if strings.Contains(h.log.String(), s) {
 			t.Errorf("the log holds %q:\n%s", s, h.log.String())
 		}
@@ -474,9 +526,15 @@ var askPort = regexp.MustCompile(`(^|[^0-9.])631([^0-9a-z.]|$)`)
 
 func TestAIAskAnswers(t *testing.T) {
 	t.Parallel()
-	proto := newAskHarness(t)
-	m := proto.tokens(t)
-	printer := tokenOf(t, m, pseudo.Host, "printer-upstairs")
+	urlAlias := func(typ string) string {
+		return j(t, map[string]any{
+			"items": []any{map[string]any{
+				"kind": "alias", "rule": nil, "portForward": nil, "outboundRule": nil,
+				"alias": map[string]any{"ref": "NEW_1", "name": "listed", "type": typ, "entries": []string{"https://example.com/list.txt"}, "description": ""},
+			}},
+			"warnings": []string{}, "explanation": "From a list.",
+		})
+	}
 	for _, tc := range []struct {
 		name    string
 		content string
@@ -491,13 +549,25 @@ func TestAIAskAnswers(t *testing.T) {
 					t.Errorf("reply = %+v", r)
 				}
 			}},
-		{"validators refuse", proto.printerRule(t, "99999"), "stop", aiAskInvalid, "",
+		{"validators refuse", printerRule(t, "99999"), "stop", aiAskInvalid, "",
 			func(t *testing.T, r aiAskReply) {
 				if len(r.Issues) == 0 || !strings.HasPrefix(r.Issues[0].Path, "items[0]") || len(r.Items) != 0 || r.Explanation != "" || len(r.Warnings) != 0 {
 					t.Errorf("reply = %+v", r)
 				}
 			}},
-		{"a stand-in that is not in the map", strings.ReplaceAll(proto.printerRule(t, "631"), printer, "HOST_999"), "stop", aiAskFailed, "unknown_standin", nil},
+		{"a zone that is not in the draft", ruleReply(t, "nowhere", []string{"192.0.2.10"}, "631"), "stop", aiAskFailed, "bad_reference", nil},
+		{"a URL in a hosts alias", urlAlias("hosts"), "stop", aiAskInvalid, "",
+			func(t *testing.T, r aiAskReply) {
+				if len(r.Issues) == 0 || !strings.Contains(r.Issues[len(r.Issues)-1].Message, "does not add list URLs") || len(r.Items) != 0 {
+					t.Errorf("reply = %+v", r)
+				}
+			}},
+		{"a URL in a ports alias", urlAlias("ports"), "stop", aiAskInvalid, "",
+			func(t *testing.T, r aiAskReply) {
+				if len(r.Issues) == 0 || !strings.Contains(r.Issues[len(r.Issues)-1].Message, "does not add list URLs") {
+					t.Errorf("reply = %+v", r)
+				}
+			}},
 		{"not JSON", "I would open port 631.", "stop", aiAskFailed, "bad_reply", nil},
 		{"the wrong shape", `{"items":"none"}`, "stop", aiAskFailed, "bad_reply", nil},
 		{"a reply cut off", `{"items":[{"kind":"rule"`, "length", aiAskFailed, "truncated_reply", nil},
@@ -666,8 +736,8 @@ func TestAIAskMakesNoCallWhenItShouldNot(t *testing.T) {
 		}
 	}
 
-	// A question the scanner refuses.
-	for _, q := range []string{"let ZONE_1 in", "block 192.168.1 now", " ", strings.Repeat("a", 1001)} {
+	// A question that is empty or too long.
+	for _, q := range []string{" ", strings.Repeat("a", 1001)} {
 		got, raw := h.ask(t, q, "")
 		if got != http.StatusBadRequest {
 			t.Errorf("%.20q: %d %s, want 400", q, got, raw)
@@ -692,11 +762,11 @@ func TestAIAskMakesNoCallWhenItShouldNot(t *testing.T) {
 		t.Fatal(err)
 	}
 	if conflict.Code != "stale_preview" || conflict.Preview.Hash == stale.Hash || conflict.Preview.Hash != h.previewReply(t).Hash ||
-		!strings.Contains(conflict.Preview.Text, "ALIAS_") {
+		!strings.Contains(conflict.Preview.Text, `"name":"moved"`) {
 		t.Errorf("409 body = %s", raw)
 	}
-	if bad := containsAny(string(raw), askPrivate); bad != "" {
-		t.Errorf("the 409 holds %q", bad)
+	if strings.Contains(string(raw), `"masked"`) || strings.Contains(string(raw), `"ambiguous"`) || strings.Contains(string(raw), `"deviceOver"`) {
+		t.Errorf("the 409's preview has a field that is gone: %s", raw)
 	}
 	if n := len(h.fake.Requests()); n != 0 || len(h.auditAsks(t)) != 0 || h.log.String() != "" {
 		t.Errorf("a stale hash: %d calls, audit %+v, log %q", n, h.auditAsks(t), h.log.String())
@@ -804,9 +874,8 @@ func TestAIAskIsLimitedPerCaller(t *testing.T) {
 
 // The lease reader keeps only an expiry, so a device's last-seen time is the
 // one the lease table shows, its expiry less its pool's lease time; the
-// host cap keeps the newest first. A dual-stack client's two leases carry
-// its MAC and its DUID, which the map joins into one host when they were
-// served on the same link.
+// context cuts the oldest first. A dual-stack client's two leases are two
+// devices: nothing joins them by MAC or DUID.
 func TestAIDevicesCarryWhenTheirLeaseWasRenewedAndWhere(t *testing.T) {
 	t.Parallel()
 	cfg := askFixture(t)
@@ -851,65 +920,35 @@ func TestAIDevicesCarryWhenTheirLeaseWasRenewedAndWhere(t *testing.T) {
 	if len(devs) != 4 {
 		t.Fatalf("devices = %+v, want four leases", devs)
 	}
-	byAddr := map[string]pseudo.Device{}
+	byAddr := map[string]propose.Device{}
 	for _, d := range devs {
 		byAddr[d.Addrs[0].String()] = d
 	}
 	near := func(got time.Time, want time.Duration) bool {
 		return !got.IsZero() && got.Sub(now.Add(-want)).Abs() < 30*time.Second
 	}
-	if d := byAddr["192.0.2.50"]; !near(d.Seen, 4*time.Hour) || d.Source != pseudo.Lease || d.MAC != "00:00:5e:00:53:99" || d.Iface != "eth1" {
+	if d := byAddr["192.0.2.50"]; !near(d.Seen, 4*time.Hour) || d.MAC != "00:00:5e:00:53:99" || d.Iface != "eth1" || d.Name != "tablet-of-anna" {
 		t.Errorf("the older lease = %+v, want renewed about 4h ago on eth1", d)
 	}
 	if d := byAddr["192.0.2.60"]; !near(d.Seen, time.Hour) || d.Iface != "eth1" {
 		t.Errorf("the newer lease = %+v, want renewed about 1h ago on eth1", d)
 	}
-	if d := byAddr["2001:db8:1::50"]; d.DUID != duid || d.MAC != "" || d.Source != pseudo.Lease || d.Iface != "eth1" {
+	if d := byAddr["2001:db8:1::50"]; d.MAC != "" || d.Iface != "eth1" || d.Name != "tablet-of-anna" {
 		t.Errorf("the IPv6 lease on eth1 = %+v", d)
 	}
-	if d := byAddr["2001:db8:2::50"]; d.DUID != duid || d.Iface != "eth2" {
+	if d := byAddr["2001:db8:2::50"]; d.Iface != "eth2" || d.Name != "" {
 		t.Errorf("the IPv6 lease on eth2 = %+v", d)
 	}
-	// One client, one host: the DUID-LLT names the MAC the IPv4 lease has on
-	// the same link. The same DUID on another link is another host.
-	text, _ := pseudo.Build(cfg, devs).Context()
-	if !strings.Contains(text, "HOST_4 (lease") || strings.Contains(text, "HOST_5") {
-		t.Errorf("want the printer, the tablet, the phone and the other link's client as four hosts, got:\n%s", text)
+	// Four leases, four devices, and none of them is the DUID or the printer's static mapping.
+	text, _, _ := propose.Context(cfg, devs)
+	if n := strings.Count(text, `"source":"lease"`); n != 4 || strings.Contains(text, "01:00:00:5e:00:53:99") || strings.Contains(text, duid) {
+		t.Errorf("want four lease devices and no DUID, got %d:\n%s", n, text)
 	}
 }
 
-// The preview says which stretches of the question a client's own name took
-// in place of an admin name, so the person can see the mix-up.
-func TestAIPreviewListsWhatADeviceNameTookOver(t *testing.T) {
-	t.Parallel()
-	h := newAskHarness(t)
-	if err := os.WriteFile(h.leases, []byte("1893456000 00:00:5e:00:53:99 192.0.2.50 lan-tablet *\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := h.previewReply(t); got.DeviceOver == nil || len(got.DeviceOver) != 0 {
-		t.Errorf("deviceOver = %v, want an empty list", got.DeviceOver)
-	}
-	status, raw := h.preview(t, "let lan-tablet reach the printer")
-	wantStatus(t, "preview", status, http.StatusOK, raw)
-	var got aiPreviewReply
-	if err := json.Unmarshal(raw, &got); err != nil {
-		t.Fatal(err)
-	}
-	if len(got.DeviceOver) != 1 || got.DeviceOver[0] != "lan-tablet" {
-		t.Errorf("deviceOver = %v, want [lan-tablet]: %s", got.DeviceOver, raw)
-	}
-	status, raw = h.preview(t, "allow dns")
-	wantStatus(t, "preview", status, http.StatusOK, raw)
-	if !strings.Contains(string(raw), `"deviceOver":[]`) {
-		t.Errorf("deviceOver is not an empty list: %s", raw)
-	}
-}
-
-// A name that is also a common word is still withheld when it names an
-// account or an API token here: the question is the only place the browser's
-// own words could leave. The words go back to the browser that asked, never
-// to the endpoint, the log or the audit entry.
-func TestAIWithholdsAccountAndTokenNames(t *testing.T) {
+// Account and token names are not gathered any more: they are in the text
+// only when the question has them, as typed and once.
+func TestAIAskDoesNotGatherAccountAndTokenNames(t *testing.T) {
 	t.Parallel()
 	h := newAskHarness(t)
 	signedInAs(t, h.as, "garden", auth.RoleViewer)
@@ -917,51 +956,27 @@ func TestAIWithholdsAccountAndTokenNames(t *testing.T) {
 	const question = "let garden and window reach the printer on port 631"
 	h.say(`{"items":[],"warnings":[],"explanation":"?"}`)
 
-	status, raw := h.preview(t, question)
+	status, raw := h.preview(t, "allow dns")
+	wantStatus(t, "preview", status, http.StatusOK, raw)
+	if bad := containsAny(string(raw), []string{"garden", "window"}); bad != "" {
+		t.Errorf("an account or token name is in the context: %q", bad)
+	}
+	status, raw = h.preview(t, question)
 	wantStatus(t, "preview", status, http.StatusOK, raw)
 	var pv aiPreviewReply
 	if err := json.Unmarshal(raw, &pv); err != nil {
 		t.Fatal(err)
 	}
-	_, outgoing, _ := strings.Cut(pv.Text, "Request:\n")
-	if outgoing != "let NAME_1 and NAME_2 reach the printer on port 631" {
-		t.Errorf("the request reads %q", outgoing)
+	if _, request, _ := strings.Cut(pv.Text, "Request:\n"); request != question {
+		t.Errorf("the request reads %q", request)
 	}
-	want := []aiMasked{{Word: "garden", StandIn: "NAME_1"}, {Word: "window", StandIn: "NAME_2"}}
-	if !reflect.DeepEqual(pv.Masked, want) {
-		t.Errorf("masked = %+v, want %+v", pv.Masked, want)
+	if strings.Count(pv.Text, "garden") != 1 || strings.Count(pv.Text, "window") != 1 {
+		t.Errorf("the names are in the text more than once:\n%s", pv.Text)
 	}
-	// Nothing masked is an empty list, not an absent one.
-	status, raw = h.preview(t, "allow dns")
-	wantStatus(t, "preview", status, http.StatusOK, raw)
-	if !strings.Contains(string(raw), `"masked":[]`) {
-		t.Errorf("masked is not an empty list: %s", raw)
+	if status, raw = h.ask(t, question, pv.Hash); status != http.StatusOK {
+		t.Fatalf("ask = %d %s", status, raw)
 	}
-
-	status, raw = h.reply(t, http.MethodPost, "/api/v1/ai/ask", aiAskRequest{Question: question, Config: (*draftConfig)(h.cfg), PreviewHash: pv.Hash})
-	wantStatus(t, "ask", status, http.StatusOK, raw)
-	var got aiAskReply
-	if err := json.Unmarshal(raw, &got); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(got.Masked, want) {
-		t.Errorf("the ask's masked = %+v, want %+v", got.Masked, want)
-	}
-	bodies := chatBodies(h.fake)
-	if len(bodies) != 1 {
-		t.Fatalf("%d chat requests", len(bodies))
-	}
-	var sent struct {
-		Messages []struct{ Role, Content string }
-	}
-	if err := json.Unmarshal(bodies[0], &sent); err != nil {
-		t.Fatal(err)
-	}
-	user := sent.Messages[len(sent.Messages)-1].Content
-	if bad := containsAny(user, []string{"garden", "window"}); bad != "" {
-		t.Errorf("the request holds %q:\n%s", bad, user)
-	}
-	// The words stay in the browser: not in the log, not in the audit log.
+	// The words stay out of the log and the audit log.
 	asks := h.auditAsks(t)
 	if len(asks) != 1 {
 		t.Fatalf("audit = %+v, want one ask", asks)
@@ -971,22 +986,46 @@ func TestAIWithholdsAccountAndTokenNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, s := range []string{h.log.String(), string(entry)} {
-		if bad := containsAny(s, []string{"garden", "window", "NAME_"}); bad != "" {
+		if bad := containsAny(s, []string{"garden", "window"}); bad != "" {
 			t.Errorf("%q reached %s", bad, s)
 		}
 	}
+}
 
-	// A stale preview carries the list in its preview.
-	h.cfg.Aliases = append(h.cfg.Aliases, model.Alias{Name: "moved", Type: model.AliasPorts, Entries: []string{"80"}})
-	status, raw = h.reply(t, http.MethodPost, "/api/v1/ai/ask", aiAskRequest{Question: question, Config: (*draftConfig)(h.cfg), PreviewHash: pv.Hash})
-	if status != http.StatusConflict {
-		t.Fatalf("a stale hash = %d %s", status, raw)
-	}
-	var stale aiStaleReply
-	if err := json.Unmarshal(raw, &stale); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(stale.Preview.Masked, want) {
-		t.Errorf("the 409's masked = %+v", stale.Preview.Masked)
+// The flags read what the context held and the question as typed: an address
+// the device leases is flagged unless it was typed, and an address the model
+// made up is flagged.
+func TestAIAskFlagsReadTheContextAndTheQuestion(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, question string
+		want           []string
+		invented       []string
+	}{
+		{"the lease was not typed", askQuestion, []string{"dynamic_target", "self_named_device", "invented_literal"}, []string{"203.0.113.9"}},
+		{"the lease was typed", "let the printer reach 192.0.2.50 and 192.0.2.77", []string{"dynamic_target", "invented_literal"}, []string{"203.0.113.9"}},
+		{"the address was typed too", "let the printer reach 192.0.2.50, 203.0.113.9 and 192.0.2.77", []string{"dynamic_target"}, nil},
+	} {
+		h := newAskHarness(t)
+		h.say(ruleReply(t, "lan", []string{"192.0.2.50", "192.0.2.77", "203.0.113.9"}, "631"))
+		status, raw := h.ask(t, tc.question, "")
+		wantStatus(t, tc.name, status, http.StatusOK, raw)
+		var got aiAskReply
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != aiAskProposal || len(got.Items) != 1 {
+			t.Fatalf("%s: reply = %s", tc.name, raw)
+		}
+		var codes []string
+		for _, f := range got.Items[0].Flags {
+			codes = append(codes, f.Code)
+		}
+		if !slices.Equal(codes, tc.want) {
+			t.Errorf("%s: flags = %v, want %v", tc.name, codes, tc.want)
+		}
+		if !slices.Equal(got.Items[0].Invented, tc.invented) {
+			t.Errorf("%s: invented = %v, want %v", tc.name, got.Items[0].Invented, tc.invented)
+		}
 	}
 }

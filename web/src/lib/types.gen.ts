@@ -3312,14 +3312,6 @@ export interface AiPreviewReply {
   text: string
   hash: string
   truncated: boolean
-  ambiguous: string[] | null
-  deviceOver: string[] | null
-  masked: AiMasked[] | null
-}
-
-export interface AiMasked {
-  word: string
-  standIn: string
 }
 
 export interface AiAskRequest {
@@ -3332,7 +3324,6 @@ export interface AiAskReply {
   status: AiAskStatus | ''
   model: string
   truncated: boolean
-  masked: AiMasked[] | null
   explanation?: string
   warnings?: string[]
   items?: AiItem[]

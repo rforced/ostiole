@@ -19,9 +19,9 @@ test.describe.configure({ mode: 'serial' })
 // reach the loopback. Under /v1 it wants a key and lists two models. Under
 // /nolist/v1 it wants none and has no list. Neither takes a json_schema reply
 // format, so the probe settles on json_object. It answers a question the way a
-// model would: with the stand-ins the router sent it, which it reads out of the
-// text. It records every request, and can hold a question's reply back until
-// the caller gives up.
+// model would: with the names the router sent it, which it reads out of the
+// context. It records every request, and can hold a question's reply back
+// until the caller gives up.
 const PORT = 18098
 const HOST = `127.0.0.1:${PORT}`
 const BASE = `http://${HOST}/v1`
@@ -52,15 +52,23 @@ const readBody = (req: IncomingMessage) =>
 /**
  * The reply for the text the router sent: allow the zone and the alias the
  * question names, after the first rule of that zone. Everything it names is a
- * stand-in it found in the text. In 'unknown' mode it names one that is not.
- * Anything that is not a question, the probe's two lines, gets an empty answer.
+ * name it found in the context. In 'unknown' mode it names a zone that is not
+ * there. Anything that is not a question, the probe's two lines, gets an empty
+ * answer.
  */
 function answer(user: string) {
-  if (!user.includes('Request:')) return { items: [], warnings: [], explanation: 'ok' }
-  const asking = user.slice(user.lastIndexOf('Request:'))
-  const zone = /ZONE_\d+/.exec(asking)?.[0] ?? 'ZONE_1'
-  const alias = /ALIAS_\d+/.exec(asking)?.[0] ?? 'ALIAS_1'
-  const first = new RegExp(`^(RULE_\\d+): ${zone},`, 'm').exec(user)?.[1] ?? ''
+  const [context, asking] = user.split('\n\nRequest:\n')
+  if (asking === undefined) return { items: [], warnings: [], explanation: 'ok' }
+  const view = JSON.parse(context ?? '{}') as {
+    zones?: { name: string }[]
+    aliases?: { name: string }[]
+    rules?: { id: string; zone: string }[]
+  }
+  const named = (list?: { name: string }[]) =>
+    list?.find((x) => new RegExp(`\\b${x.name}\\b`).test(asking))?.name
+  const zone = named(view.zones) ?? 'lan'
+  const alias = named(view.aliases) ?? ''
+  const first = view.rules?.find((r) => r.zone === zone)?.id ?? ''
   const endpoint = {
     addresses: [],
     alias: null,
@@ -71,7 +79,7 @@ function answer(user: string) {
     notPorts: false,
   }
   const rule = {
-    zone: mode === 'unknown' ? 'ZONE_99' : zone,
+    zone: mode === 'unknown' ? 'nowhere' : zone,
     destZone: null,
     action: 'accept',
     protocol: 'tcp',
@@ -299,14 +307,14 @@ test('ask, read what is sent, review the rule and find it where the reply put it
   const dialog = await askForPrinting(page)
   await expect(dialog.getByText(`Sent to ${HOST}.`)).toBeVisible()
 
-  // The preview is there when asked for, and holds no name or address of ours.
+  // The preview is there when asked for, and holds the names and addresses as they are.
   await expect(dialog.locator('#ai-preview')).toHaveCount(0)
   await dialog.getByRole('button', { name: 'Show what will be sent' }).click()
   const sent = (await dialog.locator('#ai-preview').textContent()) ?? ''
-  expect(sent).toContain('ZONE_')
-  expect(sent).toContain('ALIAS_')
-  expect(sent).not.toContain('payroll')
-  expect(sent).not.toContain('192.0.2.20')
+  expect(sent).toContain('"name":"payroll_servers"')
+  expect(sent).toContain('192.0.2.20')
+  expect(sent.endsWith(`\n\nRequest:\n${QUESTION}`)).toBe(true)
+  expect(sent).not.toMatch(/ZONE_|ALIAS_|HOST_/)
   expect(seen).toHaveLength(start)
 
   await dialog.getByRole('button', { name: 'Ask', exact: true }).click()
@@ -314,14 +322,18 @@ test('ask, read what is sent, review the rule and find it where the reply put it
   await expect(dialog.getByRole('listitem')).toContainText('@payroll_servers')
   await expect(dialog.getByText('1,234 tokens in, 56 out.')).toBeVisible()
 
-  // What went out holds none of it either, in the stored format, with the saved key.
+  // What went out is that text, in the stored format, with the saved key.
   const chats = seen.slice(start).filter(isChat)
   expect(chats).toHaveLength(1)
   const out = chats[0]
   expect(out?.auth).toBe(`Bearer ${KEY}`)
   expect(out ? formatOf(out) : '').toBe('json_object')
-  expect(out?.body).not.toContain('payroll')
-  expect(out?.body).not.toContain('192.0.2.20')
+  const user = (
+    JSON.parse(out?.body ?? '{}') as { messages: { role: string; content: string }[] }
+  ).messages.find((m) => m.role === 'user')?.content
+  expect(user).toContain('192.0.2.20')
+  expect(user?.endsWith(`\n\nRequest:\n${QUESTION}`)).toBe(true)
+  expect(sent).toContain(user ?? 'missing')
 
   await dialog.getByRole('button', { name: 'Review and add' }).click()
   const editor = page.getByRole('dialog', { name: 'Add rule in lan' })
@@ -349,28 +361,100 @@ test('ask, read what is sent, review the rule and find it where the reply put it
   await expect(page.getByRole('button', { name: 'Ask AI' })).toBeVisible()
 })
 
-test('a word the assistant does not know is withheld, and listed here and nowhere else', async ({
-  page,
-}) => {
+// It stops at the preview: an account may ask six times a minute, and the Stop test below needs them.
+test('a word of the question goes as typed, and nothing is withheld', async ({ page }) => {
   await login(page)
   await seedRules(page)
   await page.goto('/firewall/rules')
-  const start = seen.length
   const dialog = await askForPrinting(page)
   await dialog.getByLabel('Question').fill(`${QUESTION} for zorblax`)
 
   await dialog.getByRole('button', { name: 'Show what will be sent' }).click()
-  await expect(dialog.locator('#ai-preview')).toContainText('NAME_')
-  expect((await dialog.locator('#ai-preview').textContent()) ?? '').not.toContain('zorblax')
-  const listed = dialog.locator('span.font-mono', { hasText: /^zorblax \(NAME_\d+\)$/ })
-  await expect(listed).toHaveCount(1)
+  const sent = (await dialog.locator('#ai-preview').textContent()) ?? ''
+  expect(sent.endsWith(`\n\nRequest:\n${QUESTION} for zorblax`)).toBe(true)
+  expect(sent).not.toContain('NAME_')
+  await expect(dialog.getByText('Withheld from the model')).toHaveCount(0)
+})
 
-  await dialog.getByRole('button', { name: 'Ask', exact: true }).click()
-  await expect(dialog.getByRole('button', { name: 'Review and add' })).toHaveCount(1)
-  await expect(listed).toHaveCount(1)
+test('what is sent holds none of the secrets planted in the draft, and of a list only its host', async ({
+  page,
+}) => {
+  await login(page)
+  await seedRules(page)
+  const secrets = [
+    'e2e-pppoe-secret',
+    'e2e-wg-private-secret',
+    'e2e-wg-preshared-secret',
+    'e2e-list-user',
+    'e2e-list-pass-secret',
+    'e2e-path-secret',
+    'e2e-query-secret',
+    'e2e-fragment-secret',
+  ]
+  // A draft that is never applied: the secrets are only in what the browser would post.
+  const config = await savedConfig(page.request)
+  config.interfaces = [
+    ...(config.interfaces ?? []),
+    {
+      name: 'ppp0',
+      zone: 'wan',
+      enabled: true,
+      ipv4: { mode: 'ppp' },
+      ipv6: { mode: 'none' },
+      pppoe: { parent: 'eth0', username: 'e2e-isp', password: 'e2e-pppoe-secret' },
+    },
+    {
+      name: 'wg9',
+      zone: 'lan',
+      enabled: true,
+      ipv4: { mode: 'static', address: '198.51.100.1/24' },
+      ipv6: { mode: 'none' },
+      wireguard: {
+        privateKey: 'e2e-wg-private-secret',
+        peers: [
+          {
+            name: 'phone',
+            enabled: true,
+            publicKey: 'e2e-wg-public',
+            presharedKey: 'e2e-wg-preshared-secret',
+            allowedIps: ['198.51.100.2/32'],
+          },
+        ],
+      },
+    },
+  ]
+  config.aliases = [
+    ...(config.aliases ?? []),
+    {
+      name: 'blocklist',
+      type: 'hosts',
+      entries: [
+        'https://e2e-list-user:e2e-list-pass-secret@lists.example.net/e2e-path-secret/ips.txt?apikey=e2e-query-secret#e2e-fragment-secret',
+      ],
+    },
+  ]
+
+  const start = seen.length
+  const preview = await page.request.post('/api/v1/ai/preview', {
+    data: { question: QUESTION, config },
+    headers,
+  })
+  expect(preview.ok(), await preview.text()).toBe(true)
+  const { text, hash } = (await preview.json()) as { text: string; hash: string }
+  for (const secret of secrets) expect(text).not.toContain(secret)
+  expect(text).toContain('"listsFrom":["lists.example.net"]')
+  expect(text).toContain('wg9/phone')
+  expect(text).toContain('198.51.100.2/32')
+
+  const asked = await page.request.post('/api/v1/ai/ask', {
+    data: { question: QUESTION, config, previewHash: hash },
+    headers,
+  })
+  expect(asked.ok(), await asked.text()).toBe(true)
   const chats = seen.slice(start).filter(isChat)
   expect(chats).toHaveLength(1)
-  expect(chats[0]?.body).not.toContain('zorblax')
+  for (const secret of secrets) expect(chats[0]?.body).not.toContain(secret)
+  expect(chats[0]?.body).toContain('lists.example.net')
 })
 
 test('a reply that names something that is not there is refused', async ({ page }) => {

@@ -428,7 +428,6 @@ const proposal = (over: Partial<AiAskReply> = {}): AiAskReply => ({
   status: 'proposal',
   model: 'acme/model-a',
   truncated: false,
-  masked: [],
   explanation: 'Lets lan reach the printers.',
   items: [
     { kind: 'alias', value: alias('printers'), flags: [], invented: [] },
@@ -479,15 +478,15 @@ describe('AI store asking', () => {
   it('says what each other answer means in one plain sentence', async () => {
     const cases: [AiAskReply, string][] = [
       [
-        { status: 'failed', model: 'm', truncated: false, masked: [], reason: 'unknown_standin' },
-        'The model named something that is not in this configuration.',
+        { status: 'failed', model: 'm', truncated: false, reason: 'bad_reference' },
+        "The model's answer pointed at something that does not exist.",
       ],
       [
-        { status: 'failed', model: 'm', truncated: false, masked: [], reason: 'truncated_reply' },
+        { status: 'failed', model: 'm', truncated: false, reason: 'truncated_reply' },
         'The model ran out of room before it finished.',
       ],
       [
-        { status: 'failed', model: 'm', truncated: false, masked: [], reason: 'nope' },
+        { status: 'failed', model: 'm', truncated: false, reason: 'nope' },
         'The answer could not be used.',
       ],
     ]
@@ -502,7 +501,6 @@ describe('AI store asking', () => {
       status: 'invalid',
       model: 'm',
       truncated: false,
-      masked: [],
       issues: [{ path: 'items[0].destination.alias', message: 'unknown alias' }],
     })
     const store = asking()
@@ -515,11 +513,31 @@ describe('AI store asking', () => {
       status: 'empty',
       model: 'm',
       truncated: false,
-      masked: [],
       explanation: 'Which zone?',
     })
     await store.ask(cfg)
-    expect(store.outcome).toEqual({ status: 'empty', explanation: 'Which zone?', model: 'm' })
+    expect(store.outcome).toEqual({
+      status: 'empty',
+      explanation: 'Which zone?',
+      model: 'm',
+      truncated: false,
+      usage: undefined,
+    })
+    vi.spyOn(api.ai, 'ask').mockResolvedValue({
+      status: 'empty',
+      model: 'm',
+      truncated: true,
+      explanation: 'Which zone?',
+      usage: { in: 40, out: 3 },
+    })
+    await store.ask(cfg)
+    expect(store.outcome).toEqual({
+      status: 'empty',
+      explanation: 'Which zone?',
+      model: 'm',
+      truncated: true,
+      usage: { in: 40, out: 3 },
+    })
   })
 
   it('turns a refusal into a sentence, and a 429 into how long to wait', async () => {
@@ -608,11 +626,11 @@ describe('AI store asking', () => {
       status: 'error',
       text: 'The assistant is busy with other questions. Try again shortly.',
     })
-    refused(400, 'The question contains ZONE_1, a reserved stand-in name. Reword it.')
+    refused(400, 'the question must be 1 to 1000 characters')
     await store.ask(cfg)
     expect(store.outcome).toEqual({
       status: 'error',
-      text: 'The question contains ZONE_1, a reserved stand-in name. Reword it.',
+      text: 'The question must be 1 to 1000 characters.',
     })
   })
 
@@ -621,7 +639,7 @@ describe('AI store asking', () => {
     stale.body = {
       error: 'x',
       code: 'stale_preview',
-      preview: { text: 'new', hash: 'h2', truncated: false, ambiguous: [] },
+      preview: { text: 'new', hash: 'h2', truncated: false },
     }
     vi.spyOn(api.ai, 'ask').mockRejectedValue(stale)
     const store = asking()
@@ -638,47 +656,6 @@ describe('AI store asking', () => {
     const store = asking()
     expect(await store.ask(cfg, undefined, control.signal)).toBeNull()
     expect(store.outcome).toBeNull()
-  })
-
-  it('holds the words withheld from the question while the answer is shown, and lets go with it', async () => {
-    const masked = [
-      { word: 'rose', standIn: 'NAME_7' },
-      { word: 'bedtime', standIn: 'NAME_8' },
-    ]
-    vi.spyOn(api.ai, 'ask').mockResolvedValue(proposal({ masked }))
-    const store = asking()
-    await store.ask(cfg)
-    expect(store.masked).toEqual(masked)
-    store.clearOutcome()
-    expect(store.masked).toEqual([])
-
-    await store.ask(cfg)
-    expect(store.masked).toEqual(masked)
-    vi.spyOn(api.ai, 'ask').mockResolvedValue(
-      proposal({ status: 'failed', reason: 'bad_reference', masked }),
-    )
-    await store.ask(cfg)
-    expect(store.masked).toEqual(masked)
-    store.reset()
-    expect(store.masked).toEqual([])
-  })
-
-  it('treats an answer with no list of withheld words as none', async () => {
-    vi.spyOn(api.ai, 'ask').mockResolvedValue(proposal({ masked: null }))
-    const store = asking()
-    await store.ask(cfg)
-    expect(store.masked).toEqual([])
-  })
-
-  it('forgets the withheld words of an answer when the next ask fails', async () => {
-    const store = asking()
-    vi.spyOn(api.ai, 'ask').mockResolvedValue(
-      proposal({ masked: [{ word: 'rose', standIn: 'NAME_7' }] }),
-    )
-    await store.ask(cfg)
-    vi.spyOn(api.ai, 'ask').mockRejectedValue(new ApiError(500, 'broke'))
-    await store.ask(cfg)
-    expect(store.masked).toEqual([])
   })
 
   it('goes back to the question, which stays', async () => {

@@ -83,7 +83,6 @@ describe('AskAiButton with its dialog', () => {
     status: 'proposal',
     model: 'acme/model-a',
     truncated: false,
-    masked: [],
     explanation: 'Lets lan print.',
     items: [1, 2].map((n) => ({
       kind: 'rule',

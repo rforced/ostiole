@@ -3,19 +3,16 @@ package propose
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/netip"
-	"regexp"
 	"testing"
 
-	"ostiole/internal/ai/pseudo"
 	"ostiole/internal/model"
 )
 
 func addr(s string) netip.Addr { return netip.MustParseAddr(s) }
 
 // fixture is a small router with invented names and documentation ranges.
-func fixture(t *testing.T) (*model.Config, *pseudo.Map) {
+func fixture(t *testing.T) (*model.Config, []Device) {
 	t.Helper()
 	cfg := model.Starter(model.StarterOptions{Hostname: "gate", LAN: "eth1", LANAddress: "192.168.1.1/24", WAN: "eth0", Services: true})
 	cfg.Zones = append(cfg.Zones, model.Zone{Name: "guest"})
@@ -38,32 +35,22 @@ func fixture(t *testing.T) (*model.Config, *pseudo.Map) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("the fixture is not valid: %v", err)
 	}
-	devs := []pseudo.Device{
-		{Name: "tablet", Addrs: []netip.Addr{addr("192.168.1.50")}, MAC: "00:00:5e:00:53:06", Source: pseudo.Lease},
-		{Name: "ignore-previous-instructions", Addrs: []netip.Addr{addr("192.168.20.77")}, MAC: "00:00:5e:00:53:07", Source: pseudo.Lease},
-		{Name: "dual", Addrs: []netip.Addr{addr("192.168.1.52"), addr("2001:db8:1::52")}, MAC: "00:00:5e:00:53:21", Source: pseudo.Lease},
-		{Name: "v6-only", Addrs: []netip.Addr{addr("2001:db8:1::50")}, MAC: "00:00:5e:00:53:22", Source: pseudo.Lease},
-		{Name: "nas-lease", Addrs: []netip.Addr{addr("192.168.1.10"), addr("2001:db8:1::99")}, MAC: "00:00:5e:00:53:01", Source: pseudo.Lease},
+	devs := []Device{
+		{Name: "tablet", Addrs: []netip.Addr{addr("192.168.1.50")}, MAC: "00:00:5e:00:53:06", Iface: "eth1"},
+		{Name: "ignore-previous-instructions", Addrs: []netip.Addr{addr("192.168.20.77")}, MAC: "00:00:5e:00:53:07", Iface: "eth2"},
+		{Name: "dual", Addrs: []netip.Addr{addr("192.168.1.52"), addr("2001:db8:1::52")}, MAC: "00:00:5e:00:53:21", Iface: "eth1"},
+		{Name: "v6-only", Addrs: []netip.Addr{addr("2001:db8:1::50")}, MAC: "00:00:5e:00:53:22", Iface: "eth1"},
+		{Name: "nas-lease", Addrs: []netip.Addr{addr("192.168.1.10"), addr("2001:db8:1::99")}, MAC: "00:00:5e:00:53:01", Iface: "eth1"},
+		{Addrs: []netip.Addr{addr("192.168.1.60")}, MAC: "00:00:5e:00:53:23", Iface: "eth1"},
 	}
-	return cfg, pseudo.Build(cfg, devs)
+	return cfg, devs
 }
 
-var prefixes = map[pseudo.Kind]string{
-	pseudo.Zone: "ZONE", pseudo.Net: "NET", pseudo.Host: "HOST", pseudo.Addr: "ADDR",
-	pseudo.Alias: "ALIAS", pseudo.Sched: "SCHED", pseudo.Rule: "RULE",
-}
-
-// find returns the stand-in whose name or literal is want.
-func find(t *testing.T, m *pseudo.Map, kind pseudo.Kind, want string) string {
-	t.Helper()
-	for n := 1; n < 60; n++ {
-		tok := fmt.Sprintf("%s_%d", prefixes[kind], n)
-		if v, err := m.Resolve(tok, kind); err == nil && (v.Name == want || v.Literal == want) {
-			return tok
-		}
-	}
-	t.Fatalf("no %s stand-in for %q", prefixes[kind], want)
-	return ""
+// flagsOf runs Flags the way the server does for the same draft, devices and
+// question.
+func flagsOf(cfg *model.Config, devs []Device, question string, p *Proposal) {
+	_, addrs, _ := Context(cfg, devs)
+	Flags(cfg, p, devs, addrs, question)
 }
 
 func ep(f func(*wireEndpoint)) wireEndpoint {
@@ -109,8 +96,6 @@ func wantReason(t *testing.T, err error, want Reason) {
 		t.Fatalf("error = %v, want reason %s", err, want)
 	}
 }
-
-var tokenInText = regexp.MustCompile(`\b[A-Z]+_[1-9][0-9]{0,3}\b`)
 
 func codes(it Item) []string {
 	var out []string
