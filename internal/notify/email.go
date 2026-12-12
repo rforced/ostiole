@@ -164,7 +164,7 @@ func compose(from *mail.Address, to []*mail.Address, m Message, now time.Time) (
 	b.WriteString("\r\n")
 	qp := quotedprintable.NewWriter(&b)
 	// The writer turns each line end into CRLF.
-	if _, err := qp.Write([]byte(m.Text() + "\n")); err != nil {
+	if _, err := qp.Write([]byte(m.TextFor(ClassLong) + "\n")); err != nil {
 		return nil, err
 	}
 	if err := qp.Close(); err != nil {

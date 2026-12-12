@@ -47,14 +47,14 @@ func (d Delivery) post(ctx context.Context, w model.NotifyWebhook, m Message) er
 	case model.WebhookSlack:
 		// What a notice passes on from a daemon or a publisher must not
 		// ping the channel: <!channel> and its kind are escaped.
-		body, err = json.Marshal(map[string]string{"text": slackEscape.Replace(m.Subject() + "\n\n" + m.Text())})
+		body, err = json.Marshal(map[string]string{"text": slackEscape.Replace(m.Subject() + "\n\n" + m.TextFor(ClassLong))})
 	case model.WebhookDiscord:
 		body, err = json.Marshal(map[string]any{
-			"content":          clip("**"+m.Subject()+"**\n"+m.Text(), discordLimit-10),
+			"content":          clip("**"+m.Subject()+"**\n"+m.TextFor(ClassShort), discordLimit-10),
 			"allowed_mentions": map[string][]string{"parse": {}},
 		})
 	case model.WebhookNtfy:
-		body, contentType = []byte(m.Text()), "text/plain; charset=utf-8"
+		body, contentType = []byte(m.TextFor(ClassMedium)), "text/plain; charset=utf-8"
 	default:
 		events := m.Events
 		if events == nil {

@@ -38,6 +38,10 @@ type Event struct {
 	Title  string    `json:"title"`
 	Detail string    `json:"detail,omitempty"`
 	Time   time.Time `json:"time"`
+	// Fitted is a report's text cut for each class of target (ClassShort,
+	// ClassMedium, ClassLong). It travels to the senders and no further: it
+	// is not in the JSON body or the page's record.
+	Fitted map[string]string `json:"-"`
 }
 
 // Kinds that only a notice has; the rest are the dashboard's warnings.
@@ -58,6 +62,16 @@ const (
 	KindWAF = "waf"
 	// KindTest is the message the test button sends.
 	KindTest = "test"
+	// KindReport is the status report. It has its own switch, so the mute
+	// list does not hold it back, and it goes out alone.
+	KindReport = "report"
+)
+
+// The classes of target a report is cut for. Each sender asks for one.
+const (
+	ClassShort  = "short"
+	ClassMedium = "medium"
+	ClassLong   = "long"
 )
 
 // Targets a message goes to.
@@ -230,6 +244,51 @@ func (n *Notifier) Notify(e Event) {
 	}
 }
 
+// ErrOff says notifications are off, so nothing was queued.
+var ErrOff = errors.New("notifications are off")
+
+// ErrQueueFull says the queue held no room, so nothing was queued.
+var ErrQueueFull = errors.New("too many notices are waiting")
+
+// QueueReport queues a status report, which has its own switch: the mute
+// list does not apply. Where Notify drops silently, this says why it could
+// not queue: notifications are off, no target is on, or the queue is full.
+// A report that is not warn is info, never ok, which a headline would read
+// as a resolved notice.
+func (n *Notifier) QueueReport(e Event) error {
+	n.init()
+	settings, _, _, on := n.settings()
+	switch {
+	case !on:
+		return ErrOff
+	case len(targets(settings)) == 0:
+		return ErrNoTarget
+	}
+	e.Kind = KindReport
+	if e.Time.IsZero() {
+		e.Time = time.Now()
+	}
+	if e.Level != LevelWarn {
+		e.Level = LevelInfo
+	}
+	if e.Detail == "" {
+		e.Detail = e.Fitted[ClassLong]
+	}
+	e.Fitted = maps.Clone(e.Fitted)
+	n.mu.Lock()
+	if len(n.queue) >= queued {
+		n.mu.Unlock()
+		return ErrQueueFull
+	}
+	n.queue = append(n.queue, e)
+	n.mu.Unlock()
+	select {
+	case n.wake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
 // Run sends what is queued until ctx ends.
 func (n *Notifier) Run(ctx context.Context) {
 	n.init()
@@ -280,6 +339,11 @@ func (n *Notifier) flush(ctx context.Context) (more bool, wait time.Duration) {
 		return false, wait
 	}
 	take := min(len(n.queue), perMessage)
+	if n.queue[0].Kind == KindReport {
+		take = 1
+	} else if i := slices.IndexFunc(n.queue[:take], isReport); i > 0 {
+		take = i
+	}
 	events := slices.Clone(n.queue[:take])
 	n.queue = n.queue[take:]
 	dropped := n.dropped
@@ -301,6 +365,8 @@ func (n *Notifier) flush(ctx context.Context) (more bool, wait time.Duration) {
 	return more, 0
 }
 
+func isReport(e Event) bool { return e.Kind == KindReport }
+
 // targets are the ones the settings send to.
 func targets(settings model.Notifications) []string {
 	var out []string
@@ -316,7 +382,7 @@ func targets(settings model.Notifications) []string {
 // deliver sends m to every target at once, each trying again on its own
 // until its attempts run out.
 func (n *Notifier) deliver(ctx context.Context, settings model.Notifications, m Message) Record {
-	rec := Record{Time: time.Now(), Events: m.Events, Sent: []string{}, Dropped: m.Dropped}
+	rec := Record{Time: time.Now(), Events: recorded(m.Events), Sent: []string{}, Dropped: m.Dropped}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	for _, target := range targets(settings) {
@@ -347,6 +413,23 @@ func (n *Notifier) deliver(ctx context.Context, settings model.Notifications, m 
 	wg.Wait()
 	slices.Sort(rec.Sent)
 	return rec
+}
+
+// recorded is what the page's list keeps of a message's events. A report is
+// kept as a copy with its detail cut and its fitted texts left off, since
+// eight of them would hold pages each; the delivered event stays whole.
+func recorded(events []Event) []Event {
+	if !slices.ContainsFunc(events, isReport) {
+		return events
+	}
+	out := slices.Clone(events)
+	for i, e := range out {
+		if e.Kind == KindReport {
+			e.Detail, e.Fitted = clip(e.Detail, maxDetail), nil
+			out[i] = e
+		}
+	}
+	return out
 }
 
 // errStopped is a message given up on because its target was switched

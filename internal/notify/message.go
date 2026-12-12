@@ -19,13 +19,19 @@ func (e Event) Headline() string {
 	return e.Title
 }
 
+// maxRouterName is how much of the router's name a subject carries. A
+// hostname may have many labels, and a report's subject has to leave a
+// target's limit room for its text.
+const maxRouterName = 100
+
 // Subject is the one line a message is known by: the router, and the
 // notice or how many there are.
 func (m Message) Subject() string {
+	router := clip(oneLine(m.Router), maxRouterName)
 	if len(m.Events) == 1 {
-		return oneLine(m.Router + ": " + m.Events[0].Headline())
+		return oneLine(router + ": " + m.Events[0].Headline())
 	}
-	return fmt.Sprintf("%s: %d notices", oneLine(m.Router), len(m.Events))
+	return fmt.Sprintf("%s: %d notices", router, len(m.Events))
 }
 
 // Text is the message as plain text: each notice's headline, what it said
@@ -46,13 +52,36 @@ func (m Message) Text() string {
 		}
 		b.WriteString("\n" + e.Time.In(loc).Format("2006-01-02 15:04 MST"))
 	}
+	b.WriteString(m.droppedLine())
+	return b.String()
+}
+
+// droppedLine is the paragraph that says notices were lost, with its
+// leading blank line, or nothing.
+func (m Message) droppedLine() string {
 	switch {
 	case m.Dropped == 1:
-		b.WriteString("\n\nToo many notices came at once: one before these was dropped.")
+		return "\n\nToo many notices came at once: one before these was dropped."
 	case m.Dropped > 1:
-		fmt.Fprintf(&b, "\n\nToo many notices came at once: %d before these were dropped.", m.Dropped)
+		return fmt.Sprintf("\n\nToo many notices came at once: %d before these were dropped.", m.Dropped)
 	}
-	return b.String()
+	return ""
+}
+
+// TextFor is Text for a target of the given class. A message that is one
+// report reads as that report's text cut for the class, whole and with the
+// dropped line after it: the subject and the report's own header carry the
+// headline and the time, and the clip of Text does not apply, since the
+// text was cut to the target's limit already. Any other message reads as
+// Text, which is also what a report that carries no text for the class
+// falls back to.
+func (m Message) TextFor(class string) string {
+	if len(m.Events) == 1 && m.Events[0].Kind == KindReport {
+		if text := m.Events[0].Fitted[class]; text != "" {
+			return text + m.droppedLine()
+		}
+	}
+	return m.Text()
 }
 
 // level is the worst level among the notices.
