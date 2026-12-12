@@ -160,6 +160,10 @@ func (e *Engine) leftover() (r *record, settled bool, err error) {
 	if e.settle(r) {
 		return nil, true, nil
 	}
+	if e.awaitsDaemon(r) {
+		// Beginning would write the next record over it.
+		return nil, false, fmt.Errorf("%w (the last apply was committed and the daemon has yet to finish it)", ErrPending)
+	}
 	return r, false, nil
 }
 
@@ -193,21 +197,30 @@ func (e *Engine) committed(r *record) bool {
 	return err == nil && digest(saved) == r.Config
 }
 
+// awaitsDaemon reports whether r is a committed record that this engine
+// cannot finish: it has no services to tell, and the record holds the files
+// of an engine that had. The daemon, which has them, settles it.
+func (e *Engine) awaitsDaemon(r *record) bool {
+	return r.Services != nil && e.svc == nil && e.committed(r)
+}
+
 // settle finishes a committed record found on disk: the services are told,
 // with what the record held as before and what they hold now, which after a
 // finished apply is that apply's files, and the record goes. It reports
-// whether the record was committed; an uncommitted one is left to the
-// caller. The caller holds the engine's lock and the store's, and calls
-// wake once it lets go of the store's.
+// whether the record was committed and finished; an uncommitted one is left
+// to the caller, and so is one that awaitsDaemon. The caller holds the
+// engine's lock and the store's, and calls wake once it lets go of the
+// store's.
 func (e *Engine) settle(r *record) bool {
-	if !e.committed(r) {
+	if !e.committed(r) || e.awaitsDaemon(r) {
 		return false
 	}
 	if _, ok := e.svc.(Committer); ok && r.Services != nil {
 		if after, err := e.svc.Snapshot(); err != nil {
 			e.log.Warn("could not read the services to tell them of a committed apply", "err", err)
-		} else {
-			e.tellServices(r.Services, after, r.By.Name)
+		} else if told := e.tellServices(r.Services, after, r.By.Name); told != "" {
+			// Nobody is there to say it to: whoever made the apply is gone.
+			e.audit.Add(audit.Event{Action: audit.Confirm, Target: r.By.Name, Detail: told})
 		}
 	}
 	e.clearRecord()
@@ -294,7 +307,7 @@ func (e *Engine) Recover(ctx context.Context) (bool, error) {
 	if err != nil || r == nil || e.elsewhere(r) {
 		return false, err
 	}
-	if settled = e.settle(r); settled {
+	if settled = e.settle(r); settled || e.awaitsDaemon(r) {
 		return false, nil
 	}
 	if saved, err := e.store.Load(); err == nil && digest(saved) == r.Config {

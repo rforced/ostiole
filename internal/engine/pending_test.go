@@ -1296,3 +1296,103 @@ func TestTheRecordGoesBeforeAnyoneIsWokenAndUnderTheStoresLock(t *testing.T) {
 		})
 	}
 }
+
+// A process with no services, such as a console command on a router whose
+// network is not managed, cannot tell them of a commit it finds. It leaves the
+// record, with the order the commit makes, for the daemon, which can.
+func TestAProcessWithNoServicesLeavesACommittedRecordForTheDaemon(t *testing.T) {
+	t.Parallel()
+	e, svc, st := committingEngine(t)
+	e.alive = func(int) bool { return false }
+	ctx := context.Background()
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	committedRecord(t, st, os.Getpid()+1, network.Files{"host": "older"})
+	before := recordFile(t, st)
+	bare := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler))
+	bare.alive = func(int) bool { return false }
+	woken := 0
+	bare.OnCommit(func() { woken++ })
+
+	if _, err := bare.Apply(ctx, cfg("next"), ApplyOptions{}); !errors.Is(err, ErrPending) {
+		t.Errorf("an apply over a record it cannot finish: %v, want ErrPending", err)
+	}
+	if undone, err := bare.Recover(ctx); err != nil || undone {
+		t.Errorf("Recover = %v, %v; want it left alone", undone, err)
+	}
+	if idle, err := bare.WhileIdle(func() error { t.Error("the function ran"); return nil }); err != nil || idle != IdleUnfinished {
+		t.Errorf("WhileIdle = %v, %v; want unfinished", idle, err)
+	}
+	if got := recordFile(t, st); string(got) != string(before) {
+		t.Fatalf("the record changed: %q", got)
+	}
+	if woken != 0 || len(svc.calls()) != 1 {
+		t.Fatalf("woken %d times, services told %d times", woken, len(svc.calls()))
+	}
+	if saved, _ := st.Load(); saved.System.Hostname != "saved" {
+		t.Errorf("the refused apply was saved: %q", saved.System.Hostname)
+	}
+
+	// The daemon has them, and finishes it.
+	daemon := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+	daemon.alive = func(int) bool { return false }
+	if idle, err := daemon.WhileIdle(func() error { return nil }); err != nil || idle != IdleRan {
+		t.Fatalf("WhileIdle = %v, %v", idle, err)
+	}
+	got := svc.calls()
+	if len(got) != 2 || !reflect.DeepEqual(got[1].before, network.Files{"host": "older"}) {
+		t.Errorf("the daemon told the services %+v", got)
+	}
+	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("the record stayed: %v", err)
+	}
+}
+
+// Services that take no news are not a reason to keep a record.
+func TestServicesThatTakeNoNewsDoNotKeepACommittedRecord(t *testing.T) {
+	t.Parallel()
+	st := store.New(t.TempDir())
+	e := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler)).WithServices(&fakeNet{files: network.Files{}})
+	e.alive = func(int) bool { return false }
+	if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	committedRecord(t, st, os.Getpid()+1, network.Files{"older": "x"})
+	if idle, err := e.WhileIdle(func() error { return nil }); err != nil || idle != IdleRan {
+		t.Fatalf("WhileIdle = %v, %v", idle, err)
+	}
+	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("the record stayed: %v", err)
+	}
+}
+
+// A settle has no apply to carry the word that the services were not told, so
+// it writes an event of its own.
+func TestASettleThatCannotTellTheServicesIsAudited(t *testing.T) {
+	t.Parallel()
+	e, svc, st := committingEngine(t)
+	l := audit.Open(st.Dir)
+	e.WithAudit(l)
+	e.alive = func(int) bool { return false }
+	if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	svc.err = errors.New("no way")
+	committedRecord(t, st, os.Getpid()+1, network.Files{"host": "older"})
+	if idle, err := e.WhileIdle(func() error { return nil }); err != nil || idle != IdleRan {
+		t.Fatalf("WhileIdle = %v, %v", idle, err)
+	}
+	var got []audit.Event
+	for _, ev := range actions(t, l) {
+		if ev.Action == audit.Confirm {
+			got = append(got, ev)
+		}
+	}
+	if len(got) != 1 || got[0].Target != "alice" || !strings.Contains(got[0].Detail, "no way") || got[0].By.Name != "" {
+		t.Errorf("events = %+v, want one of the router's, for alice's apply, saying why", got)
+	}
+	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("the record stayed: %v", err)
+	}
+}
