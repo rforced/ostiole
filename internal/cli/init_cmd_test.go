@@ -16,6 +16,7 @@ import (
 func seedWith(t *testing.T, in model.Interface, gws []model.Gateway, err error) *[]string {
 	t.Helper()
 	t.Setenv("SSH_CONNECTION", "")
+	procWith(t, nil, nil)
 	asked := new([]string)
 	old := singleSeed
 	singleSeed = func(name string) (*model.Interface, []model.Gateway, error) {

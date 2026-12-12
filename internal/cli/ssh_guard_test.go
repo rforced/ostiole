@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"ostiole/internal/network"
 	"ostiole/internal/store"
@@ -18,6 +21,25 @@ func linksWith(t *testing.T, links []network.Link, err error) {
 	old := discoverLinks
 	discoverLinks = func() ([]network.Link, error) { return links, err }
 	t.Cleanup(func() { discoverLinks = old })
+}
+
+// procWith has the SSH source check read these parents and SSH_CONNECTION
+// values instead of the process table, and returns the pids whose environment
+// it read. A pid with no parent is the end of the walk.
+func procWith(t *testing.T, parent map[int]int, conn map[int]string) *[]int {
+	t.Helper()
+	read := new([]int)
+	oldParent, oldVar := procParent, procVar
+	procParent = func(pid int) int { return parent[pid] }
+	procVar = func(pid int, name string) string {
+		if name != "SSH_CONNECTION" {
+			t.Errorf("the walk read %q, not only SSH_CONNECTION", name)
+		}
+		*read = append(*read, pid)
+		return conn[pid]
+	}
+	t.Cleanup(func() { procParent, procVar = oldParent, oldVar })
+	return read
 }
 
 func cloudLinks() []network.Link {
@@ -193,5 +215,125 @@ func TestApplyOfAFileIsJudgedToo(t *testing.T) {
 	t.Setenv("SSH_CONNECTION", "203.0.113.9 50000 192.0.2.10 22")
 	if out, err := runApply(t, dir, "--file", file); err == nil || !strings.Contains(err.Error(), "your SSH session comes from 203.0.113.9") {
 		t.Fatalf("err = %v\n%s", err, out)
+	}
+}
+
+const sshSession = "203.0.113.9 50000 192.0.2.10 22"
+
+func TestSSHConnectionComesFromTheNearestAncestorThatHasIt(t *testing.T) {
+	self := os.Getpid()
+	chain := map[int]int{self: 500, 500: 400, 400: 300, 300: 1}
+	cycle := map[int]int{self: 500, 500: 400, 400: 500}
+	for _, tc := range []struct {
+		name     string
+		env      string
+		parent   map[int]int
+		conn     map[int]string
+		want     string
+		wantRead []int
+	}{
+		{"its own environment", sshSession, chain, map[int]string{500: "ancestor"}, sshSession, nil},
+		{"a shell above sudo", "", chain, map[int]string{400: sshSession}, sshSession, []int{500, 400}},
+		{"the nearest of two", "", chain, map[int]string{500: "198.51.100.1 1 192.0.2.10 22", 300: sshSession}, "198.51.100.1 1 192.0.2.10 22", []int{500}},
+		{"none, and PID 1 is never read", "", chain, map[int]string{1: sshSession}, "", []int{500, 400, 300}},
+		{"an ancestor that cannot be read", "", map[int]int{self: 500, 500: 400, 400: 300}, map[int]string{300: sshSession}, sshSession, []int{500, 400, 300}},
+		{"a parent that cannot be read", "", map[int]int{self: 500, 500: 400}, map[int]string{300: sshSession}, "", []int{500, 400}},
+		{"a parent that is itself", "", map[int]int{self: 500, 500: 500}, nil, "", slices.Repeat([]int{500}, sshAncestors)},
+		{"a cycle", "", cycle, nil, "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SSH_CONNECTION", tc.env)
+			read := procWith(t, tc.parent, tc.conn)
+			if got := sshConnection(); got != tc.want {
+				t.Errorf("sshConnection() = %q, want %q", got, tc.want)
+			}
+			if tc.name == "a cycle" {
+				if len(*read) != sshAncestors {
+					t.Errorf("a cycle was walked %d steps, want the bound %d", len(*read), sshAncestors)
+				}
+				return
+			}
+			if !slices.Equal(*read, tc.wantRead) {
+				t.Errorf("read the environment of %v, want %v", *read, tc.wantRead)
+			}
+		})
+	}
+}
+
+// The readers of the process table, on a child of this test that has an
+// environment of its own.
+func TestProcessReadersSeeAChild(t *testing.T) {
+	cmd := exec.Command("sleep", "30")
+	cmd.Env = []string{"OTHER_SSH_CONNECTION=elsewhere", "SSH_CONNECTION=" + sshSession, "EMPTY="}
+	if err := cmd.Start(); err != nil {
+		t.Skipf("no sleep to run: %v", err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	pid := cmd.Process.Pid
+	// The kernel fills in the environment of a process a moment after its
+	// parent is let go.
+	got := procVar(pid, "SSH_CONNECTION")
+	for range 200 {
+		if got != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+		got = procVar(pid, "SSH_CONNECTION")
+	}
+	if got != sshSession {
+		t.Errorf("SSH_CONNECTION of the child = %q", got)
+	}
+	for _, name := range []string{"CONNECTION", "SSH_CONNECTIO", "NOT_SET"} {
+		if got := procVar(pid, name); got != "" {
+			t.Errorf("%s of the child = %q, want none", name, got)
+		}
+	}
+	if got := procParent(pid); got != os.Getpid() {
+		t.Errorf("parent of the child = %d, want %d", got, os.Getpid())
+	}
+	if got := procParent(os.Getpid()); got != os.Getppid() {
+		t.Errorf("parent of this test = %d, want %d", got, os.Getppid())
+	}
+	const gone = 1 << 30
+	if procParent(gone) != 0 || procVar(gone, "SSH_CONNECTION") != "" {
+		t.Error("a process that does not exist has a parent or an environment")
+	}
+}
+
+// A command run through sudo has no SSH_CONNECTION of its own, and the check
+// finds the session above it.
+func TestInitAndApplyFindTheSessionAboveSudo(t *testing.T) {
+	in, gws := cloudLink()
+	seedWith(t, in, gws, nil)
+	linksWith(t, cloudLinks(), nil)
+	self := os.Getpid()
+	procWith(t, map[int]int{self: 500, 500: 400, 400: 1}, map[int]string{500: sshSession})
+	dir := t.TempDir()
+	out, err := runInit(t, dir, "--wan", "eth0", "--management-source", "203.0.113.7")
+	if err == nil || !strings.Contains(err.Error(), "your SSH session comes from 203.0.113.9") {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	if store.New(dir).Exists() {
+		t.Error("a refused init wrote a configuration")
+	}
+	if out, err := runInit(t, dir, "--wan", "eth0", "--management-source", "203.0.113.9"); err != nil {
+		t.Fatalf("init with the address: %v\n%s", err, out)
+	}
+	stdinIsNoTerminal(t)
+	if out, err := runApply(t, dir); err == nil || !strings.Contains(err.Error(), "terminal") {
+		t.Fatalf("apply with the address: %v\n%s", err, out)
+	}
+}
+
+// With no source list the walk up the process table does not even start.
+func TestNoSourceListMeansNoWalk(t *testing.T) {
+	in, gws := cloudLink()
+	seedWith(t, in, gws, nil)
+	read := procWith(t, map[int]int{os.Getpid(): 500}, map[int]string{500: sshSession})
+	if out, err := runInit(t, t.TempDir(), "--wan", "eth0"); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	if len(*read) != 0 {
+		t.Errorf("read the environment of %v with no list to judge", *read)
 	}
 }

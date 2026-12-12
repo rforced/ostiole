@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -90,10 +92,78 @@ var singleSeed = server.SeedSingle
 // replace it.
 var discoverLinks = network.Discover
 
+// sshAncestors bounds the walk up the parent processes.
+const sshAncestors = 32
+
+// procParent is the parent of a process, or 0 when it cannot be read. Tests
+// replace it.
+var procParent = func(pid int) int {
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(line, "PPid:"); ok {
+			ppid, _ := strconv.Atoi(strings.TrimSpace(v))
+			return ppid
+		}
+	}
+	return 0
+}
+
+// procVar is one variable of a process's environment, or "" when it has none
+// or the environment cannot be read. Only the named entry is kept. Tests
+// replace it.
+var procVar = func(pid int, name string) string {
+	f, err := os.Open("/proc/" + strconv.Itoa(pid) + "/environ")
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(io.LimitReader(f, 1<<20))
+	sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		if i := bytes.IndexByte(data, 0); i >= 0 {
+			return i + 1, data[:i], nil
+		}
+		if atEOF && len(data) > 0 {
+			return len(data), data, nil
+		}
+		return 0, nil, nil
+	})
+	prefix := []byte(name + "=")
+	for sc.Scan() {
+		if v, ok := bytes.CutPrefix(sc.Bytes(), prefix); ok {
+			return string(v)
+		}
+	}
+	return ""
+}
+
+// sshConnection is $SSH_CONNECTION of this process or, when it has none, of
+// its nearest ancestor that does: sudo resets the environment, and the login
+// shell and sudo above it still hold the variable. The walk ends below
+// PID 1 or after sshAncestors steps.
+func sshConnection() string {
+	if v := os.Getenv("SSH_CONNECTION"); v != "" {
+		return v
+	}
+	pid := procParent(os.Getpid())
+	for range sshAncestors {
+		if pid <= 1 {
+			break
+		}
+		if v := procVar(pid, "SSH_CONNECTION"); v != "" {
+			return v
+		}
+		pid = procParent(pid)
+	}
+	return ""
+}
+
 // sshClient reads the client and server addresses of the SSH session this
 // process runs in from $SSH_CONNECTION. It is false at the console.
 func sshClient() (client, server netip.Addr, ok bool) {
-	f := strings.Fields(os.Getenv("SSH_CONNECTION"))
+	f := strings.Fields(sshConnection())
 	if len(f) != 4 {
 		return netip.Addr{}, netip.Addr{}, false
 	}
@@ -118,15 +188,15 @@ func guardSSHSource(cfg *model.Config, allow bool, fix func(client netip.Addr) s
 	if allow {
 		return nil
 	}
-	client, server, ok := sshClient()
-	if !ok || client.IsLoopback() {
-		return nil
-	}
 	limited := false
 	for _, z := range cfg.Zones {
 		limited = limited || (z.AntiLockout.Enabled && len(z.AntiLockout.Sources) > 0)
 	}
 	if !limited {
+		return nil
+	}
+	client, server, ok := sshClient()
+	if !ok || client.IsLoopback() {
 		return nil
 	}
 	links, err := discoverLinks()
