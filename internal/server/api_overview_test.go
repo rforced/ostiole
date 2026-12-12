@@ -956,6 +956,35 @@ func TestEmptyRuleAliases(t *testing.T) {
 	}
 }
 
+// A written alias left with no entries is named too, ports aliases
+// included, since nothing will ever fill it.
+func TestEmptyWrittenAliases(t *testing.T) {
+	t.Parallel()
+	cfg := starter()
+	cfg.Aliases = []model.Alias{
+		{Name: "none", Type: model.AliasPorts},
+		{Name: "web", Type: model.AliasPorts, Entries: []string{"443"}},
+		{Name: "gone", Type: model.AliasHosts},
+		{Name: "mixed", Type: model.AliasHosts, Entries: []string{"https://example.com/list.txt", "192.0.2.1"}},
+	}
+	cfg.Rules = []model.Rule{
+		{ID: "open-none", Enabled: true, Destination: model.Endpoint{PortAlias: "none"}},
+		{ID: "open-web", Enabled: true, Destination: model.Endpoint{PortAlias: "web"}},
+		{ID: "from-gone", Enabled: true, Source: model.Endpoint{Alias: "gone", PortAlias: "none"}},
+		{ID: "from-mixed", Enabled: true, Source: model.Endpoint{Alias: "mixed"}},
+	}
+	got := emptyRuleAliases(cfg, []feeds.Status{{Alias: "mixed"}})
+	if len(got) != 2 || got[0].alias != "gone" || got[1].alias != "none" {
+		t.Fatalf("empty aliases = %+v", got)
+	}
+	if !got[0].written || got[0].ports || strings.Join(got[0].rules, ",") != "from-gone" {
+		t.Errorf("gone = %+v", got[0])
+	}
+	if !got[1].written || !got[1].ports || strings.Join(got[1].rules, ",") != "open-none,from-gone" {
+		t.Errorf("none = %+v", got[1])
+	}
+}
+
 // Except these clients matches the client's own address, so an alias with
 // nothing written inside the router's networks exempts no one.
 func TestWarnsWhenEnforcementExemptsNoClient(t *testing.T) {

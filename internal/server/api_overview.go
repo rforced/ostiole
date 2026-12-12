@@ -908,16 +908,27 @@ func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status,
 			})
 		}
 	}
-	// A fetched alias with nothing in it turns the rules that use it inside
-	// out: "drop unless home country" drops everything until the first
-	// fetch, and "drop these networks" drops nothing.
-	if cfg != nil && a.feedCache != nil {
-		for _, e := range emptyRuleAliases(cfg, a.feedCache.Statuses(cfg)) {
+	// An alias with nothing in it turns the rules that use it inside out:
+	// "drop unless home country" drops everything until the first fetch,
+	// and "drop these networks" drops nothing.
+	if cfg != nil {
+		var statuses []feeds.Status
+		if a.feedCache != nil {
+			statuses = a.feedCache.Statuses(cfg)
+		}
+		for _, e := range emptyRuleAliases(cfg, statuses) {
+			what, every := "addresses", "every address"
+			if e.ports {
+				what, every = "ports", "every port"
+			}
+			title, until := "Alias "+e.alias+" has no entries yet", "Until it is fetched, a"
+			if e.written {
+				title, until = "Alias "+e.alias+" has no entries", "A"
+			}
 			out = append(out, Warning{
-				Kind: "alias-empty", Level: "warn",
-				Title: "Alias " + e.alias + " has no entries yet",
-				Detail: e.users() + ". Until it is fetched, a rule that matches addresses in it matches none, and one " +
-					"that matches addresses not in it matches every address. Details under Firewall › Aliases.",
+				Kind: "alias-empty", Level: "warn", Key: e.alias, Title: title,
+				Detail: e.users() + ". " + until + " rule that matches " + what + " in it matches none, and one that matches " +
+					what + " not in it matches " + every + ". Details under Firewall › Aliases.",
 			})
 		}
 	}
@@ -1147,7 +1158,10 @@ func (a *api) memory() uint64 {
 
 type emptyAlias struct {
 	alias string
-	rules []string
+	// written is an alias with no URL to fetch from, so nothing will fill it.
+	written bool
+	ports   bool
+	rules   []string
 	// access is the lines of the proxy's access list that use it.
 	access []string
 }
@@ -1176,19 +1190,31 @@ func (e emptyAlias) users() string {
 	return s + " uses it"
 }
 
-// emptyRuleAliases lists the fetched aliases that hold no entries, with
-// the enabled rules and access rules that use them.
+// emptyRuleAliases lists the aliases that hold no entries, fetched or
+// written, with the enabled rules and access rules that use them.
 func emptyRuleAliases(cfg *model.Config, statuses []feeds.Status) []emptyAlias {
 	empty := map[string]bool{}
 	for _, f := range statuses {
+		// A fetch that came back empty leaves the entries written beside
+		// its URLs in the set.
+		if a, ok := cfg.Alias(f.Alias); ok && !a.Keyed() && len(a.Written()) > 0 {
+			continue
+		}
 		if f.Entries == 0 {
 			empty[f.Alias] = true
+		}
+	}
+	written := map[string]bool{}
+	for _, a := range cfg.Aliases {
+		if !a.Fetched() && len(a.Entries) == 0 {
+			empty[a.Name], written[a.Name] = true, true
 		}
 	}
 	users := map[string]*emptyAlias{}
 	use := func(alias string) *emptyAlias {
 		if users[alias] == nil {
-			users[alias] = &emptyAlias{alias: alias}
+			a, _ := cfg.Alias(alias)
+			users[alias] = &emptyAlias{alias: alias, written: written[alias], ports: a != nil && a.Type == model.AliasPorts}
 		}
 		return users[alias]
 	}
@@ -1197,11 +1223,13 @@ func emptyRuleAliases(cfg *model.Config, statuses []feeds.Status) []emptyAlias {
 			continue
 		}
 		for _, e := range []model.Endpoint{r.Source, r.Destination} {
-			if !empty[e.Alias] {
-				continue
-			}
-			if u := use(e.Alias); !slices.Contains(u.rules, r.ID) {
-				u.rules = append(u.rules, r.ID)
+			for _, name := range []string{e.Alias, e.PortAlias} {
+				if !empty[name] {
+					continue
+				}
+				if u := use(name); !slices.Contains(u.rules, r.ID) {
+					u.rules = append(u.rules, r.ID)
+				}
 			}
 		}
 	}
