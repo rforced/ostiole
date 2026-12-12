@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 
 	"ostiole/internal/install"
@@ -42,10 +43,16 @@ func TestStatusNamesWhoHasTheAddresses(t *testing.T) {
 			wantManagers: []string{"NetworkManager"},
 		},
 		{
-			name:    "the revert is armed",
-			active:  map[string]string{install.NetworkdUnit: "active", timer: "active"},
+			name:         "the revert is armed",
+			active:       map[string]string{install.NetworkdUnit: "active", timer: "active"},
+			enabled:      map[string]string{"NetworkManager.service": "masked"},
+			armed:        true,
+			wantManagers: []string{"NetworkManager"},
+		},
+		{
+			name:    "the timer's revert is running",
+			active:  map[string]string{install.NetworkdUnit: "active", install.RevertTimerUnit + ".service": "active"},
 			enabled: map[string]string{"NetworkManager.service": "masked"},
-			armed:   true,
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -63,5 +70,48 @@ func TestStatusNamesWhoHasTheAddresses(t *testing.T) {
 				t.Errorf("pending = %v, want %v", rep.Network.Pending, c.armed)
 			}
 		})
+	}
+}
+
+// A daemon that is not root cannot read the revert units either, as it
+// cannot read the timer for Pending, and says what the record says.
+func TestStatusWithoutRootDoesNotAskAboutTheRevert(t *testing.T) {
+	t.Parallel()
+	units := &fakeUnits{
+		enabled: map[string]string{"NetworkManager.service": "masked"},
+		active:  map[string]string{install.NetworkdUnit: "active", install.RevertTimerUnit + ".timer": "active"},
+		known:   map[string]bool{install.NetworkdUnit: true},
+	}
+	d := testDeps(t, units)
+	d.Root = false
+	if err := install.SaveTakeoverRecord(d.Dir, install.TakeoverRecord{Managers: []string{"NetworkManager"}}); err != nil {
+		t.Fatal(err)
+	}
+	rep := Status(context.Background(), d)
+	if !rep.Network.Owned || rep.Network.Pending {
+		t.Errorf("network = %+v", rep.Network)
+	}
+	for _, c := range units.calls {
+		if strings.Contains(c, install.RevertTimerUnit) {
+			t.Errorf("asked systemd about %q", c)
+		}
+	}
+}
+
+func TestNetworkStateWaiting(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name string
+		n    NetworkState
+		want bool
+	}{
+		{"armed with networkd up", NetworkState{Pending: true, Networkd: "active"}, true},
+		{"armed with networkd down", NetworkState{Pending: true, Networkd: "inactive"}, false},
+		{"not armed", NetworkState{Networkd: "active"}, false},
+		{"owned", NetworkState{Owned: true, Networkd: "active"}, false},
+	} {
+		if got := c.n.Waiting(); got != c.want {
+			t.Errorf("%s: Waiting = %v, want %v", c.name, got, c.want)
+		}
 	}
 }

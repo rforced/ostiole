@@ -214,6 +214,10 @@ func present(d Deps) map[string]bool {
 	return out
 }
 
+// Waiting reports a handover that networkd holds until it is confirmed or
+// the old manager comes back: the addresses are not Ostiole's yet.
+func (n NetworkState) Waiting() bool { return n.Pending && !n.Owned && n.Networkd == "active" }
+
 // networkState reports who owns the addressing.
 func networkState(ctx context.Context, d Deps) NetworkState {
 	st := NetworkState{Backend: d.Backend, Networkd: "unknown"}
@@ -225,9 +229,8 @@ func networkState(ctx context.Context, d Deps) NetworkState {
 		case !install.HasNetworkd(ctx, d.Units):
 			st.Networkd = "missing"
 		default:
-			out, err := d.Units.Run(ctx, "is-active", install.NetworkdUnit)
 			st.Networkd = "inactive"
-			if err == nil && strings.TrimSpace(out) == "active" {
+			if install.ActiveState(ctx, d.Units, install.NetworkdUnit) == "active" {
 				st.Networkd = "active"
 			}
 		}
@@ -235,11 +238,17 @@ func networkState(ctx context.Context, d Deps) NetworkState {
 	// A record alone is not ownership: a revert leaves it behind with the
 	// old manager running again, and while one is armed networkd may be
 	// about to lose the addresses.
-	if rec, err := install.LoadTakeoverRecord(d.Dir); err == nil && rec != nil && d.Units != nil &&
-		install.HandoverHolds(ctx, d.Units, rec.Managers) && !install.RevertInFlight(ctx, d.Units) {
+	rec, err := install.LoadTakeoverRecord(d.Dir)
+	held := err == nil && rec != nil && d.Units != nil && install.HandoverHolds(ctx, d.Units, rec.Managers)
+	inFlight := held && d.Root && install.RevertInFlight(ctx, d.Units)
+	switch {
+	case held && !inFlight:
 		st.Owned, st.Managers = true, rec.Managers
-	}
-	if !st.Owned && d.Units != nil {
+	case held && revertArmed(ctx, d):
+		// The managers it replaced are masked until the handover is
+		// confirmed or reverted, so only the record names them.
+		st.Managers = rec.Managers
+	case d.Units != nil:
 		st.Managers = install.NetworkTakeoverTargets(ctx, d.Units)
 	}
 	st.Pending = revertArmed(ctx, d)
@@ -253,8 +262,7 @@ func revertArmed(ctx context.Context, d Deps) bool {
 	if !d.Root || d.Units == nil {
 		return false
 	}
-	out, err := d.Units.Run(ctx, "is-active", install.RevertTimerUnit+".timer")
-	return err == nil && strings.TrimSpace(out) == "active"
+	return install.ActiveState(ctx, d.Units, install.RevertTimerUnit+".timer") == "active"
 }
 
 func firstLine(s string) string {

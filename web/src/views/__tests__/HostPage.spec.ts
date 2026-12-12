@@ -86,6 +86,20 @@ describe('HostPage', () => {
     expect(owned.text()).toContain('owned by Ostiole')
   })
 
+  it('names networkd as the owner while a handover waits to be confirmed', async () => {
+    const waiting = await page({
+      network: {
+        backend: 'networkd',
+        networkd: 'active',
+        owned: false,
+        managers: ['NetworkManager'],
+        pending: true,
+      },
+    })
+    expect(waiting.text()).toContain('owned by systemd-networkd, waiting to be confirmed')
+    expect(waiting.text()).not.toContain('owned by NetworkManager')
+  })
+
   // A waiting handover is a console matter: the page says which command
   // settles it rather than offering a button that may drop the session.
   it('points a pending handover at the console', async () => {
