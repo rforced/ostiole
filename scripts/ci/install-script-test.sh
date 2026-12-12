@@ -7,8 +7,9 @@
 # needs and says so when they are missing, that it plans the right
 # packages for this distribution, that it refuses a tarball whose
 # checksum does not match and a signature that does not verify, and that
-# it puts a working binary where it says it did. Installing proper needs
-# systemd and has a script of its own.
+# it puts a working binary where it says it did. It ends with this
+# distribution's own nft reading every golden ruleset in /testdata.
+# Installing proper needs systemd and has a script of its own.
 #
 #   install-script-test.sh <base-url> <version>
 #
@@ -16,7 +17,8 @@
 # install.sh it serves trusts, a tampered/ tree whose tarball does not
 # match its checksums, a badsig/ tree signed by the wrong key, and a
 # nosig/ tree with no signature. Run as root in a throwaway container: it
-# installs packages and moves commands around.
+# installs packages and moves commands around. The container has
+# internal/nft/testdata at /testdata and NET_ADMIN, which nft -c wants.
 set -eu
 # shellcheck source=scripts/ci/lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -211,5 +213,39 @@ fi
 show_curl
 grep -q "curl is required" /tmp/err.txt ||
 	{ cat /tmp/err.txt; fail "the refusal does not name curl"; }
+
+step "every golden ruleset passes nft -c on $(distro)"
+# Whether this distribution's nft reads what the renderer writes is for its
+# own nft to say. Nothing above installs nftables, since the plan would not
+# name a package that is already there; a missing nft fails here.
+if ! command -v nft >/dev/null 2>&1; then
+	pkg_refresh
+	pkg_install nftables
+fi
+command -v nft >/dev/null 2>&1 || fail "nft is missing, and installing nftables did not bring it"
+nft --version
+
+# -c still asks the kernel, which wants CAP_NET_ADMIN over a network
+# namespace: this container's own when it was started with the capability,
+# else one made here when the runtime lets a container make it.
+printf 'table inet probe {\n}\n' >/tmp/probe.nft
+in_ns=
+if ! nft -c -f /tmp/probe.nft 2>/tmp/nft-err.txt; then
+	if unshare -Urn nft -c -f /tmp/probe.nft 2>>/tmp/nft-err.txt; then
+		in_ns="unshare -Urn"
+	else
+		cat /tmp/nft-err.txt
+		fail "nft -c cannot run in this container; start it with --cap-add=NET_ADMIN"
+	fi
+fi
+count=0
+for golden in /testdata/*.nft; do
+	[ -e "$golden" ] || fail "no golden rulesets in /testdata"
+	# shellcheck disable=SC2086 # a command and its flags, to be split
+	$in_ns nft -c -f "$golden" 2>/tmp/nft-err.txt ||
+		{ cat /tmp/nft-err.txt; fail "nft on $(distro) rejects $golden"; }
+	count=$((count + 1))
+done
+echo "$count golden rulesets pass nft -c"
 
 printf '\nall install.sh checks passed\n'

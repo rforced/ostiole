@@ -346,7 +346,7 @@ jobs:
 
       - name: The install script
         run: |
-          docker run --rm --add-host=host.test:host-gateway \
+          docker run --rm --add-host=host.test:host-gateway --cap-add=NET_ADMIN \
             -e UBUNTU_MIRROR \
             -v "$PWD/scripts/ci:/ci:ro" \
             -v "$PWD/internal/nft/testdata:/testdata:ro" \

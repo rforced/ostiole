@@ -61,7 +61,7 @@ for image in "${images[@]}"; do
   echo
   echo "################ $image"
   ok=yes
-  "$CONTAINER" run --rm --add-host=host.test:host-gateway \
+  "$CONTAINER" run --rm --add-host=host.test:host-gateway --cap-add=NET_ADMIN \
     -e UBUNTU_MIRROR \
     -v "$REPO/scripts/ci:/ci:ro" \
     -v "$REPO/internal/nft/testdata:/testdata:ro" \
