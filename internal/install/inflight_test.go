@@ -2,7 +2,7 @@ package install
 
 import (
 	"context"
-	"strings"
+	"errors"
 	"testing"
 )
 
@@ -11,26 +11,23 @@ import (
 // active.
 type unitStates map[string]string
 
-func (s unitStates) Run(_ context.Context, name string, args ...string) ([]byte, error) {
-	if name != "systemctl" || len(args) != 2 || args[0] != "is-active" {
-		return nil, nil
+func (s unitStates) Run(_ context.Context, args ...string) (string, error) {
+	if len(args) != 2 || args[0] != "is-active" {
+		return "", nil
 	}
 	state := s[args[1]]
 	if state == "" {
 		state = "inactive"
 	}
 	if state != "active" {
-		return []byte(state + "\n"), &exitThree{}
+		return state, errors.New("exit status 3")
 	}
-	return []byte(state + "\n"), nil
+	return state, nil
 }
 
-type exitThree struct{}
-
-func (*exitThree) Error() string { return "exit status 3" }
-
 // The handover's packages stay while its revert can still run: the timer
-// armed, or any of the three units that switch or revert.
+// armed, or any of the three units that switch or revert, until it has
+// stopped.
 func TestRevertInFlight(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -46,11 +43,13 @@ func TestRevertInFlight(t *testing.T) {
 		{"the timer armed", unitStates{RevertTimerUnit + ".timer": "active"}, true},
 		{"the timer's revert running", unitStates{RevertTimerUnit + ".service": "active"}, true},
 		{"the timer's revert starting", unitStates{RevertTimerUnit + ".service": "activating"}, true},
+		{"the timer's revert stopping", unitStates{RevertTimerUnit + ".service": "deactivating"}, true},
 		{"a manual revert running", unitStates{RevertNowUnit + ".service": "active"}, true},
 		{"a manual revert starting", unitStates{RevertNowUnit + ".service": "activating"}, true},
+		{"a manual revert stopping", unitStates{RevertNowUnit + ".service": "deactivating"}, true},
 		{"the switch running", unitStates{TakeoverUnit + ".service": "active"}, true},
 		{"the switch starting", unitStates{TakeoverUnit + ".service": "activating"}, true},
-		{"the switch stopping", unitStates{TakeoverUnit + ".service": "deactivating"}, false},
+		{"the switch stopping", unitStates{TakeoverUnit + ".service": "deactivating"}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -65,17 +64,18 @@ func TestRevertInFlight(t *testing.T) {
 // answer.
 func TestRevertInFlightReadsTheStateAfterAWarning(t *testing.T) {
 	t.Parallel()
-	run := warnRunner{}
-	if !RevertInFlight(t.Context(), run) {
+	if !RevertInFlight(t.Context(), warned{RevertTimerUnit + ".timer": "active"}) {
 		t.Error("an armed timer behind a warning was not seen")
+	}
+	if RevertInFlight(t.Context(), warned{RevertTimerUnit + ".timer": "inactive"}) {
+		t.Error("an idle timer behind a warning was taken for armed")
 	}
 }
 
-type warnRunner struct{}
+// warned is unitStates with a warning line in front of every answer.
+type warned unitStates
 
-func (warnRunner) Run(_ context.Context, _ string, args ...string) ([]byte, error) {
-	if strings.HasSuffix(args[len(args)-1], ".timer") {
-		return []byte("Warning: the unit file changed on disk\nactive\n"), nil
-	}
-	return []byte("inactive\n"), &exitThree{}
+func (w warned) Run(ctx context.Context, args ...string) (string, error) {
+	out, err := unitStates(w).Run(ctx, args...)
+	return "Warning: The unit file, source configuration file or drop-ins of " + args[1] + " changed on disk.\n" + out, err
 }

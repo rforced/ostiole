@@ -1124,15 +1124,45 @@ type TakeoverRecord struct {
 // FinishUnit is the transient unit that removes them.
 const FinishUnit = "ostiole-install-finish"
 
+// stateWord is the state in what systemctl is-active printed: the last
+// non-empty line, since a warning about the unit can come before it. It is
+// empty when systemctl printed nothing.
+func stateWord(out string) string {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	return strings.TrimSpace(lines[len(lines)-1])
+}
+
+// ActiveState is the state systemctl is-active gives a unit: active,
+// activating, reloading, deactivating, inactive, failed, or empty when it
+// said nothing.
+func ActiveState(ctx context.Context, sc Systemctl, unit string) string {
+	out, _ := sc.Run(ctx, "is-active", unit)
+	return stateWord(out)
+}
+
+// busy reports whether any of the units is starting, running, reloading or
+// stopping.
+func busy(ctx context.Context, sc Systemctl, units ...string) bool {
+	for _, unit := range units {
+		switch ActiveState(ctx, sc, unit) {
+		case "active", "activating", "reloading", "deactivating":
+			return true
+		}
+	}
+	return false
+}
+
 // HandoverHolds reports whether systemd-networkd has the network and none
 // of the managers it replaced is running again: what a confirmed handover
-// leaves, and a revert does not. Only then can their packages go.
+// leaves, and a revert does not. Only then can their packages go. A manager
+// that is starting or reloading counts as running.
 func HandoverHolds(ctx context.Context, sc Systemctl, managers []string) bool {
-	if out, _ := sc.Run(ctx, "is-active", NetworkdUnit); strings.TrimSpace(out) != "active" {
+	if state := ActiveState(ctx, sc, NetworkdUnit); state != "active" && state != "reloading" {
 		return false
 	}
 	for _, m := range managers {
-		if out, _ := sc.Run(ctx, "is-active", UnitName(m)); strings.TrimSpace(out) == "active" {
+		switch ActiveState(ctx, sc, UnitName(m)) {
+		case "active", "activating", "reloading":
 			return false
 		}
 	}
@@ -1261,31 +1291,21 @@ func ScheduleNetworkRevert(ctx context.Context, run Runner, binary, configDir st
 // CancelNetworkRevert disarms the timer. It reports whether one was armed.
 func CancelNetworkRevert(ctx context.Context, run Runner) bool {
 	out, err := run.Run(ctx, "systemctl", "is-active", RevertTimerUnit+".timer")
-	armed := err == nil && strings.TrimSpace(string(out)) == "active"
+	armed := err == nil && stateWord(string(out)) == "active"
 	_, _ = run.Run(ctx, "systemctl", "stop", RevertTimerUnit+".timer")
 	return armed
 }
 
 // RevertInFlight reports whether a handover can still be undone or is being
 // undone: the revert timer is armed, or the switch, the timer's revert or a
-// manual revert is running. While it is true the replaced managers'
-// packages stay.
-func RevertInFlight(ctx context.Context, run Runner) bool {
-	for _, unit := range []string{
-		RevertTimerUnit + ".timer", RevertTimerUnit + ".service",
-		RevertNowUnit + ".service", TakeoverUnit + ".service",
-	} {
-		out, _ := run.Run(ctx, "systemctl", "is-active", unit)
-		// A warning about the unit file can come before the state.
-		fields := strings.Fields(string(out))
-		if len(fields) == 0 {
-			continue
-		}
-		if state := fields[len(fields)-1]; state == "active" || state == "activating" {
-			return true
-		}
+// manual revert is running or stopping. While it is true the replaced
+// managers' packages stay.
+func RevertInFlight(ctx context.Context, sc Systemctl) bool {
+	switch ActiveState(ctx, sc, RevertTimerUnit+".timer") {
+	case "active", "activating":
+		return true
 	}
-	return false
+	return busy(ctx, sc, RevertTimerUnit+".service", RevertNowUnit+".service", TakeoverUnit+".service")
 }
 
 // CloudInitDropIn stops cloud-init from rendering network configuration

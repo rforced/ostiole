@@ -24,16 +24,6 @@ func (a activeUnits) Run(_ context.Context, args ...string) (string, error) {
 	return a.state(args[len(args)-1])
 }
 
-type activeRunner struct{ activeUnits }
-
-func (a activeRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
-	if name != "systemctl" || args[0] != "is-active" {
-		return nil, nil
-	}
-	state, err := a.state(args[len(args)-1])
-	return []byte(state + "\n"), err
-}
-
 // A takeover record outlives a revert, so the install says addressing is
 // already networkd's only when it holds it and nothing is armed to undo it.
 func TestNetworkOwned(t *testing.T) {
@@ -61,7 +51,7 @@ func TestNetworkOwned(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if got := networkOwned(t.Context(), dir, c.active, activeRunner{c.active}); got != c.want {
+			if got := networkOwned(t.Context(), dir, c.active); got != c.want {
 				t.Errorf("networkOwned = %v, want %v", got, c.want)
 			}
 		})

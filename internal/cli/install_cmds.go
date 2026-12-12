@@ -105,7 +105,7 @@ want of --yes.`,
 
 			bootstrap := !g.store().Exists() && !rulesetExists(g.configDir)
 			firewalls := conflictingFirewalls(ctx, sc)
-			owned := networkOwned(ctx, g.configDir, sc, install.ExecRunner{})
+			owned := networkOwned(ctx, g.configDir, sc)
 			// What this router has already decided. `ostiole repair` runs
 			// this command again, so anything installed from a default here
 			// would quietly undo a setting the configuration holds.
@@ -348,10 +348,10 @@ func conflictingFirewalls(ctx context.Context, sc install.Systemctl) []string {
 
 // networkOwned reports whether Ostiole has the addresses: a handover was
 // made, networkd holds it, and no revert is waiting to undo it.
-func networkOwned(ctx context.Context, dir string, sc install.Systemctl, run install.Runner) bool {
+func networkOwned(ctx context.Context, dir string, sc install.Systemctl) bool {
 	rec, err := install.LoadTakeoverRecord(dir)
 	return err == nil && rec != nil &&
-		install.HandoverHolds(ctx, sc, rec.Managers) && !install.RevertInFlight(ctx, run)
+		install.HandoverHolds(ctx, sc, rec.Managers) && !install.RevertInFlight(ctx, sc)
 }
 
 // addressesKept polls until every global address that was there before is
@@ -830,7 +830,7 @@ func installHandover(cmd *cobra.Command, g *globals, remove []string) error {
 				return err
 			}
 		}
-		if install.RevertInFlight(ctx, handoverRunner) {
+		if install.RevertInFlight(ctx, handoverSystemctl) {
 			handoverWaiting(out)
 			return nil
 		}
@@ -881,7 +881,7 @@ func finishHandover(ctx context.Context, g *globals, out io.Writer) error {
 	if err != nil || rec == nil || len(rec.Remove) == 0 {
 		return err
 	}
-	if install.RevertInFlight(ctx, handoverRunner) {
+	if install.RevertInFlight(ctx, handoverSystemctl) {
 		handoverWaiting(out)
 		return nil
 	}
@@ -908,7 +908,7 @@ func finishInstall(cmd *cobra.Command, g *globals) error {
 	}
 	// The last gate: a confirm that lost a race with the timer reaches this
 	// unit while the revert runs.
-	if install.RevertInFlight(cmd.Context(), handoverRunner) {
+	if install.RevertInFlight(cmd.Context(), handoverSystemctl) {
 		return errors.New("a handover is waiting to be confirmed or is being undone; nothing was removed")
 	}
 	if !install.HandoverHolds(cmd.Context(), handoverSystemctl, rec.Managers) {

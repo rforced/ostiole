@@ -52,9 +52,6 @@ func TestStatusNamesWhoHasTheAddresses(t *testing.T) {
 			t.Parallel()
 			units := &fakeUnits{enabled: c.enabled, active: c.active, known: map[string]bool{install.NetworkdUnit: true}}
 			d := testDeps(t, units)
-			if c.armed {
-				d.Run = &fakeCommands{out: map[string]string{"systemctl is-active " + timer: "active\n"}}
-			}
 			if err := install.SaveTakeoverRecord(d.Dir, install.TakeoverRecord{Managers: []string{"NetworkManager"}}); err != nil {
 				t.Fatal(err)
 			}
