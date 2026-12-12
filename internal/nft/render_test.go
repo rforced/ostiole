@@ -673,7 +673,6 @@ func TestChallengesPassAProxyThatDoesNotAnswerThem(t *testing.T) {
 	}
 }
 
-// sectionOf returns the lines of one chain block.
 func TestEmptyPortsAliasMatchesNothing(t *testing.T) {
 	t.Parallel()
 	cfg := loadConfig(t, "testdata/proxy.json")
@@ -706,8 +705,8 @@ func TestEmptyPortsAliasMatchesNothing(t *testing.T) {
 		switch {
 		case strings.Contains(line, `comment "id:all-but-none"`):
 			inverted = true
-			if strings.Contains(line, "dport") {
-				t.Errorf("an inverted empty ports alias should match every port: %s", line)
+			if strings.Contains(line, "dport") || !strings.Contains(line, "meta l4proto tcp") {
+				t.Errorf("an inverted empty ports alias should match every TCP port: %s", line)
 			}
 		case strings.Contains(line, `comment "id:open-web"`):
 			web = true
@@ -721,6 +720,7 @@ func TestEmptyPortsAliasMatchesNothing(t *testing.T) {
 	}
 }
 
+// sectionOf returns the lines of one chain block.
 func sectionOf(ruleset, header string) string {
 	_, rest, ok := strings.Cut(ruleset, header+" {")
 	if !ok {
