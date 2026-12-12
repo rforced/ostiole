@@ -405,6 +405,13 @@ func (r *Runner) act(ctx context.Context) error {
 	if r.tracking() || r.Backend.JobActive(ctx) {
 		return nil
 	}
+	stale := r.Host.RepoStale()
+	if !stale {
+		// Nothing to rotate, so a failure of an earlier rotation is over.
+		r.mu.Lock()
+		delete(r.holds, kindRepo.name)
+		r.mu.Unlock()
+	}
 	orders, err := services.LoadTailscaleOrders(r.dir())
 	if err != nil {
 		return err
@@ -441,7 +448,7 @@ func (r *Runner) act(ctx context.Context) error {
 		r.startDue = true
 		r.mu.Unlock()
 	}
-	if r.Host.RepoStale() && r.start(ctx, kindRepo, &orders) {
+	if stale && r.start(ctx, kindRepo, &orders) {
 		return nil
 	}
 	r.mu.Lock()
@@ -606,6 +613,10 @@ func (r *Runner) finish(run *running, out string, jerr error) {
 	r.mu.Lock()
 	if jerr == nil {
 		delete(r.holds, k.name)
+		if k == kindRemove {
+			// The removal takes the repository with it.
+			delete(r.holds, kindRepo.name)
+		}
 	}
 	r.startDue = true
 	r.mu.Unlock()

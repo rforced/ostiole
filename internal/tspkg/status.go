@@ -76,8 +76,9 @@ func (r *Runner) Status(ctx context.Context) Status {
 		}
 	}
 	st.State = r.state(installed, &st)
-	if st.Error == "" {
-		// A repository job that failed leaves the state as it was.
+	if st.Error == "" && r.Host.RepoStale() {
+		// A repository job that failed leaves the state as it was. It says
+		// so only while there is a repository to rotate.
 		r.mu.Lock()
 		if h := r.holds[kindRepo.name]; h != nil && h.fails > 0 {
 			st.Error = h.err

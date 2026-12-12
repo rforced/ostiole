@@ -912,7 +912,15 @@ func TestTheRepositoryJobComesFromTheHostAndLeavesTheState(t *testing.T) {
 	}
 	g.advance(time.Minute)
 	g.host.stale = false
+	if st := g.r.Status(g.ctx); st.Error != "" || st.NextTry != nil {
+		t.Errorf("status with nothing to rotate = %+v, want no repository error", st)
+	}
 	g.pass()
+	g.host.stale = true
+	if st := g.r.Status(g.ctx); st.Error != "" || st.NextTry != nil {
+		t.Errorf("status when the repository is back = %+v, want the failure forgotten", st)
+	}
+	g.host.stale = false
 	if len(g.jobs.calls()) != 1 {
 		t.Error("the repo job ran with a current key")
 	}
@@ -921,6 +929,33 @@ func TestTheRepositoryJobComesFromTheHostAndLeavesTheState(t *testing.T) {
 	}
 	if o := g.orders(); !o.Empty() {
 		t.Errorf("orders = %+v", o)
+	}
+}
+
+// A removal that succeeded took the repository with it, and a rotation that
+// failed before is not shown against whatever repository comes later.
+func TestARemovalForgetsAFailedRepositoryJob(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.be.with(func() { g.be.installed = true })
+	g.host.stale = true
+	g.pass()
+	g.jobs.job(RepoUnit).end("the key does not verify", errors.New("exit status 1"))
+	g.ended(RepoUnit)
+	if st := g.r.Status(g.ctx); st.Error == "" {
+		t.Fatalf("status = %+v, want the repository error", st)
+	}
+
+	g.write(services.TailscaleOrders{Remove: g.order("alice")})
+	g.advance(time.Minute)
+	g.pass()
+	g.jobs.job(RemoveUnit).end("", nil)
+	g.ended(RemoveUnit)
+	g.r.mu.Lock()
+	h := g.r.holds[kindRepo.name]
+	g.r.mu.Unlock()
+	if h != nil {
+		t.Errorf("the repository's hold stayed: %+v", h)
 	}
 }
 
