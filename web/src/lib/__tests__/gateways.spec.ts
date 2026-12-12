@@ -4,6 +4,7 @@ import {
   addProbe,
   eventFor as eventForOf,
   eventText as eventTextOf,
+  eventValues,
   type GatewayEvent,
   historyRows,
   historySeries,
@@ -116,6 +117,18 @@ describe('gateways', () => {
     expect(eventText({ kind: 'lossy-end', family: 'IPv6' })).toBe('IPv6 no longer losing packets')
     expect(eventFor({ for: 240 })).toBe('4m')
     expect(eventFor({})).toBe('')
+  })
+
+  // The default route is set aside or put back, which is not the same as traffic moving.
+  it('says a default route was set aside or put back, and searches by the same words', () => {
+    expect(eventText({ kind: 'demoted', gateway: 'wan' })).toBe('Default route set aside')
+    expect(eventText({ kind: 'restored', gateway: 'wan' })).toBe('Default route put back')
+    expect(eventValues(fixture<GatewayEvent>({ kind: 'demoted', gateway: 'wan' }))).toContain(
+      'default route set aside',
+    )
+    expect(eventValues(fixture<GatewayEvent>({ kind: 'restored', gateway: 'wan' }))).toContain(
+      'default route put back',
+    )
   })
 
   it('says how long slow and lossy were judged over, and nothing for an event without it', () => {

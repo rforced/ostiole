@@ -45,6 +45,8 @@ export const EVENT_WORDS: Record<string, string> = {
   'slow-end': 'no longer slow',
   lossy: 'losing packets',
   'lossy-end': 'no longer losing packets',
+  demoted: 'default route set aside',
+  restored: 'default route put back',
 }
 
 /**
@@ -77,6 +79,10 @@ export function eventText(e: GatewayEvent): string {
       return `${e.family} losing packets, ${Math.round(e.lossPercent ?? 0)}% lost${over}, above ${e.limit}%`
     case 'lossy-end':
       return `${e.family} no longer losing packets`
+    case 'demoted':
+      return 'Default route set aside'
+    case 'restored':
+      return 'Default route put back'
   }
   return e.kind
 }

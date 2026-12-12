@@ -217,6 +217,10 @@ type state struct {
 	// off are the families a learning gateway's interface has switched
 	// off, which it is not probed in.
 	off []string
+	// demoted is the monitor's decision to keep the gateway's default route
+	// below the others. seeded says the first judged tick has set it: an
+	// unknown gateway has no decision yet.
+	demoted, seeded bool
 }
 
 // offFamilies are the families a learning gateway's interface has switched
@@ -1017,23 +1021,63 @@ func (m *Monitor) applyRoutes(states []*state) {
 		st2 := *st
 		g := m.status(st, true)
 		m.mu.Unlock()
+		want := !st2.online && !st2.unknown && anyOnline
 		switch {
-		case !st2.online && !st2.unknown && anyOnline:
+		case want:
 			moved, err := m.Router.Demote(g)
 			if err != nil {
 				m.Log.Warn("could not move the default route off a dead gateway", "gateway", g.Name, "err", err)
-			} else if moved {
+				break
+			}
+			if moved {
 				m.Log.Info("default route moved off a dead gateway", "gateway", g.Name)
+			}
+			switch {
+			case !st2.seeded:
+				// The kernel keeps its routes across a restart: a route
+				// that was already set aside is not news, one that moves
+				// now is.
+				m.setDemoted(st, true)
+				if moved {
+					m.note(Event{Gateway: g.Name, Kind: EventDemoted})
+				}
+			case !st2.demoted:
+				m.setDemoted(st, true)
+				m.note(Event{Gateway: g.Name, Kind: EventDemoted})
 			}
 		case st2.online || !anyOnline:
 			moved, err := m.Router.Restore(g)
 			if err != nil {
 				m.Log.Warn("could not restore a gateway route", "gateway", g.Name, "err", err)
-			} else if moved {
+				break
+			}
+			if moved {
 				m.Log.Info("gateway route restored", "gateway", g.Name)
+			}
+			switch {
+			case !st2.seeded:
+				m.setDemoted(st, false)
+			case st2.demoted:
+				m.setDemoted(st, false)
+				// With no gateway online a dead line gets its routes back
+				// and nothing has recovered.
+				if st2.online {
+					m.note(Event{Gateway: g.Name, Kind: EventRestored})
+				}
 			}
 		}
 	}
+}
+
+// setDemoted records what the monitor decided about a gateway's default
+// route, kept below the others or not, and that the first judgment has set
+// it. It is written only once Demote or Restore has returned without an
+// error, and follows the decision, not the kernel: routing still follows the
+// kernel on every tick.
+func (m *Monitor) setDemoted(st *state, on bool) {
+	m.mu.Lock()
+	st.demoted, st.seeded = on, true
+	m.mu.Unlock()
 }
 
 // findCarriers asks the kernel which gateways carry the default routes,

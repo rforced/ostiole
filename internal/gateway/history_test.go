@@ -69,8 +69,9 @@ func TestAGatewayThatNeverAnsweredIsNotDown(t *testing.T) {
 	if s := m.Statuses()[0]; s.Online || s.NeverAnswered {
 		t.Fatalf("after answering once: %+v, want down", s)
 	}
-	if got := kinds(m.History); !slices.Equal(got, []string{EventNever, EventAnswered, EventDown}) {
-		t.Errorf("events = %v", got)
+	want := []string{EventNever, EventDemoted, EventAnswered, EventRestored, EventDown, EventDemoted}
+	if got := kinds(m.History); !slices.Equal(got, want) {
+		t.Errorf("events = %v, want %v", got, want)
 	}
 }
 

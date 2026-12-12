@@ -71,6 +71,12 @@ const (
 	EventSlowEnd     = "slow-end"
 	EventLossy       = "lossy"
 	EventLossyEnd    = "lossy-end"
+	// EventDemoted is the default route of a dead gateway set aside below the
+	// others, and EventRestored its going back to its own metric once the
+	// gateway answers. The route, not the traffic: a standby line that dies
+	// while another carries it is set aside too.
+	EventDemoted  = "demoted"
+	EventRestored = "restored"
 )
 
 // Event is something that changed on a gateway.
@@ -110,6 +116,8 @@ var eventWords = map[string]string{
 	EventSlowEnd:     "no longer slow",
 	EventLossy:       "losing packets",
 	EventLossyEnd:    "no longer losing packets",
+	EventDemoted:     "default route set aside",
+	EventRestored:    "default route put back",
 }
 
 // Search hands a the values the Events card shows for an event.
