@@ -735,9 +735,15 @@ tailscale_suite() {
 	esac
 }
 
+# tailscale_rpm_forget removes Tailscale's keys from the rpm keyring: any
+# that carry its name, which finds an earlier key, and the pinned one by its
+# key id (the fingerprint's last 8 hex, which rpm 4 gives as the version and
+# rpm 6 ends it with), which finds it whatever user id it has.
 tailscale_rpm_forget() {
-	for ts_key in $(rpm -qa 'gpg-pubkey*' --qf '%{NAME}-%{VERSION}-%{RELEASE}\t%{SUMMARY}\n' 2>/dev/null |
-		grep -F "$TS_KEY_NAME" | cut -f1); do
+	ts_keyid="$(printf '%s' "$TAILSCALE_KEY_FPR" | tail -c 8 | tr 'A-F' 'a-f')"
+	for ts_key in $(rpm -qa 'gpg-pubkey*' --qf '%{NAME}-%{VERSION}-%{RELEASE}\t%{VERSION}\t%{SUMMARY}\n' 2>/dev/null |
+		awk -F'\t' -v id="$ts_keyid" -v name="$TS_KEY_NAME" '
+			index($3, name) || (length($2) >= 8 && tolower(substr($2, length($2) - 7)) == id) { print $1 }'); do
 		rpm -e "$ts_key" >/dev/null 2>&1 || return 1
 	done
 }
@@ -779,7 +785,7 @@ tailscale_repo_write_dnf() {
 		ts_path=fedora
 	fi
 	# A first write or a rotation: the old key is found in the rpm keyring
-	# by its name, since the pin already holds the new one. dnf's own keyring
+	# by its name, and the pinned one by its id. dnf's own keyring
 	# for the repository is filled by the makecache, so no later check has
 	# to ask.
 	if [ -f "$TS_RPM_KEY" ] && [ "$(cat "$TS_RPM_KEY")" = "$TAILSCALE_KEY" ]; then
