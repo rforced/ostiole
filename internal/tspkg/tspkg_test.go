@@ -887,6 +887,60 @@ func TestTheOneStartWaitsForAnIdleEngineAndNoJob(t *testing.T) {
 	}
 }
 
+// A start that failed is tried again, later each time, while Tailscale is on,
+// here and not running, and not otherwise.
+func TestAFailedStartIsTriedAgainWhileTailscaleIsOnAndNotRunning(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.be.with(func() { g.be.installed, g.be.applied, g.be.startErr = true, true, errors.New("socket not ready") })
+	g.r.init()
+	g.r.wantStart()
+	starts := func(want int, when string) {
+		t.Helper()
+		if g.be.starts != want {
+			t.Fatalf("%s: Start ran %d times, want %d", when, g.be.starts, want)
+		}
+	}
+	g.pass()
+	starts(1, "first pass")
+	g.pass()
+	starts(1, "inside the first backoff")
+	g.advance(10 * time.Second)
+	g.pass()
+	starts(2, "after ten seconds")
+	g.advance(20 * time.Second)
+	g.pass()
+	starts(2, "inside the second backoff")
+	g.advance(10 * time.Second)
+	g.be.with(func() { g.be.startErr = nil })
+	g.pass()
+	starts(3, "after thirty seconds, with Start working")
+	g.advance(time.Hour)
+	g.pass()
+	starts(3, "once it worked")
+
+	g.be.with(func() { g.be.startErr = errors.New("socket not ready") })
+	g.r.wantStart()
+	g.pass()
+	starts(4, "a new want")
+	g.be.with(func() { g.be.active = true })
+	g.advance(time.Hour)
+	g.pass()
+	g.be.with(func() { g.be.active = false })
+	g.pass()
+	starts(4, "after tailscaled came up by itself")
+
+	g.r.wantStart()
+	g.pass()
+	starts(5, "a third want")
+	g.be.with(func() { g.be.applied = false })
+	g.advance(time.Hour)
+	g.pass()
+	g.be.with(func() { g.be.applied = true })
+	g.pass()
+	starts(5, "after Tailscale was turned off")
+}
+
 func TestTheRepositoryJobComesFromTheHostAndLeavesTheState(t *testing.T) {
 	t.Parallel()
 	g := newRig(t)

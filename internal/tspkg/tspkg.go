@@ -222,6 +222,10 @@ type Runner struct {
 	holds    map[string]*hold
 	startDue bool
 	warned   string
+	// startAt is when to try Start again after it failed, and startFails
+	// how many times in a row it has.
+	startAt    time.Time
+	startFails int
 }
 
 func (r *Runner) init() {
@@ -278,9 +282,7 @@ func (r *Runner) Wake() {
 func (r *Runner) Run(ctx context.Context) {
 	r.init()
 	// A job that ended while no daemon looked gets its one Start.
-	r.mu.Lock()
-	r.startDue = true
-	r.mu.Unlock()
+	r.wantStart()
 	if r.Host.Available() {
 		r.attach(ctx)
 		// Whatever holds the package manager now restarts tailscaled itself
@@ -444,25 +446,65 @@ func (r *Runner) act(ctx context.Context) error {
 		if err := orders.Save(r.dir()); err != nil {
 			return err
 		}
-		r.mu.Lock()
-		r.startDue = true
-		r.mu.Unlock()
+		r.wantStart()
 	}
 	if stale && r.start(ctx, kindRepo, &orders) {
 		return nil
 	}
 	r.mu.Lock()
-	due := r.startDue
-	r.startDue = false
-	r.mu.Unlock()
-	if due && r.Backend.Applied() && r.Backend.Installed(ctx) && !r.Backend.Active(ctx) {
-		sctx, cancel := context.WithTimeout(ctx, startTimeout)
-		defer cancel()
-		if err := r.Backend.Start(sctx); err != nil {
-			r.log().Warn("could not start tailscaled after its package was installed", "err", err)
-		}
+	due := r.startDue && !r.now().Before(r.startAt)
+	if due {
+		r.startDue = false
 	}
+	r.mu.Unlock()
+	if !due {
+		return nil
+	}
+	if !r.Backend.Applied() || !r.Backend.Installed(ctx) || r.Backend.Active(ctx) {
+		r.mu.Lock()
+		r.startFails = 0
+		r.mu.Unlock()
+		return nil
+	}
+	sctx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+	err = r.Backend.Start(sctx)
+	r.mu.Lock()
+	if err == nil {
+		r.startFails = 0
+		r.mu.Unlock()
+		return nil
+	}
+	// Tailscale is on and here and not running: try again, a little later
+	// each time, for as long as that stays so.
+	r.startFails++
+	r.startDue, r.startAt = true, r.now().Add(startBackoff(r.startFails))
+	next := r.startAt
+	r.mu.Unlock()
+	r.log().Warn("could not start tailscaled after its package was installed", "err", err, "next", next)
 	return nil
+}
+
+// wantStart has the next pass start tailscaled if it is on, here and not
+// running. A start that failed before is forgotten.
+func (r *Runner) wantStart() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.startDue, r.startAt, r.startFails = true, time.Time{}, 0
+}
+
+// startBackoff is how long after its nth failure Start waits: ten seconds,
+// half a minute, a minute, then five.
+func startBackoff(fails int) time.Duration {
+	switch fails {
+	case 1:
+		return 10 * time.Second
+	case 2:
+		return 30 * time.Second
+	case 3:
+		return time.Minute
+	}
+	return 5 * time.Minute
 }
 
 // tracking says whether a job of this daemon's is still going.
@@ -618,7 +660,7 @@ func (r *Runner) finish(run *running, out string, jerr error) {
 			delete(r.holds, kindRepo.name)
 		}
 	}
-	r.startDue = true
+	r.startDue, r.startAt, r.startFails = true, time.Time{}, 0
 	r.mu.Unlock()
 	r.record(run, why)
 	r.mu.Lock()
