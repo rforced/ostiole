@@ -191,6 +191,9 @@ type running struct {
 	// order and by are the order the job carries out, and the name on it.
 	order orderKey
 	by    string
+	// watching says a goroutine is in Wait for the job. The Runner's mu
+	// guards it.
+	watching bool
 }
 
 // Runner carries out the orders in orders.json, one job at a time, only
@@ -381,6 +384,7 @@ func (r *Runner) pass(ctx context.Context) {
 	if !r.Host.Available() {
 		return
 	}
+	r.rewatch(ctx)
 	_, err := r.Engine.WhileIdle(func() error { return r.act(ctx) })
 	r.warn(err)
 }
@@ -619,6 +623,13 @@ func (r *Runner) track(ctx context.Context, run *running) {
 	r.mu.Lock()
 	r.running[run.kind.unit] = run
 	r.mu.Unlock()
+	r.watch(ctx, run)
+}
+
+func (r *Runner) watch(ctx context.Context, run *running) {
+	r.mu.Lock()
+	run.watching = true
+	r.mu.Unlock()
 	r.wg.Go(func() {
 		out, err := run.job.Wait(ctx)
 		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
@@ -628,8 +639,31 @@ func (r *Runner) track(ctx context.Context, run *running) {
 			// nobody would ever find it ended.
 			return
 		}
+		if errors.Is(err, sysupdate.ErrUnitUnreadable) {
+			// Systemd did not say whether the unit ended, so the job stays
+			// as it is and the next pass waits for it again.
+			r.mu.Lock()
+			run.watching = false
+			r.mu.Unlock()
+			return
+		}
 		r.finish(run, out, err)
 	})
+}
+
+// rewatch waits again for the jobs whose wait ended without a result.
+func (r *Runner) rewatch(ctx context.Context) {
+	r.mu.Lock()
+	var again []*running
+	for _, run := range r.running {
+		if !run.watching {
+			again = append(again, run)
+		}
+	}
+	r.mu.Unlock()
+	for _, run := range again {
+		r.watch(ctx, run)
+	}
 }
 
 // finish settles the order of a job that ended, at once and under the

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -151,6 +152,11 @@ type fakeJob struct {
 	done chan struct{}
 	out  string
 	err  error
+	// unreadable is how many Waits answer that systemd said nothing about
+	// the unit, before one that waits.
+	unreadable int
+	waits      int
+	mu         sync.Mutex
 }
 
 func newJob() *fakeJob { return &fakeJob{done: make(chan struct{})} }
@@ -158,6 +164,16 @@ func newJob() *fakeJob { return &fakeJob{done: make(chan struct{})} }
 // Wait gives the result of a job that is over even when ctx has ended too, as
 // the real one does once it has collected the unit.
 func (j *fakeJob) Wait(ctx context.Context) (string, error) {
+	j.mu.Lock()
+	j.waits++
+	unread := j.unreadable > 0
+	if unread {
+		j.unreadable--
+	}
+	j.mu.Unlock()
+	if unread {
+		return "", fmt.Errorf("%w: %s", sysupdate.ErrUnitUnreadable, "ostiole-tailscale-remove.service")
+	}
 	select {
 	case <-j.done:
 		return j.out, j.err
@@ -826,6 +842,68 @@ func TestAnAttachedJobWithoutAnOrderHoldsTheOrderThatCameLater(t *testing.T) {
 	g.pass()
 	if got := g.jobs.units(); !slices.Equal(got, []string{RemoveUnit}) {
 		t.Errorf("units started after the backoff = %v, want the removal", got)
+	}
+}
+
+// A wait that ended because systemd did not answer says nothing about the
+// job, which may be running: it is not settled, nothing else starts beside it,
+// and the next pass waits for it again.
+func TestAJobWhoseUnitCannotBeReadIsNotSettledAndIsWaitedForAgain(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	o := g.order("alice")
+	started := o.At.Add(time.Second)
+	o.Started = &started
+	g.write(services.TailscaleOrders{Remove: o, Install: g.order("bob")})
+	job := newJob()
+	job.unreadable = 1
+	g.jobs.attach[RemoveUnit] = job
+	g.r.init()
+	g.r.attach(g.ctx)
+	waiting := func(watching bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			g.r.mu.Lock()
+			run := g.r.running[RemoveUnit]
+			now := run != nil && run.watching
+			g.r.mu.Unlock()
+			if now == watching {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("watching never became %v", watching)
+	}
+	waiting(false)
+	if o := g.orders(); o.Remove == nil || o.Remove.Started == nil {
+		t.Errorf("the order was settled: %+v", o.Remove)
+	}
+	if n := len(g.events()); n != 0 {
+		t.Errorf("%d audit events for a job that may be running", n)
+	}
+	if st := g.r.Status(g.ctx); st.State != StateRemoving {
+		t.Errorf("state = %s, want removing", st.State)
+	}
+
+	g.pass()
+	waiting(true)
+	if got := g.jobs.calls(); len(got) != 0 {
+		t.Errorf("jobs started beside the one that may be running: %v", got)
+	}
+	job.end("", nil)
+	g.ended(RemoveUnit)
+	if o := g.orders(); o.Remove != nil || o.Install == nil {
+		t.Errorf("orders after the job ended = %+v %+v, want the removal gone", o.Remove, o.Install)
+	}
+	if ev := g.events(); len(ev) != 1 || ev[0].Action != audit.TailscaleRemove {
+		t.Errorf("events = %+v", ev)
+	}
+	job.mu.Lock()
+	waits := job.waits
+	job.mu.Unlock()
+	if waits != 2 {
+		t.Errorf("Wait was called %d times, want 2", waits)
 	}
 }
 
