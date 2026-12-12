@@ -358,6 +358,7 @@ func newRootCmd() *cobra.Command {
 		newMFACmd(g),
 		newInstallCmd(g),
 		newRepairCmd(g),
+		newTailscalePackageCmd(g),
 		newTakeoverCmd(g),
 		newUninstallCmd(g),
 		newUpdateCmd(g),

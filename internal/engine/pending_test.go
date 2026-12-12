@@ -868,3 +868,136 @@ func TestAnApplyStillInheritsAnUnconfirmedRecord(t *testing.T) {
 		t.Errorf("the services were told %d times, want only the first apply's", got)
 	}
 }
+
+// ranWhileIdle runs a function that notes it ran and whether the store's
+// lock and the engine's were held.
+type ranWhileIdle struct {
+	ran, storeHeld, engineHeld bool
+}
+
+func whileIdle(t *testing.T, e *Engine, st *store.Store) (Idle, ranWhileIdle) {
+	t.Helper()
+	var got ranWhileIdle
+	idle, err := e.WhileIdle(func() error {
+		got.ran = true
+		got.storeHeld = storeHeld(t, st)
+		if e.mu.TryLock() {
+			e.mu.Unlock()
+		} else {
+			got.engineHeld = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return idle, got
+}
+
+func TestWhileIdleRunsItsFunctionUnderBothLocksWhenNothingIsLeft(t *testing.T) {
+	t.Parallel()
+	e, _, st := committingEngine(t)
+	if idle, got := whileIdle(t, e, st); idle != IdleRan || !got.ran || !got.storeHeld || !got.engineHeld {
+		t.Errorf("idle = %v, ran %+v", idle, got)
+	}
+	if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if idle, got := whileIdle(t, e, st); idle != IdleRan || !got.ran {
+		t.Errorf("after a commit: idle = %v, ran %+v", idle, got)
+	}
+	want := errors.New("the function failed")
+	if idle, err := e.WhileIdle(func() error { return want }); idle != IdleRan || !errors.Is(err, want) {
+		t.Errorf("WhileIdle = %v, %v; want the function's error", idle, err)
+	}
+}
+
+func TestWhileIdleRunsNothingWhileAnApplyAwaitsItsConfirm(t *testing.T) {
+	t.Parallel()
+	e, _, st := committingEngine(t)
+	if _, err := e.Apply(context.Background(), cfg("pending"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if idle, got := whileIdle(t, e, st); idle != IdlePending || got.ran {
+		t.Errorf("idle = %v, ran %+v", idle, got)
+	}
+}
+
+func TestWhileIdleRunsNothingForARecordInAnotherLiveProcess(t *testing.T) {
+	t.Parallel()
+	e, _, st := committingEngine(t)
+	e.alive = func(int) bool { return true }
+	raw, _ := json.Marshal(record{ID: "x", PID: os.Getpid() + 1, Boot: bootID(), Config: "other"})
+	if err := st.WriteState(store.PendingFile, raw); err != nil {
+		t.Fatal(err)
+	}
+	if idle, got := whileIdle(t, e, st); idle != IdlePending || got.ran {
+		t.Errorf("idle = %v, ran %+v", idle, got)
+	}
+	if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); !errors.Is(err, ErrPending) {
+		t.Errorf("an apply over the other process's: %v", err)
+	}
+}
+
+func TestWhileIdleCallsAnUncommittedRecordUnfinished(t *testing.T) {
+	t.Parallel()
+	e, svc, st := committingEngine(t)
+	e.alive = func(int) bool { return false }
+	if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for name, pid := range map[string]int{"a dead process's": os.Getpid() + 1, "the daemon's own": os.Getpid()} {
+		raw, _ := json.Marshal(record{ID: "x", PID: pid, Boot: bootID(), Config: "other"})
+		if err := st.WriteState(store.PendingFile, raw); err != nil {
+			t.Fatal(err)
+		}
+		if idle, got := whileIdle(t, e, st); idle != IdleUnfinished || got.ran {
+			t.Errorf("%s record: idle = %v, ran %+v", name, idle, got)
+		}
+		if _, err := st.ReadState(store.PendingFile); err != nil {
+			t.Errorf("%s record was removed: %v", name, err)
+		}
+	}
+	// A record that was marked and whose save never happened is no more
+	// committed than one that was not.
+	raw, _ := json.Marshal(record{ID: "x", PID: os.Getpid() + 1, Boot: bootID(), Config: "other", Confirmed: true, Services: network.Files{}})
+	if err := st.WriteState(store.PendingFile, raw); err != nil {
+		t.Fatal(err)
+	}
+	if idle, got := whileIdle(t, e, st); idle != IdleUnfinished || got.ran {
+		t.Errorf("marked but unsaved: idle = %v, ran %+v", idle, got)
+	}
+	if got := len(svc.calls()); got != 1 {
+		t.Errorf("the services were told %d times, want only the first apply's", got)
+	}
+}
+
+// A CLI apply that died between its save and its clean-up is finished by
+// whoever looks next, before the function runs.
+func TestWhileIdleSettlesACommittedRecordFirst(t *testing.T) {
+	t.Parallel()
+	e, svc, st := committingEngine(t)
+	e.alive = func(int) bool { return false }
+	if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	committedRecord(t, st, os.Getpid()+1, network.Files{"host": "older"})
+	woken, toldBefore := 0, 0
+	e.OnCommit(func() { woken++ })
+	idle, err := e.WhileIdle(func() error {
+		toldBefore = len(svc.calls())
+		return nil
+	})
+	if err != nil || idle != IdleRan {
+		t.Fatalf("WhileIdle = %v, %v", idle, err)
+	}
+	if toldBefore != 2 {
+		t.Errorf("the services had been told %d times when the function ran, want 2", toldBefore)
+	}
+	if woken != 1 {
+		t.Errorf("OnCommit ran %d times, want 1", woken)
+	}
+	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("the record stayed: %v", err)
+	}
+}

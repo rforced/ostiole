@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -55,12 +56,14 @@ func TestRenderTailscaleGolden(t *testing.T) {
 
 // setRunner records what `tailscale set` was given.
 type setRunner struct {
-	args []string
-	err  error
+	args  []string
+	calls [][]string
+	err   error
 }
 
 func (s *setRunner) Run(_ context.Context, _ string, args ...string) ([]byte, error) {
 	s.args = args
+	s.calls = append(s.calls, args)
 	return nil, s.err
 }
 
@@ -74,8 +77,39 @@ func tailscaleBackend(t *testing.T) (*Tailscale, *fakeCmd, *setRunner) {
 	run := &setRunner{}
 	return &Tailscale{
 		Dir: t.TempDir(), Cmd: cmd,
-		Client: &tailscale.Client{Bin: "tailscale", Run: run},
+		Client:   &tailscale.Client{Bin: "tailscale", Run: run},
+		LookPath: func(string) string { return "/usr/sbin/tailscaled" },
 	}, cmd, run
+}
+
+// jobCmd answers systemctl's question about the job units: running says
+// which of them are mid-run, and every other one has finished and stayed,
+// as a oneshot unit with RemainAfterExit does.
+type jobCmd struct {
+	*fakeCmd
+	running map[string]bool
+}
+
+func (j *jobCmd) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if name == "systemctl" && len(args) > 1 && args[0] == "show" {
+		j.calls = append(j.calls, append([]string{name}, args...))
+		if j.running[args[1]] {
+			return []byte("ActiveState=activating\nSubState=start\n"), nil
+		}
+		return []byte("ActiveState=active\nSubState=exited\n"), nil
+	}
+	return j.fakeCmd.Run(ctx, name, args...)
+}
+
+func tailscaleBackendWithJobs(t *testing.T, running ...string) (*Tailscale, *jobCmd, *setRunner) {
+	t.Helper()
+	ts, cmd, run := tailscaleBackend(t)
+	jc := &jobCmd{fakeCmd: cmd, running: map[string]bool{}}
+	for _, unit := range running {
+		jc.running[unit] = true
+	}
+	ts.Cmd = jc
+	return ts, jc, run
 }
 
 // tailscaled writes only its own directories and opens only the tun device.
@@ -207,27 +241,6 @@ func TestTailscaleApplyRemoval(t *testing.T) {
 	}
 }
 
-// The install script is what puts the daemon on the router, so an apply
-// that needs it and cannot find it says which command to run — before
-// anything has been applied.
-func TestTailscaleRefusesWithoutTheDaemon(t *testing.T) {
-	t.Parallel()
-	ts, cmd, _ := tailscaleBackend(t)
-	cmd.installed = false
-	files := mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))
-
-	err := ts.Preflight(t.Context(), files)
-	if err == nil || !strings.Contains(err.Error(), "ostiole repair --tailscale") {
-		t.Errorf("Preflight = %v, want the repair command", err)
-	}
-	if err := ts.Apply(t.Context(), files); err == nil {
-		t.Error("apply went ahead without the daemon")
-	}
-	if err := ts.Preflight(t.Context(), network.Files{}); err != nil {
-		t.Errorf("a router with no tailnet was refused: %v", err)
-	}
-}
-
 // dnsmasq is what sends tailnet names to MagicDNS, because the daemon is
 // told to leave resolv.conf alone.
 func TestDnsmasqForwardsTailnetNames(t *testing.T) {
@@ -250,19 +263,328 @@ func TestDnsmasqForwardsTailnetNames(t *testing.T) {
 	}
 }
 
-// Until the package follows the setting, a commit is no business of the
-// backend's: no order, no command.
-func TestTailscaleCommittedDoesNothingYet(t *testing.T) {
+// Turning Tailscale on installs nothing inside an apply: with no daemon on
+// the router the files are written and nothing is started, and the apply
+// succeeds.
+func TestTailscaleApplyWithoutTheDaemonWritesTheFilesOnly(t *testing.T) {
 	t.Parallel()
-	ts, cmd, _ := tailscaleBackend(t)
-	before := network.Files{"env": "TS_PORT=41641\n"}
-	if err := ts.Committed(before, network.Files{}, network.Commit{Sum: "abc"}); err != nil {
+	for name, set := range map[string]func(*Tailscale, *fakeCmd){
+		"no unit":   func(_ *Tailscale, cmd *fakeCmd) { cmd.installed = false },
+		"no binary": func(ts *Tailscale, _ *fakeCmd) { ts.LookPath = func(string) string { return "" } },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ts, cmd, run := tailscaleBackend(t)
+			set(ts, cmd)
+			files := mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))
+			if err := ts.Preflight(t.Context(), files); err != nil {
+				t.Errorf("Preflight refused a missing daemon: %v", err)
+			}
+			if err := ts.Apply(t.Context(), files); err != nil {
+				t.Fatal(err)
+			}
+			if !ts.Applied() {
+				t.Error("the env file was not written")
+			}
+			for _, c := range cmd.calls {
+				if slices.Contains(c, "enable") || slices.Contains(c, "restart") || slices.Contains(c, "start") {
+					t.Errorf("something was started: %v", cmd.calls)
+				}
+			}
+			if len(run.calls) != 0 {
+				t.Errorf("preferences pushed to a daemon that is not there: %v", run.calls)
+			}
+		})
+	}
+}
+
+// A job at work owns the package manager and is about to change the unit, so
+// an apply that slipped past preflight writes its files and starts nothing.
+func TestTailscaleApplyDuringAJobStartsNothing(t *testing.T) {
+	t.Parallel()
+	ts, cmd, run := tailscaleBackendWithJobs(t, TailscaleRemoveUnit)
+	files := mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))
+	if err := ts.Apply(t.Context(), files); err != nil {
 		t.Fatal(err)
 	}
-	if len(cmd.calls) != 0 {
-		t.Errorf("commands run: %v", cmd.calls)
+	if !ts.Applied() {
+		t.Error("the env file was not written")
 	}
-	if entries, err := os.ReadDir(ts.Dir); err == nil && len(entries) != 0 {
-		t.Errorf("files written: %v", entries)
+	if cmd.has("systemctl", "enable", "--now", TailscaleUnit) || len(run.calls) != 0 {
+		t.Errorf("a job was running and the apply started the daemon: %v %v", cmd.calls, run.calls)
 	}
+}
+
+// Preflight turns away only a change to Tailscale's files, and only while a
+// job runs.
+func TestTailscalePreflightRefusesOnlyAChangeDuringAJob(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		running []string
+		change  bool
+		refused bool
+	}{
+		{"a change during an install", []string{TailscaleInstallUnit}, true, true},
+		{"a change during a removal", []string{TailscaleRemoveUnit}, true, true},
+		{"a change during a repository job", []string{TailscaleRepoUnit}, true, true},
+		{"no change during a job", []string{TailscaleRemoveUnit}, false, false},
+		{"a change with no job", nil, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ts, _, _ := tailscaleBackendWithJobs(t, tc.running...)
+			cfg := loadConfig(t, "testdata/tailscale.json")
+			if err := ts.Apply(t.Context(), mustRender(t, ts, cfg)); err != nil {
+				t.Fatal(err)
+			}
+			next := mustRender(t, ts, cfg)
+			if tc.change {
+				next = network.Files{}
+			}
+			err := ts.Preflight(t.Context(), next)
+			if tc.refused != (err != nil) {
+				t.Errorf("Preflight = %v, refused should be %v", err, tc.refused)
+			}
+			if tc.refused && !strings.Contains(err.Error(), "being installed or removed") {
+				t.Errorf("message = %q", err)
+			}
+		})
+	}
+}
+
+func TestTailscaleInstalledNeedsTheUnitAndTheBinary(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		unit bool
+		bin  string
+		want bool
+	}{
+		{"both", true, "/usr/bin/tailscaled", true},
+		{"only under sbin", true, "/usr/sbin/tailscaled", true},
+		{"the unit of a removed package", true, "", false},
+		{"the binary and no unit", false, "/usr/sbin/tailscaled", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ts, cmd, _ := tailscaleBackend(t)
+			cmd.installed = tc.unit
+			ts.LookPath = func(name string) string {
+				if name != "tailscaled" {
+					t.Errorf("looked for %q", name)
+				}
+				return tc.bin
+			}
+			if got := ts.Installed(t.Context()); got != tc.want {
+				t.Errorf("Installed = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTailscaleStart(t *testing.T) {
+	t.Parallel()
+	t.Run("brings the daemon up with the preferences an apply wrote", func(t *testing.T) {
+		t.Parallel()
+		ts, cmd, run := tailscaleBackend(t)
+		cmd.installed = false // an apply made before the package was here
+		if err := ts.Apply(t.Context(), mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))); err != nil {
+			t.Fatal(err)
+		}
+		cmd.installed, cmd.calls = true, nil
+		if err := ts.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if !cmd.has("systemctl", "enable", "--now", TailscaleUnit) {
+			t.Errorf("unit not started: %v", cmd.calls)
+		}
+		if cmd.has("systemctl", "restart", TailscaleUnit) {
+			t.Errorf("Start restarted a daemon it had just started: %v", cmd.calls)
+		}
+		if argv := strings.Join(run.args, " "); !strings.Contains(argv, "--advertise-routes=192.168.1.0/24") {
+			t.Errorf("preferences not pushed: %q", argv)
+		}
+	})
+	t.Run("does nothing without env", func(t *testing.T) {
+		t.Parallel()
+		ts, cmd, run := tailscaleBackend(t)
+		if err := ts.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if len(cmd.calls) != 0 || len(run.calls) != 0 {
+			t.Errorf("commands run: %v %v", cmd.calls, run.calls)
+		}
+	})
+	t.Run("does nothing while the daemon is not installed", func(t *testing.T) {
+		t.Parallel()
+		ts, cmd, run := tailscaleBackend(t)
+		if err := ts.Apply(t.Context(), mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))); err != nil {
+			t.Fatal(err)
+		}
+		ts.LookPath = func(string) string { return "" }
+		cmd.calls, run.calls = nil, nil
+		if err := ts.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if cmd.has("systemctl", "enable", "--now", TailscaleUnit) || len(run.calls) != 0 {
+			t.Errorf("started with no daemon: %v %v", cmd.calls, run.calls)
+		}
+	})
+}
+
+// The engine replays the turn-off branch whenever it undoes a turn-on, and on
+// a router whose package never arrived there is no unit to stop.
+func TestTailscaleApplyOffWithNoUnit(t *testing.T) {
+	t.Parallel()
+	ts, cmd, run := tailscaleBackend(t)
+	cmd.installed = false
+	if err := ts.Apply(t.Context(), mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))); err != nil {
+		t.Fatal(err)
+	}
+	cmd.calls = nil
+	if err := ts.Apply(t.Context(), network.Files{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cmd.calls {
+		if c[1] != "cat" {
+			t.Errorf("systemctl was asked to do %v with no unit", c)
+		}
+	}
+	if len(run.calls) != 0 {
+		t.Errorf("shields were put up on a daemon that is not there: %v", run.calls)
+	}
+	if ts.Applied() {
+		t.Error("env survived")
+	}
+	if _, err := os.Stat(ts.path(tailscalePrefsName)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("prefs survived: %v", err)
+	}
+	if orders, err := LoadTailscaleOrders(ts.Dir); err != nil || !orders.Empty() {
+		t.Errorf("orders = %+v, %v", orders, err)
+	}
+}
+
+// A turn-on that is reverted replays the turn-off branch on a router that has
+// the package. Nothing in an apply writes an order, so nothing is removed.
+func TestTailscaleRevertedTurnOnLeavesNoOrder(t *testing.T) {
+	t.Parallel()
+	ts, _, _ := tailscaleBackend(t)
+	if err := ts.Apply(t.Context(), mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.Apply(t.Context(), network.Files{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(ts.Dir, tailscaleOrdersName)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("an apply wrote an order file: %v", err)
+	}
+}
+
+// Shields go up before the unit stops, only when it is running, and a
+// failure of the call does not fail the apply.
+func TestTailscaleTurnOffPutsShieldsUpFirst(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		active bool
+		setErr error
+		shield bool
+	}{
+		{"unit running", true, nil, true},
+		{"unit running and the call fails", true, errors.New("socket gone"), true},
+		{"unit stopped", false, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ts, cmd, run := tailscaleBackend(t)
+			if err := ts.Apply(t.Context(), mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))); err != nil {
+				t.Fatal(err)
+			}
+			cmd.active, run.calls, run.err = tc.active, nil, tc.setErr
+			shieldsBeforeStop := false
+			cmd.onRun = func(_ string, args []string) {
+				if slices.Equal(args, []string{"disable", "--now", TailscaleUnit}) {
+					shieldsBeforeStop = len(run.calls) == 1
+				}
+			}
+			if err := ts.Apply(t.Context(), network.Files{}); err != nil {
+				t.Fatalf("a failing shields-up call failed the apply: %v", err)
+			}
+			if tc.shield {
+				if want := []string{"set", "--shields-up=true"}; len(run.calls) != 1 || !slices.Equal(run.calls[0], want) {
+					t.Errorf("tailscale calls = %v, want %v", run.calls, want)
+				}
+				if !shieldsBeforeStop {
+					t.Error("the unit was stopped before shields went up")
+				}
+			} else if len(run.calls) != 0 {
+				t.Errorf("tailscale called with the unit stopped: %v", run.calls)
+			}
+			if !cmd.has("systemctl", "disable", "--now", TailscaleUnit) {
+				t.Errorf("unit not stopped: %v", cmd.calls)
+			}
+		})
+	}
+}
+
+// Not parallel: it swaps where the package's own unit file is looked for.
+func TestRemoveTailscale(t *testing.T) {
+	stock := filepath.Join(t.TempDir(), "tailscaled.service")
+	orig := stockTailscaleUnits
+	stockTailscaleUnits = []string{stock}
+	t.Cleanup(func() { stockTailscaleUnits = orig })
+
+	units := t.TempDir()
+	unit := filepath.Join(units, TailscaleUnit)
+	dropin := filepath.Join(units, TailscaleUnit+".d", "local.conf")
+	for path, body := range map[string]string{unit: "[Unit]\n", dropin: "[Service]\n"} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cmd := &fakeCmd{}
+	if err := RemoveTailscale(t.Context(), cmd, units); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(unit); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the unit file is still there: %v", err)
+	}
+	if _, err := os.Stat(dropin); err != nil {
+		t.Errorf("the drop-in directory was touched: %v", err)
+	}
+	for _, want := range [][]string{
+		{"systemctl", "unmask", tailscaleDistroSvc},
+		{"systemctl", "daemon-reload"},
+	} {
+		if !cmd.has(want...) {
+			t.Errorf("missing %v in %v", want, cmd.calls)
+		}
+	}
+
+	t.Run("again, with nothing left", func(t *testing.T) {
+		if err := RemoveTailscale(t.Context(), &fakeCmd{}, units); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("the mask stays while the package's unit file is here", func(t *testing.T) {
+		if err := os.WriteFile(stock, []byte("[Unit]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := &fakeCmd{}
+		if err := RemoveTailscale(t.Context(), cmd, units); err != nil {
+			t.Fatal(err)
+		}
+		if cmd.has("systemctl", "unmask", tailscaleDistroSvc) {
+			t.Errorf("unmasked a unit whose file is still on the router: %v", cmd.calls)
+		}
+		if !cmd.has("systemctl", "daemon-reload") {
+			t.Errorf("systemd was not reloaded: %v", cmd.calls)
+		}
+	})
 }

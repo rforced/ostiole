@@ -5,6 +5,7 @@ import ConfirmButton from '@/components/ConfirmButton.vue'
 import FormField from '@/components/FormField.vue'
 import SectionCard from '@/components/SectionCard.vue'
 import ToggleRow from '@/components/ToggleRow.vue'
+import { TURN_OFF_NOTICE, VIA_TAILNET_NOTICE, useTailscaleStatus } from '@/lib/tailscaleStatus'
 import { adminOnly, useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 
@@ -15,7 +16,13 @@ const DEFAULT_PORT = 41641
 
 const auth = useAuthStore()
 const config = useConfigStore()
+const { status } = useTailscaleStatus()
 const node = computed(() => config.tailscale)
+/** Deleting the node turns Tailscale off, which logs the router out once the apply is confirmed. */
+const deleteNote = computed(() => {
+  if (!status.value?.package.applied) return ''
+  return status.value.viaTailnet ? `${TURN_OFF_NOTICE} ${VIA_TAILNET_NOTICE}` : TURN_OFF_NOTICE
+})
 const ts = computed(() => node.value?.tailscale ?? null)
 const exitNodeGateway = computed(() =>
   config.gateways.find((g) => g.enabled && g.interface === DEVICE && g.exitNode),
@@ -266,7 +273,7 @@ function addZone(zone: string) {
         <ConfirmButton
           label="Delete"
           :question="`Delete ${node.name} from the configuration?`"
-          description="The daemon stops on the next apply. The node stays in the admin console."
+          :description="deleteNote"
           :dependents="config.interfaceDependents(node.name)"
           :typed="node.name"
           :disabled="!auth.isAdmin"

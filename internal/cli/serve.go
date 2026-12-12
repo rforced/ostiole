@@ -64,6 +64,7 @@ import (
 	"ostiole/internal/tailscale"
 	"ostiole/internal/timezone"
 	"ostiole/internal/traffic"
+	"ostiole/internal/tspkg"
 	"ostiole/internal/update"
 	"ostiole/internal/version"
 	"ostiole/internal/wafevent"
@@ -246,8 +247,18 @@ at your own.`,
 				PackageManager: g.packageManager,
 				StateDir:       g.updatesDir(),
 				Root:           os.Geteuid() == 0,
+				Guard:          []string{tspkg.InstallUnit, tspkg.RemoveUnit, tspkg.RepoUnit},
 				Log:            slog.Default(),
 			})
+			// Tailscale's package follows the setting: a committed apply
+			// leaves an order, and this carries it out as a job beside the
+			// updates. The guard keeps an update and a job apart.
+			tsPackage := &tspkg.Runner{
+				Engine: eng, Store: eng.Store(), Backend: services.NewTailscale(g.configDir),
+				Jobs: tspkg.FromManager(packages), Host: tspkg.NewSystemHost(os.Geteuid() == 0),
+				Audit: g.audit(), Log: slog.Default(),
+			}
+			eng.OnCommit(tsPackage.Wake)
 			// An update that upgraded Ostiole itself restarted this
 			// daemon; pick the transaction back up if it is still going.
 			packages.Reattach(ctx)
@@ -316,6 +327,7 @@ at your own.`,
 				Auth:       as,
 				Updater:    updater,
 				Packages:   packages,
+				TSPackage:  tsPackage,
 				Tables:     &nft.Exec{Bin: g.nftBin},
 				Units:      install.ExecSystemctl{},
 				Tokens:     tokens,
@@ -409,6 +421,7 @@ at your own.`,
 			go panics.Loop(ctx, log, "country table", func(ctx context.Context) { countries.Run(ctx, eng.Effective) })
 			go panics.Loop(ctx, log, "blocklist refresher", blocklists.Run)
 			stopping.Go(func() { panics.Loop(ctx, log, "crons", crons.Run) })
+			stopping.Go(func() { panics.Loop(ctx, log, "tailscale package", tsPackage.Run) })
 			go panics.Loop(ctx, log, "dynamic DNS", dyn.Run)
 			// The store follows the configuration the router is running
 			// rather than the apply, so a revert or an expired window puts

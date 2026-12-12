@@ -1,0 +1,283 @@
+package services
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"ostiole/internal/network"
+)
+
+var (
+	tsOn  = network.Files{"env": "PORT=41641\n", "prefs": "--hostname=gw\n"}
+	tsOff = network.Files{}
+)
+
+func order(sum string) *TailscaleOrder {
+	return &TailscaleOrder{Sum: sum, At: time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC), By: "alice"}
+}
+
+// failingCmd is a systemctl that answers nothing.
+type failingCmd struct{}
+
+func (failingCmd) Run(context.Context, string, ...string) ([]byte, error) {
+	return nil, errors.New("no systemd")
+}
+
+func commitOf(sum string) network.Commit {
+	return network.Commit{Sum: sum, At: time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC), By: "bob"}
+}
+
+func mustLoad(t *testing.T, ts *Tailscale) TailscaleOrders {
+	t.Helper()
+	o, err := LoadTailscaleOrders(ts.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+func TestTailscaleCommittedTurnOffOrdersARemoval(t *testing.T) {
+	t.Parallel()
+	ts, cmd, _ := tailscaleBackend(t)
+	if err := (TailscaleOrders{Install: order("waiting")}).Save(ts.Dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.Committed(tsOn, tsOff, commitOf("abc")); err != nil {
+		t.Fatal(err)
+	}
+	got := mustLoad(t, ts)
+	if got.Install != nil {
+		t.Errorf("a waiting install survived a turn-off: %+v", got.Install)
+	}
+	want := commitOf("abc")
+	if r := got.Remove; r == nil || r.Sum != "abc" || !r.At.Equal(want.At) || r.By != "bob" || r.Started != nil {
+		t.Errorf("remove order = %+v", r)
+	}
+	if len(cmd.calls) != 0 {
+		t.Errorf("a commit ran commands: %v", cmd.calls)
+	}
+}
+
+func TestTailscaleCommittedTurnOnOrdersAnInstall(t *testing.T) {
+	t.Parallel()
+	ts, _, _ := tailscaleBackendWithJobs(t)
+	if err := ts.Committed(tsOff, tsOn, commitOf("def")); err != nil {
+		t.Fatal(err)
+	}
+	got := mustLoad(t, ts)
+	if r := got.Install; r == nil || r.Sum != "def" || r.By != "bob" {
+		t.Errorf("install order = %+v", r)
+	}
+	if got.Remove != nil {
+		t.Errorf("a removal appeared: %+v", got.Remove)
+	}
+}
+
+func TestTailscaleCommittedTurnOnCancelsARemovalThatHasNotStarted(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		running []string
+		keeps   bool
+	}{
+		"no job":                         {nil, false},
+		"the install unit is running":    {[]string{TailscaleInstallUnit}, false},
+		"the remove unit is running":     {[]string{TailscaleRemoveUnit}, true},
+		"the repository unit is running": {[]string{TailscaleRepoUnit}, false},
+		"the remove unit among the rest": {[]string{TailscaleRepoUnit, TailscaleRemoveUnit}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ts, _, _ := tailscaleBackendWithJobs(t, tc.running...)
+			started := time.Date(2026, 12, 12, 10, 5, 0, 0, time.UTC)
+			remove := order("old")
+			remove.Started = &started
+			if err := (TailscaleOrders{Remove: remove}).Save(ts.Dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := ts.Committed(tsOff, tsOn, commitOf("new")); err != nil {
+				t.Fatal(err)
+			}
+			got := mustLoad(t, ts)
+			if got.Install == nil || got.Install.Sum != "new" {
+				t.Errorf("install = %+v", got.Install)
+			}
+			switch {
+			case tc.keeps && (got.Remove == nil || got.Remove.Sum != "old" || got.Remove.Started == nil || !got.Remove.Started.Equal(started)):
+				t.Errorf("the running removal was not left as it was: %+v", got.Remove)
+			case !tc.keeps && got.Remove != nil:
+				t.Errorf("the removal survived: %+v", got.Remove)
+			}
+		})
+	}
+}
+
+// An apply that leaves Tailscale as it was writes nothing, whatever the
+// files say about anything else.
+func TestTailscaleCommittedNoChangeWritesNothing(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ before, after network.Files }{
+		"off and off":        {tsOff, tsOff},
+		"on and on":          {tsOn, tsOn},
+		"on, with new prefs": {tsOn, network.Files{"env": "PORT=41641\n", "prefs": "--hostname=other\n"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ts, cmd, _ := tailscaleBackendWithJobs(t)
+			if err := ts.Committed(tc.before, tc.after, commitOf("x")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(ts.Dir, tailscaleOrdersName)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("an order file appeared: %v", err)
+			}
+			if len(cmd.calls) != 0 {
+				t.Errorf("commands run: %v", cmd.calls)
+			}
+		})
+	}
+	t.Run("a waiting order is left as it is", func(t *testing.T) {
+		t.Parallel()
+		ts, _, _ := tailscaleBackendWithJobs(t)
+		if err := (TailscaleOrders{Remove: order("r"), Install: order("i")}).Save(ts.Dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := ts.Committed(tsOn, tsOn, commitOf("x")); err != nil {
+			t.Fatal(err)
+		}
+		got := mustLoad(t, ts)
+		if got.Remove == nil || got.Install == nil {
+			t.Errorf("orders changed: %+v", got)
+		}
+	})
+}
+
+func TestTailscaleCommittedReplacesAnUnreadableOrderFile(t *testing.T) {
+	t.Parallel()
+	ts, _, _ := tailscaleBackendWithJobs(t)
+	if err := os.WriteFile(filepath.Join(ts.Dir, tailscaleOrdersName), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.Committed(tsOn, tsOff, commitOf("abc")); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustLoad(t, ts); got.Remove == nil || got.Remove.Sum != "abc" {
+		t.Errorf("remove = %+v", got.Remove)
+	}
+}
+
+func TestTailscaleCommittedSavesThroughTheBundleWithOnlyItsFiles(t *testing.T) {
+	t.Parallel()
+	ts, _, _ := tailscaleBackendWithJobs(t)
+	other := hears("openvpn")
+	before := network.Files{"tailscale/env": "x", "tailscale/prefs": "y", "openvpn/env": "z"}
+	if err := NewBundleOf(other, ts).Committed(before, network.Files{"openvpn/env": "z"}, commitOf("abc")); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustLoad(t, ts); got.Remove == nil || got.Remove.Sum != "abc" {
+		t.Errorf("remove = %+v", got.Remove)
+	}
+}
+
+func TestTailscaleOrdersFile(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "tailscale")
+	if got, err := LoadTailscaleOrders(dir); err != nil || !got.Empty() {
+		t.Fatalf("a missing file = %+v, %v; want no orders", got, err)
+	}
+	started := time.Date(2026, 12, 12, 10, 5, 0, 0, time.UTC)
+	remove := order("r")
+	remove.Started = &started
+	want := TailscaleOrders{Remove: remove, Install: order("i")}
+	if err := want.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(dir, tailscaleOrdersName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %v, want 0600", info.Mode().Perm())
+	}
+	got, err := LoadTailscaleOrders(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Remove == nil || got.Install == nil || got.Remove.Sum != "r" || got.Install.By != "alice" ||
+		got.Remove.Started == nil || !got.Remove.Started.Equal(started) || got.Install.Started != nil {
+		t.Errorf("round trip = %+v", got)
+	}
+
+	if err := (TailscaleOrders{}).Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, tailscaleOrdersName)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("an empty save left the file: %v", err)
+	}
+	if err := (TailscaleOrders{}).Save(dir); err != nil {
+		t.Errorf("saving no orders twice: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, tailscaleOrdersName), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadTailscaleOrders(dir); err == nil {
+		t.Error("a broken file loaded")
+	}
+}
+
+func TestTailscaleOrderInstallByHand(t *testing.T) {
+	t.Parallel()
+	ts, _, _ := tailscaleBackendWithJobs(t)
+	if err := ts.OrderInstall("alice"); err != nil {
+		t.Fatal(err)
+	}
+	got := mustLoad(t, ts)
+	if got.Install == nil || got.Install.By != "alice" || got.Install.At.IsZero() || got.Install.Sum != "" || got.Remove != nil {
+		t.Errorf("orders = %+v", got)
+	}
+}
+
+func TestTailscaleApplied(t *testing.T) {
+	t.Parallel()
+	ts, _, _ := tailscaleBackend(t)
+	if ts.Applied() {
+		t.Error("applied with no env")
+	}
+	if err := ts.Apply(t.Context(), mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))); err != nil {
+		t.Fatal(err)
+	}
+	if !ts.Applied() {
+		t.Error("not applied with env")
+	}
+}
+
+func TestTailscaleJobActive(t *testing.T) {
+	t.Parallel()
+	for _, unit := range []string{TailscaleInstallUnit, TailscaleRemoveUnit, TailscaleRepoUnit} {
+		t.Run(unit, func(t *testing.T) {
+			t.Parallel()
+			ts, _, _ := tailscaleBackendWithJobs(t, unit)
+			if !ts.JobActive(t.Context()) {
+				t.Error("a running job unit was not seen")
+			}
+		})
+	}
+	t.Run("units that ran and stayed are not jobs", func(t *testing.T) {
+		t.Parallel()
+		ts, _, _ := tailscaleBackendWithJobs(t)
+		if ts.JobActive(t.Context()) {
+			t.Error("a finished unit counted as running")
+		}
+	})
+	t.Run("systemctl failing is no job", func(t *testing.T) {
+		t.Parallel()
+		ts, _, _ := tailscaleBackend(t)
+		ts.Cmd = failingCmd{}
+		if ts.JobActive(t.Context()) {
+			t.Error("a failed question counted as a job")
+		}
+	})
+}

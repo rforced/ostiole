@@ -3,9 +3,11 @@ package services
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"ostiole/internal/model"
 	"ostiole/internal/network"
@@ -37,7 +39,8 @@ const (
 //
 // Logging in is not part of an apply: the node's key lives in tailscaled's
 // own state file and never in the model, so an apply never runs `up` and
-// never runs `logout`.
+// never runs `logout`. The package and the logout are the jobs a committed
+// apply orders (Committed).
 type Tailscale struct {
 	// Dir holds the generated files, under the configuration directory.
 	Dir string
@@ -45,6 +48,8 @@ type Tailscale struct {
 	Cmd network.Commander
 	// Client pushes the preferences; nil drives the installed binary.
 	Client *tailscale.Client
+	// LookPath finds tailscaled; nil searches PATH and the sbin directories.
+	LookPath func(name string) string
 }
 
 var (
@@ -82,6 +87,13 @@ func (t *Tailscale) client() *tailscale.Client {
 }
 
 func (t *Tailscale) path(name string) string { return filepath.Join(t.Dir, name) }
+
+func (t *Tailscale) look(name string) string {
+	if t.LookPath == nil {
+		return lookPath(name)
+	}
+	return t.LookPath(name)
+}
 
 // Name implements network.Backend.
 func (t *Tailscale) Name() string { return "tailscale" }
@@ -123,26 +135,29 @@ func (t *Tailscale) Snapshot() (network.Files, error) {
 	return files, nil
 }
 
-// errTailscaleMissing is what an apply says when the daemon is not here.
-// The script is what installs it, because a router that never asked for a
-// tailnet has no reason to poll Tailscale's repository (ADR-0013).
-var errTailscaleMissing = errors.New(
-	"Tailscale is not on this router: run `ostiole repair --tailscale` once as root")
+// errTailscaleBusy is what an apply that changes Tailscale's files says
+// while a package job runs.
+var errTailscaleBusy = errors.New("Tailscale is being installed or removed; try again in a minute")
 
-// Preflight implements Preflighter, so an apply that cannot work is
-// refused before the ruleset has been touched.
+// Preflight implements Preflighter. A missing daemon is no reason to refuse:
+// the package follows the setting after the apply is committed. One case is
+// refused, as a courtesy, so an apply is not made against a job that is about
+// to change what it needs.
 func (t *Tailscale) Preflight(ctx context.Context, files network.Files) error {
-	if _, wanted := files[tailscaleEnvName]; wanted && !t.Installed(ctx) {
-		return errTailscaleMissing
+	current, err := t.Snapshot()
+	if err != nil {
+		return err
+	}
+	if !maps.Equal(current, files) && t.JobActive(ctx) {
+		return errTailscaleBusy
 	}
 	return nil
 }
 
-// Committed implements Committer. It does nothing yet.
-func (t *Tailscale) Committed(network.Files, network.Files, network.Commit) error { return nil }
-
 // Apply implements network.Backend: write what changed, keep the unit in
-// step, and push the preferences.
+// step, and push the preferences. It installs and removes nothing: a
+// daemon that is not here, or a job at work, leaves the files written and
+// the unit alone, and Start brings it up later.
 func (t *Tailscale) Apply(ctx context.Context, files network.Files) error {
 	env, wanted := files[tailscaleEnvName]
 	current, err := t.Snapshot()
@@ -155,18 +170,7 @@ func (t *Tailscale) Apply(ctx context.Context, files network.Files) error {
 		if len(current) == 0 {
 			return nil
 		}
-		if err := systemctl(ctx, t.cmd(), "stop "+TailscaleUnit, "disable", "--now", TailscaleUnit); err != nil {
-			return err
-		}
-		for _, name := range []string{tailscaleEnvName, tailscalePrefsName} {
-			if err := os.Remove(t.path(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-		}
-		return nil
-	}
-	if !t.Installed(ctx) {
-		return errTailscaleMissing
+		return t.withdraw(ctx)
 	}
 	if err := os.MkdirAll(t.Dir, 0o700); err != nil {
 		return err
@@ -179,18 +183,65 @@ func (t *Tailscale) Apply(ctx context.Context, files network.Files) error {
 			return err
 		}
 	}
-	if err := systemctl(ctx, t.cmd(), "enable "+TailscaleUnit, "enable", "--now", TailscaleUnit); err != nil {
-		return err
+	// A CLI apply can pass preflight just before the daemon starts a job,
+	// so a job is looked for again here.
+	if !t.Installed(ctx) || t.JobActive(ctx) {
+		return nil
 	}
 	// The port and the log flag are the unit's own arguments, so only a
 	// change to those is worth dropping the tunnel for.
-	if current[tailscaleEnvName] != env {
+	return t.bringUp(ctx, current[tailscaleEnvName] != env, files[tailscalePrefsName])
+}
+
+// withdraw is the turn-off branch. The engine replays it whenever it undoes a
+// turn-on, so it works on a router with no unit and decides nothing: the
+// removal is an order a committed apply writes. Shields go up first, because
+// a revert replays the whole preference list and the routes the admin console
+// approved stay as they are.
+func (t *Tailscale) withdraw(ctx context.Context) error {
+	if t.unitExists(ctx) {
+		if t.Active(ctx) {
+			sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = t.client().Set(sctx, []string{"--shields-up=true"})
+			cancel()
+		}
+		if err := systemctl(ctx, t.cmd(), "stop "+TailscaleUnit, "disable", "--now", TailscaleUnit); err != nil {
+			return err
+		}
+	}
+	for _, name := range []string{tailscaleEnvName, tailscalePrefsName} {
+		if err := os.Remove(t.path(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// Start enables and starts the unit and pushes the preferences from the files
+// an apply wrote. It does nothing when env is absent or the daemon is not
+// installed.
+func (t *Tailscale) Start(ctx context.Context) error {
+	current, err := t.Snapshot()
+	if err != nil {
+		return err
+	}
+	if _, on := current[tailscaleEnvName]; !on || !t.Installed(ctx) {
+		return nil
+	}
+	return t.bringUp(ctx, false, current[tailscalePrefsName])
+}
+
+func (t *Tailscale) bringUp(ctx context.Context, restart bool, prefs string) error {
+	if err := systemctl(ctx, t.cmd(), "enable "+TailscaleUnit, "enable", "--now", TailscaleUnit); err != nil {
+		return err
+	}
+	if restart {
 		if err := systemctl(ctx, t.cmd(), "restart "+TailscaleUnit, "restart", TailscaleUnit); err != nil {
 			return err
 		}
 	}
 	// `tailscale set` works before a login, so this does not wait for one.
-	return t.client().Set(ctx, prefLines(files[tailscalePrefsName]))
+	return t.client().Set(ctx, prefLines(prefs))
 }
 
 // prefLines reads back the file Render wrote: one flag per line, so a value
@@ -205,11 +256,20 @@ func prefLines(s string) []string {
 	return args
 }
 
-// Installed reports whether the ostiole-tailscaled unit exists.
+// Installed reports whether the unit exists and tailscaled is on the router:
+// a package somebody removed leaves the unit behind.
 func (t *Tailscale) Installed(ctx context.Context) bool {
+	return t.unitExists(ctx) && t.look("tailscaled") != ""
+}
+
+func (t *Tailscale) unitExists(ctx context.Context) bool {
 	_, err := t.cmd().Run(ctx, "systemctl", "cat", TailscaleUnit)
 	return err == nil
 }
+
+// FindTailscaleBinary finds tailscaled or tailscale on PATH, or in the sbin
+// directories a package manager puts daemons in. Empty when it is not there.
+func FindTailscaleBinary(name string) string { return lookPath(name) }
 
 // Active reports whether the unit is running.
 func (t *Tailscale) Active(ctx context.Context) bool {

@@ -32,6 +32,14 @@ const STATE = {
   loading: '',
 }
 
+/** What the draft says before an apply that turns Tailscale off, once it has run. */
+export const TURN_OFF_NOTICE =
+  'Applying this logs the router out and deletes its node key once the apply is confirmed, then removes Tailscale and its repository. Turning it on again needs a new login, and the router shows as a new machine. The old one stays in the admin console until it is removed there.'
+
+/** Said beside a turn-off made over the tailnet itself. */
+export const VIA_TAILNET_NOTICE =
+  'You are connected through Tailscale. This apply cannot be confirmed from here. Use another address.'
+
 /**
  * What Tailscale is doing, in the order a router goes through it: the
  * daemon, the apply, the login. One caller polls and the rest read what it
@@ -52,8 +60,11 @@ export function useTailscaleStatus({ poll = false } = {}) {
     poll ? { interval: POLL_MS, immediate: true } : {},
   )
 
-  const inDraft = computed(() => Boolean(config.tailscale))
-  const inSaved = computed(() => (config.saved?.interfaces ?? []).some((i) => i.tailscale))
+  /** Tailscale is on when its interface exists and is enabled, in the draft and in the saved configuration alike. */
+  const inDraft = computed(() => config.tailscale?.enabled === true)
+  const inSaved = computed(() =>
+    (config.saved?.interfaces ?? []).some((i) => i.tailscale && i.enabled),
+  )
 
   const stage = computed(() => {
     if (!status.value) return 'loading'
@@ -74,5 +85,5 @@ export function useTailscaleStatus({ poll = false } = {}) {
 
   const state = computed(() => STATE[stage.value] ?? '')
 
-  return { status, authUrl, stage, state, read }
+  return { status, authUrl, stage, state, read, inDraft }
 }

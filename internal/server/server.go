@@ -46,6 +46,7 @@ import (
 	"ostiole/internal/sysupdate"
 	"ostiole/internal/tailscale"
 	"ostiole/internal/traffic"
+	"ostiole/internal/tspkg"
 	"ostiole/internal/update"
 	"ostiole/internal/version"
 	"ostiole/internal/waflog"
@@ -89,6 +90,9 @@ type Deps struct {
 	// TSClient drives the tailscale command line; nil leaves the status
 	// empty and refuses a login.
 	TSClient *tailscale.Client
+	// TSPackage runs the install and the removal of Tailscale's package and
+	// reports where it stands; nil reports "unavailable".
+	TSPackage *tspkg.Runner
 	// Wireless reads the radios and their clients; nil reports "not set
 	// up".
 	Wireless *services.Wireless
@@ -243,6 +247,7 @@ func build(d Deps) (http.Handler, *api) {
 		upnp:            d.UPnP,
 		tailscale:       d.Tailscale,
 		tsClient:        d.TSClient,
+		tsPackage:       d.TSPackage,
 		wireless:        d.Wireless,
 		wgDevice:        d.WireGuard,
 		proxy:           d.Proxy,

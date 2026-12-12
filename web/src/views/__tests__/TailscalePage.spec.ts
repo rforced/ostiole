@@ -10,7 +10,9 @@ import type {
   Tailscale,
   TailscaleLoginReply,
   TailscaleStatus as TsStatus,
+  TspkgStatus,
 } from '@/lib/types.gen'
+import { useTailscaleStatus } from '@/lib/tailscaleStatus'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import { emptyConfig, fixture, iface, must } from '@/test/fixtures'
@@ -19,7 +21,7 @@ import SettingsTab from '@/views/vpn/tailscale/SettingsTab.vue'
 import TailscaleStatus from '@/views/vpn/tailscale/TailscaleStatus.vue'
 
 vi.mock('@/lib/api', () => ({
-  api: { tailscale: { status: vi.fn(), login: vi.fn(), logout: vi.fn() } },
+  api: { tailscale: { status: vi.fn(), login: vi.fn(), logout: vi.fn(), retryPackage: vi.fn() } },
   ApiError: class ApiError extends Error {},
 }))
 
@@ -53,9 +55,33 @@ function config(over: Partial<Config> = {}): Config {
   }
 }
 
-function status(over: Partial<TsStatus> = {}): TsStatus {
-  return { setUp: true, running: true, state: 'Running', ips: [], health: [], peers: [], ...over }
+/** The package as a router that has run Tailscale a while has it. */
+function pkg(over: Partial<TspkgStatus> = {}): TspkgStatus {
+  return { state: 'installed', origin: 'tailscale', source: 'tailscale', applied: false, ...over }
 }
+
+function status(over: Partial<TsStatus> = {}): TsStatus {
+  return {
+    setUp: true,
+    running: true,
+    state: 'Running',
+    ips: [],
+    health: [],
+    peers: [],
+    package: pkg(),
+    viaTailnet: false,
+    ...over,
+  }
+}
+
+/** A router where the package is not there, in the state given. */
+const gone = (over: Partial<TspkgStatus> = {}) =>
+  status({
+    setUp: false,
+    running: false,
+    state: '',
+    package: pkg({ state: 'absent', source: undefined, ...over }),
+  })
 
 /** Mounts the strip with a saved and a draft configuration of our choosing. */
 async function strip(st: TsStatus, { draft = config(), saved = config() } = {}) {
@@ -73,11 +99,23 @@ describe('TailscaleStatus', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
+    useAuthStore().user = { username: 'root', role: 'admin' } as Session
   })
 
-  it('names the command when the daemon is not on the router', async () => {
-    const wrapper = await strip(status({ setUp: false, running: false, state: '' }))
-    expect(wrapper.text()).toContain('ostiole repair --tailscale')
+  it('says the router cannot install Tailscale where nothing can run a job', async () => {
+    const wrapper = await strip(gone({ state: 'unavailable' }))
+    expect(wrapper.text()).toContain('This router cannot install Tailscale from here.')
+    expect(wrapper.text()).not.toContain('repair')
+  })
+
+  it('leaves a daemon that is there to the node card when nothing can run a job', async () => {
+    const both = config({ interfaces: [node()] })
+    const wrapper = await strip(status({ package: pkg({ state: 'unavailable' }) }), {
+      draft: both,
+      saved: both,
+    })
+    expect(wrapper.text()).not.toContain('cannot install')
+    expect(wrapper.text()).toContain('Node')
   })
 
   it('says the router has not joined when the draft has no interface', async () => {
@@ -185,6 +223,235 @@ describe('TailscaleStatus', () => {
       { draft: both, saved: both },
     )
     expect(wrapper.text()).not.toContain('expires')
+  })
+})
+
+describe('TailscaleStatus package', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    useAuthStore().user = { username: 'root', role: 'admin' } as Session
+  })
+
+  const on = () => config({ interfaces: [node()] })
+  const button = (wrapper: VueWrapper, label: string) =>
+    wrapper.findAll('button').find((b) => b.text().startsWith(label))
+
+  it('says where an install would come from before anything is installed', async () => {
+    const wrapper = await strip(gone(), { draft: on() })
+    expect(wrapper.text()).toContain(
+      "Applying this installs Tailscale from Tailscale's package repository (pkgs.tailscale.com).",
+    )
+    expect(wrapper.text()).toContain("shows it this router's address and distribution")
+  })
+
+  it("names Arch's repositories where the package comes from the distribution", async () => {
+    const wrapper = await strip(gone({ origin: 'distribution' }), { draft: on() })
+    expect(wrapper.text()).toContain("Applying this installs Tailscale from Arch's repositories.")
+    expect(wrapper.text()).not.toContain('pkgs.tailscale.com')
+  })
+
+  it('says nothing about an install while the draft has Tailscale off', async () => {
+    const wrapper = await strip(gone())
+    expect(wrapper.text()).toContain('Not joined.')
+    expect(wrapper.text()).not.toContain('Applying this installs')
+  })
+
+  it.each([
+    ['waiting-confirm-on', 'Tailscale is installed once the apply is confirmed.'],
+    ['waiting-confirm-off', 'Tailscale is logged out and removed once the apply is confirmed.'],
+    ['waiting-apply', 'Waiting for the pending apply to be confirmed or reverted.'],
+    ['waiting-updates', 'Waiting for the package manager.'],
+    ['blocked', 'An apply was left unfinished. Apply again, or restart Ostiole, and this goes on.'],
+    ['unused', 'tailscaled is installed and not in use.'],
+  ])('says %s', async (state, text) => {
+    const wrapper = await strip(gone({ state }))
+    expect(wrapper.text()).toContain(text)
+  })
+
+  it.each([
+    ['installing', 'Installing Tailscale.'],
+    ['removing', 'Removing Tailscale.'],
+  ])('shows a spinner while %s', async (state, text) => {
+    const wrapper = await strip(gone({ state }))
+    expect(wrapper.text()).toContain(text)
+    expect(wrapper.find('.animate-spin').exists()).toBe(true)
+  })
+
+  it('shows what a failed install said and when the next try is, and tries again on request', async () => {
+    const wrapper = await strip(
+      gone({
+        state: 'install-failed',
+        error: 'the repository could not be read',
+        nextTry: '2026-12-12T10:00:00Z',
+      }),
+    )
+    expect(wrapper.text()).toContain('Tailscale could not be installed')
+    expect(wrapper.text()).toContain('the repository could not be read')
+    expect(wrapper.text()).toContain('Next try at')
+
+    vi.mocked(api.tailscale.retryPackage).mockResolvedValue(gone({ state: 'installing' }))
+    await must(button(wrapper, 'Try again')).trigger('click')
+    await flushPromises()
+    expect(api.tailscale.retryPackage).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('Installing Tailscale.')
+    expect(button(wrapper, 'Try again')).toBeUndefined()
+  })
+
+  it('shows a failed removal the same way', async () => {
+    const wrapper = await strip(
+      status({ package: pkg({ state: 'remove-failed', error: 'dnf is busy' }) }),
+      { draft: config(), saved: config() },
+    )
+    expect(wrapper.text()).toContain('Tailscale could not be removed')
+    expect(wrapper.text()).toContain('dnf is busy')
+    expect(button(wrapper, 'Try again')).toBeDefined()
+  })
+
+  it('offers an administrator the install when the package went missing', async () => {
+    const wrapper = await strip(gone({ state: 'missing', applied: true }), { draft: on() })
+    expect(wrapper.text()).toContain(
+      'Tailscale is on in the configuration, and its package is not on this router.',
+    )
+    vi.mocked(api.tailscale.retryPackage).mockResolvedValue(gone({ state: 'installing' }))
+    await must(button(wrapper, 'Install')).trigger('click')
+    await flushPromises()
+    expect(api.tailscale.retryPackage).toHaveBeenCalledTimes(1)
+  })
+
+  it('leaves the buttons to an administrator', async () => {
+    useAuthStore().user = { username: 'ops', role: 'operator' } as Session
+    const wrapper = await strip(gone({ state: 'missing', applied: true }), { draft: on() })
+    const install = must(button(wrapper, 'Install'))
+    expect(install.attributes('disabled')).toBeDefined()
+    expect(install.attributes('title')).toBe('Only an admin can install Tailscale.')
+
+    useAuthStore().user = { username: 'view', role: 'viewer' } as Session
+    const viewer = await strip(gone({ state: 'install-failed', error: 'no route' }), {
+      draft: on(),
+    })
+    expect(button(viewer, 'Try again')).toBeUndefined()
+  })
+
+  it('offers no login while the package is being removed', async () => {
+    const both = on()
+    const wrapper = await strip(
+      status({ state: 'NeedsLogin', package: pkg({ state: 'removing' }) }),
+      { draft: both, saved: both },
+    )
+    expect(wrapper.text()).toContain('Removing Tailscale.')
+    expect(wrapper.find('#ts-auth-key').exists()).toBe(false)
+    expect(button(wrapper, 'Log in')).toBeUndefined()
+  })
+
+  it('says where the package in use came from', async () => {
+    const both = on()
+    let wrapper = await strip(status(), { draft: both, saved: both })
+    expect(wrapper.text()).toContain("Installed from Tailscale's package repository.")
+
+    wrapper = await strip(
+      status({ package: pkg({ source: 'distribution', origin: 'distribution' }) }),
+      {
+        draft: both,
+        saved: both,
+      },
+    )
+    expect(wrapper.text()).toContain("Installed from the distribution's repositories.")
+    expect(wrapper.text()).not.toContain('Turn Tailscale off and on')
+  })
+
+  it('tells a router on the package it had before how to move to the repository', async () => {
+    const both = on()
+    const wrapper = await strip(status({ package: pkg({ source: 'existing' }) }), {
+      draft: both,
+      saved: both,
+    })
+    expect(wrapper.text()).toContain('This router runs the package it had before.')
+    expect(wrapper.text()).toContain('That logs the router out.')
+    expect(wrapper.find('[role="note"]').exists()).toBe(false)
+  })
+
+  it('raises the same line as a notice when the repository key could not be replaced', async () => {
+    const both = on()
+    const wrapper = await strip(
+      status({ package: pkg({ source: 'existing', error: 'the key file is not writable' }) }),
+      { draft: both, saved: both },
+    )
+    const notice = wrapper.get('[role="note"]')
+    expect(notice.text()).toContain('This router runs the package it had before.')
+    expect(notice.text()).toContain('the key file is not writable')
+  })
+
+  it.each([
+    [
+      'failed: no route to host',
+      'The tailnet could not be told. Remove this router in the admin console.',
+    ],
+    [
+      'not attempted',
+      "This router's node key was deleted without telling the tailnet. Remove it in the admin console.",
+    ],
+  ])('says after a removal that was %s', async (logout, text) => {
+    const wrapper = await strip(gone({ logout }))
+    expect(wrapper.text()).toContain(text)
+  })
+
+  it.each(['ok', 'skipped'])(
+    'says nothing about the tailnet after a logout that was %s',
+    async (logout) => {
+      const wrapper = await strip(gone({ logout }))
+      expect(wrapper.text()).not.toContain('admin console')
+    },
+  )
+
+  describe('turning it off', () => {
+    const off = () => config({ interfaces: [{ ...node(), enabled: false }] })
+
+    it('warns before the apply, only while the last apply left Tailscale on', async () => {
+      const saved = on()
+      let wrapper = await strip(status({ package: pkg({ applied: true }) }), {
+        draft: off(),
+        saved,
+      })
+      expect(wrapper.text()).toContain(
+        'Applying this logs the router out and deletes its node key once the apply is confirmed, then removes Tailscale and its repository.',
+      )
+      expect(wrapper.text()).toContain('the router shows as a new machine')
+
+      wrapper = await strip(status({ package: pkg({ applied: false }) }), { draft: off(), saved })
+      expect(wrapper.text()).not.toContain('deletes its node key')
+    })
+
+    it('says nothing while the draft keeps Tailscale on', async () => {
+      const both = on()
+      const wrapper = await strip(status({ package: pkg({ applied: true }) }), {
+        draft: both,
+        saved: both,
+      })
+      expect(wrapper.text()).not.toContain('deletes its node key')
+    })
+
+    it('warns of a node deleted from the draft as well', async () => {
+      const wrapper = await strip(status({ package: pkg({ applied: true }) }), {
+        draft: config(),
+        saved: on(),
+      })
+      expect(wrapper.text()).toContain('deletes its node key')
+    })
+
+    it('adds the tailnet sentence only for a client that came over it', async () => {
+      const saved = on()
+      let wrapper = await strip(status({ package: pkg({ applied: true }), viaTailnet: true }), {
+        draft: off(),
+        saved,
+      })
+      expect(wrapper.text()).toContain(
+        'You are connected through Tailscale. This apply cannot be confirmed from here. Use another address.',
+      )
+
+      wrapper = await strip(status({ package: pkg({ applied: true }) }), { draft: off(), saved })
+      expect(wrapper.text()).not.toContain('You are connected through Tailscale')
+    })
   })
 })
 
@@ -307,6 +574,26 @@ describe('Tailscale SettingsTab', () => {
 
     await wrapper.find('#ts-hostname').setValue('')
     expect('hostname' in must(must(store.tailscale).tailscale)).toBe(false)
+  })
+
+  it('says the node key goes with the node, once Tailscale has been applied', () => {
+    const store = useConfigStore()
+    store.draft = config({ interfaces: [node()] })
+    store.loaded = true
+    const shared = useTailscaleStatus().status
+    const asked = () =>
+      mount(SettingsTab, { global: { stubs } }).findComponent(ConfirmButton).props('description')
+
+    shared.value = status({ package: pkg({ applied: false }) })
+    expect(asked()).toBe('')
+
+    shared.value = status({ package: pkg({ applied: true }) })
+    expect(asked()).toContain('logs the router out and deletes its node key')
+    expect(asked()).not.toContain('You are connected through Tailscale')
+
+    shared.value = status({ package: pkg({ applied: true }), viaTailnet: true })
+    expect(asked()).toContain('You are connected through Tailscale.')
+    shared.value = null
   })
 
   it('leaves joining a tailnet to an administrator', async () => {

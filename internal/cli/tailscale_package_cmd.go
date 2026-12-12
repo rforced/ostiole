@@ -1,0 +1,370 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"ostiole/internal/atomicfile"
+	"ostiole/internal/install"
+	"ostiole/internal/services"
+	"ostiole/internal/tailscale"
+)
+
+// What a removal says about the tailnet, as package.json and the page keep it.
+const (
+	logoutOK           = "ok"
+	logoutSkipped      = "skipped"
+	logoutNotAttempted = "not attempted"
+	logoutFailed       = "failed: "
+)
+
+const (
+	tailscaleStateDir   = "/var/lib/tailscale"
+	tailscaleCacheDir   = "/var/cache/tailscale"
+	tailscaleLogoutDir  = "/run/ostiole-tailscale-logout"
+	tailscalePackageDoc = "package.json"
+)
+
+func newTailscalePackageCmd(g *globals) *cobra.Command {
+	actions := map[string]func(*tsPackage, context.Context) error{
+		"install": (*tsPackage).install,
+		"remove":  (*tsPackage).remove,
+		"repo":    (*tsPackage).repo,
+	}
+	return &cobra.Command{
+		Use:    "tailscale-package install|remove|repo",
+		Short:  "Install or remove Tailscale's package, as the daemon's package job does",
+		Hidden: true,
+		Args:   cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
+		// Fixed, so a job's argv never carries a word from anywhere else.
+		ValidArgs: []string{"install", "remove", "repo"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requireRoot(); err != nil {
+				return err
+			}
+			return actions[args[0]](newTSPackage(g, cmd), cmd.Context())
+		},
+	}
+}
+
+// tsChild is the short-lived tailscaled a removal logs out through.
+type tsChild interface {
+	// Stop asks the daemon to end, kills it after grace, and waits for it.
+	Stop(grace time.Duration)
+}
+
+// tsPackage is what one run of the hidden command works with. A test swaps
+// every part that would reach the machine it runs on.
+type tsPackage struct {
+	configDir      string
+	stdout, stderr io.Writer
+
+	script     func(ctx context.Context, stdout, stderr io.Writer, env []string, args ...string) error
+	run        services.Runner
+	find       func(name string) string
+	setup      func(ctx context.Context, o services.SetupOptions) error
+	removeUnit func(ctx context.Context) error
+	spawn      func(ctx context.Context, stderr io.Writer, bin string, args ...string) (tsChild, error)
+	now        func() time.Time
+
+	stateDir, cacheDir, runDir string
+
+	socketWait, settleWait, poll, callLimit, stopGrace time.Duration
+}
+
+func newTSPackage(g *globals, cmd *cobra.Command) *tsPackage {
+	run := install.ExecRunner{}
+	return &tsPackage{
+		configDir: g.configDir,
+		stdout:    cmd.OutOrStdout(), stderr: cmd.ErrOrStderr(),
+		script: runScript,
+		run:    run,
+		find:   services.FindTailscaleBinary,
+		setup: func(ctx context.Context, o services.SetupOptions) error {
+			return services.Setup(ctx, services.New(), o, slog.Default())
+		},
+		removeUnit: func(ctx context.Context) error {
+			return services.RemoveTailscale(ctx, run, "/etc/systemd/system")
+		},
+		spawn:    spawnTailscaled,
+		now:      time.Now,
+		stateDir: tailscaleStateDir, cacheDir: tailscaleCacheDir, runDir: tailscaleLogoutDir,
+		socketWait: 10 * time.Second, settleWait: 10 * time.Second, poll: 250 * time.Millisecond,
+		callLimit: 20 * time.Second, stopGrace: 5 * time.Second,
+	}
+}
+
+// tsPackageFile is package.json: advisory, what the last jobs said.
+type tsPackageFile struct {
+	Source      string     `json:"source,omitempty"`
+	Version     string     `json:"version,omitempty"`
+	InstalledAt *time.Time `json:"installedAt,omitempty"`
+	LastRemoval *tsRemoval `json:"lastRemoval,omitempty"`
+}
+
+type tsRemoval struct {
+	At     time.Time `json:"at"`
+	Logout string    `json:"logout"`
+}
+
+func (p *tsPackage) docPath() string {
+	return filepath.Join(services.TailscaleDir(p.configDir), tailscalePackageDoc)
+}
+
+// update reads package.json, which a broken or missing file leaves empty,
+// applies change and writes it back in one step.
+func (p *tsPackage) update(change func(*tsPackageFile)) error {
+	var doc tsPackageFile
+	if raw, err := os.ReadFile(p.docPath()); err == nil {
+		if json.Unmarshal(raw, &doc) != nil {
+			doc = tsPackageFile{}
+		}
+	}
+	change(&doc)
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p.docPath()), 0o700); err != nil {
+		return err
+	}
+	return atomicfile.Write(p.docPath(), append(raw, '\n'), 0o600)
+}
+
+// mode runs the install script in one of its Tailscale modes, copying what
+// it prints to capture as well as to the job's own output.
+func (p *tsPackage) mode(ctx context.Context, mode string, capture io.Writer) error {
+	out := p.stdout
+	if capture != nil {
+		out = io.MultiWriter(p.stdout, capture)
+	}
+	return p.script(ctx, out, p.stderr, []string{"OSTIOLE_TAILSCALE=" + mode, "OSTIOLE_IGNORE_KERNEL=1"})
+}
+
+func (p *tsPackage) repo(ctx context.Context) error { return p.mode(ctx, "repo", nil) }
+
+func (p *tsPackage) install(ctx context.Context) error {
+	var printed bytes.Buffer
+	if err := p.mode(ctx, "install", &printed); err != nil {
+		return err
+	}
+	if p.find("tailscaled") == "" {
+		return errors.New("the install script finished but tailscaled is not on this router")
+	}
+	// The daemon is not restarted: a unit that is running keeps its
+	// version until the next restart, and one that is not has nothing to
+	// restart.
+	if err := p.setup(ctx, services.SetupOptions{Tailscale: true, NoRestart: true, ConfigDir: p.configDir}); err != nil {
+		return err
+	}
+	source, version := scriptValue(printed.String(), "source"), scriptValue(printed.String(), "version")
+	return p.update(func(doc *tsPackageFile) {
+		at := p.now().UTC()
+		doc.Source, doc.Version, doc.InstalledAt = source, version, &at
+	})
+}
+
+// scriptValue is the first `key=value` line the script printed.
+func scriptValue(printed, key string) string {
+	for line := range strings.SplitSeq(printed, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), key+"="); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+// remove takes the private parts first: the daemon stops, the node logs out,
+// and the state goes before the package does. Every step tolerates what an
+// earlier try already did.
+func (p *tsPackage) remove(ctx context.Context) error {
+	if p.unitExists(ctx) {
+		if out, err := p.run.Run(ctx, "systemctl", "stop", services.TailscaleUnit); err != nil {
+			return fmt.Errorf("stop %s: %w: %s", services.TailscaleUnit, err, strings.TrimSpace(string(out)))
+		}
+	}
+	logout := p.logout(ctx)
+	for _, dir := range []string{p.stateDir, p.cacheDir} {
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+	}
+	if err := p.update(func(doc *tsPackageFile) {
+		// A retry that finds no state keeps what the try that deleted it said.
+		if logout == "" {
+			logout = logoutSkipped
+			if doc.LastRemoval != nil && doc.LastRemoval.Logout != "" {
+				logout = doc.LastRemoval.Logout
+			}
+		}
+		doc.LastRemoval = &tsRemoval{At: p.now().UTC(), Logout: logout}
+	}); err != nil {
+		return err
+	}
+	// From here the package may still be on the router, so a failure leaves
+	// the unit and the mask where they are.
+	if err := p.mode(ctx, "remove", nil); err != nil {
+		return err
+	}
+	if err := p.removeUnit(ctx); err != nil {
+		return err
+	}
+	return p.update(func(doc *tsPackageFile) {
+		doc.Source, doc.Version, doc.InstalledAt = "", "", nil
+	})
+}
+
+func (p *tsPackage) unitExists(ctx context.Context) bool {
+	_, err := p.run.Run(ctx, "systemctl", "cat", services.TailscaleUnit)
+	return err == nil
+}
+
+// logout tells the tailnet this node is gone and returns the word for it. The
+// empty word means there was no state to log out of.
+func (p *tsPackage) logout(ctx context.Context) string {
+	state := filepath.Join(p.stateDir, "tailscaled.state")
+	if _, err := os.Stat(state); errors.Is(err, fs.ErrNotExist) {
+		return ""
+	}
+	daemon, cli := p.find("tailscaled"), p.find("tailscale")
+	if daemon == "" || cli == "" {
+		return logoutNotAttempted
+	}
+	if err := os.RemoveAll(p.runDir); err != nil {
+		return logoutFailed + firstLine(err.Error())
+	}
+	if err := os.MkdirAll(p.runDir, 0o700); err != nil {
+		return logoutFailed + firstLine(err.Error())
+	}
+	defer func() { _ = os.RemoveAll(p.runDir) }()
+
+	sock := filepath.Join(p.runDir, "tailscaled.sock")
+	// Userspace networking, no port, no log upload: nothing but the control
+	// connection leaves the box.
+	child, err := p.spawn(ctx, p.stderr, daemon, "--state="+state, "--statedir="+p.stateDir,
+		"--socket="+sock, "--tun=userspace-networking", "--port=0", "--no-logs-no-support")
+	if err != nil {
+		return logoutFailed + firstLine(err.Error())
+	}
+	defer child.Stop(p.stopGrace)
+	if !p.waitFor(ctx, func() bool { _, err := os.Stat(sock); return err == nil }, p.socketWait) {
+		return logoutFailed + "tailscaled did not come up"
+	}
+
+	call := func(args ...string) ([]byte, error) {
+		cctx, cancel := context.WithTimeout(ctx, p.callLimit)
+		defer cancel()
+		return p.run.Run(cctx, cli, append([]string{"--socket=" + sock}, args...)...)
+	}
+	// Nothing reverts a committed removal, so the routes can go too. A node
+	// that cannot be shown to forward nothing does not say goodbye.
+	if out, err := call("set", "--shields-up=true", "--advertise-routes=", "--advertise-exit-node=false"); err != nil {
+		return logoutFailed + failureText(err, out)
+	}
+	var st *tailscale.Status
+	var statusErr error
+	// A daemon that has only just opened its socket has not read its state
+	// yet and says NoState.
+	p.waitFor(ctx, func() bool {
+		var out []byte
+		if out, statusErr = call("status", "--json"); statusErr != nil {
+			return false
+		}
+		st, statusErr = tailscale.ParseStatus(out)
+		return statusErr == nil && st.BackendState != tailscale.StateNoState
+	}, p.settleWait)
+	if statusErr != nil {
+		return logoutFailed + firstLine(statusErr.Error())
+	}
+	if st.BackendState == tailscale.StateNoState || st.BackendState == tailscale.StateNeedsLogin {
+		return logoutSkipped
+	}
+	var out []byte
+	for range 2 {
+		if out, err = call("logout"); err == nil {
+			return logoutOK
+		}
+	}
+	return logoutFailed + failureText(err, out)
+}
+
+// waitFor polls until ready says yes. It tries once more when time is up.
+func (p *tsPackage) waitFor(ctx context.Context, ready func() bool, limit time.Duration) bool {
+	deadline := time.Now().Add(limit)
+	for {
+		if ready() {
+			return true
+		}
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(p.poll):
+		}
+	}
+}
+
+// failureText is the command's own word for what went wrong, one short line.
+func failureText(err error, out []byte) string {
+	if msg := strings.TrimSpace(string(out)); msg != "" {
+		return firstLine(msg)
+	}
+	return firstLine(err.Error())
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
+}
+
+type execChild struct {
+	cmd  *exec.Cmd
+	done chan struct{}
+}
+
+// spawnTailscaled starts the logout daemon as a child of this process.
+func spawnTailscaled(ctx context.Context, stderr io.Writer, bin string, args ...string) (tsChild, error) {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Stdout, cmd.Stderr = stderr, stderr
+	cmd.WaitDelay = 5 * time.Second
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	c := &execChild{cmd: cmd, done: make(chan struct{})}
+	go func() {
+		_ = cmd.Wait()
+		close(c.done)
+	}()
+	return c, nil
+}
+
+func (c *execChild) Stop(grace time.Duration) {
+	_ = c.cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-c.done:
+	case <-time.After(grace):
+		_ = c.cmd.Process.Kill()
+		<-c.done
+	}
+}

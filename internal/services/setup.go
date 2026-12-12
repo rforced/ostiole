@@ -552,6 +552,39 @@ func setupTailscale(ctx context.Context, run Runner, o SetupOptions, unitDir str
 	return nil
 }
 
+// stockTailscaleUnits are where a package puts tailscaled.service.
+var stockTailscaleUnits = []string{
+	"/usr/lib/systemd/system/" + tailscaleDistroSvc,
+	"/lib/systemd/system/" + tailscaleDistroSvc,
+}
+
+// RemoveTailscale deletes ostiole-tailscaled.service, leaves its .service.d
+// directory, unmasks tailscaled.service and reloads systemd. The mask stays
+// while the package's own unit file is still on the router.
+func RemoveTailscale(ctx context.Context, run Runner, unitDir string) error {
+	// A wants symlink left to a deleted unit makes systemd complain; an
+	// error here only means the unit was never enabled.
+	_, _ = run.Run(ctx, "systemctl", "disable", TailscaleUnit)
+	if err := os.Remove(filepath.Join(unitDir, TailscaleUnit)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	stock := false
+	for _, path := range stockTailscaleUnits {
+		if _, err := os.Stat(path); err == nil {
+			stock = true
+		}
+	}
+	if !stock {
+		if out, err := run.Run(ctx, "systemctl", "unmask", tailscaleDistroSvc); err != nil {
+			return fmt.Errorf("unmask %s: %w: %s", tailscaleDistroSvc, err, strings.TrimSpace(string(out)))
+		}
+	}
+	if out, err := run.Run(ctx, "systemctl", "daemon-reload"); err != nil {
+		return fmt.Errorf("daemon-reload: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 // setupOpenVPN writes the templated unit, one instance of which dials
 // each tunnel. The distribution's own units are templates nothing starts,
 // so they are left alone.

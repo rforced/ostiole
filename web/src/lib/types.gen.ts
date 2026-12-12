@@ -3140,6 +3140,8 @@ export interface TailscaleStatus {
   exitNode?: string
   health: string[] | null
   peers: TailscalePeer[] | null
+  package: TspkgStatus
+  viaTailnet: boolean
 }
 
 export interface TailscalePeer {
@@ -3157,6 +3159,17 @@ export interface TailscalePeer {
   txBytes?: number
   exitNode?: boolean
   expired?: boolean
+}
+
+export interface TspkgStatus {
+  state: string
+  source?: string
+  origin: string
+  applied: boolean
+  version?: string
+  error?: string
+  nextTry?: string
+  logout?: string
 }
 
 export interface TailscaleLoginRequest {

@@ -121,7 +121,7 @@ func newTailscaleServer(t *testing.T, unit tsUnit, cli *tsCLI, cfg *model.Config
 	}
 	deps := Deps{
 		Engine: eng, Auth: as,
-		Tailscale: &services.Tailscale{Dir: dir, Cmd: unit},
+		Tailscale: &services.Tailscale{Dir: dir, Cmd: unit, LookPath: func(string) string { return "/usr/sbin/tailscaled" }},
 		Units:     unit.systemd(),
 	}
 	if cli != nil {

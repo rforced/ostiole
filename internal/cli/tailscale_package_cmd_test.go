@@ -1,0 +1,608 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"ostiole/internal/services"
+)
+
+const (
+	fakeTailscaled = "/usr/sbin/tailscaled"
+	fakeTailscale  = "/usr/bin/tailscale"
+)
+
+// tsFixture is a removal or an install on a machine that is not there: every
+// command is a line in events, and the directories are temporary.
+type tsFixture struct {
+	t      *testing.T
+	p      *tsPackage
+	tmp    string
+	events []string
+
+	unit         bool     // the ostiole-tailscaled unit exists
+	stopErr      error    // systemctl stop fails
+	noSocket     bool     // the logout daemon never opens its socket
+	states       []string // BackendState answers, the last repeated
+	statusErr    error
+	setErr       error
+	logoutErrs   []error // one per logout call; nil past the end
+	scriptErr    error
+	removeErr    error
+	printed      string // what the install script prints
+	haveTailsc   bool
+	haveTailscd  bool
+	stateAtStop  *bool // whether the state file existed when the child was stopped
+	stateAtShell *bool // whether it existed when the script ran
+	setupOpts    []services.SetupOptions
+	scriptEnv    [][]string
+	logouts      int
+}
+
+func newTSFixture(t *testing.T) *tsFixture {
+	t.Helper()
+	tmp := t.TempDir()
+	f := &tsFixture{t: t, tmp: tmp, unit: true, states: []string{"Running"}, haveTailsc: true, haveTailscd: true}
+	f.p = &tsPackage{
+		configDir: filepath.Join(tmp, "etc"),
+		stdout:    io.Discard, stderr: io.Discard,
+		script: f.script,
+		run:    fakeRun{f},
+		find: func(name string) string {
+			switch {
+			case name == "tailscaled" && f.haveTailscd:
+				return fakeTailscaled
+			case name == "tailscale" && f.haveTailsc:
+				return fakeTailscale
+			}
+			return ""
+		},
+		setup: func(_ context.Context, o services.SetupOptions) error {
+			f.log("setup")
+			f.setupOpts = append(f.setupOpts, o)
+			return nil
+		},
+		removeUnit: func(context.Context) error {
+			f.log("remove-unit")
+			return f.removeErr
+		},
+		spawn: f.spawn,
+		now:   func() time.Time { return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC) },
+
+		stateDir: filepath.Join(tmp, "lib"), cacheDir: filepath.Join(tmp, "cache"), runDir: filepath.Join(tmp, "run"),
+		socketWait: 30 * time.Millisecond, settleWait: 30 * time.Millisecond, poll: time.Millisecond,
+		callLimit: time.Second, stopGrace: time.Second,
+	}
+	return f
+}
+
+func (f *tsFixture) log(line string) {
+	f.events = append(f.events, strings.NewReplacer(f.tmp, "$TMP").Replace(line))
+}
+
+func (f *tsFixture) writeState() {
+	f.t.Helper()
+	for _, dir := range []string{f.p.stateDir, f.p.cacheDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(f.p.stateDir, "tailscaled.state"), []byte("key"), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.p.cacheDir, "derpmap"), []byte("x"), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *tsFixture) stateExists() bool {
+	_, err := os.Stat(filepath.Join(f.p.stateDir, "tailscaled.state"))
+	return err == nil
+}
+
+func (f *tsFixture) script(_ context.Context, stdout, _ io.Writer, env []string, args ...string) error {
+	if len(args) != 0 {
+		f.t.Errorf("the script was given arguments: %v", args)
+	}
+	var mode string
+	for _, e := range env {
+		if v, ok := strings.CutPrefix(e, "OSTIOLE_TAILSCALE="); ok {
+			mode = v
+		}
+	}
+	f.scriptEnv = append(f.scriptEnv, env)
+	f.log("script " + mode)
+	exists := f.stateExists()
+	f.stateAtShell = &exists
+	_, _ = io.WriteString(stdout, f.printed)
+	return f.scriptErr
+}
+
+type fakeChild struct{ f *tsFixture }
+
+func (c fakeChild) Stop(time.Duration) {
+	c.f.log("child-stop")
+	exists := c.f.stateExists()
+	c.f.stateAtStop = &exists
+}
+
+func (f *tsFixture) spawn(_ context.Context, _ io.Writer, bin string, args ...string) (tsChild, error) {
+	f.log("spawn " + bin + " " + strings.Join(args, " "))
+	if !f.noSocket {
+		if err := os.WriteFile(filepath.Join(f.p.runDir, "tailscaled.sock"), nil, 0o600); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	return fakeChild{f}, nil
+}
+
+// fakeRun answers systemctl and the tailscale command.
+type fakeRun struct{ f *tsFixture }
+
+func (r fakeRun) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	f := r.f
+	f.log(name + " " + strings.Join(args, " "))
+	switch name {
+	case "systemctl":
+		switch args[0] {
+		case "cat":
+			if f.unit {
+				return []byte("[Unit]"), nil
+			}
+			return nil, errors.New("no such unit")
+		case "stop":
+			return []byte("stop failed\n"), f.stopErr
+		}
+	case fakeTailscale:
+		switch args[1] {
+		case "set":
+			return []byte("set said no\n"), f.setErr
+		case "status":
+			if f.statusErr != nil {
+				return nil, f.statusErr
+			}
+			state := f.states[0]
+			if len(f.states) > 1 {
+				f.states = f.states[1:]
+			}
+			return []byte(`{"BackendState":"` + state + `"}`), nil
+		case "logout":
+			var err error
+			if f.logouts < len(f.logoutErrs) {
+				err = f.logoutErrs[f.logouts]
+			}
+			f.logouts++
+			return []byte("logout said no\nsecond line\n"), err
+		}
+	}
+	return nil, nil
+}
+
+func (f *tsFixture) doc() tsPackageFile {
+	f.t.Helper()
+	raw, err := os.ReadFile(f.p.docPath())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	var doc tsPackageFile
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		f.t.Fatal(err)
+	}
+	return doc
+}
+
+func TestTailscalePackageRemoveStepsInOrder(t *testing.T) {
+	f := newTSFixture(t)
+	f.writeState()
+	if err := f.p.remove(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	sock := "--socket=$TMP/run/tailscaled.sock"
+	want := []string{
+		"systemctl cat ostiole-tailscaled.service",
+		"systemctl stop ostiole-tailscaled.service",
+		"spawn " + fakeTailscaled + " --state=$TMP/lib/tailscaled.state --statedir=$TMP/lib " + sock +
+			" --tun=userspace-networking --port=0 --no-logs-no-support",
+		fakeTailscale + " " + sock + " set --shields-up=true --advertise-routes= --advertise-exit-node=false",
+		fakeTailscale + " " + sock + " status --json",
+		fakeTailscale + " " + sock + " logout",
+		"child-stop",
+		"script remove",
+		"remove-unit",
+	}
+	if !slices.Equal(f.events, want) {
+		t.Errorf("steps:\n%s\nwant:\n%s", strings.Join(f.events, "\n"), strings.Join(want, "\n"))
+	}
+	// The child is gone before the state is, and the state is gone before the
+	// package is touched.
+	if f.stateAtStop == nil || !*f.stateAtStop {
+		t.Error("the state was deleted before the logout daemon had stopped")
+	}
+	if f.stateAtShell == nil || *f.stateAtShell {
+		t.Error("the state was still there when the package was removed")
+	}
+	for _, dir := range []string{f.p.stateDir, f.p.cacheDir, f.p.runDir} {
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s survived: %v", dir, err)
+		}
+	}
+	if !slices.Contains(f.scriptEnv[0], "OSTIOLE_IGNORE_KERNEL=1") {
+		t.Errorf("the script ran with the kernel check on: %v", f.scriptEnv[0])
+	}
+	doc := f.doc()
+	if doc.LastRemoval == nil || doc.LastRemoval.Logout != "ok" || !doc.LastRemoval.At.Equal(f.p.now()) {
+		t.Errorf("lastRemoval = %+v", doc.LastRemoval)
+	}
+}
+
+func TestTailscalePackageRemoveWithoutTheUnitDoesNotStopIt(t *testing.T) {
+	f := newTSFixture(t)
+	f.unit = false
+	if err := f.p.remove(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range f.events {
+		if strings.HasPrefix(e, "systemctl stop") {
+			t.Errorf("stopped a unit that is not there: %v", f.events)
+		}
+	}
+}
+
+func TestTailscalePackageLogoutWords(t *testing.T) {
+	boom := errors.New("exit status 1")
+	for _, tc := range []struct {
+		name   string
+		setup  func(*tsFixture)
+		want   string // the start of the recorded word
+		logout int    // logout calls made
+		spawn  bool   // the logout daemon was started
+	}{
+		{"logged in", func(*tsFixture) {}, "ok", 1, true},
+		{"never logged in", func(f *tsFixture) { f.states = []string{"NeedsLogin"} }, "skipped", 0, true},
+		{"never started", func(f *tsFixture) { f.states = []string{"NoState"} }, "skipped", 0, true},
+		{"a daemon still reading its state", func(f *tsFixture) { f.states = []string{"NoState", "NoState", "Running"} }, "ok", 1, true},
+		{"stopped but holding a key", func(f *tsFixture) { f.states = []string{"Stopped"} }, "ok", 1, true},
+		{"one try fails", func(f *tsFixture) { f.logoutErrs = []error{boom} }, "ok", 2, true},
+		{"both tries fail", func(f *tsFixture) { f.logoutErrs = []error{boom, boom} }, "failed: logout said no", 2, true},
+		{"the shields cannot go up", func(f *tsFixture) { f.setErr = boom }, "failed: set said no", 0, true},
+		{"the status cannot be read", func(f *tsFixture) { f.statusErr = boom }, "failed: exit status 1", 0, true},
+		{"the daemon never opens its socket", func(f *tsFixture) { f.noSocket = true }, "failed: tailscaled did not come up", 0, true},
+		{"no tailscaled", func(f *tsFixture) { f.haveTailscd = false }, "not attempted", 0, false},
+		{"no tailscale", func(f *tsFixture) { f.haveTailsc = false }, "not attempted", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTSFixture(t)
+			f.writeState()
+			tc.setup(f)
+			if err := f.p.remove(t.Context()); err != nil {
+				t.Fatalf("a logout that went wrong stopped the removal: %v", err)
+			}
+			if got := f.doc().LastRemoval.Logout; !strings.HasPrefix(got, tc.want) {
+				t.Errorf("logout = %q, want %q", got, tc.want)
+			} else if strings.Contains(got, "\n") || strings.Contains(got, "second line") {
+				t.Errorf("logout word is more than one line: %q", got)
+			}
+			if f.logouts != tc.logout {
+				t.Errorf("logout called %d times, want %d", f.logouts, tc.logout)
+			}
+			if spawned := slices.ContainsFunc(f.events, func(e string) bool { return strings.HasPrefix(e, "spawn ") }); spawned != tc.spawn {
+				t.Errorf("logout daemon started = %v, want %v", spawned, tc.spawn)
+			}
+			if tc.spawn && !slices.Contains(f.events, "child-stop") {
+				t.Error("the logout daemon was left running")
+			}
+			// Whatever the logout said, the state goes and the package follows.
+			if f.stateExists() {
+				t.Error("the node key survived")
+			}
+			if !slices.Contains(f.events, "script remove") || !slices.Contains(f.events, "remove-unit") {
+				t.Errorf("the removal stopped short: %v", f.events)
+			}
+		})
+	}
+}
+
+func TestTailscalePackageSetsShieldsBeforeTheLogout(t *testing.T) {
+	f := newTSFixture(t)
+	f.writeState()
+	if err := f.p.remove(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	set, logout := -1, -1
+	for i, e := range f.events {
+		switch {
+		case strings.HasSuffix(e, " set --shields-up=true --advertise-routes= --advertise-exit-node=false"):
+			set = i
+		case strings.HasSuffix(e, " logout"):
+			logout = i
+		}
+	}
+	if set < 0 || logout < 0 || set > logout {
+		t.Errorf("set at %d, logout at %d: %v", set, logout, f.events)
+	}
+}
+
+func TestTailscalePackageRetryKeepsTheEarlierLogoutWord(t *testing.T) {
+	f := newTSFixture(t)
+	f.writeState()
+	f.logoutErrs = []error{errors.New("x"), errors.New("x")}
+	f.scriptErr = errors.New("the package manager refused")
+	if err := f.p.remove(t.Context()); err == nil {
+		t.Fatal("a failed script step was not an error")
+	}
+	first := f.doc().LastRemoval
+	if first == nil || !strings.HasPrefix(first.Logout, "failed: ") {
+		t.Fatalf("first try recorded %+v", first)
+	}
+
+	// The retry finds the state gone, the unit still there, and the script
+	// working.
+	f.scriptErr, f.events = nil, nil
+	f.p.now = func() time.Time { return first.At.Add(time.Hour) }
+	if err := f.p.remove(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	got := f.doc().LastRemoval
+	if got.Logout != first.Logout {
+		t.Errorf("the retry replaced %q with %q", first.Logout, got.Logout)
+	}
+	if !got.At.Equal(first.At.Add(time.Hour)) {
+		t.Errorf("the retry did not stamp itself: %v", got.At)
+	}
+	for _, e := range f.events {
+		if strings.HasPrefix(e, "spawn ") {
+			t.Errorf("a logout was tried again with no state: %v", f.events)
+		}
+	}
+
+	t.Run("and says skipped when no try said anything", func(t *testing.T) {
+		f := newTSFixture(t)
+		if err := f.p.remove(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.doc().LastRemoval.Logout; got != "skipped" {
+			t.Errorf("logout = %q, want skipped", got)
+		}
+	})
+}
+
+// The package may still be on the router when the script fails, so the unit
+// and the mask are left, and the failure is the command's exit status.
+func TestTailscalePackageRemoveFailureLeavesTheUnit(t *testing.T) {
+	f := newTSFixture(t)
+	f.writeState()
+	f.scriptErr = errors.New("the install script failed: exit status 1")
+	err := f.p.remove(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "the install script failed") {
+		t.Fatalf("err = %v", err)
+	}
+	if slices.Contains(f.events, "remove-unit") {
+		t.Errorf("the unit went with a package that may still be here: %v", f.events)
+	}
+	if f.stateExists() {
+		t.Error("the state was kept for a retry that could not log out anyway")
+	}
+	if f.doc().LastRemoval == nil {
+		t.Error("the logout's word was not recorded before the script ran")
+	}
+}
+
+func TestTailscalePackageRemoveFailureOfTheUnitRemovalIsTheExitStatus(t *testing.T) {
+	f := newTSFixture(t)
+	f.removeErr = errors.New("daemon-reload: failed")
+	if err := f.p.remove(t.Context()); err == nil {
+		t.Fatal("a failed unit removal was not an error")
+	}
+}
+
+// A daemon that will not stop may be holding the state open, so nothing is
+// logged out, deleted or removed.
+func TestTailscalePackageRemoveStopsBeforeTouchingAnything(t *testing.T) {
+	f := newTSFixture(t)
+	f.writeState()
+	f.stopErr = errors.New("exit status 1")
+	err := f.p.remove(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "stop failed") {
+		t.Fatalf("err = %v", err)
+	}
+	if !f.stateExists() {
+		t.Error("the state was deleted under a daemon that did not stop")
+	}
+	if len(f.events) != 2 {
+		t.Errorf("steps after a failed stop: %v", f.events)
+	}
+}
+
+func TestTailscalePackageRemoveTwiceIsFine(t *testing.T) {
+	f := newTSFixture(t)
+	f.writeState()
+	for range 2 {
+		if err := f.p.remove(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := f.doc().LastRemoval.Logout; got != "ok" {
+		t.Errorf("logout = %q, want the first run's word", got)
+	}
+}
+
+func TestTailscalePackageInstall(t *testing.T) {
+	t.Run("sets up the unit and records the source", func(t *testing.T) {
+		f := newTSFixture(t)
+		f.printed = "adding the repository\nsource=tailscale\nversion=1.106.5\n"
+		first := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+		if err := f.p.update(func(d *tsPackageFile) {
+			d.LastRemoval = &tsRemoval{At: first, Logout: "ok"}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.p.install(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(f.events, []string{"script install", "setup"}) {
+			t.Errorf("steps = %v", f.events)
+		}
+		if got := f.scriptEnv[0]; !slices.Contains(got, "OSTIOLE_IGNORE_KERNEL=1") || !slices.Contains(got, "OSTIOLE_TAILSCALE=install") {
+			t.Errorf("script env = %v", got)
+		}
+		if len(f.setupOpts) != 1 {
+			t.Fatalf("setup ran %d times", len(f.setupOpts))
+		}
+		want := services.SetupOptions{Tailscale: true, NoRestart: true, ConfigDir: f.p.configDir}
+		if f.setupOpts[0] != want {
+			t.Errorf("setup options = %+v, want only Tailscale and NoRestart: %+v", f.setupOpts[0], want)
+		}
+		doc := f.doc()
+		if doc.Source != "tailscale" || doc.Version != "1.106.5" || doc.InstalledAt == nil || !doc.InstalledAt.Equal(f.p.now()) {
+			t.Errorf("package.json = %+v", doc)
+		}
+		if doc.LastRemoval == nil || doc.LastRemoval.Logout != "ok" {
+			t.Errorf("the earlier removal was lost: %+v", doc.LastRemoval)
+		}
+	})
+	t.Run("a script that fails sets nothing up", func(t *testing.T) {
+		f := newTSFixture(t)
+		f.scriptErr = errors.New("the install script failed")
+		if err := f.p.install(t.Context()); err == nil {
+			t.Fatal("no error")
+		}
+		if slices.Contains(f.events, "setup") {
+			t.Errorf("setup ran after a failed script: %v", f.events)
+		}
+		if _, err := os.Stat(f.p.docPath()); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("package.json written for a failed install: %v", err)
+		}
+	})
+	t.Run("a script that leaves no daemon is a failure", func(t *testing.T) {
+		f := newTSFixture(t)
+		f.haveTailscd = false
+		err := f.p.install(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "tailscaled is not on this router") {
+			t.Fatalf("err = %v", err)
+		}
+		if slices.Contains(f.events, "setup") {
+			t.Errorf("setup ran with no daemon: %v", f.events)
+		}
+	})
+	t.Run("an existing package's source is recorded as the script says", func(t *testing.T) {
+		f := newTSFixture(t)
+		f.printed = "source=existing\nversion=1.80.0\n"
+		if err := f.p.install(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if doc := f.doc(); doc.Source != "existing" || doc.Version != "1.80.0" {
+			t.Errorf("package.json = %+v", doc)
+		}
+	})
+}
+
+func TestTailscalePackageRepo(t *testing.T) {
+	f := newTSFixture(t)
+	if err := f.p.repo(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.events, []string{"script repo"}) {
+		t.Errorf("steps = %v", f.events)
+	}
+	if !slices.Contains(f.scriptEnv[0], "OSTIOLE_IGNORE_KERNEL=1") {
+		t.Errorf("script env = %v", f.scriptEnv[0])
+	}
+	f.scriptErr = errors.New("rpm --import failed")
+	if err := f.p.repo(t.Context()); err == nil {
+		t.Error("a failed repository job was not an error")
+	}
+}
+
+func TestScriptValue(t *testing.T) {
+	out := "noise source=ignored\n  version=1.2.3 \nsource=tailscale\nsource=second\n"
+	if got := scriptValue(out, "source"); got != "tailscale" {
+		t.Errorf("source = %q", got)
+	}
+	if got := scriptValue(out, "version"); got != "1.2.3" {
+		t.Errorf("version = %q", got)
+	}
+	if got := scriptValue(out, "repo"); got != "" {
+		t.Errorf("repo = %q", got)
+	}
+}
+
+func TestTailscalePackageCommand(t *testing.T) {
+	root := newRootCmd()
+	cmd, _, err := root.Find([]string{"tailscale-package"})
+	if err != nil || cmd.Name() != "tailscale-package" {
+		t.Fatalf("not registered: %v", err)
+	}
+	if !cmd.Hidden {
+		t.Error("the job's command shows in the help")
+	}
+
+	for _, args := range [][]string{
+		{"tailscale-package"},
+		{"tailscale-package", "purge"},
+		{"tailscale-package", "install", "remove"},
+	} {
+		c := newRootCmd()
+		c.SetArgs(args)
+		c.SetOut(io.Discard)
+		c.SetErr(io.Discard)
+		if err := c.Execute(); err == nil {
+			t.Errorf("%v ran", args)
+		}
+	}
+
+	if os.Geteuid() == 0 {
+		t.Skip("running as root")
+	}
+	c := newRootCmd()
+	c.SetArgs([]string{"tailscale-package", "remove"})
+	c.SetOut(io.Discard)
+	c.SetErr(io.Discard)
+	if err := c.Execute(); err == nil || !strings.Contains(err.Error(), "must run as root") {
+		t.Errorf("as a plain user: %v", err)
+	}
+}
+
+// A daemon that ignores the request to end is killed once the wait is up, and
+// Stop does not return before it is gone.
+func TestSpawnedTailscaledIsStoppedWithABoundedWait(t *testing.T) {
+	ready := filepath.Join(t.TempDir(), "ready")
+	child, err := spawnTailscaled(t.Context(), io.Discard, "/bin/sh", "-c", "trap '' TERM; : > "+ready+"; exec sleep 60")
+	if err != nil {
+		t.Skipf("no shell: %v", err)
+	}
+	for range 500 {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	pid := child.(*execChild).cmd.Process.Pid
+	start := time.Now()
+	child.Stop(150 * time.Millisecond)
+	if took := time.Since(start); took < 100*time.Millisecond || took > 10*time.Second {
+		t.Errorf("Stop took %v", took)
+	}
+	if err := syscall.Kill(pid, 0); err == nil {
+		t.Error("the child is still running")
+	}
+
+	// One that does end is not made to wait out the grace.
+	quick, err := spawnTailscaled(t.Context(), io.Discard, "/bin/sh", "-c", "exec sleep 60")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start = time.Now()
+	quick.Stop(30 * time.Second)
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("a daemon that ends on request took %v", took)
+	}
+}

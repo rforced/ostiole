@@ -15,7 +15,8 @@ import type { ApiIssue } from '@/lib/api'
 import { applyWithConfirm } from '@/lib/apply'
 import type { ApplyOutcome } from '@/lib/apply'
 import { errorMessage } from '@/lib/async'
-import type { Config, HostReport, LiveLink } from '@/lib/types.gen'
+import type { Config, HostReport, LiveLink, TailscaleStatus } from '@/lib/types.gen'
+import { VIA_TAILNET_NOTICE } from '@/lib/tailscaleStatus'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import { useSystemStore } from '@/stores/system'
@@ -40,6 +41,8 @@ const iface = ref('')
 const dnsServers = ref('')
 const managementSources = ref('')
 const preview = ref<Config | null>(null)
+/** Tailscale as the router has it, read once with the preview; null when it would not say. */
+const tailscale = ref<TailscaleStatus | null>(null)
 const applied = ref<ApplyOutcome | null>(null)
 const error = ref('')
 const issues = ref<ApiIssue[]>([])
@@ -133,6 +136,8 @@ async function buildPreview() {
   busy.value = 'preview'
   try {
     preview.value = await api.config.starter(starterRequest())
+    // A node from an earlier setup is turned off by this apply; a read that fails shows nothing.
+    tailscale.value = await api.tailscale.status().catch(() => null)
   } catch (e) {
     preview.value = null
     if (e instanceof ApiError) {
@@ -407,6 +412,13 @@ const openFrom = computed(() => {
       </ul>
       <AppNotice v-if="single && preview.system.management.sshPasswords" class="mt-3">
         SSH accepts passwords here. Turn that off under System › General once a key works.
+      </AppNotice>
+      <AppNotice v-if="tailscale?.package.applied" class="mt-3">
+        <p>
+          Tailscale is running on this router from an earlier setup. Applying this logs it out and
+          deletes its node key once the apply is confirmed, then removes Tailscale.
+        </p>
+        <p v-if="tailscale.viaTailnet">{{ VIA_TAILNET_NOTICE }}</p>
       </AppNotice>
     </SectionCard>
   </div>

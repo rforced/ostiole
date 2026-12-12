@@ -1,0 +1,1051 @@
+package tspkg
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"ostiole/internal/audit"
+	"ostiole/internal/engine"
+	"ostiole/internal/model"
+	"ostiole/internal/services"
+	"ostiole/internal/store"
+	"ostiole/internal/sysupdate"
+)
+
+// fakeEngine is idle or not as it is told, and holds the store's lock while
+// its function runs, as the engine does.
+type fakeEngine struct {
+	mu   sync.Mutex
+	st   *store.Store
+	idle engine.Idle
+	cfg  *model.Config
+	runs int
+}
+
+func (f *fakeEngine) set(idle engine.Idle) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.idle = idle
+}
+
+func (f *fakeEngine) WhileIdle(fn func() error) (engine.Idle, error) {
+	f.mu.Lock()
+	idle := f.idle
+	f.mu.Unlock()
+	if idle != engine.IdleRan {
+		return idle, nil
+	}
+	f.mu.Lock()
+	f.runs++
+	f.mu.Unlock()
+	unlock, err := f.st.Lock()
+	if err != nil {
+		return idle, err
+	}
+	defer unlock()
+	return idle, fn()
+}
+
+func (f *fakeEngine) Effective() *model.Config {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cfg
+}
+
+type fakeBackend struct {
+	mu        sync.Mutex
+	dir       string
+	applied   bool
+	installed bool
+	active    bool
+	jobActive bool
+	starts    int
+	startErr  error
+	ordered   []string
+}
+
+func (b *fakeBackend) with(fn func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	fn()
+}
+
+func (b *fakeBackend) Applied() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.applied
+}
+
+func (b *fakeBackend) Installed(context.Context) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.installed
+}
+
+func (b *fakeBackend) Active(context.Context) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.active
+}
+
+func (b *fakeBackend) JobActive(context.Context) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.jobActive
+}
+
+func (b *fakeBackend) Start(context.Context) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.starts++
+	return b.startErr
+}
+
+func (b *fakeBackend) OrderInstall(by string) error {
+	b.mu.Lock()
+	b.ordered = append(b.ordered, by)
+	b.mu.Unlock()
+	return (&services.Tailscale{Dir: b.dir}).OrderInstall(by)
+}
+
+type fakeJob struct {
+	done chan struct{}
+	out  string
+	err  error
+}
+
+func newJob() *fakeJob { return &fakeJob{done: make(chan struct{})} }
+
+func (j *fakeJob) Wait(ctx context.Context) (string, error) {
+	select {
+	case <-j.done:
+		return j.out, j.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (j *fakeJob) end(out string, err error) {
+	j.out, j.err = out, err
+	close(j.done)
+}
+
+type startCall struct {
+	unit    string
+	argv    []string
+	timeout time.Duration
+}
+
+type fakeJobs struct {
+	mu       sync.Mutex
+	started  []startCall
+	startErr map[string]error
+	jobs     map[string]*fakeJob
+	attach   map[string]*fakeJob
+}
+
+func (f *fakeJobs) StartJob(_ context.Context, unit string, argv []string, timeout time.Duration) (Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.started = append(f.started, startCall{unit, argv, timeout})
+	if err := f.startErr[unit]; err != nil {
+		return nil, err
+	}
+	j := newJob()
+	f.jobs[unit] = j
+	return j, nil
+}
+
+func (f *fakeJobs) AttachJob(_ context.Context, unit string) (Job, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	j, ok := f.attach[unit]
+	if !ok {
+		return nil, false
+	}
+	return j, true
+}
+
+func (f *fakeJobs) calls() []startCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.started)
+}
+
+func (f *fakeJobs) units() []string {
+	var out []string
+	for _, c := range f.calls() {
+		out = append(out, c.unit)
+	}
+	return out
+}
+
+func (f *fakeJobs) job(unit string) *fakeJob {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.jobs[unit]
+}
+
+type fakeHost struct {
+	mu     sync.Mutex
+	avail  bool
+	origin string
+	stale  bool
+}
+
+func (h *fakeHost) Available() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.avail
+}
+
+func (h *fakeHost) Origin() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.origin
+}
+
+func (h *fakeHost) RepoStale() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.stale
+}
+
+type rig struct {
+	t    *testing.T
+	ctx  context.Context
+	r    *Runner
+	st   *store.Store
+	eng  *fakeEngine
+	be   *fakeBackend
+	jobs *fakeJobs
+	host *fakeHost
+	log  *audit.Log
+	dir  string
+
+	mu  sync.Mutex
+	now time.Time
+}
+
+func tailscaleConfig(on bool) *model.Config {
+	cfg := model.Starter(model.StarterOptions{Hostname: "fw", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	cfg.Interfaces = append(cfg.Interfaces, model.Interface{
+		Name: model.TailscaleDevice, Zone: "lan", Enabled: on, Tailscale: &model.Tailscale{Port: 41641},
+		IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone},
+	})
+	return cfg
+}
+
+// newRig is a runner over a real store and real orders on disk, with a saved
+// configuration that has Tailscale off, and a fake engine, host, backend and
+// package manager.
+func newRig(t *testing.T) *rig {
+	t.Helper()
+	st := store.New(t.TempDir())
+	cfg := tailscaleConfig(false)
+	if _, err := st.Save(cfg, "# ruleset\n", store.Author{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	g := &rig{
+		t: t, ctx: ctx, st: st,
+		eng:  &fakeEngine{st: st, cfg: cfg},
+		jobs: &fakeJobs{startErr: map[string]error{}, jobs: map[string]*fakeJob{}, attach: map[string]*fakeJob{}},
+		host: &fakeHost{avail: true, origin: "tailscale"},
+		log:  audit.Open(st.Dir),
+		dir:  services.TailscaleDir(st.Dir),
+		now:  time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC),
+	}
+	g.be = &fakeBackend{dir: g.dir}
+	g.r = &Runner{
+		Engine: g.eng, Store: st, Backend: g.be, Jobs: g.jobs, Host: g.host, Audit: g.log,
+		Log: slog.New(slog.DiscardHandler),
+		Now: func() time.Time {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			return g.now
+		},
+		Argv: func(action string) ([]string, error) {
+			return []string{"/usr/local/bin/ostiole", "--config-dir", st.Dir, "tailscale-package", action}, nil
+		},
+	}
+	t.Cleanup(func() {
+		cancel()
+		g.r.wg.Wait()
+	})
+	return g
+}
+
+func (g *rig) advance(d time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.now = g.now.Add(d)
+}
+
+func (g *rig) pass() { g.t.Helper(); g.r.init(); g.r.pass(g.ctx) }
+
+func (g *rig) orders() services.TailscaleOrders {
+	g.t.Helper()
+	o, err := services.LoadTailscaleOrders(g.dir)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	return o
+}
+
+// write replaces the orders as a commit does, under the store's lock.
+func (g *rig) write(o services.TailscaleOrders) {
+	g.t.Helper()
+	unlock, err := g.st.Lock()
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	defer unlock()
+	if err := o.Save(g.dir); err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+func (g *rig) order(by string) *services.TailscaleOrder {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.now = g.now.Add(time.Millisecond)
+	return &services.TailscaleOrder{Sum: "sum-" + by, At: g.now, By: by}
+}
+
+func (g *rig) packageFile(body string) {
+	g.t.Helper()
+	if err := os.MkdirAll(g.dir, 0o700); err != nil {
+		g.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(g.dir, "package.json"), []byte(body), 0o600); err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+// tracked waits for the runner to hold the job of a unit. A pass that returns
+// has done so; only a Run on its own goroutine needs the wait.
+func (g *rig) tracked(unit string) {
+	g.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		g.r.mu.Lock()
+		_, going := g.r.running[unit]
+		g.r.mu.Unlock()
+		if going {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	g.t.Fatalf("%s was not taken up", unit)
+}
+
+// ended waits for the runner to have finished the job: its order settled and
+// its unit let go.
+func (g *rig) ended(unit string) {
+	g.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		g.r.mu.Lock()
+		_, going := g.r.running[unit]
+		g.r.mu.Unlock()
+		if !going {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	g.t.Fatalf("%s did not finish", unit)
+}
+
+func (g *rig) events() []audit.Event {
+	g.t.Helper()
+	ev, err := g.log.Events()
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	return ev
+}
+
+// turnOn saves Tailscale as on and as what the router runs.
+func (g *rig) turnOn() {
+	g.t.Helper()
+	cfg := tailscaleConfig(true)
+	if _, err := g.st.Save(cfg, "# ruleset\n", store.Author{}); err != nil {
+		g.t.Fatal(err)
+	}
+	g.eng.mu.Lock()
+	defer g.eng.mu.Unlock()
+	g.eng.cfg = cfg
+}
+
+// With no order nothing starts, whatever the saved configuration and the
+// router say: the runner never makes an order up.
+func TestNoOrderMeansNoJobWhateverTheRouterSays(t *testing.T) {
+	t.Parallel()
+	for name, set := range map[string]func(g *rig){
+		"saved off, env present, package present": func(g *rig) {
+			g.be.with(func() { g.be.applied, g.be.installed = true, true })
+		},
+		"saved on, nothing installed": func(g *rig) {
+			cfg := tailscaleConfig(true)
+			if _, err := g.st.Save(cfg, "# ruleset\n", store.Author{}); err != nil {
+				t.Fatal(err)
+			}
+			g.eng.cfg = cfg
+		},
+		"saved on, env present, package missing": func(g *rig) {
+			g.be.with(func() { g.be.applied = true })
+		},
+		"no configuration": func(g *rig) {
+			if err := os.Remove(filepath.Join(g.st.Dir, store.ConfigFile)); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newRig(t)
+			set(g)
+			g.pass()
+			g.pass()
+			if got := g.jobs.calls(); len(got) != 0 {
+				t.Errorf("jobs started: %v", got)
+			}
+			if g.be.starts != 0 {
+				t.Errorf("tailscaled started %d times", g.be.starts)
+			}
+			if _, err := os.Stat(filepath.Join(g.dir, "orders.json")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("an order appeared: %v", err)
+			}
+		})
+	}
+}
+
+func TestNoConfigurationMeansNoJobEvenForAnOldOrder(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	if err := os.Remove(filepath.Join(g.st.Dir, store.ConfigFile)); err != nil {
+		t.Fatal(err)
+	}
+	g.write(services.TailscaleOrders{Remove: g.order("alice"), Install: g.order("bob")})
+	g.be.with(func() { g.be.applied, g.be.installed = true, true })
+	g.host.stale = true
+	g.pass()
+	if got := g.jobs.calls(); len(got) != 0 {
+		t.Errorf("jobs started: %v", got)
+	}
+	if g.be.starts != 0 {
+		t.Error("tailscaled was started")
+	}
+	if o := g.orders(); o.Remove == nil || o.Install == nil {
+		t.Errorf("orders = %+v, want both kept", o)
+	}
+}
+
+func TestARemovalRunsBeforeAWaitingInstallAndEachIsAudited(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.write(services.TailscaleOrders{Remove: g.order("alice"), Install: g.order("bob")})
+	g.packageFile(`{"source":"tailscale","version":"1.106.5","lastRemoval":{"at":"2026-12-12T10:00:00Z","logout":"ok"}}`)
+
+	g.pass()
+	calls := g.jobs.calls()
+	if len(calls) != 1 || calls[0].unit != RemoveUnit || calls[0].timeout != 5*time.Minute {
+		t.Fatalf("started %+v, want only the removal, with five minutes", calls)
+	}
+	want := []string{"/usr/local/bin/ostiole", "--config-dir", g.st.Dir, "tailscale-package", "remove"}
+	if !slices.Equal(calls[0].argv, want) {
+		t.Errorf("argv = %v, want %v", calls[0].argv, want)
+	}
+	o := g.orders()
+	if o.Remove == nil || o.Remove.Started == nil {
+		t.Fatalf("the removal order carries no stamp: %+v", o.Remove)
+	}
+	g.pass()
+	if len(g.jobs.calls()) != 1 {
+		t.Error("a second job started while one runs")
+	}
+
+	g.be.with(func() { g.be.jobActive = true })
+	g.pass()
+	g.be.with(func() { g.be.jobActive = false })
+
+	g.jobs.job(RemoveUnit).end("", nil)
+	g.ended(RemoveUnit)
+	if o := g.orders(); o.Remove != nil || o.Install == nil {
+		t.Fatalf("orders after the removal = %+v, want the install only", o)
+	}
+	g.pass()
+	if got := g.jobs.units(); !slices.Equal(got, []string{RemoveUnit, InstallUnit}) {
+		t.Fatalf("units started = %v", got)
+	}
+	if c := g.jobs.calls()[1]; c.timeout != 15*time.Minute || c.argv[len(c.argv)-1] != "install" {
+		t.Errorf("install call = %+v", c)
+	}
+	g.jobs.job(InstallUnit).end("", nil)
+	g.ended(InstallUnit)
+	if o := g.orders(); !o.Empty() {
+		t.Errorf("orders left: %+v", o)
+	}
+	var got []string
+	for _, ev := range g.events() {
+		got = append(got, ev.Action+"|"+ev.Target+"|"+ev.Detail+"|"+ev.By.Name)
+	}
+	want = []string{audit.TailscaleRemove + "|alice|ok|", audit.TailscaleInstall + "|bob|ok|"}
+	if !slices.Equal(got, want) {
+		t.Errorf("audit = %q, want %q", got, want)
+	}
+}
+
+// A commit that writes a new order while the job for the old one runs must
+// not have that order dropped when the job ends.
+func TestAnOrderReplacedDuringItsJobIsNotDropped(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.write(services.TailscaleOrders{Remove: g.order("alice")})
+	g.pass()
+	g.write(services.TailscaleOrders{Remove: g.order("carol")})
+	g.jobs.job(RemoveUnit).end("", nil)
+	g.ended(RemoveUnit)
+	if o := g.orders(); o.Remove == nil || o.Remove.By != "carol" || o.Remove.Started != nil {
+		t.Fatalf("orders = %+v, want carol's, unstamped", o.Remove)
+	}
+	g.pass()
+	if got := g.jobs.units(); !slices.Equal(got, []string{RemoveUnit, RemoveUnit}) {
+		t.Errorf("units started = %v, want the removal twice", got)
+	}
+}
+
+// An apply waiting for its confirm must not keep a finished order on disk,
+// or the job would run, and be audited, a second time.
+func TestAJobThatEndsWhileAnApplyIsPendingIsFinalizedAtOnce(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.write(services.TailscaleOrders{Install: g.order("alice")})
+	g.pass()
+	g.eng.set(engine.IdlePending)
+	g.be.with(func() { g.be.installed, g.be.applied = true, true })
+	g.jobs.job(InstallUnit).end("", nil)
+	g.ended(InstallUnit)
+	if o := g.orders(); !o.Empty() {
+		t.Fatalf("the order stayed on disk: %+v", o)
+	}
+	if n := len(g.events()); n != 1 {
+		t.Errorf("%d audit events, want 1", n)
+	}
+	g.pass()
+	if g.be.starts != 0 {
+		t.Fatal("tailscaled was started under a pending apply")
+	}
+	g.eng.set(engine.IdleRan)
+	g.pass()
+	g.pass()
+	if g.be.starts != 1 {
+		t.Errorf("tailscaled started %d times, want once", g.be.starts)
+	}
+	if got := g.jobs.units(); len(got) != 1 {
+		t.Errorf("units started = %v, want the one install", got)
+	}
+	if n := len(g.events()); n != 1 {
+		t.Errorf("%d audit events, want 1", n)
+	}
+}
+
+func TestABusyPackageManagerIsNotAFailureAndWritesNothing(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.write(services.TailscaleOrders{Install: g.order("alice")})
+	g.jobs.startErr[InstallUnit] = sysupdate.ErrManagerBusy
+	g.pass()
+	if o := g.orders(); o.Install == nil || o.Install.Started != nil {
+		t.Fatalf("order = %+v, want it unstamped", o.Install)
+	}
+	if st := g.r.Status(g.ctx); st.State != StateWaitingUpdates || st.Error != "" {
+		t.Errorf("status = %+v, want waiting-updates with no error", st)
+	}
+	g.advance(29 * time.Second)
+	g.pass()
+	if n := len(g.jobs.calls()); n != 1 {
+		t.Fatalf("%d tries after 29 s, want 1", n)
+	}
+	g.advance(2 * time.Second)
+	g.jobs.startErr[InstallUnit] = sysupdate.ErrBusy
+	g.pass()
+	if n := len(g.jobs.calls()); n != 2 {
+		t.Fatalf("%d tries after 31 s, want 2", n)
+	}
+	delete(g.jobs.startErr, InstallUnit)
+	g.advance(31 * time.Second)
+	g.pass()
+	if o := g.orders(); o.Install == nil || o.Install.Started == nil {
+		t.Errorf("order = %+v, want it stamped now that the job started", o.Install)
+	}
+	if st := g.r.Status(g.ctx); st.State != StateInstalling {
+		t.Errorf("state = %s", st.State)
+	}
+	r := g.r
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if h := r.holds["install"]; h != nil && h.fails != 0 {
+		t.Errorf("a busy package manager was counted as %d failures", h.fails)
+	}
+}
+
+func TestAFailedStartCountsAndBacksOff(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.write(services.TailscaleOrders{Remove: g.order("alice")})
+	g.jobs.startErr[RemoveUnit] = errors.New("systemd-run refused")
+	g.pass()
+	if o := g.orders(); o.Remove == nil || o.Remove.Started != nil {
+		t.Fatalf("order = %+v", o.Remove)
+	}
+	st := g.r.Status(g.ctx)
+	if st.State != StateRemoveFailed || st.Error != "systemd-run refused" || st.NextTry == nil {
+		t.Errorf("status = %+v", st)
+	}
+}
+
+func TestBackoffStepsAndANewOrderOrARetryStartsOver(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.write(services.TailscaleOrders{Remove: g.order("alice")})
+	steps := []time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute, 6 * time.Hour, 6 * time.Hour}
+	for i, step := range steps {
+		g.pass()
+		if got := len(g.jobs.calls()); got != i+1 {
+			t.Fatalf("step %d: %d jobs started", i, got)
+		}
+		g.jobs.job(RemoveUnit).end("removing the package\nthe package manager refused\n", errors.New("exit status 1"))
+		g.ended(RemoveUnit)
+		if o := g.orders(); o.Remove == nil || o.Remove.Started != nil {
+			t.Fatalf("step %d: the order was %+v after a failure, want it kept and unstamped", i, o.Remove)
+		}
+		st := g.r.Status(g.ctx)
+		if st.State != StateRemoveFailed || st.Error != "the package manager refused" || st.NextTry == nil || !st.NextTry.Equal(g.now.Add(step)) {
+			t.Fatalf("step %d: status = %+v, want a retry in %v", i, st, step)
+		}
+		g.advance(step - time.Second)
+		g.pass()
+		if got := len(g.jobs.calls()); got != i+1 {
+			t.Fatalf("step %d: retried a second early", i)
+		}
+		g.advance(time.Second)
+	}
+
+	g.pass()
+	g.jobs.job(RemoveUnit).end("", errors.New("exit status 1"))
+	g.ended(RemoveUnit)
+	before := len(g.jobs.calls())
+	g.pass()
+	if len(g.jobs.calls()) != before {
+		t.Fatal("started during a backoff")
+	}
+	g.write(services.TailscaleOrders{Remove: g.order("bob")})
+	g.pass()
+	if len(g.jobs.calls()) != before+1 {
+		t.Error("a new order waited for the old one's backoff")
+	}
+	g.jobs.job(RemoveUnit).end("", errors.New("exit status 1"))
+	g.ended(RemoveUnit)
+	g.pass()
+	if len(g.jobs.calls()) != before+1 {
+		t.Fatal("started during a backoff")
+	}
+	if err := g.r.Retry("carol"); err != nil {
+		t.Fatal(err)
+	}
+	g.pass()
+	if len(g.jobs.calls()) != before+2 {
+		t.Error("Retry did not clear the backoff")
+	}
+}
+
+func TestAUnitAttachedAtStartIsFinishedAsOurs(t *testing.T) {
+	t.Parallel()
+	t.Run("with the order's stamp", func(t *testing.T) {
+		t.Parallel()
+		g := newRig(t)
+		o := g.order("alice")
+		started := o.At.Add(time.Second)
+		o.Started = &started
+		g.write(services.TailscaleOrders{Remove: o})
+		job := newJob()
+		g.jobs.attach[RemoveUnit] = job
+		g.r.init()
+		g.r.attach(g.ctx)
+		if st := g.r.Status(g.ctx); st.State != StateRemoving {
+			t.Errorf("state = %s", st.State)
+		}
+		job.end("", nil)
+		g.ended(RemoveUnit)
+		if o := g.orders(); !o.Empty() {
+			t.Errorf("orders = %+v, want the finished one dropped", o)
+		}
+		if ev := g.events(); len(ev) != 1 || ev[0].Action != audit.TailscaleRemove || ev[0].Target != "alice" {
+			t.Errorf("events = %+v", ev)
+		}
+	})
+	t.Run("with an order written after it started", func(t *testing.T) {
+		t.Parallel()
+		g := newRig(t)
+		g.write(services.TailscaleOrders{Install: g.order("bob")})
+		job := newJob()
+		g.jobs.attach[InstallUnit] = job
+		g.r.init()
+		g.r.attach(g.ctx)
+		job.end("", nil)
+		g.ended(InstallUnit)
+		if o := g.orders(); o.Install == nil {
+			t.Fatal("an order that is not the job's was dropped")
+		}
+		g.pass()
+		if got := g.jobs.units(); !slices.Equal(got, []string{InstallUnit}) {
+			t.Errorf("units started = %v, want the order to run", got)
+		}
+	})
+}
+
+func TestTheThreeUnitsAttachedAreFinishedEachAsItsOwnAction(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	rm, in := g.order("alice"), g.order("bob")
+	s1, s2 := rm.At.Add(time.Second), in.At.Add(time.Second)
+	rm.Started, in.Started = &s1, &s2
+	g.write(services.TailscaleOrders{Remove: rm, Install: in})
+	g.packageFile(`{"lastRemoval":{"logout":"failed: no route"}}`)
+	jobs := map[string]*fakeJob{RemoveUnit: newJob(), InstallUnit: newJob(), RepoUnit: newJob()}
+	for unit, j := range jobs {
+		g.jobs.attach[unit] = j
+	}
+	g.r.init()
+	g.r.attach(g.ctx)
+	jobs[RepoUnit].end("", nil)
+	jobs[RemoveUnit].end("", nil)
+	jobs[InstallUnit].end("could not read the repository", errors.New("exit status 1"))
+	for unit := range jobs {
+		g.ended(unit)
+	}
+	if o := g.orders(); o.Remove != nil || o.Install == nil || o.Install.Started != nil {
+		t.Errorf("orders = %+v %+v, want the removal gone and the install unstamped", o.Remove, o.Install)
+	}
+	got := map[string]string{}
+	for _, ev := range g.events() {
+		got[ev.Action] = ev.Target + "|" + ev.Detail
+	}
+	want := map[string]string{
+		audit.TailscaleRemove:  "alice|failed: no route",
+		audit.TailscaleInstall: "bob|error: could not read the repository",
+	}
+	if len(got) != 2 || got[audit.TailscaleRemove] != want[audit.TailscaleRemove] || got[audit.TailscaleInstall] != want[audit.TailscaleInstall] {
+		t.Errorf("audit = %v, want %v", got, want)
+	}
+}
+
+func TestAnInstallOrderForAnInstalledDaemonOnlyStartsIt(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.write(services.TailscaleOrders{Install: g.order("alice")})
+	g.be.with(func() { g.be.installed, g.be.applied = true, true })
+	g.pass()
+	if got := g.jobs.calls(); len(got) != 0 {
+		t.Errorf("jobs started: %v", got)
+	}
+	if o := g.orders(); !o.Empty() {
+		t.Errorf("orders = %+v, want the install dropped", o)
+	}
+	if g.be.starts != 1 {
+		t.Errorf("tailscaled started %d times, want 1", g.be.starts)
+	}
+	g.pass()
+	if g.be.starts != 1 {
+		t.Error("Start was tried again with nothing due")
+	}
+}
+
+func TestTheOneStartWaitsForAnIdleEngineAndNoJob(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.be.with(func() { g.be.installed, g.be.applied = true, true })
+	g.r.init()
+	g.r.startDue = true
+	g.eng.set(engine.IdlePending)
+	g.pass()
+	g.eng.set(engine.IdleUnfinished)
+	g.pass()
+	g.eng.set(engine.IdleRan)
+	g.be.with(func() { g.be.jobActive = true })
+	g.pass()
+	if g.be.starts != 0 {
+		t.Fatalf("Start ran %d times before the engine was idle and the jobs done", g.be.starts)
+	}
+	g.be.with(func() { g.be.jobActive = false; g.be.active = true })
+	g.pass()
+	if g.be.starts != 0 || g.r.startDue {
+		t.Fatalf("Start ran %d times for a daemon that is running, due = %v", g.be.starts, g.r.startDue)
+	}
+	g.r.startDue = true
+	g.be.with(func() { g.be.active = false })
+	g.pass()
+	g.pass()
+	if g.be.starts != 1 {
+		t.Errorf("Start ran %d times, want once", g.be.starts)
+	}
+}
+
+func TestTheRepositoryJobComesFromTheHostAndLeavesTheState(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.be.with(func() { g.be.installed = true })
+	g.host.stale = true
+	g.pass()
+	calls := g.jobs.calls()
+	if len(calls) != 1 || calls[0].unit != RepoUnit || calls[0].argv[len(calls[0].argv)-1] != "repo" || calls[0].timeout != 5*time.Minute {
+		t.Fatalf("started %+v, want the repo job", calls)
+	}
+	if st := g.r.Status(g.ctx); st.State != StateUnused {
+		t.Errorf("state during the repo job = %s, want it left as it was", st.State)
+	}
+	g.jobs.job(RepoUnit).end("could not read the repository\nthe key does not verify\n", errors.New("exit status 1"))
+	g.ended(RepoUnit)
+	st := g.r.Status(g.ctx)
+	if st.State != StateUnused || st.Error != "the key does not verify" || st.NextTry == nil {
+		t.Errorf("status after the failure = %+v", st)
+	}
+	g.pass()
+	if len(g.jobs.calls()) != 1 {
+		t.Error("the repo job ran again inside its backoff")
+	}
+	g.advance(time.Minute)
+	g.host.stale = false
+	g.pass()
+	if len(g.jobs.calls()) != 1 {
+		t.Error("the repo job ran with a current key")
+	}
+	if n := len(g.events()); n != 0 {
+		t.Errorf("%d audit events for the repo job, want none", n)
+	}
+	if o := g.orders(); !o.Empty() {
+		t.Errorf("orders = %+v", o)
+	}
+}
+
+func TestRetryOrdersAnInstallOnlyForAMissingPackageWhenIdle(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.turnOn()
+	missing := func() { g.be.with(func() { g.be.applied, g.be.installed = true, false }) }
+
+	missing()
+	if st := g.r.Status(g.ctx); st.State != StateMissing {
+		t.Fatalf("state = %s, want missing", st.State)
+	}
+	g.eng.set(engine.IdlePending)
+	if err := g.r.Retry("alice"); !errors.Is(err, ErrNotIdle) {
+		t.Errorf("Retry under a pending apply = %v", err)
+	}
+	g.eng.set(engine.IdleUnfinished)
+	if err := g.r.Retry("alice"); !errors.Is(err, ErrNotIdle) {
+		t.Errorf("Retry under an unfinished apply = %v", err)
+	}
+	g.eng.set(engine.IdleRan)
+
+	g.be.with(func() { g.be.applied = false })
+	if err := g.r.Retry("alice"); err != nil {
+		t.Fatal(err)
+	}
+	g.be.with(func() { g.be.applied, g.be.installed = true, true })
+	if err := g.r.Retry("alice"); err != nil {
+		t.Fatal(err)
+	}
+	missing()
+	g.write(services.TailscaleOrders{Remove: g.order("bob")})
+	if err := g.r.Retry("alice"); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.be.ordered) != 0 {
+		t.Fatalf("an install was ordered %v when env was gone, the daemon was here or a removal waited", g.be.ordered)
+	}
+
+	g.write(services.TailscaleOrders{})
+	if err := g.r.Retry("alice"); err != nil {
+		t.Fatal(err)
+	}
+	if o := g.orders(); o.Install == nil || o.Install.By != "alice" || o.Remove != nil {
+		t.Errorf("orders = %+v, want alice's install", o)
+	}
+	select {
+	case <-g.r.wake:
+	default:
+		t.Error("Retry did not wake the loop")
+	}
+	g.pass()
+	if got := g.jobs.units(); !slices.Equal(got, []string{InstallUnit}) {
+		t.Errorf("units started = %v", got)
+	}
+}
+
+func TestStatus(t *testing.T) {
+	t.Parallel()
+	type tc struct {
+		name  string
+		setup func(g *rig)
+		want  string
+	}
+	for _, c := range []tc{
+		{"nothing on the router", func(*rig) {}, StateAbsent},
+		{"present but off", func(g *rig) { g.be.installed = true }, StateUnused},
+		{"on and installed", func(g *rig) { g.turnOn(); g.be.installed = true }, StateInstalled},
+		{"env but no package", func(g *rig) { g.turnOn(); g.be.applied = true }, StateMissing},
+		{"on, never applied, no package", func(g *rig) { g.turnOn() }, StateAbsent},
+		{"unavailable", func(g *rig) { g.host.avail = false }, StateUnavailable},
+		{"pending turn-on without the package", func(g *rig) { g.eng.cfg = tailscaleConfig(true) }, StateWaitingConfirmOn},
+		{"pending turn-on with the package", func(g *rig) {
+			g.eng.cfg = tailscaleConfig(true)
+			g.be.installed = true
+		}, StateInstalled},
+		{"pending turn-off", func(g *rig) {
+			if _, err := g.st.Save(tailscaleConfig(true), "# ruleset\n", store.Author{}); err != nil {
+				t.Fatal(err)
+			}
+			g.be.installed, g.be.applied = true, true
+		}, StateWaitingConfirmOff},
+		{"an order under a pending apply", func(g *rig) {
+			g.write(services.TailscaleOrders{Remove: g.order("a")})
+			g.eng.idle = engine.IdlePending
+		}, StateWaitingApply},
+		{"an order under an unfinished apply", func(g *rig) {
+			g.write(services.TailscaleOrders{Install: g.order("a")})
+			g.eng.idle = engine.IdleUnfinished
+		}, StateBlocked},
+		{"a removal due", func(g *rig) { g.write(services.TailscaleOrders{Remove: g.order("a")}) }, StateRemoving},
+		{"an install due", func(g *rig) { g.write(services.TailscaleOrders{Install: g.order("a")}) }, StateInstalling},
+		{"an order but no configuration", func(g *rig) {
+			g.write(services.TailscaleOrders{Remove: g.order("a")})
+			if err := os.Remove(filepath.Join(g.st.Dir, store.ConfigFile)); err != nil {
+				t.Fatal(err)
+			}
+		}, StateAbsent},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			g := newRig(t)
+			c.setup(g)
+			if got := g.r.Status(g.ctx).State; got != c.want {
+				t.Errorf("state = %s, want %s", got, c.want)
+			}
+		})
+	}
+}
+
+func TestStatusSaysWhereThePackageCameFrom(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.be.installed, g.be.applied = true, true
+	if st := g.r.Status(g.ctx); st.Source != "existing" || st.Origin != "tailscale" || !st.Applied {
+		t.Errorf("a package from before: %+v", st)
+	}
+	g.packageFile(`{"source":"tailscale","version":"1.106.5","lastRemoval":{"logout":"skipped"}}`)
+	if st := g.r.Status(g.ctx); st.Source != "tailscale" || st.Version != "1.106.5" || st.Logout != "skipped" {
+		t.Errorf("a package of Ostiole's: %+v", st)
+	}
+	g.host.origin = "distribution"
+	if st := g.r.Status(g.ctx); st.Source != "distribution" || st.Origin != "distribution" {
+		t.Errorf("on Arch: %+v", st)
+	}
+	g.be.installed = false
+	if st := g.r.Status(g.ctx); st.Source != "" || st.Version != "" {
+		t.Errorf("nothing installed: %+v", st)
+	}
+}
+
+func TestANilRunnerIsUnavailable(t *testing.T) {
+	t.Parallel()
+	var r *Runner
+	if st := r.Status(context.Background()); st.State != StateUnavailable {
+		t.Errorf("state = %s", st.State)
+	}
+	r.Wake()
+}
+
+func TestTheDefaultCommandIsFixed(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.r.Argv = nil
+	for _, action := range []string{"install", "remove", "repo"} {
+		argv, err := g.r.argv(action)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := len(argv)
+		if n != 5 || argv[1] != "--config-dir" || argv[2] != g.st.Dir || argv[3] != "tailscale-package" || argv[4] != action {
+			t.Errorf("argv = %q", argv)
+		}
+		if strings.Contains(strings.Join(argv, " "), "$") {
+			t.Errorf("argv holds a $: %q", argv)
+		}
+	}
+}
+
+// Run takes up the orders on its own: at start, on a wake, and on its timer.
+func TestRunLooksAtTheOrdersAtStartOnAWakeAndOnItsTimer(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.r.Interval = 20 * time.Millisecond
+	g.write(services.TailscaleOrders{Remove: g.order("alice")})
+	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(g.ctx)
+	go func() { defer close(done); g.r.Run(ctx) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(g.jobs.calls()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := g.jobs.units(); !slices.Equal(got, []string{RemoveUnit}) {
+		t.Fatalf("units started = %v", got)
+	}
+	g.tracked(RemoveUnit)
+	g.jobs.job(RemoveUnit).end("", nil)
+	g.ended(RemoveUnit)
+	g.write(services.TailscaleOrders{Install: g.order("bob")})
+	for len(g.jobs.calls()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := g.jobs.units(); !slices.Equal(got, []string{RemoveUnit, InstallUnit}) {
+		t.Fatalf("units started = %v", got)
+	}
+	cancel()
+	<-done
+}
+
+func TestOrdersFileIsWhatTheServicesWrite(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	if err := os.MkdirAll(g.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ts := &services.Tailscale{Dir: g.dir}
+	if err := ts.OrderInstall("alice"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(g.dir, "orders.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &got); err != nil || got["install"] == nil {
+		t.Fatalf("orders.json = %s", raw)
+	}
+	g.pass()
+	if got := g.jobs.units(); !slices.Equal(got, []string{InstallUnit}) {
+		t.Errorf("units started = %v", got)
+	}
+}

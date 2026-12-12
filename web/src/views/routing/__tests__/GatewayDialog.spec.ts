@@ -239,6 +239,8 @@ describe('GatewayDialog', () => {
     const status: TailscaleStatus = {
       setUp: true,
       running: true,
+      package: { state: 'installed', origin: 'tailscale', applied: true },
+      viaTailnet: false,
       ips: ['100.64.0.2'],
       health: [],
       peers: [
@@ -295,6 +297,8 @@ describe('GatewayDialog', () => {
     vi.spyOn(api.tailscale, 'status').mockResolvedValue({
       setUp: false,
       running: false,
+      package: { state: 'absent', origin: 'tailscale', applied: false },
+      viaTailnet: false,
       ips: [],
       health: [],
       peers: [],
@@ -333,6 +337,8 @@ describe('GatewayDialog round trip', () => {
     vi.spyOn(api.tailscale, 'status').mockResolvedValue({
       setUp: true,
       running: true,
+      package: { state: 'installed', origin: 'tailscale', applied: true },
+      viaTailnet: false,
       ips: ['100.64.0.2'],
       health: [],
       peers: [

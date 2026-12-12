@@ -1,0 +1,655 @@
+// Package tspkg carries out the orders a committed apply leaves for
+// Tailscale's package: installing it when Tailscale was turned on, removing
+// it, with a logout and the node's state, when Tailscale was turned off. It
+// never makes an order up. The engine's commit writes one, and nothing else
+// does, so a package that is merely present is left alone.
+package tspkg
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+	"time"
+
+	"ostiole/internal/audit"
+	"ostiole/internal/engine"
+	"ostiole/internal/install"
+	"ostiole/internal/model"
+	"ostiole/internal/services"
+	"ostiole/internal/store"
+	"ostiole/internal/sysupdate"
+)
+
+// The units the three jobs run in, one per action, so that a unit found
+// after a daemon restart says what it ran.
+const (
+	InstallUnit = services.TailscaleInstallUnit
+	RemoveUnit  = services.TailscaleRemoveUnit
+	RepoUnit    = services.TailscaleRepoUnit
+)
+
+// ErrNotIdle is what Retry answers while an apply is pending or unfinished.
+var ErrNotIdle = errors.New("an apply is waiting to be confirmed; confirm or revert it first")
+
+// What Status.State says.
+const (
+	StateAbsent            = "absent"
+	StateUnused            = "unused"
+	StateMissing           = "missing"
+	StateWaitingConfirmOn  = "waiting-confirm-on"
+	StateWaitingConfirmOff = "waiting-confirm-off"
+	StateWaitingApply      = "waiting-apply"
+	StateWaitingUpdates    = "waiting-updates"
+	StateBlocked           = "blocked"
+	StateInstalling        = "installing"
+	StateInstallFailed     = "install-failed"
+	StateInstalled         = "installed"
+	StateRemoving          = "removing"
+	StateRemoveFailed      = "remove-failed"
+	StateUnavailable       = "unavailable"
+)
+
+const (
+	sourceTailscale    = "tailscale"
+	sourceDistribution = "distribution"
+	sourceExisting     = "existing"
+
+	busyRetry       = 30 * time.Second
+	startTimeout    = 30 * time.Second
+	defaultInterval = 10 * time.Second
+	maxErrorLength  = 300
+)
+
+// Status is what the Tailscale page shows about the package. It is worked
+// out when asked, not kept from the last pass.
+type Status struct {
+	// State is one of the State constants.
+	State string `json:"state"`
+	// Source of what is installed: "tailscale" (Ostiole's repository),
+	// "distribution" (Arch, always), "existing" (here before, repository
+	// untouched).
+	Source string `json:"source,omitempty"`
+	// Origin is where an install on this router would come from, known
+	// before anything is installed: "tailscale" or "distribution".
+	Origin string `json:"origin"`
+	// Applied: the last apply left Tailscale on, so an apply that turns it
+	// off and is confirmed logs the router out.
+	Applied bool       `json:"applied"`
+	Version string     `json:"version,omitempty"`
+	Error   string     `json:"error,omitempty"`
+	NextTry *time.Time `json:"nextTry,omitempty"`
+	// Logout is the last removal's word: "ok", "failed: why", "skipped",
+	// "not attempted".
+	Logout string `json:"logout,omitempty"`
+}
+
+// Engine is the part of the engine the runner works through.
+type Engine interface {
+	WhileIdle(fn func() error) (engine.Idle, error)
+	// Effective is the pending configuration while an apply awaits its
+	// confirm, otherwise the saved one.
+	Effective() *model.Config
+}
+
+// Backend is the Tailscale services backend as the runner uses it.
+type Backend interface {
+	// Applied reports whether the last apply left Tailscale on.
+	Applied() bool
+	Installed(ctx context.Context) bool
+	Active(ctx context.Context) bool
+	// JobActive reports whether one of the three job units is active.
+	JobActive(ctx context.Context) bool
+	// Start enables and starts the unit and pushes the preferences.
+	Start(ctx context.Context) error
+	// OrderInstall writes an install order by hand. The caller holds the
+	// store's lock.
+	OrderInstall(by string) error
+}
+
+// Job is a command that runs in a unit of its own.
+type Job interface {
+	Wait(ctx context.Context) (string, error)
+}
+
+// Jobs runs package jobs, one at a time, beside the OS updates.
+type Jobs interface {
+	StartJob(ctx context.Context, unit string, argv []string, timeout time.Duration) (Job, error)
+	AttachJob(ctx context.Context, unit string) (Job, bool)
+}
+
+// FromManager lets the package manager of System › Updates run the jobs.
+func FromManager(m *sysupdate.Manager) Jobs { return manager{m} }
+
+type manager struct{ m *sysupdate.Manager }
+
+func (m manager) StartJob(ctx context.Context, unit string, argv []string, timeout time.Duration) (Job, error) {
+	j, err := m.m.StartJob(ctx, unit, argv, timeout)
+	if err != nil {
+		return nil, err
+	}
+	return j, nil
+}
+
+func (m manager) AttachJob(ctx context.Context, unit string) (Job, bool) {
+	j, ok := m.m.AttachJob(ctx, unit)
+	if !ok {
+		return nil, false
+	}
+	return j, true
+}
+
+// kind is one of the three jobs.
+type kind struct {
+	// name is the action the hidden CLI command is given.
+	name    string
+	unit    string
+	timeout time.Duration
+}
+
+var (
+	kindInstall = kind{"install", InstallUnit, 15 * time.Minute}
+	kindRemove  = kind{"remove", RemoveUnit, 5 * time.Minute}
+	kindRepo    = kind{"repo", RepoUnit, 5 * time.Minute}
+	kinds       = []kind{kindRemove, kindInstall, kindRepo}
+)
+
+// orderKey says which order a failure was counted for: another order, written
+// by a later commit, starts the count again.
+type orderKey struct {
+	sum string
+	at  int64
+}
+
+func keyOf(o *services.TailscaleOrder) orderKey {
+	if o == nil {
+		return orderKey{}
+	}
+	return orderKey{o.Sum, o.At.UnixNano()}
+}
+
+// hold is why a kind of job does not start yet.
+type hold struct {
+	// busyUntil is when to look again after the package manager answered
+	// busy, which is not a failure.
+	busyUntil time.Time
+	fails     int
+	next      time.Time
+	err       string
+	order     orderKey
+}
+
+// running is a job this daemon waits for.
+type running struct {
+	kind kind
+	job  Job
+	// stamp is the order's started value as this job wrote it, or nil when
+	// the job cannot tell its order from a later one.
+	stamp *time.Time
+	// order and by are the order the job carries out, and the name on it.
+	order orderKey
+	by    string
+}
+
+// Runner carries out the orders in orders.json, one job at a time, only
+// while no apply is being made, pending or left unfinished.
+type Runner struct {
+	Engine  Engine
+	Store   *store.Store
+	Backend Backend
+	Jobs    Jobs
+	Host    Host
+	Audit   *audit.Log
+	Log     *slog.Logger
+	// Interval is how often the orders are looked at, apart from a Wake; zero
+	// means ten seconds. The timer is how an order a CLI apply wrote is found.
+	Interval time.Duration
+	// Now is the clock; nil means time.Now.
+	Now func() time.Time
+	// Argv builds a job's command from its action; nil runs the hidden
+	// command of the installed binary.
+	Argv func(action string) ([]string, error)
+
+	once sync.Once
+	wake chan struct{}
+	wg   sync.WaitGroup
+
+	mu       sync.Mutex
+	running  map[string]*running
+	holds    map[string]*hold
+	startDue bool
+	warned   string
+}
+
+func (r *Runner) init() {
+	r.once.Do(func() {
+		r.wake = make(chan struct{}, 1)
+		r.running = map[string]*running{}
+		r.holds = map[string]*hold{}
+	})
+}
+
+func (r *Runner) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r *Runner) log() *slog.Logger {
+	if r.Log != nil {
+		return r.Log
+	}
+	return slog.Default()
+}
+
+func (r *Runner) dir() string { return services.TailscaleDir(r.Store.Dir) }
+
+// argv is the command of a job. No value from the configuration, the API,
+// an order or the tailnet reaches it, and it holds no `$`.
+func (r *Runner) argv(action string) ([]string, error) {
+	if r.Argv != nil {
+		return r.Argv(action)
+	}
+	bin, err := install.ServiceBinary(install.DefaultLayout())
+	if err != nil {
+		return nil, err
+	}
+	return []string{bin, "--config-dir", r.Store.Dir, "tailscale-package", action}, nil
+}
+
+// Wake has the loop look at the orders now.
+func (r *Runner) Wake() {
+	if r == nil {
+		return
+	}
+	r.init()
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Run carries out orders until ctx is done. A job that is still going when
+// it stops goes on in its unit, and the next daemon attaches to it.
+func (r *Runner) Run(ctx context.Context) {
+	r.init()
+	// A job that ended while no daemon looked gets its one Start.
+	r.mu.Lock()
+	r.startDue = true
+	r.mu.Unlock()
+	if r.Host.Available() {
+		r.attach(ctx)
+	}
+	interval := r.Interval
+	if interval <= 0 {
+		interval = defaultInterval
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		r.pass(ctx)
+		select {
+		case <-ctx.Done():
+			r.wg.Wait()
+			return
+		case <-r.wake:
+		case <-t.C:
+		}
+	}
+}
+
+// attach takes over the job units a previous daemon left running, or
+// finished and uncollected, and finishes them as its own.
+func (r *Runner) attach(ctx context.Context) {
+	for _, k := range kinds {
+		job, ok := r.Jobs.AttachJob(ctx, k.unit)
+		if !ok {
+			continue
+		}
+		run := &running{kind: k, job: job}
+		if k != kindRepo {
+			r.read(run)
+		}
+		r.track(ctx, run)
+	}
+}
+
+// read takes the stamp, the key and the name from the order of run's kind as
+// it is on disk now, under the store's lock.
+func (r *Runner) read(run *running) {
+	unlock, err := r.Store.Lock()
+	if err != nil {
+		r.log().Warn("could not read the Tailscale orders to take over a job", "err", err)
+		return
+	}
+	defer unlock()
+	orders, err := services.LoadTailscaleOrders(r.dir())
+	if err != nil {
+		r.log().Warn("could not read the Tailscale orders to take over a job", "err", err)
+		return
+	}
+	s := slot(&orders, run.kind)
+	if s == nil || *s == nil {
+		return
+	}
+	o := *s
+	run.order, run.by = keyOf(o), o.By
+	if o.Started != nil {
+		t := *o.Started
+		run.stamp = &t
+	}
+}
+
+// slot is the order of k inside orders; nil for the repo job, which has none.
+func slot(orders *services.TailscaleOrders, k kind) **services.TailscaleOrder {
+	switch k {
+	case kindRemove:
+		return &orders.Remove
+	case kindInstall:
+		return &orders.Install
+	}
+	return nil
+}
+
+func (r *Runner) pass(ctx context.Context) {
+	if !r.Host.Available() {
+		return
+	}
+	_, err := r.Engine.WhileIdle(func() error { return r.act(ctx) })
+	r.warn(err)
+}
+
+// warn logs an error once, until something else is wrong.
+func (r *Runner) warn(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case err == nil:
+		r.warned = ""
+	case err.Error() != r.warned:
+		r.warned = err.Error()
+		r.log().Warn("the Tailscale package runner could not look at its orders", "err", err)
+	}
+}
+
+// act is a pass under the engine's lock and the store's, with no apply in
+// the way. At most one job starts.
+func (r *Runner) act(ctx context.Context) error {
+	if !r.Store.Exists() {
+		return nil
+	}
+	if r.tracking() || r.Backend.JobActive(ctx) {
+		return nil
+	}
+	orders, err := services.LoadTailscaleOrders(r.dir())
+	if err != nil {
+		return err
+	}
+	if orders.Remove != nil {
+		r.start(ctx, kindRemove, &orders)
+		return nil
+	}
+	if orders.Install != nil {
+		if !r.Backend.Installed(ctx) {
+			r.start(ctx, kindInstall, &orders)
+			return nil
+		}
+		// The package is here, so tailscaled only has to be started.
+		orders.Install = nil
+		if err := orders.Save(r.dir()); err != nil {
+			return err
+		}
+		r.mu.Lock()
+		r.startDue = true
+		r.mu.Unlock()
+	}
+	if r.Host.RepoStale() && r.start(ctx, kindRepo, &orders) {
+		return nil
+	}
+	r.mu.Lock()
+	due := r.startDue
+	r.startDue = false
+	r.mu.Unlock()
+	if due && r.Backend.Applied() && r.Backend.Installed(ctx) && !r.Backend.Active(ctx) {
+		sctx, cancel := context.WithTimeout(ctx, startTimeout)
+		defer cancel()
+		if err := r.Backend.Start(sctx); err != nil {
+			r.log().Warn("could not start tailscaled after its package was installed", "err", err)
+		}
+	}
+	return nil
+}
+
+// tracking says whether a job of this daemon's is still going.
+func (r *Runner) tracking() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.running) > 0
+}
+
+// start runs the job of k unless it is held back, and says whether it did.
+// A busy package manager writes nothing and is tried again soon; any other
+// refusal counts as a failure.
+func (r *Runner) start(ctx context.Context, k kind, orders *services.TailscaleOrders) bool {
+	var order *services.TailscaleOrder
+	if s := slot(orders, k); s != nil {
+		order = *s
+	}
+	now := r.now()
+	if r.held(k, order, now) {
+		return false
+	}
+	argv, err := r.argv(k.name)
+	if err != nil {
+		r.failed(k, keyOf(order), err.Error())
+		return false
+	}
+	job, err := r.Jobs.StartJob(ctx, k.unit, argv, k.timeout)
+	switch {
+	case errors.Is(err, sysupdate.ErrBusy), errors.Is(err, sysupdate.ErrManagerBusy):
+		r.mu.Lock()
+		r.holdOf(k).busyUntil = now.Add(busyRetry)
+		r.mu.Unlock()
+		return false
+	case err != nil:
+		r.failed(k, keyOf(order), err.Error())
+		return false
+	}
+	run := &running{kind: k, job: job, order: keyOf(order)}
+	if order != nil {
+		run.by = order.By
+		stamp := now.UTC().Round(0)
+		order.Started = &stamp
+		if err := orders.Save(r.dir()); err != nil {
+			r.log().Warn("could not note in the Tailscale orders that a job started", "err", err)
+		} else {
+			run.stamp = &stamp
+		}
+	}
+	r.track(ctx, run)
+	return true
+}
+
+// holdOf is the record of why k does not start. The caller holds r.mu.
+func (r *Runner) holdOf(k kind) *hold {
+	h := r.holds[k.name]
+	if h == nil {
+		h = &hold{}
+		r.holds[k.name] = h
+	}
+	return h
+}
+
+// held says whether k waits for a busy package manager or a failure's
+// backoff. A different order than the one that failed starts over.
+func (r *Runner) held(k kind, order *services.TailscaleOrder, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	h := r.holds[k.name]
+	switch {
+	case h == nil:
+		return false
+	case now.Before(h.busyUntil):
+		return true
+	case h.fails == 0:
+		return false
+	case h.order != keyOf(order):
+		*h = hold{}
+		return false
+	}
+	return now.Before(h.next)
+}
+
+// failed counts a failure of k's job for the order it carried out.
+func (r *Runner) failed(k kind, order orderKey, why string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	h := r.holdOf(k)
+	if h.order != order {
+		h.fails = 0
+	}
+	h.fails++
+	h.order, h.busyUntil, h.err = order, time.Time{}, shorten(why)
+	h.next = r.now().Add(backoff(h.fails))
+}
+
+// backoff is how long after its nth failure a job waits: a minute, five, half
+// an hour, then six hours.
+func backoff(fails int) time.Duration {
+	switch fails {
+	case 1:
+		return time.Minute
+	case 2:
+		return 5 * time.Minute
+	case 3:
+		return 30 * time.Minute
+	}
+	return 6 * time.Hour
+}
+
+// track waits for a job in the background and finishes it when it ends.
+func (r *Runner) track(ctx context.Context, run *running) {
+	r.mu.Lock()
+	r.running[run.kind.unit] = run
+	r.mu.Unlock()
+	r.wg.Go(func() {
+		out, err := run.job.Wait(ctx)
+		if ctx.Err() != nil {
+			// The daemon is stopping; the unit goes on and the next
+			// daemon attaches to it.
+			return
+		}
+		r.finish(run, out, err)
+	})
+}
+
+// finish settles the order of a job that ended, at once and under the
+// store's lock alone, not while the engine is idle: an apply waiting for its
+// confirm must not keep a finished order on disk, or the job would run and
+// be audited a second time. An apply that is not committed cannot change the
+// orders, and a commit takes the same lock.
+func (r *Runner) finish(run *running, out string, jerr error) {
+	k := run.kind
+	if unlock, err := r.Store.Lock(); err != nil {
+		r.log().Warn("could not settle the order of a Tailscale package job", "err", err)
+	} else {
+		r.settle(run, jerr == nil)
+		unlock()
+	}
+	why := ""
+	if jerr != nil {
+		if why = lastLine(out); why == "" {
+			why = jerr.Error()
+		}
+		r.failed(k, run.order, why)
+	}
+	r.mu.Lock()
+	if jerr == nil {
+		delete(r.holds, k.name)
+	}
+	r.startDue = true
+	r.mu.Unlock()
+	r.record(run, why)
+	r.mu.Lock()
+	delete(r.running, k.unit)
+	r.mu.Unlock()
+	r.Wake()
+}
+
+// settle drops the order of a job that succeeded, or clears its stamp when
+// it failed, but only for the order the job carried out: one a commit wrote
+// meanwhile has no stamp, or another, and is carried out next. A job with no
+// stamp changes nothing, and its order runs once more and finds nothing to do.
+func (r *Runner) settle(run *running, ok bool) {
+	orders, err := services.LoadTailscaleOrders(r.dir())
+	if err != nil {
+		r.log().Warn("could not read the Tailscale orders to settle a job", "err", err)
+		return
+	}
+	s := slot(&orders, run.kind)
+	if s == nil || *s == nil || run.stamp == nil || (*s).Started == nil || !(*s).Started.Equal(*run.stamp) {
+		return
+	}
+	if ok {
+		*s = nil
+	} else {
+		(*s).Started = nil
+	}
+	if err := orders.Save(r.dir()); err != nil {
+		r.log().Warn("could not settle the Tailscale orders", "err", err)
+	}
+}
+
+// record writes the audit event of an install or a removal.
+func (r *Runner) record(run *running, why string) {
+	var action string
+	switch run.kind {
+	case kindInstall:
+		action = audit.TailscaleInstall
+	case kindRemove:
+		action = audit.TailscaleRemove
+	default:
+		return
+	}
+	detail := ""
+	switch {
+	case why != "":
+		detail = "error: " + why
+	case run.kind == kindRemove:
+		detail = r.readPackage().logout()
+	default:
+		detail = "ok"
+	}
+	r.Audit.Add(audit.Event{Action: action, Target: run.by, Detail: detail})
+}
+
+// Retry clears the backoff and wakes the loop. On a router whose package went
+// missing it first writes an install order in the administrator's name.
+// ErrNotIdle while an apply is pending or unfinished.
+func (r *Runner) Retry(by string) error {
+	r.init()
+	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
+	defer cancel()
+	idle, err := r.Engine.WhileIdle(func() error {
+		r.mu.Lock()
+		clear(r.holds)
+		r.mu.Unlock()
+		orders, err := services.LoadTailscaleOrders(r.dir())
+		if err != nil {
+			return err
+		}
+		if orders.Remove == nil && orders.Install == nil && r.Backend.Applied() && !r.Backend.Installed(ctx) {
+			return r.Backend.OrderInstall(by)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if idle != engine.IdleRan {
+		return ErrNotIdle
+	}
+	r.Wake()
+	return nil
+}

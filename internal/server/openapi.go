@@ -151,7 +151,7 @@ var routeDocs = map[string]routeDoc{
 	"POST /api/v1/ddns/{id}/update":        {summary: "Ask the provider about a dynamic DNS record now and put it right; the outcome shows in the status.", role: auth.RoleOperator},
 	"POST /api/v1/dns-providers/test":      {summary: "Try a DNS provider's credentials as a draft holds them and read each of its domains. Nothing is written. Only kinds that can keep a dynamic DNS record.", role: auth.RoleOperator},
 	"GET /api/v1/openvpn/status":           {summary: "Whether OpenVPN is set up here (setUp) and the kernel's data channel was skipped for Secure Boot (secureBootSkipped), and what each configured tunnel is doing: its state, addresses, data channel, bytes and the daemon's note on the data channel.", role: auth.RoleViewer},
-	"GET /api/v1/tailscale/status":         {summary: "What the Tailscale node is doing: its state, its addresses, and the other nodes on the tailnet.", role: auth.RoleViewer},
+	"GET /api/v1/tailscale/status":         {summary: "What the Tailscale node is doing: its state, its addresses, and the other nodes on the tailnet. Also where its package stands, and whether this request came over the tailnet.", role: auth.RoleViewer},
 	"GET /api/v1/tailscale/log":            {summary: "A page of the tailnet's peers going online and offline and changing paths, newest first, searched with q and read on from before; kept at the Info and Debug log levels.", role: auth.RoleViewer},
 	"GET /api/v1/tailscale/log/stream":     {summary: "The tailnet's peers going online and offline and changing paths, as it happens (server-sent events).", role: auth.RoleViewer},
 	"DELETE /api/v1/tailscale/log":         {summary: "Empty the Tailscale log and delete its files.", role: auth.RoleAdmin},
@@ -238,6 +238,7 @@ var routeDocs = map[string]routeDoc{
 	"POST /api/v1/system/updates/check":         {summary: "Ask the distro package manager what is waiting.", role: auth.RoleOperator},
 
 	"POST /api/v1/tailscale/logout":                {summary: "Drop this router's tailnet key. The node stays in the admin console.", role: auth.RoleAdmin},
+	"POST /api/v1/tailscale/package/retry":         {summary: "Try Tailscale's package install or removal again now, or install the package when it went missing. Refused with 400 while an apply awaits confirmation. Answers with the status as GET /api/v1/tailscale/status gives it.", role: auth.RoleAdmin},
 	"POST /api/v1/config/backup":                   {summary: "Download the configuration as a backup file. Unless it is redacted it also holds the AI assistant's settings and API key, when it has any.", role: auth.RoleAdmin},
 	"POST /api/v1/config/backup/remote/delete-all": {summary: "Delete every copy in the folder, hidden ones included.", role: auth.RoleAdmin},
 	"POST /api/v1/ai/settings/restore":             {summary: "Write the AI assistant settings and key from a backup file, or from a copy in the bucket, as they were archived: on or off, the endpoint, the model, the request format and the key, as one set. The configuration restores never do this. It makes no call to the endpoint. A backup with no such section, or one that cannot be read, is refused with 400. Answers with the settings as GET /api/v1/ai/settings gives an administrator.", role: auth.RoleAdmin},

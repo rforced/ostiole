@@ -54,6 +54,7 @@ import (
 	"ostiole/internal/tailscale"
 	"ostiole/internal/timezone"
 	"ostiole/internal/traffic"
+	"ostiole/internal/tspkg"
 	"ostiole/internal/update"
 	"ostiole/internal/waflog"
 	"ostiole/internal/wg"
@@ -73,6 +74,7 @@ type api struct {
 	upnp      *services.UPnP
 	tailscale *services.Tailscale
 	tsClient  *tailscale.Client
+	tsPackage *tspkg.Runner
 	// ovpn reads the OpenVPN tunnels; nil reads this router's.
 	ovpn openvpnReader
 	// secureBootSkipped reports the kernel's data channel left out for

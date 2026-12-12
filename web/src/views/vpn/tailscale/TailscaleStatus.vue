@@ -10,13 +10,13 @@ import SectionCard from '@/components/SectionCard.vue'
 import { api } from '@/lib/api'
 import { useAsync } from '@/lib/async'
 import { formatWhen } from '@/lib/format'
-import { useTailscaleStatus } from '@/lib/tailscaleStatus'
+import { TURN_OFF_NOTICE, VIA_TAILNET_NOTICE, useTailscaleStatus } from '@/lib/tailscaleStatus'
 import { adminOnly, useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
 
 /** The notices and the facts under Tailscale's page header. It owns the read. */
-const { status, authUrl, stage, read } = useTailscaleStatus({ poll: true })
+const { status, authUrl, stage, read, inDraft } = useTailscaleStatus({ poll: true })
 const authKey = ref('')
 
 /** The name as people write it, without the dot the daemon appends. */
@@ -51,14 +51,156 @@ const logout = useAsync(async () => {
   status.value = await api.tailscale.logout()
   authUrl.value = ''
 })
+
+const retry = useAsync(async () => {
+  status.value = await api.tailscale.retryPackage()
+})
+
+const INSTALL_FROM_TAILSCALE =
+  "Applying this installs Tailscale from Tailscale's package repository (pkgs.tailscale.com). While Tailscale is on, every update check asks that repository as well, which shows it this router's address and distribution."
+const INSTALL_FROM_DISTRIBUTION = "Applying this installs Tailscale from Arch's repositories."
+const EXISTING_PACKAGE =
+  "This router runs the package it had before. Turn Tailscale off and on to move to Tailscale's repository. That logs the router out."
+
+/** What the page says about the package, in the shape of one notice. */
+interface PackageNotice {
+  kind: 'info' | 'warn' | 'bad'
+  title?: string
+  text: string
+  /** The line under the text: what the last job said. */
+  detail?: string
+  busy?: boolean
+  /** The button that asks for the job again, and what it is called to an operator. */
+  retry?: { label: string; denied: string }
+}
+
+const pkg = computed(() => status.value?.package ?? null)
+/** The package is being taken off, so the router cannot be logged in. */
+const leaving = computed(
+  () => pkg.value?.state === 'removing' || pkg.value?.state === 'remove-failed',
+)
+
+/** An apply that turns Tailscale off and logs the router out, still in the draft. */
+const turnsOff = computed(() => Boolean(pkg.value?.applied) && !inDraft.value)
+
+function failed(title: string, again: string): PackageNotice {
+  const p = pkg.value
+  return {
+    kind: 'bad',
+    title,
+    text: p?.error ?? '',
+    detail: p?.nextTry ? `Next try at ${formatWhen(p.nextTry)}.` : undefined,
+    retry: { label: 'Try again', denied: adminOnly('try', again) },
+  }
+}
+
+const notice = computed<PackageNotice | null>(() => {
+  const p = pkg.value
+  if (!p || !status.value) return null
+  switch (p.state) {
+    case 'absent':
+      if (!inDraft.value) return null
+      return {
+        kind: 'info',
+        text: p.origin === 'distribution' ? INSTALL_FROM_DISTRIBUTION : INSTALL_FROM_TAILSCALE,
+      }
+    case 'waiting-confirm-on':
+      return { kind: 'info', text: 'Tailscale is installed once the apply is confirmed.' }
+    case 'waiting-confirm-off':
+      return {
+        kind: 'info',
+        text: 'Tailscale is logged out and removed once the apply is confirmed.',
+      }
+    case 'waiting-apply':
+      return { kind: 'info', text: 'Waiting for the pending apply to be confirmed or reverted.' }
+    case 'waiting-updates':
+      return { kind: 'info', text: 'Waiting for the package manager.' }
+    case 'blocked':
+      return {
+        kind: 'warn',
+        text: 'An apply was left unfinished. Apply again, or restart Ostiole, and this goes on.',
+      }
+    case 'installing':
+      return { kind: 'info', text: 'Installing Tailscale.', busy: true }
+    case 'install-failed':
+      return failed('Tailscale could not be installed', 'try the install again')
+    case 'removing':
+      return { kind: 'info', text: 'Removing Tailscale.', busy: true }
+    case 'remove-failed':
+      return failed('Tailscale could not be removed', 'try the removal again')
+    case 'missing':
+      return {
+        kind: 'warn',
+        text: 'Tailscale is on in the configuration, and its package is not on this router.',
+        retry: { label: 'Install', denied: adminOnly('install', 'Tailscale') },
+      }
+    case 'unused':
+      return { kind: 'info', text: 'tailscaled is installed and not in use.' }
+    case 'unavailable':
+      // A daemon that is there is the page's to show, whatever can install it.
+      return status.value.setUp
+        ? null
+        : { kind: 'info', text: 'This router cannot install Tailscale from here.' }
+    case 'installed':
+      // The package from before the repository was Ostiole's stays until Tailscale is turned off and on.
+      return p.source === 'existing' && p.error
+        ? { kind: 'warn', text: EXISTING_PACKAGE, detail: p.error }
+        : null
+  }
+  return null
+})
+
+/** Where the package in use came from, as a line of its own. */
+const origin = computed(() => {
+  const p = pkg.value
+  if (p?.state !== 'installed') return ''
+  if (p.source === 'tailscale') return "Installed from Tailscale's package repository."
+  if (p.source === 'distribution') return "Installed from the distribution's repositories."
+  return p.error ? '' : EXISTING_PACKAGE
+})
+
+/** What the last removal said about the tailnet, while the package is not on the router. */
+const removalWord = computed(() => {
+  const word = pkg.value?.logout ?? ''
+  if (status.value?.setUp) return ''
+  if (word.startsWith('failed'))
+    return 'The tailnet could not be told. Remove this router in the admin console.'
+  if (word === 'not attempted')
+    return "This router's node key was deleted without telling the tailnet. Remove it in the admin console."
+  return ''
+})
 </script>
 
 <template>
-  <div v-if="status">
-    <AppNotice v-if="stage === 'missing'">
-      Not on this router. Run <code class="font-mono">ostiole repair --tailscale</code> as root
-      once.
+  <div v-if="status" class="space-y-3">
+    <AppNotice v-if="turnsOff">
+      <p>{{ TURN_OFF_NOTICE }}</p>
+      <p v-if="status.viaTailnet">{{ VIA_TAILNET_NOTICE }}</p>
     </AppNotice>
+    <AppNotice v-if="notice" :kind="notice.kind" :title="notice.title">
+      <p v-if="notice.text" class="flex items-center gap-1.5">
+        <LoaderCircle v-if="notice.busy" class="size-4 animate-spin" aria-hidden="true" />
+        {{ notice.text }}
+      </p>
+      <p v-if="notice.detail">{{ notice.detail }}</p>
+      <template v-if="notice.retry && !auth.readOnly">
+        <ActionButton
+          class="mt-1"
+          :label="notice.retry.label"
+          :busy-label="`${notice.retry.label}…`"
+          :busy="retry.busy.value"
+          :disabled="!auth.isAdmin"
+          :title="auth.isAdmin ? undefined : notice.retry.denied"
+          @click="retry.run()"
+        />
+        <ErrorLine v-if="retry.error.value">{{ retry.error.value }}</ErrorLine>
+      </template>
+    </AppNotice>
+    <AppNotice v-if="removalWord">{{ removalWord }}</AppNotice>
+
+    <template v-if="stage === 'missing'">
+      <p v-if="!notice && !removalWord" class="text-sm text-ink-muted">Not joined.</p>
+    </template>
     <p v-else-if="stage === 'unjoined'" class="text-sm text-ink-muted">Not joined.</p>
     <p v-else-if="stage === 'unapplied'" class="text-sm text-ink-muted">
       Apply the draft to start it.
@@ -110,7 +252,7 @@ const logout = useAsync(async () => {
         <p v-else-if="stage === 'starting'" class="text-ink-muted">Starting.</p>
         <p v-else-if="stage === 'stopped'" class="text-ink-muted">Stopped.</p>
 
-        <p v-else-if="stage === 'needs-login' && auth.readOnly" class="text-ink-muted">
+        <p v-else-if="stage === 'needs-login' && (auth.readOnly || leaving)" class="text-ink-muted">
           Not logged in.
         </p>
         <template v-else-if="stage === 'needs-login'">
@@ -153,5 +295,6 @@ const logout = useAsync(async () => {
         </template>
       </div>
     </SectionCard>
+    <p v-if="origin" class="text-sm text-ink-muted">{{ origin }}</p>
   </div>
 </template>

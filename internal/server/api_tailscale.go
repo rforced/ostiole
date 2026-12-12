@@ -5,12 +5,39 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"sort"
+	"strings"
 	"time"
 
 	"ostiole/internal/audit"
+	"ostiole/internal/services"
 	"ostiole/internal/tailscale"
+	"ostiole/internal/tspkg"
 )
+
+// tailnetPrefixes are the addresses a tailnet's nodes have.
+var tailnetPrefixes = []netip.Prefix{
+	netip.MustParsePrefix(services.TailscaleCGNAT),
+	netip.MustParsePrefix("fd7a:115c:a1e0::/48"),
+}
+
+// viaTailnet reports whether the request came from a tailnet address: a
+// peer that reached the router by its tailnet address or name, or by its
+// LAN address over a subnet route the router advertises, arrives from its
+// tailnet address in each case.
+func viaTailnet(r *http.Request) bool {
+	addr, ok := clientAddr(r)
+	if !ok {
+		return false
+	}
+	for _, p := range tailnetPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
 
 // tailscaleStatus is what the page shows. A router that has not joined a
 // tailnet, or whose daemon is stopped, answers with the flags false and
@@ -31,6 +58,12 @@ type tailscaleStatus struct {
 	ExitNode       string          `json:"exitNode,omitempty"`
 	Health         []string        `json:"health"`
 	Peers          []tailscalePeer `json:"peers"`
+	// Package is where Tailscale's package stands: waiting for an apply to
+	// be confirmed, being installed or removed, or there.
+	Package tspkg.Status `json:"package"`
+	// ViaTailnet says this request came over the tailnet, so an apply that
+	// turns Tailscale off cannot be confirmed from where it was made.
+	ViaTailnet bool `json:"viaTailnet"`
 }
 
 // tailscalePeer is one other node, in the order the page lists them.
@@ -58,6 +91,7 @@ func (a *api) registerTailscale(mux *router) {
 	mux.HandleFunc("GET /api/v1/tailscale/status", a.readNoEngine(a.tailscaleStatus))
 	mux.HandleFunc("POST /api/v1/tailscale/login", a.write(a.tailscaleLogin))
 	mux.HandleFunc("POST /api/v1/tailscale/logout", a.admin(a.tailscaleLogout))
+	mux.HandleFunc("POST /api/v1/tailscale/package/retry", a.admin(a.tailscalePackageRetry))
 }
 
 // tailscaleStatus asks the daemon what it is doing. Every way of having
@@ -65,12 +99,16 @@ func (a *api) registerTailscale(mux *router) {
 // answer — is a status with the flags false rather than an error, because
 // the page's own text covers each of them.
 func (a *api) tailscaleStatus(w http.ResponseWriter, r *http.Request) error {
-	writeJSON(w, http.StatusOK, a.readTailscale(r.Context()))
+	writeJSON(w, http.StatusOK, a.readTailscale(r))
 	return nil
 }
 
-func (a *api) readTailscale(ctx context.Context) tailscaleStatus {
-	out := tailscaleStatus{IPs: []string{}, Health: []string{}, Peers: []tailscalePeer{}}
+func (a *api) readTailscale(r *http.Request) tailscaleStatus {
+	ctx := r.Context()
+	out := tailscaleStatus{
+		IPs: []string{}, Health: []string{}, Peers: []tailscalePeer{},
+		Package: a.tsPackage.Status(ctx), ViaTailnet: viaTailnet(r),
+	}
 	if a.tailscale == nil || !a.tailscale.Installed(ctx) {
 		return out
 	}
@@ -165,8 +203,8 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(r, &body); err != nil {
 		return err
 	}
-	if a.tailscale == nil || !a.tailscale.Installed(r.Context()) || a.tsClient == nil {
-		return &badRequest{errors.New("tailscaled is not on this router: run `ostiole repair --tailscale` as root")}
+	if err := a.tailscaleLoginRefusal(r.Context()); err != nil {
+		return err
 	}
 	cfg := a.engine.Effective()
 	if cfg == nil {
@@ -207,6 +245,56 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+// What a login and a retry are told, in the page's own words.
+//
+//nolint:staticcheck // the page's sentences start with the product's name, and this package has no identifier of that name
+var (
+	errTailscaleInstalling = errors.New("Tailscale is still being installed")
+	errTailscaleRemoving   = errors.New("Tailscale is being removed; try again in a minute")
+	errTailscaleWaitOn     = errors.New("Tailscale is installed once the apply is confirmed")
+	errTailscaleMissing    = errors.New("Tailscale is on in the configuration, and its package is not on this router")
+	errTailscaleCannot     = errors.New("This router cannot install Tailscale from here")
+	errTailscaleNotHere    = errors.New("Tailscale is not on this router")
+)
+
+// tailscaleLoginRefusal says why a login cannot go on, from where the
+// package stands. Nil when the daemon is there and no job is working on it.
+func (a *api) tailscaleLoginRefusal(ctx context.Context) error {
+	st := a.tsPackage.Status(ctx)
+	switch st.State {
+	case tspkg.StateInstalling:
+		return &badRequest{errTailscaleInstalling}
+	case tspkg.StateRemoving:
+		return &badRequest{errTailscaleRemoving}
+	case tspkg.StateRemoveFailed:
+		return &badRequest{errors.New(withReason("Tailscale could not be removed", st.Error))}
+	}
+	if a.tailscale != nil && a.tailscale.Installed(ctx) && a.tsClient != nil {
+		return nil
+	}
+	switch st.State {
+	case tspkg.StateWaitingApply, tspkg.StateWaitingUpdates, tspkg.StateBlocked:
+		return &badRequest{errTailscaleInstalling}
+	case tspkg.StateWaitingConfirmOn:
+		return &badRequest{errTailscaleWaitOn}
+	case tspkg.StateInstallFailed:
+		return &badRequest{errors.New(withReason("Tailscale could not be installed", st.Error))}
+	case tspkg.StateMissing:
+		return &badRequest{errTailscaleMissing}
+	case tspkg.StateUnavailable:
+		return &badRequest{errTailscaleCannot}
+	}
+	return &badRequest{errTailscaleNotHere}
+}
+
+// withReason puts a job's error after what it did not do.
+func withReason(what, why string) string {
+	if why = strings.TrimSpace(why); why == "" {
+		return what
+	}
+	return what + ": " + why
+}
+
 // tsState is the daemon's own word for what it is doing, for a login that
 // needed no browser.
 func (a *api) tsState(ctx context.Context) string {
@@ -230,6 +318,87 @@ func (a *api) tailscaleLogout(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	a.record(r, audit.TailscaleLogout, "", "")
-	writeJSON(w, http.StatusOK, a.readTailscale(r.Context()))
+	writeJSON(w, http.StatusOK, a.readTailscale(r))
+	return nil
+}
+
+// tailscalePackageRetry asks the package job to try again now, or, on a
+// router whose package went missing, to install it. It answers the status.
+func (a *api) tailscalePackageRetry(w http.ResponseWriter, r *http.Request) error {
+	if a.tsPackage.Status(r.Context()).State == tspkg.StateUnavailable {
+		return &badRequest{errTailscaleCannot}
+	}
+	var by string
+	if p, ok := a.caller(r); ok {
+		by = p.Name
+	}
+	if err := a.tsPackage.Retry(by); err != nil {
+		if errors.Is(err, tspkg.ErrNotIdle) {
+			return &badRequest{err}
+		}
+		return err
+	}
+	a.record(r, audit.TailscaleRetry, "", "")
+	writeJSON(w, http.StatusOK, a.readTailscale(r))
+	return nil
+}
+
+// tailscalePackageNote is what the dashboard's Tailscale tile says while the
+// daemon's unit is not on the router, from where the package stands.
+func tailscalePackageNote(st tspkg.Status) string {
+	switch st.State {
+	case tspkg.StateInstalling:
+		return "Tailscale is being installed."
+	case tspkg.StateRemoving:
+		return "Tailscale is being removed."
+	case tspkg.StateWaitingConfirmOn:
+		return "Tailscale is installed once the apply is confirmed."
+	case tspkg.StateWaitingConfirmOff:
+		return "Tailscale is removed once the apply is confirmed."
+	case tspkg.StateWaitingApply:
+		return "Waiting for the pending apply to be confirmed or reverted."
+	case tspkg.StateWaitingUpdates:
+		return "Waiting for the package manager."
+	case tspkg.StateBlocked:
+		return "An apply was left unfinished. Apply again, or restart Ostiole."
+	case tspkg.StateInstallFailed:
+		return withReason("Tailscale could not be installed", st.Error)
+	case tspkg.StateRemoveFailed:
+		return withReason("Tailscale could not be removed", st.Error)
+	case tspkg.StateMissing:
+		return "Tailscale is on in the configuration, and its package is not on this router. Install it under VPN › Tailscale."
+	case tspkg.StateUnavailable:
+		return "This router cannot install Tailscale from here."
+	}
+	return "Tailscale is installed when it is turned on."
+}
+
+// tailscaleDaemonExpected reports whether the package is in a state where
+// tailscaled should be running. In every other one the daemon is stopped,
+// absent or on its way out, and a warning would only be noise.
+func tailscaleDaemonExpected(st tspkg.Status) bool { return st.State == tspkg.StateInstalled }
+
+// tailscalePackageWarnings are the dashboard's warnings for a package job
+// that failed, and for a package that went missing under a configuration
+// that wants it.
+func tailscalePackageWarnings(st tspkg.Status) []Warning {
+	const where = "Details under VPN › Tailscale."
+	switch st.State {
+	case tspkg.StateInstallFailed:
+		return []Warning{{
+			Kind: "service-down", Level: "warn", Title: "Tailscale could not be installed",
+			Detail: strings.TrimLeft(strings.TrimRight(strings.TrimSpace(st.Error), ".")+". "+where, " ."),
+		}}
+	case tspkg.StateRemoveFailed:
+		return []Warning{{
+			Kind: "service-down", Level: "warn", Title: "Tailscale could not be removed",
+			Detail: strings.TrimLeft(strings.TrimRight(strings.TrimSpace(st.Error), ".")+". "+where, " ."),
+		}}
+	case tspkg.StateMissing:
+		return []Warning{{
+			Kind: "service-down", Level: "warn", Title: "Tailscale is not installed",
+			Detail: "Tailscale is on in the configuration, and its package is not on this router. Install it under VPN › Tailscale.",
+		}}
+	}
 	return nil
 }

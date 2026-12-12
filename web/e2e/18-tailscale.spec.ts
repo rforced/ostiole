@@ -8,9 +8,11 @@ test('join a tailnet, advertise the LAN, and apply', async ({ page }) => {
   await page.goto('/vpn/tailscale')
   await expect(page.getByRole('heading', { name: 'Tailscale', level: 1 })).toBeVisible()
 
-  // The e2e server is not root and has no tailscaled, so the note stands
-  // rather than the page claiming a node.
-  await expect(page.getByRole('note')).toContainText('Not on this router')
+  // The e2e server is not root and has no tailscaled, so the note says it
+  // cannot install one rather than the page claiming a node.
+  await expect(page.getByRole('note')).toContainText(
+    'This router cannot install Tailscale from here.',
+  )
 
   await page.getByRole('button', { name: 'Join a tailnet' }).click()
   await expect(page.getByLabel('Port', { exact: true })).toHaveValue('41641')

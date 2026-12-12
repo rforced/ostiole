@@ -321,6 +321,56 @@ func (e *Engine) Recover(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
+// Idle says whether WhileIdle ran its function, and why not.
+type Idle int
+
+const (
+	// IdleRan means the function ran.
+	IdleRan Idle = iota
+	// IdlePending means an apply awaits confirmation, here or in a live CLI
+	// process.
+	IdlePending
+	// IdleUnfinished means an uncommitted record is on disk with nothing
+	// pending and no live owner.
+	IdleUnfinished
+)
+
+// WhileIdle runs fn with no apply being made, pending or left unfinished,
+// under the engine's lock and the store's. A committed record left behind is
+// settled first, which is how an `apply --yes` that died between its save
+// and its clean-up is finished by the daemon.
+func (e *Engine) WhileIdle(fn func() error) (Idle, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.pending != nil {
+		return IdlePending, nil
+	}
+	unlock, err := e.store.Lock()
+	if err != nil {
+		return IdleRan, err
+	}
+	var settled bool
+	defer func() {
+		unlock()
+		if settled {
+			e.wake()
+		}
+	}()
+	r, err := e.readRecord()
+	if err != nil {
+		return IdleRan, err
+	}
+	if r != nil {
+		if e.elsewhere(r) {
+			return IdlePending, nil
+		}
+		if settled = e.settle(r); !settled {
+			return IdleUnfinished, nil
+		}
+	}
+	return IdleRan, fn()
+}
+
 // undo puts back what p recorded, on a context of its own: the one the
 // apply ran on may be what ran out. The record goes once it has worked.
 func (e *Engine) undo(ctx context.Context, p *pendingApply) error {

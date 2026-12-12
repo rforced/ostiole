@@ -114,6 +114,7 @@ Where they differ:
   miniupnp's signing key, so a changed recipe, source or package is not installed. Rocky Linux uses
   Fedora's miniupnpd package. Debian, Ubuntu, Fedora and Rocky Linux get Tailscale from Tailscale's
   own repository, and each release carries the key that signs it. Arch uses its own package.
+  Tailscale is installed when it is turned on and removed when it is turned off.
 
 ## Install
 

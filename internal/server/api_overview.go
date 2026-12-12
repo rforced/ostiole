@@ -608,7 +608,10 @@ func (a *api) serviceStates(ctx context.Context, cfg *model.Config, units instal
 		Want:  tsWant,
 	}
 	if a.tailscale != nil {
-		fillTile(&ts, units, services.TailscaleUnit, "tailscaled is not on this router. Run `ostiole repair --tailscale` as root.")
+		fillTile(&ts, units, services.TailscaleUnit, "")
+		if ts.State == stateMissing {
+			ts.Detail = tailscalePackageNote(a.tsPackage.Status(ctx))
+		}
 	}
 
 	// The proxy's tile appears once it has been switched on, whether or
@@ -853,8 +856,13 @@ func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status,
 	if w, ok := a.clockWarning(ctx, units.Active(services.NTPUnit) == stateActive); ok {
 		out = append(out, w)
 	}
+	tsPackage := a.tsPackage.Status(ctx)
+	out = append(out, tailscalePackageWarnings(tsPackage)...)
 	for _, s := range svcs {
 		if s.Want && s.State != stateActive && s.State != stateUnknown {
+			if s.Unit == services.TailscaleUnit && !tailscaleDaemonExpected(tsPackage) {
+				continue
+			}
 			detail := s.Detail
 			if s.Unit != "" {
 				detail = strings.TrimSpace(s.Unit + " is " + s.State + ". " + detail)

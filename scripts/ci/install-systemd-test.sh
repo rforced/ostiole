@@ -219,6 +219,12 @@ assert_tailscale() {
 	esac
 }
 
+# script_key prints the armored key a variable of install.sh holds.
+script_key() {
+	sed -n "/^$1='/,/^-----END PGP PUBLIC KEY BLOCK-----'\$/p" /tmp/install.sh |
+		sed "s/^$1='//; s/'\$//"
+}
+
 # tailscale_key_check holds the pin to what Tailscale serves: the key the
 # script carries is the fingerprint it names, and that is the key
 # pkgs.tailscale.com hands out today. A rotation turns this red, which is
@@ -233,8 +239,7 @@ tailscale_key_check() {
 	chmod 700 "$keys"
 	pinned=$(sed -n 's/^TAILSCALE_KEY_FPR=\([0-9A-F]*\).*/\1/p' /tmp/install.sh)
 	[ -n "$pinned" ] || fail "install.sh pins no Tailscale key"
-	sed -n "/^TAILSCALE_KEY='/,/^-----END PGP PUBLIC KEY BLOCK-----'\$/p" /tmp/install.sh |
-		sed "s/^TAILSCALE_KEY='//; s/'\$//" >"$keys/embedded.asc"
+	script_key TAILSCALE_KEY >"$keys/embedded.asc"
 	curl -fsSL --max-time 60 -o "$keys/served.asc" https://pkgs.tailscale.com/stable/fedora/repo.gpg ||
 		fail "could not fetch the key pkgs.tailscale.com serves"
 	for k in embedded served; do
@@ -243,6 +248,64 @@ tailscale_key_check() {
 		[ "$fpr" = "$pinned" ] || fail "the $k Tailscale key is ${fpr:-unreadable}, the pin is $pinned"
 	done
 	rm -rf "$keys"
+}
+
+# Everything Ostiole, and the releases before it, write for Tailscale's repository.
+TS_FILES="/etc/yum.repos.d/ostiole-tailscale.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale
+/etc/apt/sources.list.d/ostiole-tailscale.sources /usr/share/keyrings/ostiole-tailscale.asc
+/etc/apt/preferences.d/ostiole-tailscale /etc/yum.repos.d/tailscale.repo
+/etc/apt/sources.list.d/tailscale.list /usr/share/keyrings/tailscale-archive-keyring.gpg"
+
+# tailscale_script runs one of install.sh's Tailscale modes straight from a
+# copy of the script, as `ostiole tailscale-package` runs the one built into
+# the binary. It is how a changed copy is run.
+tailscale_script() {
+	OSTIOLE_TAILSCALE="$1" OSTIOLE_NO_DOWNLOAD=1 OSTIOLE_IGNORE_KERNEL=1 \
+		sh "${2:-/tmp/install.sh}" </dev/null >/tmp/tailscale-script.log 2>&1
+}
+
+# tailscale_with_key writes a copy of install.sh that pins the key in a file.
+tailscale_with_key() {
+	awk -v keyfile="$1" '
+		/^TAILSCALE_KEY=/ {
+			printf "TAILSCALE_KEY=\047"
+			while ((getline line < keyfile) > 0) print line
+			print "\047"
+			skip = 1
+			next
+		}
+		skip && /^-----END PGP PUBLIC KEY BLOCK-----.$/ { skip = 0; next }
+		!skip { print }
+	' /tmp/install.sh >"$2"
+}
+
+# rpm_summaries lists what the rpm keyring holds, by the name each key carries.
+rpm_summaries() { rpm -qa 'gpg-pubkey*' --qf '%{SUMMARY}\n'; }
+
+# assert_no_tailscale is the state with no package, no repository and no
+# key of Ostiole's, whether the router never had them or lost them.
+assert_no_tailscale() {
+	step "$1: no Tailscale package, repository, key or registry line is left"
+	! pkg_present tailscale || fail "the tailscale package is installed"
+	! pkg_present tailscale-archive-keyring || fail "tailscale-archive-keyring is installed"
+	# dash keeps the path of a command it has looked up, gone or not.
+	hash -r
+	! { command -v tailscaled || PATH="$PATH:/usr/sbin:/sbin" command -v tailscaled; } >/dev/null 2>&1 ||
+		fail "tailscaled is on the router"
+	for f in $TS_FILES; do
+		[ ! -e "$f" ] || fail "$f is left"
+	done
+	! grep -qxF ostiole-tailscale /etc/ostiole/added-repos 2>/dev/null ||
+		fail "ostiole-tailscale is still in the registry"
+	! ls /var/lib/apt/lists/pkgs.tailscale.com_* >/dev/null 2>&1 ||
+		fail "apt still holds lists from pkgs.tailscale.com"
+}
+
+# assert_unmasked says tailscaled.service is not masked: with no package
+# there is no unit file for a mask to keep from starting.
+assert_unmasked() {
+	state=$(systemctl is-enabled tailscaled.service 2>&1 || true)
+	[ "$state" != masked ] || fail "$1: tailscaled.service is still masked, with no package to keep off"
 }
 
 # assert_openvpn is the end state of the opt-in client: on the router,
@@ -413,6 +476,199 @@ no_warnings /tmp/repair2.log
 
 assert_tailscale "plain repair"
 assert_router "plain repair"
+
+step "ostiole tailscale-package remove takes the package, its repository and the node off, twice"
+for n in 1 2; do
+	ostiole tailscale-package remove >"/tmp/ts-remove$n.log" 2>&1 ||
+		{ cat "/tmp/ts-remove$n.log"; fail "ostiole tailscale-package remove failed (run $n)"; }
+done
+assert_no_tailscale "remove"
+! systemctl cat ostiole-tailscaled.service >/dev/null 2>&1 ||
+	fail "ostiole-tailscaled.service is still written"
+[ ! -e /var/lib/tailscale ] && [ ! -e /var/cache/tailscale ] ||
+	fail "the node's state is still on the router"
+assert_unmasked "remove"
+assert_router "remove"
+
+# The cases below need a router that has no Tailscale, which is what the
+# removal left. Arch has no repository to get wrong, and no key.
+case "$(manager)" in
+pacman) ;;
+*)
+	step "a key that does not verify installs nothing and leaves nothing behind"
+	script_key AUR_UPNP_KEY >/tmp/other-key.asc
+	tailscale_with_key /tmp/other-key.asc /tmp/install-wrongkey.sh
+	if tailscale_script install /tmp/install-wrongkey.sh; then
+		cat /tmp/tailscale-script.log
+		fail "an install with the wrong key succeeded"
+	fi
+	tail -5 /tmp/tailscale-script.log
+	assert_no_tailscale "wrong key"
+	assert_unmasked "wrong key"
+
+	step "another Tailscale source stops the install and is left as it was"
+	script_key TAILSCALE_KEY >/tmp/tailscale-key.asc
+	case "$(manager)" in
+	apt-get)
+		other=/etc/apt/sources.list.d/other-tailscale.list
+		printf 'deb [trusted=yes] https://pkgs.tailscale.com/stable/debian trixie main\n' >"$other"
+		held=/var/lib/apt/lists/pkgs.tailscale.com_stable_debian_dists_trixie_InRelease
+		: >"$held"
+		;;
+	dnf)
+		other=/etc/yum.repos.d/other-tailscale.repo
+		# shellcheck disable=SC2016 # $basearch is dnf's, not the shell's
+		printf '[other-tailscale]\nname=mine\nbaseurl=https://pkgs.tailscale.com/stable/fedora/$basearch\nenabled=0\n' >"$other"
+		rpm --import /tmp/tailscale-key.asc
+		;;
+	esac
+	sum=$(cksum <"$other")
+	if tailscale_script install; then
+		cat /tmp/tailscale-script.log
+		fail "an install went ahead beside another Tailscale source"
+	fi
+	grep -q "another Tailscale source is set up in $other" /tmp/tailscale-script.log ||
+		{ cat /tmp/tailscale-script.log; fail "the refusal does not name $other"; }
+	[ "$(cksum <"$other")" = "$sum" ] || fail "$other was changed"
+	! pkg_present tailscale || fail "tailscale was installed beside another source"
+	for f in $TS_FILES; do
+		[ ! -e "$f" ] || fail "$f was written"
+	done
+	assert_unmasked "another source"
+	case "$(manager)" in
+	apt-get) [ -e "$held" ] || fail "apt's lists from the other source were deleted" ;;
+	dnf) rpm_summaries | grep -qF '<info@tailscale.com>' || fail "the other source's key left the rpm keyring" ;;
+	esac
+	rm -f "$other" "${held:-}"
+	;;
+esac
+
+step "install over what older releases left replaces it, twice"
+case "$(manager)" in
+apt-get)
+	printf 'deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/debian trixie main\n' >/etc/apt/sources.list.d/tailscale.list
+	printf 'x' >/usr/share/keyrings/tailscale-archive-keyring.gpg
+	;;
+dnf)
+	# shellcheck disable=SC2016 # $basearch is dnf's, not the shell's
+	printf '[tailscale-stable]\nname=Tailscale stable\nbaseurl=https://pkgs.tailscale.com/stable/fedora/$basearch\nenabled=1\n' >/etc/yum.repos.d/tailscale.repo
+	;;
+pacman)
+	sync_before=$(ls -l --time-style=full-iso /var/lib/pacman/sync)
+	;;
+esac
+ostiole tailscale-package install >/tmp/ts-install1.log 2>&1 ||
+	{ cat /tmp/ts-install1.log; fail "ostiole tailscale-package install failed"; }
+no_warnings /tmp/ts-install1.log
+ostiole tailscale-package install >/tmp/ts-install2.log 2>&1 ||
+	{ cat /tmp/ts-install2.log; fail "the second ostiole tailscale-package install failed"; }
+no_warnings /tmp/ts-install2.log
+tailscale_script install || { cat /tmp/tailscale-script.log; fail "the script's install failed on a router that has Tailscale"; }
+case "$(manager)" in
+pacman)
+	grep -qx 'source=distribution' /tmp/tailscale-script.log ||
+		{ cat /tmp/tailscale-script.log; fail "the install does not say the package is the distribution's"; }
+	[ "$sync_before" = "$(ls -l --time-style=full-iso /var/lib/pacman/sync)" ] ||
+		fail "the install refreshed Arch's package databases: a refresh without an upgrade breaks pinned packages"
+	;;
+*)
+	grep -qx 'source=tailscale' /tmp/tailscale-script.log ||
+		{ cat /tmp/tailscale-script.log; fail "a repeated install does not say the package is Tailscale's"; }
+	;;
+esac
+
+assert_tailscale "package install"
+assert_router "package install"
+
+step "a plain repair keeps Tailscale as the package install left it"
+ostiole repair --yes >/tmp/repair6.log 2>&1 ||
+	{ cat /tmp/repair6.log; fail "the repair after tailscale-package install failed"; }
+no_warnings /tmp/repair6.log
+
+assert_tailscale "plain repair after the package install"
+
+case "$(manager)" in
+dnf)
+	step "a rotated key is replaced everywhere it is trusted, and a cut network leaves nothing to retry on"
+	# An earlier key of Tailscale's, which nothing here can sign with: the
+	# same name in the rpm keyring is what finds it.
+	rot=$(mktemp -d)
+	chmod 700 "$rot"
+	GNUPGHOME="$rot" gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key \
+		'Tailscale Inc. (Package repository signing key) <rotation-test@example.com>' rsa2048 sign never >/dev/null 2>&1 ||
+		fail "could not make a stand-in for an earlier Tailscale key"
+	GNUPGHOME="$rot" gpg --batch --armor --export rotation-test@example.com >/tmp/old-key.asc
+	swap_in_old_key() {
+		cat /tmp/old-key.asc >/etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale
+		rpm --import /tmp/old-key.asc
+		rm -rf /var/cache/libdnf5/ostiole-tailscale-* /var/cache/dnf/ostiole-tailscale-*
+	}
+	swap_in_old_key
+	rpm_summaries | grep -qF 'rotation-test@example.com' || fail "the stand-in key did not reach the rpm keyring"
+	ostiole tailscale-package repo >/tmp/ts-repo.log 2>&1 ||
+		{ cat /tmp/ts-repo.log; fail "ostiole tailscale-package repo failed"; }
+	! rpm_summaries | grep -qF 'rotation-test@example.com' || fail "the earlier key is still in the rpm keyring"
+	rpm_summaries | grep -qF '<info@tailscale.com>' || fail "Tailscale's key is not in the rpm keyring"
+	[ "$(cat /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale)" = "$(script_key TAILSCALE_KEY)" ] ||
+		fail "the key file is not the one the release carries"
+	rc=0
+	dnf_ci -q check-update </dev/null >/tmp/ts-check.log 2>&1 || rc=$?
+	case "$rc" in 0 | 100) ;; *) cat /tmp/ts-check.log; fail "dnf check-update could not read the repository unasked (exit $rc)" ;; esac
+
+	swap_in_old_key
+	echo '192.0.2.1 pkgs.tailscale.com' >>/etc/hosts
+	if ostiole tailscale-package repo >/tmp/ts-repo2.log 2>&1; then
+		cat /tmp/ts-repo2.log
+		fail "a repo job that could not reach Tailscale succeeded"
+	fi
+	grep -v 'pkgs.tailscale.com' /etc/hosts >/tmp/hosts.clean
+	cat /tmp/hosts.clean >/etc/hosts
+	[ ! -e /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale ] ||
+		fail "a failed key replacement left the key file, so nothing would try again"
+	ostiole tailscale-package repo >/tmp/ts-repo3.log 2>&1 ||
+		{ cat /tmp/ts-repo3.log; fail "the repo job did not recover once the network was back"; }
+	[ "$(cat /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale)" = "$(script_key TAILSCALE_KEY)" ] ||
+		fail "the key file is not the one the release carries after the retry"
+	rm -rf "$rot"
+	;;
+esac
+
+step "a removal the package manager refuses fails and keeps tailscaled.service masked"
+case "$(manager)" in
+dnf)
+	mkdir -p /etc/dnf/protected.d
+	echo tailscale >/etc/dnf/protected.d/ostiole-test.conf
+	;;
+apt-get)
+	cp -p /var/lib/dpkg/info/tailscale.prerm /tmp/tailscale.prerm
+	printf '#!/bin/sh\nexit 1\n' >/var/lib/dpkg/info/tailscale.prerm
+	;;
+pacman)
+	cp -p /etc/pacman.conf /tmp/pacman.conf
+	sed -i 's/^#\?HoldPkg .*/HoldPkg = pacman glibc tailscale/' /etc/pacman.conf
+	;;
+esac
+if tailscale_script remove; then
+	cat /tmp/tailscale-script.log
+	fail "a removal the package manager refused succeeded"
+fi
+case "$(manager)" in
+dnf) rm -f /etc/dnf/protected.d/ostiole-test.conf ;;
+apt-get) cp -p /tmp/tailscale.prerm /var/lib/dpkg/info/tailscale.prerm ;;
+pacman) cp -p /tmp/pacman.conf /etc/pacman.conf ;;
+esac
+pkg_present tailscale || fail "the refused removal took the package anyway"
+state=$(systemctl is-enabled tailscaled.service 2>&1 || true)
+[ "$state" = masked ] || fail "tailscaled.service is $state after a refused removal, want masked"
+
+step "a removal on a router with no Ostiole repository file still succeeds"
+# The shape of a router that got its package some other way.
+for f in /etc/yum.repos.d/ostiole-tailscale.repo /etc/apt/sources.list.d/ostiole-tailscale.sources; do
+	rm -f "$f"
+done
+ostiole tailscale-package remove >/tmp/ts-remove3.log 2>&1 ||
+	{ cat /tmp/ts-remove3.log; fail "ostiole tailscale-package remove failed without a repository file"; }
+assert_no_tailscale "remove without a repository file"
 
 step "ostiole repair --wireless adds what a radio needs"
 ostiole repair --yes --wireless >/tmp/wireless.log 2>&1 ||

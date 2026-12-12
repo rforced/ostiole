@@ -72,8 +72,8 @@ func (a Actor) Who() string {
 
 // Actions, with what Target and Detail hold for each.
 const (
-	Apply             = "apply"   // Detail: the confirm window in seconds, empty for none
-	Confirm           = "confirm" // Target: who applied
+	Apply             = "apply"   // Detail: the confirm window in seconds, empty for none; for one made at once, why the services were not told of the commit, if they were not
+	Confirm           = "confirm" // Target: who applied; Detail: why the services were not told of the commit, if they were not
 	Revert            = "revert"  // Target: who applied
 	Expire            = "expire"  // Target: who applied; Detail: the window in seconds
 	Recover           = "recover" // Target: who applied
@@ -101,6 +101,9 @@ const (
 	Capture           = "capture" // Target: the interface
 	TailscaleLogin    = "tailscale-login"
 	TailscaleLogout   = "tailscale-logout"
+	TailscaleInstall  = "tailscale-install"  // Actor: the router; Target: who made the apply that ordered it; Detail: "ok", or "error: " and why not
+	TailscaleRemove   = "tailscale-remove"   // Actor: the router; Target: as above; Detail: the logout's word ("ok", "skipped", "not attempted", "failed: " and why), or "error: " and why the removal failed
+	TailscaleRetry    = "tailscale-retry"    // Actor: the administrator who pressed the button
 	CronRun           = "cron-run"           // Target: the job
 	ServiceRestart    = "service-restart"    // Target: the service; Detail: "failed" when it did not come back
 	ServiceStart      = "service-start"      // Target: the service; Detail: "failed" when it did not start
@@ -307,6 +310,18 @@ func (e *Event) Sentence() string {
 		return "Signed the router in to Tailscale"
 	case TailscaleLogout:
 		return "Signed the router out of Tailscale"
+	case TailscaleInstall:
+		if why, failed := strings.CutPrefix(d, "error: "); failed {
+			return "Could not install Tailscale's package: " + why
+		}
+		return "Installed Tailscale's package" + orderedBy(t)
+	case TailscaleRemove:
+		if why, failed := strings.CutPrefix(d, "error: "); failed {
+			return "Could not remove Tailscale's package: " + why
+		}
+		return "Removed Tailscale's package" + orderedBy(t) + logoutWord(d)
+	case TailscaleRetry:
+		return "Asked for Tailscale's package job to be tried again"
 	case CronRun:
 		return "Ran the cron job " + t
 	case ServiceRestart:
@@ -374,6 +389,29 @@ func (e *Event) whose() string {
 		return "their apply"
 	}
 	return e.Target + "'s apply"
+}
+
+func orderedBy(name string) string {
+	if name == "" {
+		return ""
+	}
+	return ", ordered by " + name
+}
+
+// logoutWord says how a removal left the node, from the word the removal
+// job recorded.
+func logoutWord(word string) string {
+	switch {
+	case word == "ok":
+		return ", after signing the router out"
+	case word == "skipped":
+		return ", which had no sign-in to end"
+	case word == "not attempted":
+		return ", without telling the tailnet: remove the machine in its admin console"
+	case strings.HasPrefix(word, "failed: "):
+		return ", but could not sign the router out (" + strings.TrimPrefix(word, "failed: ") + "): remove the machine in the tailnet's admin console"
+	}
+	return ""
 }
 
 func as(role string) string {

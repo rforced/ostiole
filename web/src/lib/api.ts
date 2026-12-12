@@ -961,6 +961,8 @@ export const api = {
         authKey: authKey ?? '',
       } satisfies TailscaleLoginRequest),
     logout: () => post<TailscaleStatus>('/tailscale/logout'),
+    /** Try the package's install or removal again, or install it when it went missing. */
+    retryPackage: () => post<TailscaleStatus>('/tailscale/package/retry'),
   },
   openvpn: {
     /** Each configured tunnel as its daemon has it, and whether this router can run one. */

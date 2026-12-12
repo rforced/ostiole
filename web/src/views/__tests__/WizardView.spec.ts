@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
 
 import { ApiError, api } from '@/lib/api'
-import type { Config, HostReport, LiveLink } from '@/lib/types.gen'
+import type { Config, HostReport, LiveLink, TailscaleStatus } from '@/lib/types.gen'
 import { useAuthStore } from '@/stores/auth'
 import { configOf, fixture, must, sessionOf } from '@/test/fixtures'
 import WizardView from '@/views/WizardView.vue'
@@ -15,6 +15,7 @@ vi.mock('@/lib/api', () => ({
     interfaces: { live: vi.fn() },
     host: { status: vi.fn() },
     config: { starter: vi.fn() },
+    tailscale: { status: vi.fn() },
   },
   ApiError: class ApiError extends Error {
     issues = []
@@ -111,7 +112,15 @@ beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(api.host.status).mockResolvedValue(fixture<HostReport>({ root: true, network: {} }))
   vi.mocked(api.config.starter).mockResolvedValue(singleReply())
+  vi.mocked(api.tailscale.status).mockResolvedValue(tailscaleOn(false))
 })
+
+/** Tailscale as a router reports it, with the last apply having left it on or not. */
+const tailscaleOn = (applied: boolean, viaTailnet = false) =>
+  fixture<TailscaleStatus>({
+    package: { state: applied ? 'installed' : 'absent', origin: 'tailscale', applied },
+    viaTailnet,
+  })
 
 describe('WizardView modes', () => {
   it('offers the router first when the box has several links', async () => {
@@ -268,5 +277,44 @@ describe('WizardView handover notice', () => {
     expect(w.text()).not.toContain('Addressing is still with')
     await preview(w)
     expect(w.text()).toContain('What Will Be Applied')
+  })
+})
+
+describe('WizardView old node', () => {
+  const OLD_NODE = 'Tailscale is running on this router from an earlier setup.'
+
+  it('says an apply logs out a node from an earlier setup', async () => {
+    vi.mocked(api.tailscale.status).mockResolvedValue(tailscaleOn(true))
+    const w = await page([eth0])
+    await preview(w)
+    expect(api.tailscale.status).toHaveBeenCalledTimes(1)
+    expect(w.text()).toContain(OLD_NODE)
+    expect(w.text()).toContain(
+      'Applying this logs it out and deletes its node key once the apply is confirmed, then removes Tailscale.',
+    )
+    expect(w.text()).not.toContain('cannot be confirmed from here')
+  })
+
+  it('adds that the apply cannot be confirmed from a tailnet address', async () => {
+    vi.mocked(api.tailscale.status).mockResolvedValue(tailscaleOn(true, true))
+    const w = await page([eth0])
+    await preview(w)
+    expect(w.text()).toContain(OLD_NODE)
+    expect(w.text()).toContain('This apply cannot be confirmed from here. Use another address.')
+  })
+
+  it('says nothing when the last apply left Tailscale off', async () => {
+    const w = await page([eth0])
+    await preview(w)
+    expect(w.text()).toContain('What Will Be Applied')
+    expect(w.text()).not.toContain(OLD_NODE)
+  })
+
+  it('says nothing, and still previews, when the status will not be read', async () => {
+    vi.mocked(api.tailscale.status).mockRejectedValue(new Error('no'))
+    const w = await page([eth0])
+    await preview(w)
+    expect(w.text()).toContain('What Will Be Applied')
+    expect(w.text()).not.toContain(OLD_NODE)
   })
 })

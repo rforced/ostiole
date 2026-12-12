@@ -363,3 +363,27 @@ func TestAccountSentencesNeverReadAFailureAsDone(t *testing.T) {
 		}
 	}
 }
+
+// The package jobs are the router's own, so the sentence names who made the
+// apply that ordered them, and a failure never reads as done.
+func TestTailscalePackageSentences(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		ev   Event
+		want string
+	}{
+		{Event{Action: TailscaleInstall, Target: "alice", Detail: "ok"}, "Installed Tailscale's package, ordered by alice"},
+		{Event{Action: TailscaleInstall, Detail: "ok"}, "Installed Tailscale's package"},
+		{Event{Action: TailscaleInstall, Target: "alice", Detail: "error: the repository could not be read"}, "Could not install Tailscale's package: the repository could not be read"},
+		{Event{Action: TailscaleRemove, Target: "alice", Detail: "ok"}, "Removed Tailscale's package, ordered by alice, after signing the router out"},
+		{Event{Action: TailscaleRemove, Target: "alice", Detail: "skipped"}, "Removed Tailscale's package, ordered by alice, which had no sign-in to end"},
+		{Event{Action: TailscaleRemove, Detail: "not attempted"}, "Removed Tailscale's package, without telling the tailnet: remove the machine in its admin console"},
+		{Event{Action: TailscaleRemove, Target: "alice", Detail: "failed: no route to host"}, "Removed Tailscale's package, ordered by alice, but could not sign the router out (no route to host): remove the machine in the tailnet's admin console"},
+		{Event{Action: TailscaleRemove, Target: "alice", Detail: "error: the package manager refused"}, "Could not remove Tailscale's package: the package manager refused"},
+		{Event{Action: TailscaleRetry, By: Actor{Name: "alice", Kind: Account}}, "Asked for Tailscale's package job to be tried again"},
+	} {
+		if got := c.ev.Sentence(); got != c.want {
+			t.Errorf("%s %q: %q, want %q", c.ev.Action, c.ev.Detail, got, c.want)
+		}
+	}
+}
