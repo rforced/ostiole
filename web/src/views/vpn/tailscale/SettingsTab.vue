@@ -5,7 +5,7 @@ import ConfirmButton from '@/components/ConfirmButton.vue'
 import FormField from '@/components/FormField.vue'
 import SectionCard from '@/components/SectionCard.vue'
 import ToggleRow from '@/components/ToggleRow.vue'
-import { useAuthStore } from '@/stores/auth'
+import { adminOnly, useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 
 /** The one name a Tailscale interface may have; every tool assumes it. */
@@ -127,7 +127,15 @@ function addZone(zone: string) {
   <div v-if="!node" class="space-y-5">
     <SectionCard title="Tailscale" intro="This router is not on a tailnet.">
       <template v-if="!auth.readOnly" #actions>
-        <button type="button" class="btn-secondary" @click="join">Join a tailnet</button>
+        <button
+          type="button"
+          class="btn-secondary"
+          :disabled="!auth.isAdmin"
+          :title="auth.isAdmin ? undefined : adminOnly('join', 'a tailnet')"
+          @click="join"
+        >
+          Join a tailnet
+        </button>
       </template>
     </SectionCard>
   </div>
@@ -140,7 +148,8 @@ function addZone(zone: string) {
           variant="switch"
           label="Enabled"
           aria-label="Tailscale enabled"
-          :disabled="auth.readOnly"
+          :disabled="!auth.isAdmin"
+          :title="auth.isAdmin ? undefined : adminOnly('turn', 'Tailscale on or off')"
         />
       </template>
 
@@ -256,6 +265,8 @@ function addZone(zone: string) {
           description="The daemon stops on the next apply. The node stays in the admin console."
           :dependents="config.interfaceDependents(node.name)"
           :typed="node.name"
+          :disabled="!auth.isAdmin"
+          :title="auth.isAdmin ? undefined : adminOnly('delete', 'the Tailscale interface')"
           @confirm="config.removeInterface(node.name)"
         />
       </div>

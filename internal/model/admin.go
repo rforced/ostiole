@@ -32,6 +32,11 @@ func AdminChanges(old, next *Config) []string {
 	if !sameJSON(old.Updates, next.Updates) {
 		out = append(out, "updates")
 	}
+	if old.TailscaleEnabled() != next.TailscaleEnabled() {
+		// Turning it on adds a package source and runs a root job; turning
+		// it off logs out and deletes the node key.
+		out = append(out, "Tailscale on or off")
+	}
 	if old.Backup.Remote != next.Backup.Remote {
 		// A remote backup carries the accounts, password hashes included.
 		out = append(out, "remote backup")

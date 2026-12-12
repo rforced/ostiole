@@ -94,3 +94,46 @@ func TestAdminChanges(t *testing.T) {
 		t.Errorf("first configuration: %q", got)
 	}
 }
+
+func TestAdminChangesTailscale(t *testing.T) {
+	t.Parallel()
+	// state: nil has no Tailscale interface, else the interface's Enabled.
+	cfg := func(state *bool, ts *Tailscale) *Config {
+		c := Starter(StarterOptions{Hostname: "fw", LAN: "eth1", LANAddress: "10.0.0.1/24", WAN: "eth0"})
+		if state != nil {
+			c.Zones = append(c.Zones, Zone{Name: "tailnet"})
+			c.Interfaces = append(c.Interfaces, Interface{Name: TailscaleDevice, Zone: "tailnet", Enabled: *state, Tailscale: ts})
+		}
+		return c
+	}
+	yes, no := true, false
+	on, none := []string{"Tailscale on or off"}, []string(nil)
+	for _, tc := range []struct {
+		name      string
+		old, next *Config
+		want      []string
+	}{
+		{"the switch turned on", cfg(&no, &Tailscale{}), cfg(&yes, &Tailscale{}), on},
+		{"the switch turned off", cfg(&yes, &Tailscale{}), cfg(&no, &Tailscale{}), on},
+		{"an enabled interface added", cfg(nil, nil), cfg(&yes, &Tailscale{}), on},
+		{"a disabled interface added", cfg(nil, nil), cfg(&no, &Tailscale{}), none},
+		{"the interface deleted while on", cfg(&yes, &Tailscale{}), cfg(nil, nil), on},
+		{"the interface deleted while off", cfg(&no, &Tailscale{}), cfg(nil, nil), none},
+		{"routes and an exit node", cfg(&yes, &Tailscale{}), cfg(&yes, &Tailscale{
+			Port: 41641, AdvertiseRoutes: []string{"192.0.2.0/24"}, AdvertiseExitNode: true, AcceptRoutes: true,
+		}), none},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := AdminChanges(tc.old, tc.next); !slices.Equal(got, tc.want) {
+				t.Errorf("AdminChanges = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if got := AdminChanges(nil, cfg(&yes, &Tailscale{})); !slices.Contains(got, "Tailscale on or off") {
+		t.Errorf("first configuration with it on: %q", got)
+	}
+	if got := AdminChanges(nil, cfg(&no, &Tailscale{})); slices.Contains(got, "Tailscale on or off") {
+		t.Errorf("first configuration with it off: %q", got)
+	}
+}

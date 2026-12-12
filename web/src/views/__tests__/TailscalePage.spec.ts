@@ -4,13 +4,14 @@ import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import ConfirmButton from '@/components/ConfirmButton.vue'
-import { api } from '@/lib/api'
+import { api, type Session } from '@/lib/api'
 import type {
   Config,
   Tailscale,
   TailscaleLoginReply,
   TailscaleStatus as TsStatus,
 } from '@/lib/types.gen'
+import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import { emptyConfig, fixture, iface, must } from '@/test/fixtures'
 import PeersTab from '@/views/vpn/tailscale/PeersTab.vue'
@@ -253,6 +254,7 @@ describe('Tailscale SettingsTab', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
+    useAuthStore().user = { username: 'root', role: 'admin' } as Session
   })
 
   it('joins a tailnet with the daemon-owned defaults', async () => {
@@ -305,5 +307,42 @@ describe('Tailscale SettingsTab', () => {
 
     await wrapper.find('#ts-hostname').setValue('')
     expect('hostname' in must(must(store.tailscale).tailscale)).toBe(false)
+  })
+
+  it('leaves joining a tailnet to an administrator', async () => {
+    useAuthStore().user = { username: 'ops', role: 'operator' } as Session
+    const store = useConfigStore()
+    store.draft = config()
+    store.loaded = true
+    const wrapper = mount(SettingsTab, { global: { stubs } })
+
+    const join = wrapper.get('button')
+    expect(join.attributes('disabled')).toBeDefined()
+    expect(join.attributes('title')).toBe('Only an admin can join a tailnet.')
+    await join.trigger('click')
+    expect(store.tailscale).toBeNull()
+  })
+
+  it('leaves the switch and Delete to an administrator', () => {
+    const store = useConfigStore()
+    store.draft = config({ interfaces: [node()] })
+    store.loaded = true
+    const turnedOn = () => mount(SettingsTab, { global: { stubs } })
+
+    const admin = turnedOn()
+    expect(admin.get('input[role="switch"]').attributes('disabled')).toBeUndefined()
+    expect(admin.findComponent(ConfirmButton).props('disabled')).toBe(false)
+    expect(admin.findComponent(ConfirmButton).attributes('title')).toBeUndefined()
+
+    useAuthStore().user = { username: 'ops', role: 'operator' } as Session
+    const operator = turnedOn()
+    const toggle = operator.get('input[role="switch"]')
+    expect(toggle.attributes('disabled')).toBeDefined()
+    expect(toggle.element.closest('[title]')?.getAttribute('title')).toBe(
+      'Only an admin can turn Tailscale on or off.',
+    )
+    const del = operator.findComponent(ConfirmButton)
+    expect(del.props('disabled')).toBe(true)
+    expect(del.attributes('title')).toBe('Only an admin can delete the Tailscale interface.')
   })
 })
