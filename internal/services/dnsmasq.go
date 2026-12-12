@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -21,6 +20,7 @@ import (
 	"ostiole/internal/model"
 	"ostiole/internal/network"
 	"ostiole/internal/nft"
+	"ostiole/internal/procgroup"
 )
 
 // Paths and names.
@@ -923,5 +923,5 @@ func sealedDir(err error) bool {
 type execCommander struct{}
 
 func (execCommander) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+	return procgroup.Command(ctx, name, args...).CombinedOutput()
 }

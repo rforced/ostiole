@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"ostiole/internal/atomicfile"
+	"ostiole/internal/procgroup"
 )
 
 // Applier turns password logins over SSH on or off.
@@ -83,7 +84,7 @@ func (s System) path(p string) string {
 
 func (s System) run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	if s.Run == nil {
-		return exec.CommandContext(ctx, name, args...).CombinedOutput()
+		return procgroup.Command(ctx, name, args...).CombinedOutput()
 	}
 	return s.Run.Run(ctx, name, args...)
 }

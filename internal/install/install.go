@@ -30,6 +30,7 @@ import (
 	"ostiole/internal/logging"
 	"ostiole/internal/model"
 	"ostiole/internal/network"
+	"ostiole/internal/procgroup"
 	"ostiole/internal/store"
 	"ostiole/internal/sysctl"
 	"ostiole/internal/timezone"
@@ -212,7 +213,7 @@ type ExecSystemctl struct{}
 // systemd router: a native unit exists for every one of them, and the
 // ones Ostiole touches are masked as well as disabled.
 func (ExecSystemctl) Run(ctx context.Context, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "systemctl", args...)
+	cmd := procgroup.Command(ctx, "systemctl", args...)
 	cmd.Env = append(os.Environ(), "SYSTEMCTL_SKIP_SYSV=1")
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
@@ -1028,7 +1029,7 @@ type ExecRunner struct{}
 
 // Run implements Runner.
 func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+	return procgroup.Command(ctx, name, args...).CombinedOutput()
 }
 
 // HasNetworkd reports whether the systemd-networkd unit exists.

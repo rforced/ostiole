@@ -12,11 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+
+	"ostiole/internal/procgroup"
 
 	// The zone database is compiled in, so a name resolves the same way on
 	// a stripped image that never installed tzdata as it does on a full
@@ -104,7 +105,7 @@ func (s System) run(ctx context.Context, name string, args ...string) ([]byte, e
 	if s.Run != nil {
 		return s.Run.Run(ctx, name, args...)
 	}
-	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+	return procgroup.Command(ctx, name, args...).CombinedOutput()
 }
 
 // Apply sets the router's zone. It is idempotent, so callers set the zone

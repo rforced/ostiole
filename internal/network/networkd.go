@@ -8,7 +8,6 @@ import (
 	"maps"
 	"net/netip"
 	"os"
-	"os/exec"
 	"os/user"
 	"path/filepath"
 	"slices"
@@ -21,6 +20,7 @@ import (
 	"ostiole/internal/atomicfile"
 	"ostiole/internal/model"
 	"ostiole/internal/netlink"
+	"ostiole/internal/procgroup"
 )
 
 // Networkd renders systemd-networkd units. Ostiole owns every file in Dir
@@ -1012,5 +1012,5 @@ func networkdGID() (int, error) {
 type execCommander struct{}
 
 func (execCommander) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+	return procgroup.Command(ctx, name, args...).CombinedOutput()
 }

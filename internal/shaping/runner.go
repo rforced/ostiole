@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+
+	"ostiole/internal/procgroup"
 )
 
 // Runner abstracts the tc binary so the reconciler can be tested without
@@ -63,7 +65,7 @@ func (x *Exec) bin() string {
 func (x *Exec) run(ctx context.Context, op, stdin string, args ...string) ([]byte, error) {
 	argv := append(append([]string{}, x.Wrap...), x.bin())
 	argv = append(argv, args...)
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec // argv is fixed by the caller, never user input
+	cmd := procgroup.Command(ctx, argv[0], argv[1:]...)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
