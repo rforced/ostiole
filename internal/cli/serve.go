@@ -243,20 +243,24 @@ at your own.`,
 			// The distro package manager, driven from here so a router that
 			// nobody logs into still gets its security fixes. It exists
 			// even where it cannot be used, so the page can explain why.
+			// The runner for Tailscale's package is built just below, from the
+			// manager; an update that replaced tailscaled has it restarted.
+			var tsPackage *tspkg.Runner
 			packages := sysupdate.New(sysupdate.Options{
 				PackageManager: g.packageManager,
 				StateDir:       g.updatesDir(),
 				Root:           os.Geteuid() == 0,
 				Guard:          []string{tspkg.InstallUnit, tspkg.RemoveUnit, tspkg.RepoUnit},
+				AfterInstall:   func(ctx context.Context) { tsPackage.Restart(ctx) },
 				Log:            slog.Default(),
 			})
 			// Tailscale's package follows the setting: a committed apply
 			// leaves an order, and this carries it out as a job beside the
 			// updates. The guard keeps an update and a job apart.
-			tsPackage := &tspkg.Runner{
+			tsPackage = &tspkg.Runner{
 				Engine: eng, Store: eng.Store(), Backend: services.NewTailscale(g.configDir),
 				Jobs: tspkg.FromManager(packages), Host: tspkg.NewSystemHost(os.Geteuid() == 0),
-				Audit: g.audit(), Log: slog.Default(),
+				Daemon: tspkg.NewSystemDaemon(), Audit: g.audit(), Log: slog.Default(),
 			}
 			eng.OnCommit(tsPackage.Wake)
 			// An update that upgraded Ostiole itself restarted this

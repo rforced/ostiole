@@ -199,6 +199,7 @@ type Runner struct {
 	Backend Backend
 	Jobs    Jobs
 	Host    Host
+	Daemon  Daemon
 	Audit   *audit.Log
 	Log     *slog.Logger
 	// Interval is how often the orders are looked at, apart from a Wake; zero
@@ -280,6 +281,7 @@ func (r *Runner) Run(ctx context.Context) {
 	r.mu.Unlock()
 	if r.Host.Available() {
 		r.attach(ctx)
+		r.Restart(ctx)
 	}
 	interval := r.Interval
 	if interval <= 0 {

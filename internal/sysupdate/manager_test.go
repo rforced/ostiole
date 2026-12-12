@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -438,6 +439,194 @@ func TestCheckNowClaimsTheRouter(t *testing.T) {
 	}
 	if m.Status().Running {
 		t.Error("the check did not let go of the router")
+	}
+}
+
+// hookLog counts the calls of an AfterInstall hook and keeps what the router
+// said at each.
+type hookLog struct {
+	mu      sync.Mutex
+	calls   int
+	live    bool
+	limited bool
+	ran     time.Time
+}
+
+func (h *hookLog) hook(m func() *Manager) func(context.Context) {
+	return func(ctx context.Context) {
+		_, limited := ctx.Deadline()
+		var ran time.Time
+		if mgr := m(); mgr != nil {
+			ran = mgr.State.Snapshot().LastRun
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.calls++
+		h.live, h.limited, h.ran = ctx.Err() == nil, limited, ran
+	}
+}
+
+func (h *hookLog) count() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.calls
+}
+
+// afterInstallManager is a manager of this kind whose hook is h, with every
+// command run as a child of the test.
+func afterInstallManager(t *testing.T, manager string, run Runner, h *hookLog) *Manager {
+	t.Helper()
+	withSystemd(t, false)
+	var m *Manager
+	m = New(Options{PackageManager: manager, StateDir: t.TempDir(), Run: run, Root: true, Direct: true, Log: discard(),
+		AfterInstall: h.hook(func() *Manager { return m })})
+	return m
+}
+
+// An update can replace a binary the router is running, so whoever asked
+// to be told hears of every install, in every mode and for every manager,
+// and of none of the runs that installed nothing.
+func TestAfterInstallRunsOnceAfterEveryInstall(t *testing.T) {
+	h := &hookLog{}
+	m := afterInstallManager(t, "dnf", dnfRunner(t), h)
+	if _, err := m.CheckNow(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.RunScheduled(t.Context(), ModeManual, nil); err != nil {
+		t.Fatal(err)
+	}
+	if h.count() != 0 {
+		t.Fatalf("called after %d runs that installed nothing", h.count())
+	}
+
+	// A security install, a manual one by the button, and an install that
+	// fails: one call each.
+	if _, err := m.RunScheduled(t.Context(), ModeSecurity, nil); err != nil {
+		t.Fatal(err)
+	}
+	if h.count() != 1 {
+		t.Errorf("security install: %d calls", h.count())
+	}
+	if _, err := m.Apply(t.Context(), false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if h.count() != 2 {
+		t.Errorf("update by hand: %d calls", h.count())
+	}
+	failing := dnfRunner(t)
+	failing.code["dnf --setopt=*.countme=0 -y upgrade"] = 1
+	h = &hookLog{}
+	m = afterInstallManager(t, "dnf", failing, h)
+	if _, err := m.Apply(t.Context(), false, nil); err == nil {
+		t.Fatal("the install did not fail")
+	}
+	if h.count() != 1 || !h.live || !h.limited {
+		t.Errorf("failed install: %d calls, live %v, limited %v", h.count(), h.live, h.limited)
+	}
+	// The record is in before it is called, so the hook sees the router as
+	// the page will.
+	if h.ran.IsZero() {
+		t.Error("the hook ran before the install was recorded")
+	}
+
+	// Nothing to install is not an install.
+	h = &hookLog{}
+	m = afterInstallManager(t, "dnf", &fakeRunner{}, h)
+	if out, err := m.Apply(t.Context(), true, nil); err != nil || out != "nothing to install" || h.count() != 0 {
+		t.Errorf("nothing to install: %q, %v, %d calls", out, err, h.count())
+	}
+}
+
+func TestAfterInstallIsNotCutShortByTheCallerGivingUp(t *testing.T) {
+	h := &hookLog{}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	run := &sequencedRunner{inner: dnfRunner(t), before: func(line string) {
+		if strings.HasSuffix(line, "-y upgrade") {
+			cancel()
+		}
+	}}
+	m := afterInstallManager(t, "dnf", run, h)
+	_, _ = m.Apply(ctx, false, nil)
+	if h.count() != 1 || !h.live {
+		t.Errorf("%d calls, context alive %v", h.count(), h.live)
+	}
+}
+
+func TestAfterInstallRunsOnceForAnInstallOfSeveralCommands(t *testing.T) {
+	h := &hookLog{}
+	registry(t, "ostiole-tailscale\nelrepo\n")
+	run := dnfOwn(fixture(t, "dnf-check-update-own.txt"), fixture(t, "dnf-check-update-own-security.txt"))
+	m := afterInstallManager(t, "dnf", run, h)
+	if _, err := m.Apply(t.Context(), true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(upgrades(run)); got != 3 || h.count() != 1 {
+		t.Errorf("%d commands, %d calls", got, h.count())
+	}
+}
+
+func TestAfterInstallRunsForEveryManager(t *testing.T) {
+	aptRun := &fakeRunner{out: map[string]string{
+		"apt-get -q -s upgrade --with-new-pkgs": fixture(t, "apt-simulate.txt"),
+	}}
+	for name, run := range map[string]Runner{"apt-get": aptRun, "pacman": &fakeRunner{}} {
+		h := &hookLog{}
+		m := afterInstallManager(t, name, run, h)
+		if _, err := m.Apply(t.Context(), false, nil); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if h.count() != 1 {
+			t.Errorf("%s: %d calls", name, h.count())
+		}
+	}
+}
+
+// The hook set through Options is there before Reattach reads it, for an
+// update that is still going and for one that ended while the daemon was away.
+func TestAfterInstallIsCalledForAReattachedUpdate(t *testing.T) {
+	withSystemd(t, true)
+	const (
+		running  = "LoadState=loaded\nActiveState=activating\nSubState=start\nResult=success\nExecMainStatus=0\nInvocationID=ghi789\n"
+		finished = "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=ghi789\n"
+	)
+	run := dnfRunner(t)
+	run.say(showUnit, running)
+	run.say("journalctl --no-pager -o cat _SYSTEMD_INVOCATION_ID=ghi789", "Upgrading…")
+	h := &hookLog{}
+	var m *Manager
+	m = New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true, Log: discard(),
+		AfterInstall: h.hook(func() *Manager { return m })})
+	m.unit.poll = time.Millisecond
+
+	m.Reattach(t.Context())
+	if h.count() != 0 {
+		t.Fatal("called while the update still runs")
+	}
+	run.say(showUnit, finished)
+	waitUntil(t, func() bool { return !m.Status().Running })
+	if h.count() != 1 || h.ran.IsZero() {
+		t.Errorf("after the update was collected: %d calls, recorded at %v", h.count(), h.ran)
+	}
+
+	// It finished while nobody was looking.
+	h = &hookLog{}
+	run.say(showUnit, finished)
+	m = New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true, Log: discard(),
+		AfterInstall: h.hook(func() *Manager { return m })})
+	m.Reattach(t.Context())
+	if h.count() != 1 || h.ran.IsZero() {
+		t.Errorf("after a finished update: %d calls, recorded at %v", h.count(), h.ran)
+	}
+
+	// Nothing there, nothing to tell.
+	h = &hookLog{}
+	run.say(showUnit, "LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nInvocationID=\n")
+	m = New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true, Log: discard(),
+		AfterInstall: h.hook(func() *Manager { return m })})
+	m.Reattach(t.Context())
+	if h.count() != 0 {
+		t.Errorf("%d calls with no update", h.count())
 	}
 }
 

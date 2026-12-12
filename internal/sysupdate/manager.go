@@ -83,6 +83,8 @@ type Manager struct {
 	root bool
 	// guard is Options.Guard.
 	guard []string
+	// afterInstall is Options.AfterInstall.
+	afterInstall func(context.Context)
 
 	mu      sync.Mutex
 	running bool
@@ -113,7 +115,12 @@ type Options struct {
 	// another part of Ostiole that removes packages. A unit counts from its
 	// start until it has exited, whether it is a oneshot or a plain service.
 	Guard []string
-	Log   *slog.Logger
+	// AfterInstall is called once the packages may have changed: after every
+	// install, whatever the mode and the manager, and after Reattach has
+	// collected an update that outlived the daemon, with a time limit of its
+	// own.
+	AfterInstall func(context.Context)
+	Log          *slog.Logger
 }
 
 // New finds the package manager and reads what is known about it.
@@ -127,14 +134,15 @@ func New(o Options) *Manager {
 		log = slog.Default()
 	}
 	m := &Manager{
-		Run:    run,
-		State:  NewState(o.StateDir),
-		Log:    log,
-		Distro: distroName(),
-		unit:   transient{unit: TransientUnit, run: run},
-		direct: o.Direct,
-		root:   o.Root,
-		guard:  slices.Clone(o.Guard),
+		Run:          run,
+		State:        NewState(o.StateDir),
+		Log:          log,
+		Distro:       distroName(),
+		unit:         transient{unit: TransientUnit, run: run},
+		direct:       o.Direct,
+		root:         o.Root,
+		guard:        slices.Clone(o.Guard),
+		afterInstall: o.AfterInstall,
 	}
 	// Only root can raise a transient unit, and only a router with systemd
 	// has one to raise; everywhere else the command runs as a child and
@@ -356,12 +364,27 @@ func (m *Manager) install(ctx context.Context, security bool, exclude []string, 
 
 	out, err := m.runAll(ctx, cmds)
 	m.record(mode, out, err)
+	m.installed(ctx)
 	// What is waiting and whether the router wants a reboot have both
 	// changed, and the page should not have to be told twice.
 	if _, checkErr := m.Check(context.WithoutCancel(ctx)); checkErr != nil {
 		m.Log.Debug("could not re-check after an update", "err", checkErr)
 	}
 	return out, err
+}
+
+// afterInstallTimeout bounds the hook, which runs with the router claimed.
+const afterInstallTimeout = 2 * time.Minute
+
+// installed runs the AfterInstall hook. It runs whether or not the install
+// succeeded, since a failed transaction may still have replaced a binary.
+func (m *Manager) installed(ctx context.Context) {
+	if m.afterInstall == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), afterInstallTimeout)
+	defer cancel()
+	m.afterInstall(ctx)
 }
 
 // runAll runs each command in turn, whatever became of the one before. With
@@ -470,6 +493,7 @@ func (m *Manager) Reattach(ctx context.Context) {
 		out := m.unit.output(ctx, st.Invocation)
 		m.unit.clear(ctx)
 		m.record("", out, st.err())
+		m.installed(ctx)
 		return
 	}
 	m.mu.Lock()
@@ -483,6 +507,7 @@ func (m *Manager) Reattach(ctx context.Context) {
 		defer panics.Recover(m.Log, "system update")
 		out, err := m.collect(ctx)
 		m.record("", out, err)
+		m.installed(ctx)
 		if _, checkErr := m.Check(ctx); checkErr != nil {
 			m.Log.Debug("could not re-check after an update", "err", checkErr)
 		}
