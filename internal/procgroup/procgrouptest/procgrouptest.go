@@ -11,13 +11,19 @@ import (
 	"testing"
 )
 
-// Script writes an executable that prints its process ID and its process
-// group, and returns its path. Point a runner at it as the program.
+// Shell runs a Script. The script goes to it as an argument and is never
+// executed itself, since exec of a file that was just written fails with
+// "text file busy" while another goroutine's fork still holds it open.
+const Shell = "/bin/sh"
+
+// Script writes a shell script that prints its process ID and its process
+// group, and returns its path. Point a runner at Shell with this as its
+// first argument.
 func Script(t testing.TB) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "report-group")
-	body := "#!/bin/sh\necho $$\ncut -d' ' -f5 /proc/$$/stat\n"
-	if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
+	body := "echo $$\ncut -d' ' -f5 /proc/$$/stat\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path

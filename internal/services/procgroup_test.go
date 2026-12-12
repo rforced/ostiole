@@ -9,7 +9,7 @@ import (
 
 func TestTheServicesRunnerStartsItsChildInItsOwnGroup(t *testing.T) {
 	t.Parallel()
-	out, err := execCommander{}.Run(context.Background(), procgrouptest.Script(t))
+	out, err := execCommander{}.Run(context.Background(), procgrouptest.Shell, procgrouptest.Script(t))
 	if err != nil {
 		t.Fatal(err)
 	}

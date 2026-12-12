@@ -9,8 +9,8 @@ import (
 
 func TestTheNftRunnerStartsItsChildInItsOwnGroup(t *testing.T) {
 	t.Parallel()
-	x := &Exec{Bin: procgrouptest.Script(t)}
-	out, err := x.run(context.Background(), "check", "")
+	x := &Exec{Bin: procgrouptest.Shell}
+	out, err := x.run(context.Background(), "check", "", procgrouptest.Script(t))
 	if err != nil {
 		t.Fatal(err)
 	}

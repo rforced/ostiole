@@ -9,7 +9,7 @@ import (
 
 func TestTheInstallRunnerStartsItsChildInItsOwnGroup(t *testing.T) {
 	t.Parallel()
-	out, err := ExecRunner{}.Run(context.Background(), procgrouptest.Script(t))
+	out, err := ExecRunner{}.Run(context.Background(), procgrouptest.Shell, procgrouptest.Script(t))
 	if err != nil {
 		t.Fatal(err)
 	}

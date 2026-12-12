@@ -9,8 +9,8 @@ import (
 
 func TestTheTcRunnerStartsItsChildInItsOwnGroup(t *testing.T) {
 	t.Parallel()
-	x := &Exec{Bin: procgrouptest.Script(t)}
-	out, err := x.run(context.Background(), "qdisc show", "")
+	x := &Exec{Bin: procgrouptest.Shell}
+	out, err := x.run(context.Background(), "qdisc show", "", procgrouptest.Script(t))
 	if err != nil {
 		t.Fatal(err)
 	}
