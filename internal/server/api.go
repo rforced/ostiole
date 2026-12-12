@@ -42,6 +42,7 @@ import (
 	"ostiole/internal/notify"
 	"ostiole/internal/peerlog"
 	"ostiole/internal/policy"
+	"ostiole/internal/report"
 	"ostiole/internal/requestlog"
 	"ostiole/internal/services"
 	"ostiole/internal/smart"
@@ -163,6 +164,10 @@ type api struct {
 	waf    *wafTally
 	// seen remembers when each device was first seen; nil without DHCP.
 	seen *DevicesSeen
+	// reports keeps the status reports, in memory. began is when this api was
+	// built, from which the logs only in memory have known the router.
+	reports *report.Store
+	began   time.Time
 	// wafNotice is the day's WAF count, sent as a notice once a day.
 	wafNotice *wafNoticer
 	// requests keeps what the proxy answered; nil answers 503.
@@ -254,6 +259,7 @@ func (a *api) register(mux *router) {
 	a.registerSysUpdate(mux)
 	a.registerHost(mux)
 	a.registerNotify(mux)
+	a.registerReports(mux)
 	a.registerAIAsk(mux)
 	a.registerMetrics(mux)
 	a.registerOpenAPI(mux)

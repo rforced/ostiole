@@ -38,6 +38,7 @@ import (
 	"ostiole/internal/notify"
 	"ostiole/internal/panics"
 	"ostiole/internal/peerlog"
+	"ostiole/internal/report"
 	"ostiole/internal/requestlog"
 	"ostiole/internal/services"
 	"ostiole/internal/smart"
@@ -291,6 +292,8 @@ func build(d Deps) (http.Handler, *api) {
 	}
 	api.gatewayHistory = d.GatewayHistory
 	api.seen = d.DevicesSeen
+	api.reports = report.NewStore()
+	api.began = time.Now()
 	if d.WAFLog != nil {
 		api.waf = &wafTally{log: d.WAFLog, ready: d.WAFReadBack, keep: api.memoryKeep}
 		api.wafNotice = &wafNoticer{tally: api.waf}

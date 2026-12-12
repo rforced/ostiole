@@ -87,10 +87,6 @@ func hourIndex(at time.Time) int64 { return at.Unix() / 3600 }
 
 func hourStart(h int64) time.Time { return time.Unix(h*3600, 0).UTC() }
 
-// hourFloor is t at the start of its UTC hour, which is where the tally's
-// hours begin.
-func hourFloor(t time.Time) time.Time { return t.Truncate(time.Hour) }
-
 // retention is how long an hour is kept: what the logs keep, at most eight days.
 func (t *wafTally) retention() time.Duration {
 	keep := model.Logging{}.MemoryKeep()
@@ -330,4 +326,5 @@ func (a *api) clearWAF() {
 	if a.waf != nil {
 		a.waf.clear(cleared, lost, at)
 	}
+	a.clearReports()
 }

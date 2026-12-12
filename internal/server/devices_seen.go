@@ -382,4 +382,5 @@ func (a *api) clearDevicesSeen() {
 	if a.seen != nil {
 		a.seen.clear()
 	}
+	a.clearReports()
 }

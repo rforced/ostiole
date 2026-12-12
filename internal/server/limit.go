@@ -37,10 +37,11 @@ type window struct {
 // aiLimits are what one account or token may do, per bucket. Every window of
 // a bucket has to have room.
 var aiLimits = map[string][]window{
-	"ask":     {{6, time.Minute}, {60, time.Hour}},
-	"preview": {{30, time.Minute}},
-	"refresh": {{30, time.Hour}},
-	"test":    {{6, time.Minute}},
+	"ask":          {{6, time.Minute}, {60, time.Hour}},
+	"preview":      {{30, time.Minute}},
+	"refresh":      {{30, time.Hour}},
+	"report-build": {{10, time.Minute}},
+	"test":         {{6, time.Minute}},
 }
 
 // aiAsksInFlight is how many asks the daemon holds at once, whoever asks:
