@@ -138,19 +138,20 @@ func (t *Tailscale) Snapshot() (network.Files, error) {
 }
 
 // errTailscaleBusy is what an apply that changes Tailscale's files says
-// while a package job runs.
+// while the package is being installed or removed.
 var errTailscaleBusy = errors.New("Tailscale is being installed or removed; try again in a minute")
 
 // Preflight implements Preflighter. A missing daemon is no reason to refuse:
 // the package follows the setting after the apply is committed. One case is
-// refused, as a courtesy, so an apply is not made against a job that is about
-// to change what it needs.
+// refused, as a courtesy, so an apply is not made against an install or a
+// removal that is about to change what it needs. The repository job touches
+// neither the package nor the unit and is no reason to wait.
 func (t *Tailscale) Preflight(ctx context.Context, files network.Files) error {
 	current, err := t.Snapshot()
 	if err != nil {
 		return err
 	}
-	if !maps.Equal(current, files) && t.JobActive(ctx) {
+	if !maps.Equal(current, files) && t.pkgJobActive(ctx) {
 		return errTailscaleBusy
 	}
 	return nil
@@ -158,8 +159,8 @@ func (t *Tailscale) Preflight(ctx context.Context, files network.Files) error {
 
 // Apply implements network.Backend: write what changed, keep the unit in
 // step, and push the preferences. It installs and removes nothing: a
-// daemon that is not here, or a job at work, leaves the files written and
-// the unit alone, and Start brings it up later.
+// daemon that is not here, or an install or a removal at work, leaves the
+// files written and the unit alone, and Start brings it up later.
 func (t *Tailscale) Apply(ctx context.Context, files network.Files) error {
 	env, wanted := files[tailscaleEnvName]
 	current, err := t.Snapshot()
@@ -187,8 +188,8 @@ func (t *Tailscale) Apply(ctx context.Context, files network.Files) error {
 		}
 	}
 	// A CLI apply can pass preflight just before the daemon starts a job,
-	// so a job is looked for again here.
-	if !t.Installed(ctx) || t.JobActive(ctx) {
+	// so one is looked for again here.
+	if !t.Installed(ctx) || t.pkgJobActive(ctx) {
 		return nil
 	}
 	// The port and the log flag are the unit's own arguments, so only a

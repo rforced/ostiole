@@ -315,8 +315,8 @@ func TestTailscaleApplyDuringAJobStartsNothing(t *testing.T) {
 	}
 }
 
-// Preflight turns away only a change to Tailscale's files, and only while a
-// job runs.
+// Preflight turns away only a change to Tailscale's files, and only while the
+// package is installed or removed.
 func TestTailscalePreflightRefusesOnlyAChangeDuringAJob(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -327,7 +327,7 @@ func TestTailscalePreflightRefusesOnlyAChangeDuringAJob(t *testing.T) {
 	}{
 		{"a change during an install", []string{TailscaleInstallUnit}, true, true},
 		{"a change during a removal", []string{TailscaleRemoveUnit}, true, true},
-		{"a change during a repository job", []string{TailscaleRepoUnit}, true, true},
+		{"a change during a repository job", []string{TailscaleRepoUnit}, true, false},
 		{"no change during a job", []string{TailscaleRemoveUnit}, false, false},
 		{"a change with no job", nil, true, false},
 	} {
@@ -350,6 +350,23 @@ func TestTailscalePreflightRefusesOnlyAChangeDuringAJob(t *testing.T) {
 				t.Errorf("message = %q", err)
 			}
 		})
+	}
+}
+
+// The repository job rewrites a key, so a change to the preferences or the
+// port goes through, and is pushed, while it runs.
+func TestTailscaleApplyDuringTheRepositoryJobPushesThePreferences(t *testing.T) {
+	t.Parallel()
+	ts, cmd, run := tailscaleBackendWithJobs(t, TailscaleRepoUnit)
+	files := mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))
+	if err := ts.Preflight(t.Context(), files); err != nil {
+		t.Fatalf("Preflight = %v", err)
+	}
+	if err := ts.Apply(t.Context(), files); err != nil {
+		t.Fatal(err)
+	}
+	if !cmd.has("systemctl", "enable", "--now", TailscaleUnit) || !cmd.has("systemctl", "restart", TailscaleUnit) || len(run.calls) != 1 {
+		t.Errorf("the apply did not bring the daemon up: %v %v", cmd.calls, run.calls)
 	}
 }
 

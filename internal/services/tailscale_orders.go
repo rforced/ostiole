@@ -27,6 +27,10 @@ const (
 
 var tailscaleJobUnits = []string{TailscaleInstallUnit, TailscaleRemoveUnit, TailscaleRepoUnit}
 
+// tailscalePackageUnits are the jobs that change what is on the router. The
+// repository job rewrites a key and a source file that no apply reads.
+var tailscalePackageUnits = []string{TailscaleInstallUnit, TailscaleRemoveUnit}
+
 // TailscaleOrder is work a committed apply left for the package job.
 type TailscaleOrder struct {
 	Sum     string     `json:"sum"`
@@ -127,6 +131,17 @@ func (t *Tailscale) Applied() bool {
 // systemd so a console command sees a job the daemon started.
 func (t *Tailscale) JobActive(ctx context.Context) bool {
 	for _, unit := range tailscaleJobUnits {
+		if t.unitRunning(ctx, unit) {
+			return true
+		}
+	}
+	return false
+}
+
+// pkgJobActive reports whether an install or a removal is running: the jobs
+// an apply must not meet half way.
+func (t *Tailscale) pkgJobActive(ctx context.Context) bool {
+	for _, unit := range tailscalePackageUnits {
 		if t.unitRunning(ctx, unit) {
 			return true
 		}
