@@ -807,8 +807,11 @@ dnf)
 	rpm_summaries | grep -qF '<info@tailscale.com>' || fail "Tailscale's key is not in the rpm keyring"
 	[ "$(cat /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale)" = "$(script_key TAILSCALE_KEY)" ] ||
 		fail "the key file is not the one the release carries"
+	# The repository made mandatory and refreshed: with the file's own
+	# skip_if_unavailable=1 an unreadable one would only be skipped.
 	rc=0
-	dnf_ci -q check-update </dev/null >/tmp/ts-check.log 2>&1 || rc=$?
+	dnf_ci -q --repo=ostiole-tailscale --setopt=ostiole-tailscale.skip_if_unavailable=0 --refresh \
+		check-update </dev/null >/tmp/ts-check.log 2>&1 || rc=$?
 	case "$rc" in 0 | 100) ;; *) cat /tmp/ts-check.log; fail "dnf check-update could not read the repository unasked (exit $rc)" ;; esac
 	bystander_kept "the key rotation"
 
