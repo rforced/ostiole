@@ -3,6 +3,7 @@ package policy
 import (
 	"log/slog"
 	"net"
+	"net/netip"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -73,13 +74,100 @@ func TestPolicyRoutesThroughAGatewayOutsideTheNetworkAreOnLink(t *testing.T) {
 		}
 	}
 
-	// What the kernel holds is what the next pass asks for, so nothing is
-	// torn down and put back.
+	// What the kernel holds is what the next pass asks for, on-link marks
+	// included, so nothing is torn down and put back.
 	if changes := routeChanges(t, func() {
 		if err := inst.Sync(targets); err != nil {
 			t.Errorf("second sync: %v", err)
 		}
 	}); len(changes) != 0 {
+		t.Errorf("a pass with nothing to do made %d changes, the first %+v", len(changes), changes[0])
+	}
+}
+
+// A prefix that grows over the gateway or shrinks off it leaves the same
+// gateway and link, so only the on-link mark says the table's route is stale.
+func TestPolicyRoutesFollowTheOnLinkMarkWhenTheAddressChangesPrefix(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	wan0 := netnstest.Dummy(t, "wan0", "203.0.113.5/32")
+	wan1 := netnstest.Dummy(t, "wan1", "198.51.100.5/32")
+
+	cfg := &model.Config{
+		Version: model.SchemaVersion,
+		Gateways: []model.Gateway{
+			{Name: "alone", Enabled: true, Interface: "wan0", Address: "203.0.113.1"},
+			{Name: "second", Enabled: true, Interface: "wan1", Address: "198.51.100.1"},
+		},
+		GatewayGroups: []model.GatewayGroup{{Name: "both", Enabled: true, Members: []model.GatewayMember{
+			{Gateway: "alone"}, {Gateway: "second"},
+		}}},
+	}
+	hops := map[string]Hop{}
+	for _, g := range cfg.Gateways {
+		hops[g.Name] = Hop{Gateway: g.Name, Address: g.Address, Interface: g.Interface, Online: true}
+	}
+	inst := NewInstaller(slog.New(slog.DiscardHandler))
+	targets := Plan(cfg, hops)
+	table := func(name string) int {
+		t.Helper()
+		target, ok := targetByName(targets, name)
+		if !ok {
+			t.Fatalf("no target %s", name)
+		}
+		return target.Table
+	}
+	sync := func() {
+		t.Helper()
+		if err := inst.Sync(targets); err != nil {
+			t.Fatalf("sync: %v", err)
+		}
+	}
+	// check reads back whether wan0's route, and its hop of the shared route,
+	// are on-link, and that wan1's hop still is.
+	check := func(when string, wan0OnLink bool) {
+		t.Helper()
+		alone := tableRoutes(t, table("alone"))
+		if len(alone) != 1 || (alone[0].Flags&unix.RTNH_F_ONLINK != 0) != wan0OnLink {
+			t.Errorf("%s: the route through wan0 = %+v, want on-link %v", when, alone, wan0OnLink)
+		}
+		both := tableRoutes(t, table("both"))
+		if len(both) != 1 || len(both[0].MultiPath) != 2 {
+			t.Fatalf("%s: shared route = %+v", when, both)
+		}
+		for _, hop := range both[0].MultiPath {
+			want := wan0OnLink || hop.LinkIndex == wan1.Index
+			if hop.LinkIndex != wan0.Index && hop.LinkIndex != wan1.Index {
+				t.Errorf("%s: shared route has a hop on link %d", when, hop.LinkIndex)
+			}
+			if got := hop.Flags&unix.RTNH_F_ONLINK != 0; got != want {
+				t.Errorf("%s: hop %+v on-link = %v, want %v", when, hop, got, want)
+			}
+		}
+	}
+	// The new address goes on first: a link left with no IPv4 address has its
+	// routes flushed by the kernel, which would hide the stale mark.
+	reprefix := func(from, to string) {
+		t.Helper()
+		netnstest.AddAddr(t, wan0.Index, netip.MustParsePrefix(to))
+		if err := netlink.DeleteAddr(wan0.Index, netip.MustParsePrefix(from)); err != nil {
+			t.Fatalf("remove %s: %v", from, err)
+		}
+	}
+
+	sync()
+	check("a /32", true)
+
+	reprefix("203.0.113.5/32", "203.0.113.6/24")
+	sync()
+	check("a /24 around the gateway", false)
+
+	reprefix("203.0.113.6/24", "203.0.113.5/32")
+	sync()
+	check("a /32 again", true)
+
+	if changes := routeChanges(t, sync); len(changes) != 0 {
 		t.Errorf("a pass with nothing to do made %d changes, the first %+v", len(changes), changes[0])
 	}
 }
@@ -115,6 +203,41 @@ func TestALineRouteCutToOneHopCarriesThatHopsOnLinkMark(t *testing.T) {
 		}
 		if r.Flags&^unix.RTNH_F_ONLINK != 0 {
 			t.Errorf("%s: the copy carries the kernel's own bits: %+v", c.name, r)
+		}
+	}
+}
+
+// Routes differing in the on-link mark are different routes, whether it
+// sits on the route or on a hop; the kernel's own bits are not a difference.
+func TestSameRouteSeesTheOnLinkMarkAndNothingElseOfTheFlags(t *testing.T) {
+	t.Parallel()
+	single := func(flags int) *netlink.Route {
+		return &netlink.Route{Table: 100, Dst: defaultDst(unix.AF_INET), LinkIndex: 3, Gw: net.ParseIP("203.0.113.1"), Flags: flags}
+	}
+	multi := func(a, b int) *netlink.Route {
+		return &netlink.Route{Table: 100, Dst: defaultDst(unix.AF_INET), MultiPath: []netlink.Nexthop{
+			{LinkIndex: 3, Gw: net.ParseIP("203.0.113.1"), Flags: a},
+			{LinkIndex: 4, Gw: net.ParseIP("198.51.100.1"), Flags: b},
+		}}
+	}
+	const onLink, down = unix.RTNH_F_ONLINK, unix.RTNH_F_LINKDOWN | unix.RTNH_F_DEAD | unix.RTNH_F_OFFLOAD
+	for _, c := range []struct {
+		name string
+		a, b *netlink.Route
+		want bool
+	}{
+		{"single, mark differs", single(onLink), single(0), false},
+		{"single, mark kept", single(onLink), single(onLink | down), true},
+		{"single, kernel bits only", single(0), single(down), true},
+		{"multipath, first hop's mark differs", multi(onLink, 0), multi(0, 0), false},
+		{"multipath, second hop's mark differs", multi(0, 0), multi(0, onLink), false},
+		{"multipath, marks kept", multi(onLink, onLink), multi(onLink|down, onLink), true},
+	} {
+		if got := sameRoute(c.a, c.b); got != c.want {
+			t.Errorf("%s: sameRoute = %v, want %v", c.name, got, c.want)
+		}
+		if got := sameRoute(c.b, c.a); got != c.want {
+			t.Errorf("%s, reversed: sameRoute = %v, want %v", c.name, got, c.want)
 		}
 	}
 }

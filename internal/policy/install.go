@@ -517,6 +517,9 @@ func metric(r *netlink.Route) int {
 	return r.Priority
 }
 
+// sameRoute compares where a route leads and whether its next hops are
+// marked on-link, which changes alone when a prefix grows or shrinks around
+// a gateway. The kernel's own bits (linkdown, dead, offload) are left out.
 func sameRoute(a, b *netlink.Route) bool {
 	if a.Table != b.Table || routeType(a) != routeType(b) || !sameDst(a.Dst, b.Dst) {
 		return false
@@ -530,14 +533,19 @@ func sameRoute(a, b *netlink.Route) bool {
 		return false
 	}
 	if len(a.MultiPath) == 0 {
-		return a.LinkIndex == b.LinkIndex && a.Gw.Equal(b.Gw)
+		return a.LinkIndex == b.LinkIndex && a.Gw.Equal(b.Gw) && sameOnLink(a.Flags, b.Flags)
 	}
-	for i := range a.MultiPath {
-		if a.MultiPath[i].LinkIndex != b.MultiPath[i].LinkIndex || !a.MultiPath[i].Gw.Equal(b.MultiPath[i].Gw) {
+	for i, ha := range a.MultiPath {
+		hb := b.MultiPath[i]
+		if ha.LinkIndex != hb.LinkIndex || !ha.Gw.Equal(hb.Gw) || !sameOnLink(ha.Flags, hb.Flags) {
 			return false
 		}
 	}
 	return true
+}
+
+func sameOnLink(a, b int) bool {
+	return a&unix.RTNH_F_ONLINK == b&unix.RTNH_F_ONLINK
 }
 
 // routeType normalises the route type: an ordinary route is asked for with
