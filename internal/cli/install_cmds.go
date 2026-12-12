@@ -873,10 +873,24 @@ func settleRevert(ctx context.Context) (armed, reverting bool) {
 
 // keepHandover is what follows a handover whose addresses all came back: it
 // disarms the revert and finishes the install, unless the timer got there
-// first.
+// first or another session confirmed in the meantime.
 func keepHandover(ctx context.Context, g *globals, out io.Writer) error {
-	if armed, reverting := settleRevert(ctx); !armed || reverting {
+	armed, reverting := settleRevert(ctx)
+	switch {
+	case reverting:
 		fmt.Fprintln(out, "addresses kept, but the revert had already started: the previous network manager is coming back")
+		return nil
+	case !armed:
+		rec, err := install.LoadTakeoverRecord(g.configDir)
+		if err != nil {
+			return err
+		}
+		if rec != nil && install.HandoverHolds(ctx, handoverSystemctl, rec.Managers) {
+			// That confirm finishes the install.
+			fmt.Fprintln(out, "addresses kept: another session confirmed the handover, systemd-networkd in charge")
+			return nil
+		}
+		fmt.Fprintln(out, "addresses kept, but the revert had already run: the previous network manager has the addresses again")
 		return nil
 	}
 	fmt.Fprintln(out, "addresses kept, systemd-networkd in charge")

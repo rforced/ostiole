@@ -44,15 +44,22 @@ func TestAHandoverThatLostTheRaceIsNotConfirmed(t *testing.T) {
 	}
 }
 
+// An install whose timer is gone when it looks says which of three things
+// happened: its revert is running, another session confirmed, or the revert
+// already ran and the previous manager has the addresses.
 func TestAnInstallThatLostTheRaceDoesNotSayAddressesWereKept(t *testing.T) {
 	for _, c := range []struct {
-		name   string
-		active map[string]bool
-		kept   bool
+		name    string
+		active  map[string]bool
+		says    string
+		removes bool
 	}{
-		{"the timer is armed", map[string]bool{install.NetworkdUnit: true, revertTimer: true}, true},
-		{"the timer already fired", map[string]bool{install.NetworkdUnit: true}, false},
-		{"its revert has begun", map[string]bool{install.NetworkdUnit: true, revertTimer: true, install.RevertTimerUnit + ".service": true}, false},
+		{"the timer is armed", map[string]bool{install.NetworkdUnit: true, revertTimer: true}, "addresses kept, systemd-networkd in charge", true},
+		{"its revert has begun", map[string]bool{install.NetworkdUnit: true, revertTimer: true, install.RevertTimerUnit + ".service": true}, "the revert had already started", false},
+		{"its revert is running, the timer stopped", map[string]bool{install.NetworkdUnit: true, install.RevertTimerUnit + ".service": true}, "the revert had already started", false},
+		{"another session confirmed", map[string]bool{install.NetworkdUnit: true}, "another session confirmed the handover", false},
+		{"the revert already ran", map[string]bool{"NetworkManager.service": true}, "the revert had already run: the previous network manager has the addresses again", false},
+		{"the revert already ran and networkd stopped", map[string]bool{}, "the revert had already run", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := &handoverWorld{active: c.active}
@@ -61,12 +68,14 @@ func TestAnInstallThatLostTheRaceDoesNotSayAddressesWereKept(t *testing.T) {
 			if err := keepHandover(cmd.Context(), g, out); err != nil {
 				t.Fatal(err)
 			}
-			says := strings.Contains(out.String(), "addresses kept, systemd-networkd in charge")
-			if says != c.kept {
+			if !strings.Contains(out.String(), c.says) {
+				t.Errorf("output = %q, want it to say %q", out, c.says)
+			}
+			if kept := strings.Contains(out.String(), "addresses kept, systemd-networkd in charge"); kept != c.removes {
 				t.Errorf("output = %q", out)
 			}
-			if !c.kept && (len(w.started) != 0 || !strings.Contains(out.String(), "coming back")) {
-				t.Errorf("output = %q, started %v", out, w.started)
+			if finished := len(w.started) != 0; finished != c.removes {
+				t.Errorf("started %v, want the finish unit only when this install confirmed: %v", w.started, c.removes)
 			}
 		})
 	}
