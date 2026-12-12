@@ -237,16 +237,29 @@ apt_installed_from_tailscale() {
 		END { exit !found }'
 }
 
-# tailscale_key_check holds the pin to what Tailscale serves: the key the
-# script carries is the fingerprint it names, and that is the key
-# pkgs.tailscale.com hands out today. A rotation turns this red, which is
-# the alert: nothing watches for one.
-tailscale_key_check() {
-	step "the Tailscale key the script carries is the pinned one, and the one Tailscale serves"
+# ensure_gpg puts gpg on a router that has none. The installs above run
+# without it, which is what the armored key file is for.
+ensure_gpg() {
 	command -v gpg >/dev/null 2>&1 || case "$(manager)" in
 	dnf) pkg_install gnupg2 ;;
 	*) pkg_install gnupg ;;
 	esac
+}
+
+# primary_keys lists the fingerprint of every primary key in a key file.
+primary_keys() {
+	GNUPGHOME="$1" gpg --batch --show-keys --with-colons "$2" 2>/dev/null |
+		awk -F: '$1 == "pub" { want = 1; next } $1 == "fpr" && want { print $10; want = 0 }'
+}
+
+# tailscale_key_check holds the pin to what Tailscale serves: the key the
+# script carries is the fingerprint it names, and that is the one key
+# pkgs.tailscale.com hands out today. During a rotation it may hand out two,
+# which fails here as well. This is the alert for a rotation: nothing
+# watches for one.
+tailscale_key_check() {
+	step "the Tailscale key the script carries is the pinned one, and the one Tailscale serves"
+	ensure_gpg
 	keys=$(mktemp -d)
 	chmod 700 "$keys"
 	pinned=$(sed -n 's/^TAILSCALE_KEY_FPR=\([0-9A-F]*\).*/\1/p' /tmp/install.sh)
@@ -255,9 +268,9 @@ tailscale_key_check() {
 	curl -fsSL --max-time 60 -o "$keys/served.asc" https://pkgs.tailscale.com/stable/fedora/repo.gpg ||
 		fail "could not fetch the key pkgs.tailscale.com serves"
 	for k in embedded served; do
-		fpr=$(GNUPGHOME="$keys" gpg --batch --show-keys --with-colons "$keys/$k.asc" 2>/dev/null |
-			awk -F: '$1 == "fpr" { print $10; exit }')
-		[ "$fpr" = "$pinned" ] || fail "the $k Tailscale key is ${fpr:-unreadable}, the pin is $pinned"
+		found=$(primary_keys "$keys" "$keys/$k.asc")
+		[ "$found" = "$pinned" ] ||
+			fail "the $k Tailscale key file holds: $(printf '%s' "$found" | tr '\n' ' ')(want only $pinned)"
 	done
 	rm -rf "$keys"
 }

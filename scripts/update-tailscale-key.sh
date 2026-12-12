@@ -21,7 +21,27 @@ trap 'rm -rf "$work"' EXIT
 export GNUPGHOME="$work/gnupg"
 mkdir -m 700 "$GNUPGHOME"
 
-# fingerprint, expiry and user ids of the first key in a file, armored or not.
+# primaries lists the fingerprint of every primary key in a file, armored or not.
+primaries() {
+	gpg --batch --show-keys --with-colons "$1" 2>/dev/null |
+		awk -F: '$1 == "pub" { want = 1; next } $1 == "fpr" && want { print $10; want = 0 }'
+}
+
+# only_key prints the fingerprint of the one primary key a file holds. A file
+# with another is shown whole and stops the run: during a rotation Tailscale
+# may serve two, and pinning the first would hide the other.
+only_key() {
+	keys=$(primaries "$1")
+	count=$(printf '%s' "$keys" | grep -c . || true)
+	if [ "$count" -ne 1 ]; then
+		echo "$1 holds $count primary keys:" >&2
+		printf '%s\n' "$keys" | sed 's/^/  /' >&2
+		return 1
+	fi
+	printf '%s\n' "$keys"
+}
+
+# expiry and user ids of the one key in a file, with its fingerprint.
 describe() {
 	gpg --batch --show-keys --with-colons "$1" 2>/dev/null | awk -F: '
 		$1 == "pub" && !pub { pub = 1; expires = $7 }
@@ -39,9 +59,9 @@ for copy in $copies; do
 	[ -n "$reference" ] || reference="$work/copy$n"
 	printf '%s\t%s\n' "$site/$copy" "$(describe "$work/copy$n")"
 done
-fingerprint=$(describe "$reference" | cut -f1)
+fingerprint=$(only_key "$reference") || exit 1
 case "$fingerprint" in
-'' | *[!0-9A-F]*) echo "no fingerprint in $reference" >&2; exit 1 ;;
+*[!0-9A-F]*) echo "no fingerprint in $reference" >&2; exit 1 ;;
 esac
 [ "${#fingerprint}" = 40 ] || { echo "no fingerprint in $reference" >&2; exit 1; }
 
@@ -59,10 +79,10 @@ printf '%s\t%s\n' keys.openpgp.org "$(describe "$work/openpgp.asc")"
 want_uid=$(describe "$reference" | cut -f3)
 [ -n "$want_uid" ] || { echo "the key has no user id" >&2; exit 1; }
 for f in "$work"/copy* "$work/ubuntu.asc" "$work/openpgp.asc"; do
-	line=$(describe "$f")
-	[ "$(printf '%s' "$line" | cut -f1)" = "$fingerprint" ] ||
-		{ echo "$f is another key: $line" >&2; exit 1; }
-	uid=$(printf '%s' "$line" | cut -f3)
+	got=$(only_key "$f") || exit 1
+	[ "$got" = "$fingerprint" ] || { echo "$f is another key: $got" >&2; exit 1; }
+	uid=$(describe "$f" | cut -f3)
+	[ -n "$uid" ] || [ "$f" = "$work/openpgp.asc" ] || { echo "$f carries no user id" >&2; exit 1; }
 	[ -z "$uid" ] || [ "$uid" = "$want_uid" ] ||
 		{ echo "$f carries another user id: $uid" >&2; exit 1; }
 done
@@ -91,7 +111,7 @@ awk -v pin="$work/pin" '
 
 sed -n "/^TAILSCALE_KEY='/,/^-----END PGP PUBLIC KEY BLOCK-----'\$/p" "$work/install.sh" |
 	sed "s/^TAILSCALE_KEY='//; s/'\$//" >"$work/written.asc"
-[ "$(describe "$work/written.asc" | cut -f1)" = "$fingerprint" ] ||
+[ "$(only_key "$work/written.asc")" = "$fingerprint" ] ||
 	{ echo "the block written is not $fingerprint; install.sh is untouched" >&2; exit 1; }
 cat "$work/install.sh" >"$script"
 echo "pinned Tailscale's key $fingerprint"
