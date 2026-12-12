@@ -95,7 +95,7 @@ var (
 	warnKinds = newWordList(
 		"table-missing", "fallback-ruleset", "apply-undone", "logs", "ssh-settings", "kernel-settings", "foreign-tables",
 		"conflicting-services", "service-down", "interface-missing", "dhcp-interface-off", "keepalive-no-endpoint",
-		"enforce-exempt-outside", "anti-lockout-block-private", "alias-empty", "gateway-down", "gateway-slow",
+		"enforce-exempt-outside", "anti-lockout-block-private", "management-public-no-mfa", "alias-empty", "gateway-down", "gateway-slow",
 		"gateway-lossy", "forwarding-off", "tc-missing", "drive-failing", "remote-backup-failed", "remote-backup-expiry",
 		"certificate", "certificate-names", "ddns", "challenges-limited", "update-rolled-back", "kernel-unsupported",
 		"notify-failed", "log-files", "discovery-overrun", "clock-unsynchronised", "clock-unsigned", "os-updates",

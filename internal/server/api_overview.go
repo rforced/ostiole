@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"ostiole/internal/auth"
 	"ostiole/internal/ddns"
 	"ostiole/internal/engine"
 	"ostiole/internal/feeds"
@@ -755,6 +756,22 @@ func unitState(s string) string {
 	}
 }
 
+// publicWithoutSecondStep reports whether any address on the internet can
+// reach the web UI's sign-in, through an external zone with anti-lockout on
+// and no list of sources, while an administrator has neither an
+// authenticator app nor a passkey.
+func (a *api) publicWithoutSecondStep(cfg *model.Config) bool {
+	if a.auth == nil {
+		return false
+	}
+	open := slices.ContainsFunc(cfg.Zones, func(z model.Zone) bool {
+		return z.External && z.AntiLockout.Enabled && len(z.AntiLockout.Sources) == 0 && len(cfg.ZoneInterfaces(z.Name)) > 0
+	})
+	return open && slices.ContainsFunc(a.auth.Usernames(), func(name string) bool {
+		return a.auth.Role(name) == auth.RoleAdmin && !a.auth.HasMFA(name)
+	})
+}
+
 // warnings collects everything the admin should look at: rulesets and
 // services that compete with Ostiole, interfaces that went missing, and
 // services the configuration asks for but the router is not running.
@@ -889,6 +906,13 @@ func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status,
 				Title: "Keepalive is set on peers that call in",
 				Detail: "Once a peer that calls in leaves, the router keeps sending handshakes to its last address. " +
 					"Set Keepalive to 0 on " + strings.Join(peers, ", ") + " under VPN › WireGuard › Peers.",
+			})
+		}
+		if a.publicWithoutSecondStep(cfg) {
+			out = append(out, Warning{
+				Kind: "management-public-no-mfa", Level: "warn",
+				Title:  "The web UI answers on the internet without a second step",
+				Detail: "Add an authenticator app or a passkey under Account.",
 			})
 		}
 		if alias, ok := exemptClientsOutside(cfg); ok {
