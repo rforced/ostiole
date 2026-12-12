@@ -1,0 +1,106 @@
+package network
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"testing"
+)
+
+// replyCmd answers `systemctl is-active` with a fixed output and error and
+// records what else is run.
+type replyCmd struct {
+	fakeCmd
+	out string
+	err error
+}
+
+func (r *replyCmd) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if name == "systemctl" && len(args) == 2 && args[0] == "is-active" {
+		return []byte(r.out), r.err
+	}
+	return r.fakeCmd.Run(ctx, name, args...)
+}
+
+func autoWith(t *testing.T, out string, err error) (*Auto, *replyCmd) {
+	t.Helper()
+	cmd := &replyCmd{out: out, err: err}
+	return &Auto{Networkd: &Networkd{LinkExists: allLinks, Dir: t.TempDir(), Cmd: cmd}, Log: slog.New(slog.DiscardHandler)}, cmd
+}
+
+// A systemctl that answered tells the stack's state; one that was killed or
+// timed out printed nothing, and that is an error, never "stopped".
+func TestAutoTellsAStoppedNetworkdFromAFailedCheck(t *testing.T) {
+	t.Parallel()
+	exit3 := errors.New("exit status 3")
+	for _, tc := range []struct {
+		name   string
+		out    string
+		err    error
+		active bool
+		failed bool
+	}{
+		{"active", "active\n", nil, true, false},
+		{"inactive", "inactive\n", exit3, false, false},
+		{"failed", "failed\n", exit3, false, false},
+		{"activating", "activating\n", exit3, false, false},
+		{"killed", "", errors.New("signal: interrupt"), false, true},
+		{"timed out", "", context.DeadlineExceeded, false, true},
+		{"no bus", "Failed to connect to bus: No such file or directory\n", errors.New("exit status 1"), false, true},
+		{"active but failing", "active\n", exit3, false, true},
+		{"silent success", "", nil, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a, _ := autoWith(t, tc.out, tc.err)
+			active, err := a.Active(context.Background())
+			if active != tc.active || (err != nil) != tc.failed {
+				t.Errorf("Active = %v, %v; want %v, failed=%v", active, err, tc.active, tc.failed)
+			}
+		})
+	}
+}
+
+// With networkd cleanly stopped there is nothing of Ostiole's to put back:
+// the snapshot is nil, which a revert leaves alone. A check that failed has
+// no snapshot at all, so the apply stops before it changes anything.
+func TestAutoSnapshotNilWhenStoppedAndAnErrorWhenUnknown(t *testing.T) {
+	t.Parallel()
+	a, _ := autoWith(t, "inactive\n", errors.New("exit status 3"))
+	if files, err := a.Snapshot(); err != nil || files != nil {
+		t.Errorf("stopped: Snapshot = %#v, %v; want nil, nil", files, err)
+	}
+	a, _ = autoWith(t, "", errors.New("signal: hangup"))
+	if files, err := a.Snapshot(); err == nil || files != nil {
+		t.Errorf("unknown: Snapshot = %#v, %v; want an error", files, err)
+	}
+	a, _ = autoWith(t, "active\n", nil)
+	if files, err := a.Snapshot(); err != nil || files == nil {
+		t.Errorf("running: Snapshot = %#v, %v; want the (empty) set, not nil", files, err)
+	}
+}
+
+// A failed check is no reason to skip the units as if networkd were
+// stopped, nor to start networkctl against it.
+func TestAutoApplyAndRenewFailOnAFailedCheck(t *testing.T) {
+	t.Parallel()
+	a, cmd := autoWith(t, "", errors.New("signal: terminated"))
+	files := Files{"00-ostiole-eth0.network": "x"}
+	if err := a.Apply(context.Background(), files); err == nil {
+		t.Error("Apply returned nil after a check that failed")
+	}
+	if err := a.Renew(context.Background(), "eth0", false); err == nil || errors.Is(err, ErrNotRunning) {
+		t.Errorf("Renew = %v, want the check's error, not ErrNotRunning", err)
+	}
+	if a.Name() != "none" {
+		t.Errorf("Name = %q after a check that failed", a.Name())
+	}
+	for _, c := range cmd.calls {
+		if c[0] == "networkctl" {
+			t.Errorf("networkctl called after a failed check: %v", c)
+		}
+	}
+	if snap, _ := a.Networkd.Snapshot(); len(snap) != 0 {
+		t.Error("units written after a failed check")
+	}
+}

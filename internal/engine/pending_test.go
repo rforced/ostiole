@@ -173,6 +173,60 @@ func TestACancelledPreflightIsTheCancellation(t *testing.T) {
 	}
 }
 
+// idleNet is a network backend that is not running: its snapshot is nil,
+// which means it was not driven, not that it held no files.
+type idleNet struct{ fakeNet }
+
+func (f *idleNet) Snapshot() (network.Files, error) { return nil, nil }
+
+// A network stack that was not running before the apply has nothing to go
+// back to, so neither a revert nor a recovery after a restart applies an
+// empty set to it, which would delete every unit if it has started since.
+func TestAnIdleNetworkIsLeftAloneByARevertAndARecovery(t *testing.T) {
+	t.Parallel()
+	st := store.New(t.TempDir())
+	fr := &fakeRunner{}
+	idle := &idleNet{fakeNet{files: network.Files{}}}
+	e := New(st, fr, idle, slog.New(slog.DiscardHandler))
+	ctx := context.Background()
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	applied := len(idle.applies)
+
+	if _, err := e.Apply(ctx, cfg("next"), ApplyOptions{ConfirmTimeout: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := st.ReadState(store.PendingFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec struct {
+		Network network.Files `json:"network"`
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil || rec.Network != nil {
+		t.Fatalf("record network = %#v, %v; want null", rec.Network, err)
+	}
+	if err := e.Revert(ctx, tester); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(idle.applies) - applied; got != 1 {
+		t.Errorf("the network was applied %d times by the apply and its revert, want 1", got)
+	}
+
+	if _, err := e.Apply(ctx, cfg("again"), ApplyOptions{ConfirmTimeout: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	applied = len(idle.applies)
+	next := New(st, fr, idle, slog.New(slog.DiscardHandler))
+	if undone, err := next.Recover(ctx); err != nil || !undone {
+		t.Fatalf("Recover = %v, %v", undone, err)
+	}
+	if len(idle.applies) != applied {
+		t.Error("the recovery applied files to a network that was not running")
+	}
+}
+
 // A draft read before another apply would undo that apply, so it is
 // refused, also when the other apply was `ostiole apply` in another
 // process.

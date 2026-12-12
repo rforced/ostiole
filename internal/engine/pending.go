@@ -163,9 +163,9 @@ func (e *Engine) snapshot(r *record) error {
 		if err != nil {
 			return fmt.Errorf("%s snapshot: %w", what, err)
 		}
-		if files == nil {
-			files = network.Files{}
-		}
+		// Nil stays nil: it is a backend that was not running, which a
+		// revert leaves alone, where an empty set would have it delete
+		// every file it owns. The others return an empty set, never nil.
 		*into = files
 		return nil
 	}
