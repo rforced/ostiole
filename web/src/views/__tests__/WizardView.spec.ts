@@ -144,6 +144,33 @@ describe('WizardView modes', () => {
     expect(w.text()).toContain('The web UI and SSH stay open on this interface.')
   })
 
+  // A VPS with one NIC and a tunnel is still a server with one interface.
+  it('leaves out the tunnels, dialled links and bridge ports no interface can be set up on', async () => {
+    const w = await page([
+      eth0,
+      fixture<LiveLink>({ name: 'wg0', kind: 'wireguard', addresses: ['10.66.0.1/24'] }),
+      fixture<LiveLink>({ name: 'tailscale0', kind: 'tun', addresses: ['100.64.0.7/32'] }),
+      fixture<LiveLink>({ name: 'ppp0', kind: 'ppp', addresses: ['203.0.113.5/32'] }),
+      fixture<LiveLink>({ name: 'eth1', kind: 'ether', master: 'br0', addresses: [] }),
+      fixture<LiveLink>({ name: 'lo', kind: 'loopback', addresses: ['127.0.0.1/8'] }),
+    ])
+    expect(radio(w, 'Single interface').element.checked).toBe(true)
+    expect(radio(w, 'Router').attributes('disabled')).toBeDefined()
+    const options = w.findAll('#single-interface option').map((o) => o.attributes('value'))
+    expect(options).toEqual(['', 'eth0'])
+  })
+
+  it('offers the same links for the router', async () => {
+    const w = await page([
+      eth0,
+      eth2,
+      fixture<LiveLink>({ name: 'wg0', kind: 'wireguard', addresses: ['10.66.0.1/24'] }),
+    ])
+    expect(radio(w, 'Router').element.checked).toBe(true)
+    const options = w.findAll('#wan option').map((o) => o.attributes('value'))
+    expect(options).toEqual(['', 'eth0', 'eth2'])
+  })
+
   it('asks for the router as it always did', async () => {
     const w = await page([eth0, eth2])
     await w.get('#hostname').setValue('edge')

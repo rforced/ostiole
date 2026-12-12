@@ -51,7 +51,14 @@ const busy = ref('')
 /** Set once the apply is confirmed, while the status is re-read. */
 const finishing = ref(false)
 
-const candidates = computed(() => links.value.filter((l) => l.kind !== 'loopback' && !l.wireless))
+// What the router's own seed leaves out (internal/install/seed.go): a daemon or a bridge owns these.
+const SKIPPED_KINDS = new Set(['loopback', 'wireguard', 'ppp'])
+const TAILSCALE_DEVICE = 'tailscale0'
+const candidates = computed(() =>
+  links.value.filter(
+    (l) => !SKIPPED_KINDS.has(l.kind) && l.name !== TAILSCALE_DEVICE && !l.master && !l.wireless,
+  ),
+)
 const single = computed(() => mode.value === 'single')
 const canPreview = computed(() =>
   single.value
