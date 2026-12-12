@@ -196,6 +196,48 @@ export function settingsText(e: unknown, { saved = false, keyless = false } = {}
   return sentence(e.message)
 }
 
+/** One sentence for each reason a summary of a status report failed. */
+const SUMMARY_FAILED: Record<string, string> = {
+  auth: 'The endpoint refused the key.',
+  quota: 'The endpoint says the account is out of credit.',
+  upstream: 'The endpoint did not answer properly.',
+  timeout: 'The endpoint did not answer in time.',
+  model_unavailable: 'The endpoint does not know this model.',
+  too_large: "The report is larger than the model's context.",
+  request_refused: 'The endpoint refused the request.',
+  endpoint_refused: "This router does not send to the endpoint's address.",
+  unknown_host: "The endpoint's name does not resolve.",
+  canceled: 'The request was cancelled.',
+  guard: 'Ostiole stopped the summary before sending it.',
+  refused: "The model's provider declined to answer.",
+  truncated_reply: 'The model ran out of room before it finished.',
+  bad_reply: "The model's answer could not be used.",
+}
+
+/** What a failed summary says, whatever the reason was. */
+export function summaryFailure(reason: string) {
+  return `The summary could not be made. ${SUMMARY_FAILED[reason] ?? 'The reason is not known.'}`
+}
+
+/** What a refused request for a summary says. A stale preview is not one: it carries the new text. */
+export function summaryRefusal(e: ApiError) {
+  switch (e.code) {
+    case 'ai_off':
+      return OFF_TEXT
+    case 'not_set_up':
+      return 'The AI assistant is not set up. An administrator can finish it under System › General.'
+    case 'report_ai_off':
+      return 'Status report summaries are turned off. An administrator can turn them on under System › General.'
+    case 'summary_busy':
+      return 'A summary of this report is already being made.'
+  }
+  if (e.status === 404) return 'That report is no longer kept.'
+  if (e.status === 429) {
+    return `Too many summaries, or the assistant is busy. Try again in ${e.retryAfter > 0 ? waitText(e.retryAfter) : 'a minute'}.`
+  }
+  return sentence(e.message)
+}
+
 const SLOTS = [
   ['source', 'alias'],
   ['source', 'portAlias'],

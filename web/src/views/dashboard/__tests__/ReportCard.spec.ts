@@ -86,13 +86,21 @@ describe('ReportCard', () => {
     expect(text).toContain('attention')
     expect(text).toContain(`${new Date('2026-12-12T07:00:00Z').toLocaleString()}, daily`)
     expect(text).not.toContain('Older')
+    expect(text).not.toContain('AI summary')
   })
 
-  it('words a quiet report as ok', () => {
+  it('says when the last report has an AI summary, and words a quiet one as ok', () => {
     const w = mountCard({
-      reports: [entry({ level: 'ok', trigger: 'run-now', title: 'Daily report: all quiet' })],
+      reports: [
+        entry({
+          summarised: true,
+          level: 'ok',
+          trigger: 'run-now',
+          title: 'Daily report: all quiet',
+        }),
+      ],
     })
-    expect(w.get('dl').text()).toContain(', run now')
+    expect(w.get('dl').text()).toContain(', run now, with an AI summary')
     expect(w.get('dl .badge').text()).toBe('ok')
     expect(w.get('dl .badge').classes()).toContain('badge-ok')
   })
@@ -191,5 +199,12 @@ describe('ReportCard', () => {
       await flushPromises()
       expect(w.find('[role=alert]').exists()).toBe(false)
     })
+  })
+
+  it('asks for the list again when the dialog has made a summary', async () => {
+    const w = mountCard({ reports: [entry()] })
+    dialog(w).vm.$emit('summarised', full())
+    await flushPromises()
+    expect(w.emitted('changed')).toHaveLength(1)
   })
 })

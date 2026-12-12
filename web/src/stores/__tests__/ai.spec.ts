@@ -10,7 +10,15 @@ import type {
   Config,
   Rule,
 } from '@/lib/types.gen'
-import { SELF_SIGNED, failureText, settingsText, useAiStore } from '@/stores/ai'
+import {
+  OFF_TEXT,
+  SELF_SIGNED,
+  failureText,
+  settingsText,
+  summaryFailure,
+  summaryRefusal,
+  useAiStore,
+} from '@/stores/ai'
 import { useConfigStore } from '@/stores/config'
 import { fixture, must } from '@/test/fixtures'
 
@@ -1153,5 +1161,65 @@ describe('AI store, status report summaries', () => {
       basedOn: '2026-12-10T09:00:00Z',
     })
     expect(ai.settings?.report).toBe(true)
+  })
+
+  it.each([
+    ['timeout', 'The summary could not be made. The endpoint did not answer in time.'],
+    ['quota', 'The summary could not be made. The endpoint says the account is out of credit.'],
+    ['guard', 'The summary could not be made. Ostiole stopped the summary before sending it.'],
+    ['bad_reply', "The summary could not be made. The model's answer could not be used."],
+    [
+      'truncated_reply',
+      'The summary could not be made. The model ran out of room before it finished.',
+    ],
+    ['something_new', 'The summary could not be made. The reason is not known.'],
+  ])('says why a summary failed with %s in one sentence', (reason, text) => {
+    expect(summaryFailure(reason)).toBe(text)
+  })
+
+  it('has a sentence for every reason the router names', () => {
+    const reasons = [
+      'auth',
+      'quota',
+      'upstream',
+      'timeout',
+      'model_unavailable',
+      'too_large',
+      'request_refused',
+      'endpoint_refused',
+      'unknown_host',
+      'canceled',
+      'guard',
+      'refused',
+      'truncated_reply',
+      'bad_reply',
+    ]
+    for (const reason of reasons) {
+      expect(summaryFailure(reason)).not.toContain('not known')
+    }
+  })
+
+  it('words a refused summary by its code, and points at an administrator where one must act', () => {
+    const refused = (status: number, code: string, retryAfter = 0) => {
+      const e = new ApiError(status, 'router words', [], code)
+      e.retryAfter = retryAfter
+      return summaryRefusal(e)
+    }
+    expect(refused(409, 'ai_off')).toBe(OFF_TEXT)
+    expect(refused(409, 'not_set_up')).toBe(
+      'The AI assistant is not set up. An administrator can finish it under System › General.',
+    )
+    expect(refused(409, 'report_ai_off')).toBe(
+      'Status report summaries are turned off. An administrator can turn them on under System › General.',
+    )
+    expect(refused(429, 'summary_busy')).toBe('A summary of this report is already being made.')
+    expect(refused(404, 'not_found')).toBe('That report is no longer kept.')
+    expect(refused(429, 'rate_limited', 90)).toBe(
+      'Too many summaries, or the assistant is busy. Try again in 2 minutes.',
+    )
+    expect(refused(429, 'rate_limited')).toBe(
+      'Too many summaries, or the assistant is busy. Try again in a minute.',
+    )
+    expect(refused(503, 'unavailable')).toBe('Router words.')
   })
 })

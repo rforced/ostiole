@@ -107,11 +107,14 @@ const error = computed(() => run.error.value || view.error.value)
         />
       </dd>
       <dt>Built</dt>
-      <dd>{{ formatWhen(last.at) }}, {{ TRIGGERS[last.trigger] }}</dd>
+      <dd>
+        {{ formatWhen(last.at) }}, {{ TRIGGERS[last.trigger]
+        }}<template v-if="last.summarised">, with an AI summary</template>
+      </dd>
     </dl>
     <p v-else class="text-ink-muted">No report since the router started.</p>
     <ErrorLine v-if="error" class="mt-2">{{ error }}</ErrorLine>
 
-    <ReportDialog v-model:open="open" :report="shown" />
+    <ReportDialog v-model:open="open" :report="shown" @summarised="emit('changed')" />
   </SectionCard>
 </template>
