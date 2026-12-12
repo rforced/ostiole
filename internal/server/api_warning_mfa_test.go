@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"testing"
 	"time"
 
@@ -54,7 +56,7 @@ func TestWarnsWhenAnAdminHasNoSecondStepOnAPublicZone(t *testing.T) {
 	s := newPublicSite(t)
 	w := s.warning()
 	if w == nil || w.Level != "warn" || w.Title != "The web UI answers on the internet without a second step" ||
-		w.Detail != "Add an authenticator app or a passkey under Account." {
+		w.Detail != "An administrator has no authenticator app or passkey. They can add one under Account." {
 		t.Fatalf("warning = %+v", w)
 	}
 
@@ -71,8 +73,10 @@ func TestWarnsWhenAnAdminHasNoSecondStepOnAPublicZone(t *testing.T) {
 	}
 }
 
-// Only an account that can change the configuration counts: an operator or
-// a viewer with no second step is not what the warning is about.
+// Only an administrator counts: it is the account that can hand out accounts
+// and run commands as root, which mayChange keeps from an operator. An
+// operator can change rules too, so this is the line the warning draws, not a
+// claim that an operator's sign-in does not matter.
 func TestMissingSecondStepWarnsOnlyForAdministrators(t *testing.T) {
 	t.Parallel()
 	s := newPublicSite(t)
@@ -138,4 +142,52 @@ func TestPublicNoSecondStepWarningNeedsAccounts(t *testing.T) {
 	if w := warning(Overview{Warnings: ws}, "management-public-no-mfa"); w != nil {
 		t.Errorf("an api without accounts warned: %+v", w)
 	}
+}
+
+// The dashboard is readable by a viewer, and the warning tells of how an
+// administrator's account opens, so it is shown to administrators alone. One
+// of them is told when it is theirs.
+func TestSecondStepWarningIsShownToAdministratorsOnly(t *testing.T) {
+	t.Parallel()
+	g := newGuardServer(t)
+	if rec := g.apply(t, "127.0.0.1:4000", guardConfig(model.AntiLockout{Enabled: true}, model.AntiLockout{Enabled: true})); rec.Code != http.StatusOK {
+		t.Fatalf("apply: %d %s", rec.Code, rec.Body)
+	}
+	overview := func(session string) *Warning {
+		t.Helper()
+		rec := g.sendAs(t, session, "192.0.2.1:4000", guardWAN, http.MethodGet, "/api/v1/overview", nil)
+		var ov Overview
+		if err := json.Unmarshal(rec.Body.Bytes(), &ov); rec.Code != http.StatusOK || err != nil {
+			t.Fatalf("overview: %d %s (%v)", rec.Code, rec.Body, err)
+		}
+		return warning(ov, "management-public-no-mfa")
+	}
+	check := func(who, session, detail string) {
+		t.Helper()
+		switch w := overview(session); {
+		case detail == "" && w != nil:
+			t.Errorf("%s was shown the warning: %+v", who, w)
+		case detail != "" && (w == nil || w.Detail != detail):
+			t.Errorf("%s: warning = %+v, want %q", who, w, detail)
+		}
+	}
+	admin := g.session
+	bob := g.sessionOf(t, "bob", auth.RoleAdmin)
+	operator := g.sessionOf(t, "carol", auth.RoleOperator)
+	viewer := g.sessionOf(t, "dave", auth.RoleViewer)
+
+	both := "You and 1 other administrator have no authenticator app or passkey. Add yours under Account."
+	check("admin, with bob", admin, both)
+	check("bob, with admin", bob, both)
+	check("an operator", operator, "")
+	check("a viewer", viewer, "")
+
+	s := &publicSite{as: g.auth}
+	s.secondStep(t, "bob")
+	check("the one administrator without", admin, "You have no authenticator app or passkey. Add one under Account.")
+	check("the administrator who has one", bob, "An administrator has no authenticator app or passkey. They can add one under Account.")
+	check("a viewer, with one administrator without", viewer, "")
+
+	s.secondStep(t, "admin")
+	check("admin, once every administrator has one", admin, "")
 }

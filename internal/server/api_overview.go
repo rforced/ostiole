@@ -310,7 +310,7 @@ func (a *api) overview(w http.ResponseWriter, r *http.Request) error {
 	}
 	units := a.readUnits(ctx, cfg)
 	ov.Services = a.serviceStates(ctx, cfg, units)
-	ov.Warnings = a.warnings(ctx, cfg, st, ov.Services, ov.Interfaces, units)
+	ov.Warnings = a.forReader(r, a.warnings(ctx, cfg, st, ov.Services, ov.Interfaces, units))
 	writeJSON(w, http.StatusOK, ov)
 	return nil
 }
@@ -759,21 +759,77 @@ func unitState(s string) string {
 	}
 }
 
-// publicWithoutSecondStep reports whether any address on the internet can
-// reach the web UI's sign-in, through an external zone with anti-lockout on
-// and no list of sources, while an administrator has neither an
-// authenticator app nor a passkey. A web port of 0 is one anti-lockout does
-// not open, so the zone leaves the sign-in out of reach.
-func (a *api) publicWithoutSecondStep(cfg *model.Config) bool {
+// warnNoSecondStep is the kind of the warning that an administrator signs in
+// to a web UI open to the internet with a password alone.
+const warnNoSecondStep = "management-public-no-mfa"
+
+// publicWithoutSecondStep names the administrators with neither an
+// authenticator app nor a passkey when any address on the internet can reach
+// the web UI's sign-in: an external zone with an interface has anti-lockout
+// on and no list of sources, and the web port is one it opens.
+func (a *api) publicWithoutSecondStep(cfg *model.Config) []string {
 	if a.auth == nil || cfg.System.Management.WebPort == 0 {
-		return false
+		return nil
 	}
 	open := slices.ContainsFunc(cfg.Zones, func(z model.Zone) bool {
 		return z.External && z.AntiLockout.Enabled && len(z.AntiLockout.Sources) == 0 && len(cfg.ZoneInterfaces(z.Name)) > 0
 	})
-	return open && slices.ContainsFunc(a.auth.Usernames(), func(name string) bool {
-		return a.auth.Role(name) == auth.RoleAdmin && !a.auth.HasMFA(name)
-	})
+	if !open {
+		return nil
+	}
+	return a.adminsWithoutSecondStep()
+}
+
+// adminsWithoutSecondStep names the administrator accounts that sign in with
+// a password alone.
+func (a *api) adminsWithoutSecondStep() []string {
+	var out []string
+	for _, name := range a.auth.Usernames() {
+		if a.auth.Role(name) == auth.RoleAdmin && !a.auth.HasMFA(name) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// secondStepDetail says who has no second step. The reader is the account
+// reading it, whom it addresses as "you"; empty for a reader it does not
+// know, as in a notice.
+func secondStepDetail(missing []string, reader string) string {
+	const lack = " have no authenticator app or passkey."
+	switch n := len(missing); {
+	case reader != "" && slices.Contains(missing, reader) && n == 1:
+		return "You have no authenticator app or passkey. Add one under Account."
+	case reader != "" && slices.Contains(missing, reader) && n == 2:
+		return "You and 1 other administrator" + lack + " Add yours under Account."
+	case reader != "" && slices.Contains(missing, reader):
+		return fmt.Sprintf("You and %d other administrators", n-1) + lack + " Add yours under Account."
+	case n == 1:
+		return "An administrator has no authenticator app or passkey. They can add one under Account."
+	default:
+		return fmt.Sprintf("%d administrators", n) + lack + " They can add one under Account."
+	}
+}
+
+// forReader fits the warnings to who reads them. The one about accounts
+// without a second step is for administrators only, since it tells of how an
+// administrator's account opens, and it speaks to the reader when theirs is
+// one of them. An operator's or a viewer's overview does not carry it.
+func (a *api) forReader(r *http.Request, ws []Warning) []Warning {
+	i := slices.IndexFunc(ws, func(w Warning) bool { return w.Kind == warnNoSecondStep })
+	if i < 0 {
+		return ws
+	}
+	p, ok := a.caller(r)
+	if !ok || !p.Role.Allows(auth.RoleAdmin) {
+		return slices.Delete(ws, i, i+1)
+	}
+	reader := p.Name
+	if p.Token {
+		reader = p.Owner
+	}
+	ws[i].Detail = secondStepDetail(a.adminsWithoutSecondStep(), reader)
+	return ws
 }
 
 // warnings collects everything the admin should look at: rulesets and
@@ -917,11 +973,11 @@ func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status,
 					"Set Keepalive to 0 on " + strings.Join(peers, ", ") + " under VPN › WireGuard › Peers.",
 			})
 		}
-		if a.publicWithoutSecondStep(cfg) {
+		if missing := a.publicWithoutSecondStep(cfg); len(missing) > 0 {
 			out = append(out, Warning{
-				Kind: "management-public-no-mfa", Level: "warn",
+				Kind: warnNoSecondStep, Level: "warn",
 				Title:  "The web UI answers on the internet without a second step",
-				Detail: "Add an authenticator app or a passkey under Account.",
+				Detail: secondStepDetail(missing, ""),
 			})
 		}
 		if alias, ok := exemptClientsOutside(cfg); ok {

@@ -666,6 +666,7 @@ type guardServer struct {
 	session string
 	store   *store.Store
 	fake    *nfttest.Fake
+	auth    *auth.Service
 }
 
 func newGuardServer(t *testing.T) *guardServer {
@@ -687,10 +688,30 @@ func newGuardServer(t *testing.T) *guardServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &guardServer{h: h, session: sess.ID, store: st, fake: fake}
+	return &guardServer{h: h, session: sess.ID, store: st, fake: fake, auth: as}
 }
 
 func (g *guardServer) send(t *testing.T, remote, local, method, path string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	return g.sendAs(t, g.session, remote, local, method, path, body)
+}
+
+// sessionOf signs an account in, making it first when it does not exist.
+func (g *guardServer) sessionOf(t *testing.T, name string, role auth.Role) string {
+	t.Helper()
+	if _, ok := g.auth.Account(name); !ok {
+		if err := g.auth.CreateUser(name, testPassword, role); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sess, err := g.auth.Login(name, testPassword, "192.0.2.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sess.ID
+}
+
+func (g *guardServer) sendAs(t *testing.T, session, remote, local, method, path string, body any) *httptest.ResponseRecorder {
 	t.Helper()
 	var rdr io.Reader
 	if body != nil {
@@ -702,7 +723,7 @@ func (g *guardServer) send(t *testing.T, remote, local, method, path string, bod
 	}
 	req := guardRequest(method, path, rdr, remote, local)
 	req.Header.Set(RequestHeader, RequestHeaderValue)
-	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: g.session})
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: session})
 	rec := httptest.NewRecorder()
 	g.h.ServeHTTP(rec, req)
 	return rec
