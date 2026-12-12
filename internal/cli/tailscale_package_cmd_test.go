@@ -42,6 +42,7 @@ type tsFixture struct {
 	printed      string // what the install script prints
 	haveTailsc   bool
 	haveTailscd  bool
+	shieldsDown  bool  // the turn-off did not put the shields up
 	stateAtStop  *bool // whether the state file existed when the child was stopped
 	stateAtShell *bool // whether it existed when the script ran
 	setupOpts    []services.SetupOptions
@@ -76,8 +77,9 @@ func newTSFixture(t *testing.T) *tsFixture {
 			f.log("remove-unit")
 			return f.removeErr
 		},
-		spawn: f.spawn,
-		now:   func() time.Time { return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC) },
+		spawn:     f.spawn,
+		shieldsUp: func() bool { return !f.shieldsDown },
+		now:       func() time.Time { return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC) },
 
 		stateDir: filepath.Join(tmp, "lib"), cacheDir: filepath.Join(tmp, "cache"), runDir: filepath.Join(tmp, "run"),
 		socketWait: 30 * time.Millisecond, settleWait: 30 * time.Millisecond, poll: time.Millisecond,
@@ -266,19 +268,21 @@ func TestTailscalePackageLogoutWords(t *testing.T) {
 		want   string // the start of the recorded word
 		logout int    // logout calls made
 		spawn  bool   // the logout daemon was started
+		reason string // part of why a logout was not attempted
 	}{
-		{"logged in", func(*tsFixture) {}, "ok", 1, true},
-		{"never logged in", func(f *tsFixture) { f.states = []string{"NeedsLogin"} }, "skipped", 0, true},
-		{"never started", func(f *tsFixture) { f.states = []string{"NoState"} }, "skipped", 0, true},
-		{"a daemon still reading its state", func(f *tsFixture) { f.states = []string{"NoState", "NoState", "Running"} }, "ok", 1, true},
-		{"stopped but holding a key", func(f *tsFixture) { f.states = []string{"Stopped"} }, "ok", 1, true},
-		{"one try fails", func(f *tsFixture) { f.logoutErrs = []error{boom} }, "ok", 2, true},
-		{"both tries fail", func(f *tsFixture) { f.logoutErrs = []error{boom, boom} }, "failed: logout said no", 2, true},
-		{"the shields cannot go up", func(f *tsFixture) { f.setErr = boom }, "failed: set said no", 0, true},
-		{"the status cannot be read", func(f *tsFixture) { f.statusErr = boom }, "failed: exit status 1", 0, true},
-		{"the daemon never opens its socket", func(f *tsFixture) { f.noSocket = true }, "failed: tailscaled did not come up", 0, true},
-		{"no tailscaled", func(f *tsFixture) { f.haveTailscd = false }, "not attempted", 0, false},
-		{"no tailscale", func(f *tsFixture) { f.haveTailsc = false }, "not attempted", 0, false},
+		{"logged in", func(*tsFixture) {}, "ok", 1, true, ""},
+		{"never logged in", func(f *tsFixture) { f.states = []string{"NeedsLogin"} }, "skipped", 0, true, ""},
+		{"never started", func(f *tsFixture) { f.states = []string{"NoState"} }, "skipped", 0, true, ""},
+		{"a daemon still reading its state", func(f *tsFixture) { f.states = []string{"NoState", "NoState", "Running"} }, "ok", 1, true, ""},
+		{"stopped but holding a key", func(f *tsFixture) { f.states = []string{"Stopped"} }, "ok", 1, true, ""},
+		{"one try fails", func(f *tsFixture) { f.logoutErrs = []error{boom} }, "ok", 2, true, ""},
+		{"both tries fail", func(f *tsFixture) { f.logoutErrs = []error{boom, boom} }, "failed: logout said no", 2, true, ""},
+		{"the shields cannot go up", func(f *tsFixture) { f.setErr = boom }, "failed: set said no", 0, true, ""},
+		{"the status cannot be read", func(f *tsFixture) { f.statusErr = boom }, "failed: exit status 1", 0, true, ""},
+		{"the daemon never opens its socket", func(f *tsFixture) { f.noSocket = true }, "failed: tailscaled did not come up", 0, true, ""},
+		{"no tailscaled", func(f *tsFixture) { f.haveTailscd = false }, "not attempted", 0, false, "tailscaled is not on this router"},
+		{"no tailscale", func(f *tsFixture) { f.haveTailsc = false }, "not attempted", 0, false, "tailscaled is not on this router"},
+		{"the shields were not confirmed up", func(f *tsFixture) { f.shieldsDown = true }, "not attempted", 0, false, "shields were not confirmed up"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newTSFixture(t)
@@ -291,6 +295,9 @@ func TestTailscalePackageLogoutWords(t *testing.T) {
 				t.Errorf("logout = %q, want %q", got, tc.want)
 			} else if strings.Contains(got, "\n") || strings.Contains(got, "second line") {
 				t.Errorf("logout word is more than one line: %q", got)
+			}
+			if got := f.doc().LastRemoval.Reason; !strings.Contains(got, tc.reason) || (tc.reason == "") != (got == "") {
+				t.Errorf("reason = %q, want one with %q", got, tc.reason)
 			}
 			if f.logouts != tc.logout {
 				t.Errorf("logout called %d times, want %d", f.logouts, tc.logout)
@@ -309,6 +316,37 @@ func TestTailscalePackageLogoutWords(t *testing.T) {
 				t.Errorf("the removal stopped short: %v", f.events)
 			}
 		})
+	}
+}
+
+// With no word that the shields went up the daemon is never started on the
+// node's state. The state still goes and the package still follows, and the
+// job says why the tailnet was not told, once in its output and in
+// package.json, where a retry that finds no state keeps it.
+func TestTailscalePackageSaysWhyTheTailnetWasNotTold(t *testing.T) {
+	f := newTSFixture(t)
+	f.writeState()
+	f.shieldsDown = true
+	var stderr bytes.Buffer
+	f.p.stderr = &stderr
+	f.scriptErr = errors.New("the package manager refused")
+	if err := f.p.remove(t.Context()); err == nil {
+		t.Fatal("a failed script step was not an error")
+	}
+	if got := stderr.String(); !strings.Contains(got, "the tailnet was not told") || !strings.Contains(got, "shields were not confirmed up") {
+		t.Errorf("job output = %q", got)
+	}
+	first := f.doc().LastRemoval
+	if first.Logout != "not attempted" || !strings.Contains(first.Reason, "shields") {
+		t.Fatalf("lastRemoval = %+v", first)
+	}
+
+	f.scriptErr = nil
+	if err := f.p.remove(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.doc().LastRemoval; got.Logout != first.Logout || got.Reason != first.Reason {
+		t.Errorf("the retry replaced %+v with %+v", first, got)
 	}
 }
 

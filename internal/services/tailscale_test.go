@@ -524,8 +524,90 @@ func TestTailscaleTurnOffPutsShieldsUpFirst(t *testing.T) {
 			if !cmd.has("systemctl", "disable", "--now", TailscaleUnit) {
 				t.Errorf("unit not stopped: %v", cmd.calls)
 			}
+			// What the removal job reads: the shields went up, or nobody knows.
+			if got, want := ts.ShieldsUp(), tc.shield && tc.setErr == nil; got != want {
+				t.Errorf("ShieldsUp = %v, want %v", got, want)
+			}
 		})
 	}
+}
+
+// The record is of the latest turn-off: a failed call or a stopped daemon
+// wipes what an earlier one left, and an apply that starts the daemon, which
+// sets its shields down, wipes it too.
+func TestTailscaleShieldsRecordFollowsTheLatestChange(t *testing.T) {
+	t.Parallel()
+	stale := func(t *testing.T, ts *Tailscale) {
+		t.Helper()
+		if err := os.WriteFile(ts.path(tailscaleShieldsName), []byte("up\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	on := func(t *testing.T, ts *Tailscale) {
+		t.Helper()
+		if err := ts.Apply(t.Context(), mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("a call that fails", func(t *testing.T) {
+		t.Parallel()
+		ts, cmd, run := tailscaleBackend(t)
+		on(t, ts)
+		stale(t, ts)
+		cmd.active, run.err = true, errors.New("socket gone")
+		if err := ts.Apply(t.Context(), network.Files{}); err != nil {
+			t.Fatal(err)
+		}
+		if ts.ShieldsUp() {
+			t.Error("the record outlived a call that failed")
+		}
+	})
+	t.Run("a daemon that is not running", func(t *testing.T) {
+		t.Parallel()
+		ts, cmd, _ := tailscaleBackend(t)
+		on(t, ts)
+		stale(t, ts)
+		cmd.active = false
+		if err := ts.Apply(t.Context(), network.Files{}); err != nil {
+			t.Fatal(err)
+		}
+		if ts.ShieldsUp() {
+			t.Error("the record outlived a daemon that was not running")
+		}
+	})
+	t.Run("a turn-on", func(t *testing.T) {
+		t.Parallel()
+		ts, cmd, _ := tailscaleBackend(t)
+		on(t, ts)
+		cmd.active = true
+		if err := ts.Apply(t.Context(), network.Files{}); err != nil || !ts.ShieldsUp() {
+			t.Fatalf("shields not recorded: %v", err)
+		}
+		// An undo of that turn-off replays the previous files.
+		on(t, ts)
+		if ts.ShieldsUp() {
+			t.Error("the record outlived an apply that turned Tailscale on")
+		}
+	})
+	t.Run("Start", func(t *testing.T) {
+		t.Parallel()
+		ts, _, _ := tailscaleBackend(t)
+		on(t, ts)
+		stale(t, ts)
+		if err := ts.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if ts.ShieldsUp() {
+			t.Error("the record outlived a Start")
+		}
+	})
+	t.Run("a router that never joined a tailnet has none", func(t *testing.T) {
+		t.Parallel()
+		ts, _, _ := tailscaleBackend(t)
+		if ts.ShieldsUp() {
+			t.Error("a record out of nowhere")
+		}
+	})
 }
 
 // Not parallel: it swaps where the package's own unit file is looked for.

@@ -79,7 +79,9 @@ type tsPackage struct {
 	setup      func(ctx context.Context, o services.SetupOptions) error
 	removeUnit func(ctx context.Context) error
 	spawn      func(ctx context.Context, stderr io.Writer, bin string, args ...string) (tsChild, error)
-	now        func() time.Time
+	// shieldsUp says the turn-off put the node's shields up.
+	shieldsUp func() bool
+	now       func() time.Time
 
 	stateDir, cacheDir, runDir string
 
@@ -100,9 +102,10 @@ func newTSPackage(g *globals, cmd *cobra.Command) *tsPackage {
 		removeUnit: func(ctx context.Context) error {
 			return services.RemoveTailscale(ctx, run, "/etc/systemd/system")
 		},
-		spawn:    spawnTailscaled,
-		now:      time.Now,
-		stateDir: tailscaleStateDir, cacheDir: tailscaleCacheDir, runDir: tailscaleLogoutDir,
+		spawn:     spawnTailscaled,
+		shieldsUp: services.NewTailscale(g.configDir).ShieldsUp,
+		now:       time.Now,
+		stateDir:  tailscaleStateDir, cacheDir: tailscaleCacheDir, runDir: tailscaleLogoutDir,
 		socketWait: 10 * time.Second, settleWait: 10 * time.Second, poll: 250 * time.Millisecond,
 		callLimit: 20 * time.Second, stopGrace: 5 * time.Second,
 	}
@@ -116,9 +119,13 @@ type tsPackageFile struct {
 	LastRemoval *tsRemoval `json:"lastRemoval,omitempty"`
 }
 
+// tsRemoval is the last removal. Logout is one of "ok", "skipped", "not
+// attempted" and "failed: why", so a page can tell them apart; Reason says why
+// a logout was not attempted.
 type tsRemoval struct {
 	At     time.Time `json:"at"`
 	Logout string    `json:"logout"`
+	Reason string    `json:"reason,omitempty"`
 }
 
 func (p *tsPackage) docPath() string {
@@ -200,7 +207,10 @@ func (p *tsPackage) remove(ctx context.Context) error {
 			return fmt.Errorf("stop %s: %w: %s", services.TailscaleUnit, err, strings.TrimSpace(string(out)))
 		}
 	}
-	logout := p.logout(ctx)
+	logout, reason := p.logout(ctx)
+	if logout == logoutNotAttempted {
+		fmt.Fprintf(p.stderr, "the tailnet was not told: %s\n", reason)
+	}
 	for _, dir := range []string{p.stateDir, p.cacheDir} {
 		if err := os.RemoveAll(dir); err != nil {
 			return err
@@ -211,10 +221,10 @@ func (p *tsPackage) remove(ctx context.Context) error {
 		if logout == "" {
 			logout = logoutSkipped
 			if doc.LastRemoval != nil && doc.LastRemoval.Logout != "" {
-				logout = doc.LastRemoval.Logout
+				logout, reason = doc.LastRemoval.Logout, doc.LastRemoval.Reason
 			}
 		}
-		doc.LastRemoval = &tsRemoval{At: p.now().UTC(), Logout: logout}
+		doc.LastRemoval = &tsRemoval{At: p.now().UTC(), Logout: logout, Reason: reason}
 	}); err != nil {
 		return err
 	}
@@ -236,22 +246,30 @@ func (p *tsPackage) unitExists(ctx context.Context) bool {
 	return err == nil
 }
 
-// logout tells the tailnet this node is gone and returns the word for it. The
-// empty word means there was no state to log out of.
-func (p *tsPackage) logout(ctx context.Context) string {
+// logout tells the tailnet this node is gone and returns the word for it, and
+// for a logout that was not attempted, why. The empty word means there was no
+// state to log out of.
+func (p *tsPackage) logout(ctx context.Context) (word, reason string) {
 	state := filepath.Join(p.stateDir, "tailscaled.state")
 	if _, err := os.Stat(state); errors.Is(err, fs.ErrNotExist) {
-		return ""
+		return "", ""
 	}
 	daemon, cli := p.find("tailscaled"), p.find("tailscale")
 	if daemon == "" || cli == "" {
-		return logoutNotAttempted
+		return logoutNotAttempted, "tailscaled is not on this router"
+	}
+	// The daemon runs in userspace on the live state, and until its own
+	// preferences land it would pass a peer's connection to this router's
+	// loopback, past nftables. It starts only on a state whose shields the
+	// turn-off put up.
+	if !p.shieldsUp() {
+		return logoutNotAttempted, "the shields were not confirmed up when Tailscale was turned off"
 	}
 	if err := os.RemoveAll(p.runDir); err != nil {
-		return logoutFailed + firstLine(err.Error())
+		return logoutFailed + firstLine(err.Error()), ""
 	}
 	if err := os.MkdirAll(p.runDir, 0o700); err != nil {
-		return logoutFailed + firstLine(err.Error())
+		return logoutFailed + firstLine(err.Error()), ""
 	}
 	defer func() { _ = os.RemoveAll(p.runDir) }()
 
@@ -261,11 +279,11 @@ func (p *tsPackage) logout(ctx context.Context) string {
 	child, err := p.spawn(ctx, p.stderr, daemon, "--state="+state, "--statedir="+p.stateDir,
 		"--socket="+sock, "--tun=userspace-networking", "--port=0", "--no-logs-no-support")
 	if err != nil {
-		return logoutFailed + firstLine(err.Error())
+		return logoutFailed + firstLine(err.Error()), ""
 	}
 	defer child.Stop(p.stopGrace)
 	if !p.waitFor(ctx, func() bool { _, err := os.Stat(sock); return err == nil }, p.socketWait) {
-		return logoutFailed + "tailscaled did not come up"
+		return logoutFailed + "tailscaled did not come up", ""
 	}
 
 	call := func(args ...string) ([]byte, error) {
@@ -276,7 +294,7 @@ func (p *tsPackage) logout(ctx context.Context) string {
 	// Nothing reverts a committed removal, so the routes can go too. A node
 	// that cannot be shown to forward nothing does not say goodbye.
 	if out, err := call("set", "--shields-up=true", "--advertise-routes=", "--advertise-exit-node=false"); err != nil {
-		return logoutFailed + failureText(err, out)
+		return logoutFailed + failureText(err, out), ""
 	}
 	var st *tailscale.Status
 	var statusErr error
@@ -291,18 +309,18 @@ func (p *tsPackage) logout(ctx context.Context) string {
 		return statusErr == nil && st.BackendState != tailscale.StateNoState
 	}, p.settleWait)
 	if statusErr != nil {
-		return logoutFailed + firstLine(statusErr.Error())
+		return logoutFailed + firstLine(statusErr.Error()), ""
 	}
 	if st.BackendState == tailscale.StateNoState || st.BackendState == tailscale.StateNeedsLogin {
-		return logoutSkipped
+		return logoutSkipped, ""
 	}
 	var out []byte
 	for range 2 {
 		if out, err = call("logout"); err == nil {
-			return logoutOK
+			return logoutOK, ""
 		}
 	}
-	return logoutFailed + failureText(err, out)
+	return logoutFailed + failureText(err, out), ""
 }
 
 // waitFor polls until ready says yes. It tries once more when time is up.

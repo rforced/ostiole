@@ -31,6 +31,8 @@ const (
 	tailscaleDistroSvc = "tailscaled.service"
 	tailscaleEnvName   = "env"
 	tailscalePrefsName = "prefs"
+	// tailscaleShieldsName is the file that says the node's shields went up.
+	tailscaleShieldsName = "shields-up"
 )
 
 // Tailscale runs tailscaled and pushes the preferences an apply decided
@@ -175,6 +177,7 @@ func (t *Tailscale) Apply(ctx context.Context, files network.Files) error {
 	if err := os.MkdirAll(t.Dir, 0o700); err != nil {
 		return err
 	}
+	t.forgetShields()
 	for _, name := range []string{tailscaleEnvName, tailscalePrefsName} {
 		if current[name] == files[name] {
 			continue
@@ -197,13 +200,19 @@ func (t *Tailscale) Apply(ctx context.Context, files network.Files) error {
 // turn-on, so it works on a router with no unit and decides nothing: the
 // removal is an order a committed apply writes. Shields go up first, because
 // a revert replays the whole preference list and the routes the admin console
-// approved stay as they are.
+// approved stay as they are. Whether that call worked is left in a file, for
+// the removal job to read: the commit that orders the removal can be another
+// process, and long after.
 func (t *Tailscale) withdraw(ctx context.Context) error {
+	t.forgetShields()
 	if t.unitExists(ctx) {
 		if t.Active(ctx) {
 			sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_ = t.client().Set(sctx, []string{"--shields-up=true"})
+			err := t.client().Set(sctx, []string{"--shields-up=true"})
 			cancel()
+			if err == nil {
+				_ = writeFile(t.path(tailscaleShieldsName), "up\n")
+			}
 		}
 		if err := systemctl(ctx, t.cmd(), "stop "+TailscaleUnit, "disable", "--now", TailscaleUnit); err != nil {
 			return err
@@ -232,6 +241,7 @@ func (t *Tailscale) Start(ctx context.Context) error {
 }
 
 func (t *Tailscale) bringUp(ctx context.Context, restart bool, prefs string) error {
+	t.forgetShields()
 	if err := systemctl(ctx, t.cmd(), "enable "+TailscaleUnit, "enable", "--now", TailscaleUnit); err != nil {
 		return err
 	}
@@ -243,6 +253,20 @@ func (t *Tailscale) bringUp(ctx context.Context, restart bool, prefs string) err
 	// `tailscale set` works before a login, so this does not wait for one.
 	return t.client().Set(ctx, prefLines(prefs))
 }
+
+// ShieldsUp reports whether the last turn-off put the node's shields up and
+// nothing has taken them down since. Only then is a daemon started on the
+// node's state, for the logout, kept from passing a peer's connection to the
+// router.
+func (t *Tailscale) ShieldsUp() bool {
+	_, err := os.Stat(t.path(tailscaleShieldsName))
+	return err == nil
+}
+
+// forgetShields drops the record: a daemon about to be told its preferences
+// brings the shields down, and a turn-off that cannot put them up says so by
+// leaving none.
+func (t *Tailscale) forgetShields() { _ = os.Remove(t.path(tailscaleShieldsName)) }
 
 // prefLines reads back the file Render wrote: one flag per line, so a value
 // with a space in it stays one argument.
