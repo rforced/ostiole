@@ -116,6 +116,15 @@ describe('HostPage', () => {
     expect(reverting.text()).not.toContain('owned by NetworkManager')
   })
 
+  // The console says the same, `ostiole host`.
+  it('says so when no manager Ostiole knows has the addresses', async () => {
+    const unknown = await page({
+      network: { backend: 'networkd', networkd: 'inactive', owned: false, pending: false },
+    })
+    expect(unknown.text()).toContain('owned by something Ostiole does not drive')
+    expect(unknown.text()).not.toContain('owned by —')
+  })
+
   it('says the addresses are changing hands while the switch runs', async () => {
     const switching = await page({
       network: {

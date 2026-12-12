@@ -39,7 +39,7 @@ const owner = computed(() => {
     return 'owned by systemd-networkd, waiting to be confirmed'
   if (n?.reverting)
     return 'being returned to ' + (n.managers?.join(', ') || 'the previous network manager')
-  return 'owned by ' + (n?.managers?.join(', ') || '—')
+  return 'owned by ' + (n?.managers?.join(', ') || 'something Ostiole does not drive')
 })
 const present = computed(() => {
   const p = report.value?.present ?? {}

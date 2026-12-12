@@ -86,3 +86,21 @@ func TestPrintHostSaysTheSwitchIsRunning(t *testing.T) {
 		}
 	}
 }
+
+// The page says the same of an owner it cannot name.
+func TestAddressOwnerWordsLikeThePage(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name string
+		net  host.NetworkState
+		want string
+	}{
+		{"nobody named", host.NetworkState{Networkd: "inactive"}, "owned by something Ostiole does not drive"},
+		{"a manager named", host.NetworkState{Networkd: "inactive", Managers: []string{"NetworkManager", "dhcpcd"}}, "owned by NetworkManager, dhcpcd"},
+		{"Ostiole's", host.NetworkState{Networkd: "active", Owned: true}, "owned by Ostiole"},
+	} {
+		if got := addressOwner(c.net); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+}
