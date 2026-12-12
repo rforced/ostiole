@@ -41,6 +41,25 @@ func accountsBackup(t *testing.T, dir string) string {
 	return path
 }
 
+// backupOfUsers is a backup that carries exactly these accounts.
+func backupOfUsers(t *testing.T, users []auth.User) string {
+	t.Helper()
+	cfg := model.Starter(model.StarterOptions{Hostname: "gateway", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	a, err := backup.Create(cfg, backup.Options{Users: users})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := a.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "backup.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 // restoreSetup is a router that holds accounts, and a backup that carries them.
 func restoreSetup(t *testing.T) (g *globals, backupFile string) {
 	t.Helper()
@@ -95,6 +114,43 @@ func TestRestoreWithUsersIsRecordedWithBothCounts(t *testing.T) {
 	}
 	if n := len(tokens.ListOwned("watcher")); n != 0 {
 		t.Errorf("%d owned tokens left", n)
+	}
+}
+
+// A backup whose accounts include no administrator is refused whole: the
+// command fails, nothing is recorded, and the accounts stay as they were.
+func TestRestoreWithUsersRefusesABackupWithNoAdministrator(t *testing.T) {
+	g, _ := restoreSetup(t)
+	var viewers []auth.User
+	svc, err := auth.OpenAccounts(g.configDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range svc.Users() {
+		if u.RoleOf() == auth.RoleViewer {
+			viewers = append(viewers, u)
+		}
+	}
+	if len(viewers) != 1 {
+		t.Fatalf("%d viewers in the setup, want 1", len(viewers))
+	}
+	file := backupOfUsers(t, viewers)
+	usersBefore, err := os.ReadFile(filepath.Join(g.configDir, auth.UsersFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventsBefore := len(eventsOf(t, g.configDir))
+
+	out, err := runRestoreWithUsers(t, g, file)
+
+	if !errors.Is(err, auth.ErrNoAdministrator) {
+		t.Fatalf("%v\n%s, want an error that is ErrNoAdministrator", err, out)
+	}
+	if got, err := os.ReadFile(filepath.Join(g.configDir, auth.UsersFile)); err != nil || string(got) != string(usersBefore) {
+		t.Errorf("users.json changed or unreadable (%v):\n%s", err, got)
+	}
+	if n := len(eventsOf(t, g.configDir)); n != eventsBefore {
+		t.Errorf("%d events recorded, want %d", n, eventsBefore)
 	}
 }
 

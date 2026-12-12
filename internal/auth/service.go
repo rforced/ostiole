@@ -43,11 +43,15 @@ var (
 	// ErrStoreUnsaved is a change that could not be written to its stored
 	// file. The error is an *UnsavedError, which names the file.
 	ErrStoreUnsaved = errors.New("a stored file could not be saved, so nothing was changed")
+	// ErrNoAdministrator is a restore of accounts none of which is an
+	// administrator.
+	ErrNoAdministrator = errors.New("the accounts include no administrator")
 	// ErrUndoFailed is joined to the error of a change that failed and then
 	// could not be taken back.
 	ErrUndoFailed = errors.New("the change could not be undone")
 
 	errChangeLost = errors.New("the account changed during a password change")
+	errNamedTwice = errors.New("the restore names an account twice")
 )
 
 // UnsavedError is a write that failed on one stored file. File is the file's
@@ -457,10 +461,11 @@ func (s *Service) Users() []User {
 }
 
 // Restore replaces every account with the given set, which is how a
-// backup brings its administrators back. An empty list is refused: that
-// would lock everyone out with no way in but the CLI. Every session, pending
-// step and challenge ends with it. It looks at no token; RestoreAccounts is the
-// one to call where tokens are kept.
+// backup brings its administrators back. A set that would lock everyone out
+// is refused: an empty one, or one with no administrator. So is one with a
+// name twice or a role that is not known; an account with no role is an
+// administrator. Every session, pending step and challenge ends with it. It
+// looks at no token; RestoreAccounts is the one to call where tokens are kept.
 func (s *Service) Restore(users []User) error {
 	if err := checkRestore(users); err != nil {
 		return err
@@ -475,13 +480,26 @@ func checkRestore(users []User) error {
 	if len(users) == 0 {
 		return errors.New("a restore needs at least one account")
 	}
+	seen := make(map[string]bool, len(users))
+	admin := false
 	for _, u := range users {
 		if !usernameRe.MatchString(u.Username) {
 			return ErrInvalidUsername
 		}
+		if seen[u.Username] {
+			return fmt.Errorf("%w: %q", errNamedTwice, u.Username)
+		}
+		seen[u.Username] = true
 		if u.Hash == "" {
 			return fmt.Errorf("account %q has no password", u.Username)
 		}
+		if u.Role != "" && !u.Role.Valid() {
+			return fmt.Errorf("%w %q on account %q", ErrUnknownRole, u.Role, u.Username)
+		}
+		admin = admin || u.RoleOf() == RoleAdmin
+	}
+	if !admin {
+		return ErrNoAdministrator
 	}
 	return nil
 }
