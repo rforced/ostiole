@@ -1173,3 +1173,75 @@ func TestGlanceWritesNothing(t *testing.T) {
 		t.Errorf("the damaged record was changed or dropped: %q", got)
 	}
 }
+
+// unprunable makes the store's history unreadable, so that a save writes the
+// configuration and then fails to prune the revisions.
+func unprunable(t *testing.T, st *store.Store) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a directory it has no right to")
+	}
+	dir := filepath.Join(st.Dir, store.RevisionsDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+}
+
+// A save that wrote the configuration and then could not prune the history is
+// a commit: the record says the apply was confirmed and the saved
+// configuration is its own, so the next look at the record would tell the
+// services anyway. Answering "not saved" while a removal follows is the
+// worse of both.
+func TestACommitWhoseHistoryCannotBePrunedStillCommits(t *testing.T) {
+	t.Parallel()
+	for name, commit := range map[string]func(e *Engine) error{
+		"an apply without a window": func(e *Engine) error {
+			_, err := e.Apply(context.Background(), cfg("next"), ApplyOptions{By: alice})
+			return err
+		},
+		"a confirm": func(e *Engine) error {
+			if _, err := e.Apply(context.Background(), cfg("next"), ApplyOptions{ConfirmTimeout: time.Hour, By: alice}); err != nil {
+				return err
+			}
+			_, err := e.Confirm(context.Background(), alice)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e, svc, st := committingEngine(t)
+			l := audit.Open(st.Dir)
+			e.WithAudit(l)
+			if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			unprunable(t, st)
+			if err := commit(e); err != nil {
+				t.Fatalf("the commit failed for a history it could not prune: %v", err)
+			}
+			if saved, err := st.Load(); err != nil || saved.System.Hostname != "next" {
+				t.Fatalf("saved = %v, %v", saved, err)
+			}
+			got := svc.calls()
+			if len(got) != 2 || !reflect.DeepEqual(got[1].before, network.Files{"host": "saved"}) || !reflect.DeepEqual(got[1].after, network.Files{"host": "next"}) {
+				t.Errorf("the services were told %+v, want the commit's change once", got)
+			}
+			if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("the record stayed: %v", err)
+			}
+			var details []string
+			for _, ev := range actions(t, l) {
+				if ev.Action == audit.Apply || ev.Action == audit.Confirm {
+					details = append(details, ev.Detail)
+				}
+			}
+			if last := details[len(details)-1]; !strings.Contains(last, "could not be pruned") {
+				t.Errorf("audit details = %q, want the last to say the history could not be pruned", details)
+			}
+		})
+	}
+}

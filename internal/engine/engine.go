@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -945,8 +946,17 @@ func (e *Engine) save(cfg *model.Config, plan *Plan, before network.Files, autho
 	defer unlock()
 	e.markConfirmed()
 	archived, err := e.store.Save(cfg, plan.Ruleset, author)
+	pruned := ""
 	if err != nil {
-		return archived, "", err
+		if !e.landed(cfg, plan) {
+			return archived, "", err
+		}
+		// The configuration is saved and its record says it was confirmed,
+		// so this is a commit, as the next look at the record finds: only
+		// the history could not be pruned. Answering that nothing was saved
+		// would be wrong, and a removal ordered by the commit would follow.
+		e.log.Warn("the configuration is saved, but its history could not be pruned", "err", err)
+		pruned = "the saved history could not be pruned: " + err.Error()
 	}
 	e.saveRendered(plan)
 	// The kernel runs a confirmed ruleset again, so neither note applies.
@@ -954,7 +964,23 @@ func (e *Engine) save(cfg *model.Config, plan *Plan, before network.Files, autho
 	e.recovered = nil
 	// What was just rendered is what runs, so nothing differs.
 	e.drifted = &driftState{at: time.Now(), stamp: e.store.Stamp()}
-	return archived, e.tellServices(before, plan.Services, author.By.Name), nil
+	return archived, joinNotes(pruned, e.tellServices(before, plan.Services, author.By.Name)), nil
+}
+
+// landed reports whether a Save that failed had written the configuration
+// and its ruleset all the same, which is what a commit is.
+func (e *Engine) landed(cfg *model.Config, plan *Plan) bool {
+	saved, err := e.store.Load()
+	if err != nil || digest(saved) != digest(cfg) {
+		return false
+	}
+	ruleset, err := e.store.LoadRuleset()
+	return err == nil && ruleset == plan.Ruleset
+}
+
+// joinNotes joins what an audit event says, leaving out what is empty.
+func joinNotes(notes ...string) string {
+	return strings.Join(slices.DeleteFunc(notes, func(n string) bool { return n == "" }), "; ")
 }
 
 // Effective returns the configuration the kernel is actually running: the
