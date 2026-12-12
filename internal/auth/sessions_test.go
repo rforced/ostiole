@@ -214,3 +214,46 @@ func TestServiceSessions(t *testing.T) {
 		t.Errorf("Sessions = %+v", list)
 	}
 }
+
+// Moving an account's sessions onto a new name ends the sessions that name
+// had, in memory and in the file, whether the store is a daemon's or a
+// command's.
+func TestSessionRenameEndsTheNewNamesSessions(t *testing.T) {
+	t.Parallel()
+	for _, offline := range []bool{false, true} {
+		t.Run(map[bool]string{false: "daemon", true: "command"}[offline], func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			seed, _ := newTestStore(t, dir)
+			moved := seed.create("ada")
+			stray := seed.create("grace")
+			bystander := seed.create("linus")
+
+			st, _ := newTestStore(t, dir)
+			if err := st.load(); err != nil {
+				t.Fatal(err)
+			}
+			st.offline = offline
+			st.rename("ada", "grace")
+
+			reread, _ := newTestStore(t, dir)
+			if err := reread.load(); err != nil {
+				t.Fatal(err)
+			}
+			for where, store := range map[string]*sessionStore{"file": reread, "memory": st} {
+				if offline && where == "memory" {
+					continue
+				}
+				if sess, ok := store.peek(moved.ID); !ok || sess.Username != "grace" {
+					t.Errorf("%s: the moved session = %v, %v; want it under the new name", where, sess, ok)
+				}
+				if _, ok := store.peek(stray.ID); ok {
+					t.Errorf("%s: a session the new name had before survives", where)
+				}
+				if sess, ok := store.peek(bystander.ID); !ok || sess.Username != "linus" {
+					t.Errorf("%s: another name's session = %v, %v", where, sess, ok)
+				}
+			}
+		})
+	}
+}

@@ -151,7 +151,11 @@ func TestAFailedSaveLeavesTheAccountsAsTheyWere(t *testing.T) {
 			}},
 		{name: "ChangePassword",
 			act: func(s *Service) error {
-				_, err := s.ChangePassword("watcher", goodPassword, newPassword, Client{Address: signInSource})
+				asker, err := s.SignIn("watcher")
+				if err != nil {
+					return err
+				}
+				_, err = s.ChangePassword("watcher", asker.ID, goodPassword, newPassword, Client{Address: signInSource})
 				return err
 			}},
 		{name: "SetRole promote",

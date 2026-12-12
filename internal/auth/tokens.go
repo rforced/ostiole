@@ -135,9 +135,16 @@ var certIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 // MaxTokenCertificates bounds the list a restricted token carries.
 const MaxTokenCertificates = 32
 
+// OpenTokens is the tokens in dir, with nothing read: for the console reset,
+// which must work when tokens.json cannot be read. NewTokens is the one for
+// every command that has no reason to go on without it.
+func OpenTokens(dir string) *Tokens {
+	return &Tokens{path: filepath.Join(dir, TokensFile), now: time.Now, tokens: map[string]Token{}}
+}
+
 // NewTokens opens (or lazily creates) the tokens file in dir.
 func NewTokens(dir string) (*Tokens, error) {
-	t := &Tokens{path: filepath.Join(dir, TokensFile), now: time.Now, tokens: map[string]Token{}}
+	t := OpenTokens(dir)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if err := t.reloadLocked(true); err != nil {
@@ -254,6 +261,40 @@ func (t *Tokens) exclusiveHeld(fn func() error) error {
 		return fmt.Errorf("%w: %w", ErrStoreUnreadable, err)
 	}
 	return fn()
+}
+
+// errTokensLockBusy is what lockTokensWithin returns when the lock was still
+// held when the wait ran out.
+var errTokensLockBusy = errors.New("the tokens lock is held by another process")
+
+// lockTokensWithin takes the tokens lock in dir as lockFile does, but polls
+// with LOCK_NB and gives up after wait. Only "would block" is polled: an error
+// opening the lock file, or any other flock error, ends it at once.
+func lockTokensWithin(dir string, wait time.Duration) (release func(), err error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, tokensLockFile)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { _ = f.Close() }, nil
+		}
+		busy := errors.Is(err, syscall.EWOULDBLOCK)
+		if !busy || !time.Now().Before(deadline) {
+			_ = f.Close()
+			if busy {
+				return nil, errTokensLockBusy
+			}
+			return nil, fmt.Errorf("lock %s: %w", path, err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 }
 
 func (t *Tokens) save() (err error) {

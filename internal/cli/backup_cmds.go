@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"golang.org/x/term"
 
 	"ostiole/internal/audit"
+	"ostiole/internal/auth"
 	"ostiole/internal/backup"
 	"ostiole/internal/diff"
 	"ostiole/internal/engine"
@@ -144,8 +146,9 @@ func newRestoreCmd(g *globals) *cobra.Command {
 configuration. Nothing changes until you pass --apply, which loads it
 through the same confirmation window as a normal apply. With --with-users
 the administrator accounts in the backup replace the ones on this router,
-which signs everyone out. With --with-ai the AI assistant's settings, its
-endpoint and API key replace this router's; no call is made to the endpoint.`,
+which signs everyone out and revokes the tokens the accounts own. With
+--with-ai the AI assistant's settings, its endpoint and API key replace
+this router's; no call is made to the endpoint.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			raw, err := os.ReadFile(args[0])
@@ -202,14 +205,9 @@ endpoint and API key replace this router's; no call is made to the endpoint.`,
 				return errors.New("confirmation needs an interactive terminal; use --yes to commit immediately")
 			}
 			if withUsers {
-				as, err := g.accounts()
-				if err != nil {
+				if err := restoreUsers(g, cmd, archive.Users); err != nil {
 					return err
 				}
-				if err := as.Restore(archive.Users); err != nil {
-					return fmt.Errorf("restore accounts: %w", err)
-				}
-				fmt.Fprintf(out, "restored %d account(s); everyone must sign in again\n", len(archive.Users))
 			}
 			eng, err := g.engine()
 			if err != nil {
@@ -244,6 +242,41 @@ endpoint and API key replace this router's; no call is made to the endpoint.`,
 	cmd.Flags().DurationVar(&timeout, "confirm-timeout", 60*time.Second, "how long to wait for confirmation before reverting")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "commit immediately without a confirmation window")
 	return cmd
+}
+
+// restoreAccounts is a variable so that a test can fail it after the tokens
+// have changed, which a real store does not do on cue.
+var restoreAccounts = auth.RestoreAccounts
+
+// restoreUsers replaces the accounts with the backup's, revoking the tokens
+// they own and ending every session, and records it.
+func restoreUsers(g *globals, cmd *cobra.Command, users []auth.User) error {
+	as, err := g.accounts()
+	if err != nil {
+		return err
+	}
+	tk, err := auth.NewTokens(g.configDir)
+	if err != nil {
+		return err
+	}
+	revoked, cleared, err := restoreAccounts(as, tk, users)
+	if errors.Is(err, auth.ErrUndoFailed) {
+		g.audit().Add(audit.Event{Action: audit.AccountsRestoreFailed, By: audit.ShellActor(), Detail: audit.RestoreFailedDetail(revoked)})
+		return fmt.Errorf("restoring the accounts failed, and their tokens could not be put back: the accounts are unchanged, and %d owned token(s) are revoked: %w", revoked, err)
+	}
+	if err != nil {
+		return fmt.Errorf("restore accounts: %w", err)
+	}
+	g.audit().Add(audit.Event{Action: audit.AccountsRestore, By: audit.ShellActor(), Detail: audit.RestoreDetail(len(users), revoked)})
+	out := cmd.OutOrStdout()
+	if cleared != nil {
+		fmt.Fprintf(out, "restored %d account(s) and revoked %d owned token(s)\n", len(users), revoked)
+		fmt.Fprintf(cmd.ErrOrStderr(), "warning: the saved sessions could not be ended (%v); remove %s before the daemon starts, or they come back\n",
+			cleared, filepath.Join(g.configDir, auth.SessionsFile))
+		return nil
+	}
+	fmt.Fprintf(out, "restored %d account(s) and revoked %d owned token(s); everyone must sign in again\n", len(users), revoked)
+	return nil
 }
 
 // restoreAI writes the backup's AI assistant settings when asked to, and

@@ -333,23 +333,34 @@ func (s *sessionStore) deleteUser(username string) {
 		})
 		return
 	}
+	changed := false
 	for key, sess := range s.sessions {
 		if sess.Username == username {
 			delete(s.sessions, key)
 			delete(s.persisted, key)
+			changed = true
 		}
 	}
-	s.persist()
+	if changed {
+		s.persist()
+	}
 }
 
 // rename moves an account's sessions to its new name, so renaming an
-// account does not sign out whoever is using it at the time.
+// account does not sign out whoever is using it at the time. The sessions the
+// new name had end in the same write: it had no account, so they are not its
+// own.
 func (s *sessionStore) rename(username, next string) {
+	if username == next {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.offline {
 		s.edit(func(stored []storedSession) ([]storedSession, bool) {
-			changed := false
+			n := len(stored)
+			stored = slices.DeleteFunc(stored, func(st storedSession) bool { return st.Username == next })
+			changed := len(stored) != n
 			for i := range stored {
 				if stored[i].Username == username {
 					stored[i].Username = next
@@ -361,8 +372,13 @@ func (s *sessionStore) rename(username, next string) {
 		return
 	}
 	changed := false
-	for _, sess := range s.sessions {
-		if sess.Username == username {
+	for key, sess := range s.sessions {
+		switch sess.Username {
+		case next:
+			delete(s.sessions, key)
+			delete(s.persisted, key)
+			changed = true
+		case username:
 			sess.Username = next
 			changed = true
 		}
@@ -370,6 +386,39 @@ func (s *sessionStore) rename(username, next string) {
 	if changed {
 		s.persist()
 	}
+}
+
+// clear ends every session and writes the store out empty. A file that cannot
+// be written is removed, and a file that is not there counts as removed; the
+// error is the removal's. An offline store writes even over a file it could not
+// read, since the restore that calls it owns what the file holds from now on;
+// an online one does the same for a file that is there, and makes none.
+func (s *sessionStore) clear() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	had := len(s.sessions) > 0
+	clear(s.sessions)
+	clear(s.persisted)
+	if s.path == "" {
+		return nil
+	}
+	if !had && !s.offline {
+		// What the file holds is another process's, or unreadable to this one,
+		// so only a file that is not there needs no write.
+		if _, err := os.Lstat(s.path); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
+	raw, err := json.Marshal(sessionsFile{Sessions: []storedSession{}})
+	if err == nil {
+		if err = atomicfile.Write(s.path, raw, 0o600); err == nil {
+			return nil
+		}
+	}
+	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // endAfterReload ends a name's sessions because users.json changed under the

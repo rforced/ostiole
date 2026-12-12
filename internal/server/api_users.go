@@ -118,7 +118,7 @@ func (a *api) createUser(w http.ResponseWriter, r *http.Request) error {
 	if !role.Valid() {
 		return &badRequest{fmt.Errorf("unknown role %q", req.Role)}
 	}
-	if err := a.auth.CreateUser(req.Username, req.Password, role); err != nil {
+	if err := auth.CreateAccount(a.auth, a.tokens, req.Username, req.Password, role); err != nil {
 		if storeUnreadable(w, err) {
 			return nil
 		}

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -188,5 +190,128 @@ func TestUsersRecordWhatTheyDid(t *testing.T) {
 	events := eventsOf(t, dir)
 	if len(events) != 2 || events[0].Action != audit.AccountRename || events[0].Detail != "observer" || events[1].Action != audit.AccountDelete || events[1].Target != "observer" || events[1].Detail != "" {
 		t.Errorf("recorded %+v", events)
+	}
+}
+
+// An account made at the console owns no token that an earlier account of its
+// name left, and is not made while tokens.json cannot be read. Not parallel:
+// it swaps os.Stdin.
+func TestUsersCreateStartsTheNameEmpty(t *testing.T) {
+	dir, tokens := accountWithToken(t)
+	other, err := auth.NewTokens(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := other.Create("left", auth.RoleViewer, 0, "admin", "newcomer", auth.Limits{}); err != nil {
+		t.Fatal(err)
+	}
+
+	auditStdin(t, "correct horse battery\n")
+	if out, err := runUsers(t, dir, "create", "newcomer", "--password-stdin"); err != nil {
+		t.Fatalf("create: %v %q", err, out)
+	}
+	if n := len(tokens.ListOwned("newcomer")); n != 0 {
+		t.Errorf("the new account inherited %d tokens", n)
+	}
+	if n := len(tokens.ListOwned("watcher")); n != 1 {
+		t.Errorf("another account's tokens: %d, want 1", n)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, auth.TokensFile), []byte("{\"tokens\": [oops"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	auditStdin(t, "another good password\n")
+	if out, err := runUsers(t, dir, "create", "another", "--password-stdin"); err == nil {
+		t.Fatalf("create with tokens.json unreadable: %q, want an error", out)
+	}
+	svc, err := auth.NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := svc.Account("another"); ok {
+		t.Error("the account was made")
+	}
+}
+
+// The console reset makes an account when tokens.json cannot be read: it
+// exits 0, warns that the tokens were not revoked, records the creation, and
+// the password signs in. Not parallel: it swaps os.Stdin.
+func TestResetPasswordMakesTheAccountWhenTheTokensCannotBeRead(t *testing.T) {
+	dir, _ := accountWithToken(t)
+	path := filepath.Join(dir, auth.TokensFile)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	auditStdin(t, "correct horse battery\n")
+	cmd := newResetPasswordCmd(&globals{configDir: dir})
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"-u", "newcomer", "--password-stdin"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("reset-password: %v %q", err, out.String())
+	}
+
+	if !strings.Contains(out.String(), "not revoked") || !strings.Contains(out.String(), auth.TokensFile) {
+		t.Errorf("output %q has no warning that names tokens.json", out.String())
+	}
+	var created bool
+	for _, e := range eventsOf(t, dir) {
+		if e.Action == audit.AccountCreate && e.Target == "newcomer" {
+			created = true
+		}
+	}
+	if !created {
+		t.Error("no account-create event for newcomer")
+	}
+	svc, err := auth.NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Login("newcomer", "correct horse battery", "192.0.2.77"); err != nil {
+		t.Errorf("the password does not sign in: %v", err)
+	}
+}
+
+// A reset that fails exits non-zero and records nothing. The failure is a
+// users lock that cannot be opened: a link to itself, which fails as root too
+// and only once the command has the accounts open. Not parallel: it swaps
+// os.Stdin.
+func TestResetPasswordThatFailedRecordsNothing(t *testing.T) {
+	dir, _ := accountWithToken(t)
+	lock := filepath.Join(dir, ".users.lock")
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Base(lock), lock); err != nil {
+		t.Fatal(err)
+	}
+
+	auditStdin(t, "another good password\n")
+	cmd := newResetPasswordCmd(&globals{configDir: dir})
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"-u", "watcher", "--password-stdin"})
+	err := cmd.Execute()
+	if !errors.Is(err, auth.ErrStoreUnsaved) {
+		t.Fatalf("reset-password = %v (%q), want the failure to write the accounts", err, out.String())
+	}
+	if strings.Contains(out.String(), "password set") {
+		t.Errorf("output %q says the password was set", out.String())
+	}
+	if n := len(eventsOf(t, dir)); n != 0 {
+		t.Errorf("%d audit events recorded for a reset that failed", n)
+	}
+	svc, err := auth.NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Login("watcher", "correct horse battery", "192.0.2.77"); err != nil {
+		t.Errorf("the old password no longer signs in: %v", err)
 	}
 }

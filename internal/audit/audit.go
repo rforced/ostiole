@@ -121,6 +121,12 @@ const (
 	MFABypassEnd    = "mfa-bypass-end"    //nolint:gosec // an action name, not a credential
 )
 
+// The actions of a restore of the accounts.
+const (
+	AccountsRestore       = "accounts-restore"        // Detail: RestoreDetail
+	AccountsRestoreFailed = "accounts-restore-failed" // Detail: RestoreFailedDetail, what the failed restore left revoked
+)
+
 // What an AI settings event says of the key.
 const (
 	AIKeySet     = "key set"
@@ -162,6 +168,23 @@ func AIDetail(note string, enabled bool, host, model, key string) string {
 		parts = append([]string{note}, parts...)
 	}
 	return strings.Join(parts, ", ")
+}
+
+// RestoreDetail is the Detail of AccountsRestore: how many accounts a restore
+// brought back and how many owned tokens it revoked.
+func RestoreDetail(accounts, tokens int) string {
+	return count(accounts, "account") + ", " + count(tokens, "owned token") + " revoked"
+}
+
+// RestoreFailedDetail is the Detail of AccountsRestoreFailed: the owned tokens
+// a restore that failed could not put back.
+func RestoreFailedDetail(tokens int) string { return count(tokens, "owned token") }
+
+func count(n int, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return strconv.Itoa(n) + " " + noun + "s"
 }
 
 // Event is one thing someone did.
@@ -234,6 +257,10 @@ func (e *Event) Sentence() string {
 		return "Renamed the account " + t + " to " + d
 	case TokensRevoked:
 		return "Revoked the tokens of the account " + t + ", which could not be deleted"
+	case AccountsRestore:
+		return "Restored the accounts from a backup: " + d
+	case AccountsRestoreFailed:
+		return "Could not restore the accounts from a backup; they are unchanged, but " + d + " could not be put back"
 	case TokensMoved:
 		return "Moved the tokens of the account " + t + " to " + d + ", but could not rename the account"
 	case AccountPassword:

@@ -24,7 +24,11 @@ func duringNewHash(s *Service, change func()) {
 
 // changeBobs is bob's password change from the test address.
 func changeBobs(s *Service, current, next string) (*Session, error) {
-	return s.ChangePassword("bob", current, next, Client{Address: signInAddr})
+	asker, err := s.SignIn("bob")
+	if err != nil {
+		return nil, err
+	}
+	return s.ChangePassword("bob", asker.ID, current, next, Client{Address: signInAddr})
 }
 
 // A password change whose account was deleted while the new password hashed
@@ -168,7 +172,7 @@ func TestChangePassword(t *testing.T) {
 		t.Fatalf("counted failures = %d after a wrong current password, want 1", got)
 	}
 
-	sess, err := s.ChangePassword("bob", goodPassword, nextPassword, Client{Address: signInAddr, Agent: "Testbrowser/1.0"})
+	sess, err := s.ChangePassword("bob", old.ID, goodPassword, nextPassword, Client{Address: signInAddr, Agent: "Testbrowser/1.0"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,8 +236,8 @@ func TestChangePasswordRefusesWhileTheFileCannotBeRead(t *testing.T) {
 				t.Fatalf("= %v, want ErrStoreUnreadable naming the file", err)
 			}
 			way.intact(t, path, raw)
-			if n := len(s.sessions.list("bob")); n != 0 {
-				t.Errorf("%d sessions for bob", n)
+			if n := len(s.sessions.list("bob")); n != 1 {
+				t.Errorf("%d sessions for bob, want only the one that asked", n)
 			}
 			if _, err := s.Login("bob", goodPassword, "192.0.2.77"); err != nil {
 				t.Errorf("the old password from memory: %v", err)
@@ -338,6 +342,84 @@ func TestResetOrCreateAdminRefusesWhileTheFileCannotBeRead(t *testing.T) {
 				t.Fatalf("= %v, %v; want ErrStoreUnreadable naming the file", created, err)
 			}
 			way.intact(t, path, raw)
+		})
+	}
+}
+
+// A password change belongs to the session that asked for it. When that
+// session ends before the change is written, whether by a restore (which ends
+// every session, even one that left the same hashes) or by its own sign-out, the
+// change reads as a wrong current password: nothing is written and no session
+// is made.
+func TestChangePasswordNeedsTheSessionThatAskedToStillBeLive(t *testing.T) {
+	t.Parallel()
+	restoreBy := func(open func(t *testing.T, s *Service) *Service) func(t *testing.T, s *Service, id string) {
+		return func(t *testing.T, s *Service, _ string) {
+			t.Helper()
+			by := open(t, s)
+			tk, err := NewTokens(s.Dir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := RestoreAccounts(by, tk, by.Users()); err != nil {
+				t.Errorf("restore: %v", err)
+			}
+		}
+	}
+	rows := []struct {
+		name string
+		// hook runs end inside a hash; nil runs it before the call.
+		hook func(s *Service, change func())
+		end  func(t *testing.T, s *Service, id string)
+	}{
+		{"restored here before the call", nil,
+			restoreBy(func(_ *testing.T, s *Service) *Service { return s })},
+		{"restored by the command line before the call", nil,
+			restoreBy(func(t *testing.T, s *Service) *Service {
+				other, err := NewService(s.Dir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				return other
+			})},
+		{"signed out before the call", nil, func(_ *testing.T, s *Service, id string) { s.Logout(id) }},
+		{"signed out during the current password's hash", duringHash, func(_ *testing.T, s *Service, id string) { s.Logout(id) }},
+		{"signed out during the new password's hash", duringNewHash, func(_ *testing.T, s *Service, id string) { s.Logout(id) }},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
+			s := signInFixture(t)
+			asker, err := s.SignIn("bob")
+			if err != nil {
+				t.Fatal(err)
+			}
+			end := func() { row.end(t, s, asker.ID) }
+			if row.hook == nil {
+				end()
+			} else {
+				row.hook(s, end)
+			}
+			var sess *Session
+			finishes(t, func() {
+				sess, err = s.ChangePassword("bob", asker.ID, goodPassword, nextPassword, Client{Address: signInAddr})
+			})
+
+			if !errors.Is(err, ErrInvalidCredentials) {
+				t.Errorf("change = %v, %v; want ErrInvalidCredentials", sess, err)
+			}
+			if n := len(s.sessions.list("bob")); n != 0 {
+				t.Errorf("%d sessions for bob, want none", n)
+			}
+			if got := failuresOf(s); got != 1 {
+				t.Errorf("counted failures = %d, want 1", got)
+			}
+			if _, err := s.Login("bob", nextPassword, "192.0.2.77"); !errors.Is(err, ErrInvalidCredentials) {
+				t.Errorf("bob with the new password: %v", err)
+			}
+			if _, err := s.Login("bob", goodPassword, "192.0.2.77"); err != nil {
+				t.Errorf("bob with the old password: %v", err)
+			}
 		})
 	}
 }

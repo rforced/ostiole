@@ -1,0 +1,198 @@
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"ostiole/internal/audit"
+	"ostiole/internal/auth"
+	"ostiole/internal/backup"
+	"ostiole/internal/engine"
+	"ostiole/internal/model"
+	"ostiole/internal/nft/nfttest"
+)
+
+// accountsBackup is a backup that carries the accounts of dir.
+func accountsBackup(t *testing.T, dir string) string {
+	t.Helper()
+	svc, err := auth.OpenAccounts(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := model.Starter(model.StarterOptions{Hostname: "gateway", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	a, err := backup.Create(cfg, backup.Options{Users: svc.Users()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := a.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "backup.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// restoreSetup is a router that holds accounts, and a backup that carries them.
+func restoreSetup(t *testing.T) (g *globals, backupFile string) {
+	t.Helper()
+	dir, _ := accountWithToken(t)
+	file := accountsBackup(t, dir)
+	g = aiRouter(t)
+	g.configDir = dir
+	g.eng = engine.New(g.store(), &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
+	return g, file
+}
+
+// runRestoreWithUsers runs the restore of accounts with a fake firewall.
+func runRestoreWithUsers(t *testing.T, g *globals, file string) (out string, err error) {
+	t.Helper()
+	return runCmd(t, newRestoreCmd(g), file, "--apply", "--yes", "--with-users")
+}
+
+// restoreWithUsers runs the restore of accounts in a router that already holds
+// them.
+func restoreWithUsers(t *testing.T) (g *globals, out string, err error) {
+	t.Helper()
+	g, file := restoreSetup(t)
+	out, err = runRestoreWithUsers(t, g, file)
+	return g, out, err
+}
+
+// A restore of the accounts is recorded with how many came back and how many
+// owned tokens went, and says only what is true.
+func TestRestoreWithUsersIsRecordedWithBothCounts(t *testing.T) {
+	g, out, err := restoreWithUsers(t)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "restored 2 account(s) and revoked 1 owned token(s); everyone must sign in again") {
+		t.Errorf("output %q", out)
+	}
+	var got []audit.Event
+	for _, e := range eventsOf(t, g.configDir) {
+		if e.Action == audit.AccountsRestore || e.Action == audit.AccountsRestoreFailed {
+			got = append(got, e)
+		}
+	}
+	if len(got) != 1 || got[0].Action != audit.AccountsRestore || got[0].Detail != audit.RestoreDetail(2, 1) {
+		t.Fatalf("recorded %+v, want one %s with %q", got, audit.AccountsRestore, audit.RestoreDetail(2, 1))
+	}
+	if got[0].By.Kind != audit.Shell {
+		t.Errorf("by %+v, want the shell", got[0].By)
+	}
+	tokens, err := auth.NewTokens(g.configDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(tokens.ListOwned("watcher")); n != 0 {
+		t.Errorf("%d owned tokens left", n)
+	}
+}
+
+// A restore that failed and could not put the tokens back is recorded as that,
+// never as done, and the error says what is left. Not parallel: it swaps a
+// variable.
+func TestRestoreThatCouldNotBeUndoneIsRecordedAsFailed(t *testing.T) {
+	was := restoreAccounts
+	t.Cleanup(func() { restoreAccounts = was })
+	restoreAccounts = func(*auth.Service, *auth.Tokens, []auth.User) (int, error, error) {
+		return 3, nil, errors.Join(errors.New("rename /secret/dir/users.json: file exists"), fmt.Errorf("%w: rename /secret/dir/tokens.json: file exists", auth.ErrUndoFailed))
+	}
+
+	g, out, err := restoreWithUsers(t)
+
+	if !errors.Is(err, auth.ErrUndoFailed) {
+		t.Fatalf("%v\n%s, want an error that is ErrUndoFailed", err, out)
+	}
+	for _, want := range []string{"the accounts are unchanged", "3 owned token(s) are revoked"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error %q lacks %q", err, want)
+		}
+	}
+	var got []audit.Event
+	for _, e := range eventsOf(t, g.configDir) {
+		if strings.HasPrefix(e.Action, "accounts-restore") {
+			got = append(got, e)
+		}
+	}
+	if len(got) != 1 || got[0].Action != audit.AccountsRestoreFailed || got[0].Detail != audit.RestoreFailedDetail(3) {
+		t.Fatalf("recorded %+v, want one %s with %q", got, audit.AccountsRestoreFailed, audit.RestoreFailedDetail(3))
+	}
+	if s := got[0].Sentence(); strings.Contains(s, "Restored") {
+		t.Errorf("the entry reads as done: %q", s)
+	}
+}
+
+// When the saved sessions could not be ended the restore stands, and the
+// operator is told to remove the file instead of being told everyone signs in
+// again. The file is a directory with something in it, so neither the write
+// nor the removal can work, as root too.
+func TestRestoreWithSessionsThatCouldNotBeEndedWarns(t *testing.T) {
+	g, file := restoreSetup(t)
+	sessions := filepath.Join(g.configDir, auth.SessionsFile)
+	if err := os.RemoveAll(sessions); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(sessions, "in"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	was := epochOf(t, g.configDir)
+
+	out, err := runRestoreWithUsers(t, g, file)
+
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if strings.Contains(out, "everyone must sign in again") {
+		t.Errorf("the output says the sessions ended: %q", out)
+	}
+	for _, want := range []string{"restored 2 account(s) and revoked 1 owned token(s)", "warning", "directory not empty", sessions, "before the daemon starts"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the output %q lacks %q", out, want)
+		}
+	}
+	var got []audit.Event
+	for _, e := range eventsOf(t, g.configDir) {
+		if strings.HasPrefix(e.Action, "accounts-restore") {
+			got = append(got, e)
+		}
+	}
+	if len(got) != 1 || got[0].Action != audit.AccountsRestore || got[0].Detail != audit.RestoreDetail(2, 1) {
+		t.Errorf("recorded %+v, want one %s with %q", got, audit.AccountsRestore, audit.RestoreDetail(2, 1))
+	}
+	if now := epochOf(t, g.configDir); now == "" || now == was {
+		t.Errorf("the users file's epoch is %q, was %q; want a restore's new one", now, was)
+	}
+	tokens, err := auth.NewTokens(g.configDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(tokens.ListOwned("watcher")); n != 0 {
+		t.Errorf("%d owned tokens left", n)
+	}
+}
+
+// epochOf is the epoch marker users.json holds in dir.
+func epochOf(t *testing.T, dir string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, auth.UsersFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Epoch string `json:"epoch"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	return f.Epoch
+}

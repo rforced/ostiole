@@ -424,6 +424,14 @@ func (s *Service) pendingFor(cur User) string {
 	return s.openPending(pendingSignIn{username: cur.Username, hash: cur.Hash, role: cur.RoleOf()})
 }
 
+// dropAll ends every pending step and every held challenge.
+func (f *mfa) dropAll() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	clear(f.pending)
+	clear(f.challenges)
+}
+
 // dropFor ends the account's pending sign-ins that got past the password.
 func (f *mfa) dropFor(username string) {
 	f.mu.Lock()

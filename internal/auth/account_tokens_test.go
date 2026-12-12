@@ -1,14 +1,17 @@
 package auth
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -237,7 +240,8 @@ func wantOwners(t *testing.T, where string, got, want map[string][]string) {
 // An account that cannot be saved after its tokens moved puts them back; if
 // they cannot be put back the error says so. Either way the account keeps its
 // name, memory holds what the file does, and only the account's own tokens
-// moved: a token owned by the new name already, or by someone else, stays.
+// move back: a token owned by someone else stays, and a stray owned by the new
+// name stays revoked, since that name had no account to own it.
 func TestRenameThatCannotBeSavedMovesTheTokensBack(t *testing.T) {
 	t.Parallel()
 	t.Run("the tokens move back", func(t *testing.T) {
@@ -249,7 +253,7 @@ func TestRenameThatCannotBeSavedMovesTheTokensBack(t *testing.T) {
 		if err == nil || errors.Is(err, ErrUndoFailed) {
 			t.Fatalf("= %v, want the save's error alone", err)
 		}
-		want := map[string][]string{"watcher": {"kept"}, "observer": {"orphan"}, "admin": {"admins"}}
+		want := map[string][]string{"watcher": {"kept"}, "admin": {"admins"}}
 		wantOwners(t, "memory", ownership(tk.List()), want)
 		wantOwners(t, "disk", onDisk(t, dir), want)
 		if _, ok := s.Account("watcher"); !ok {
@@ -265,7 +269,7 @@ func TestRenameThatCannotBeSavedMovesTheTokensBack(t *testing.T) {
 		if !errors.Is(err, ErrUndoFailed) {
 			t.Fatalf("= %v, want ErrUndoFailed", err)
 		}
-		want := map[string][]string{"observer": {"kept", "orphan"}, "admin": {"admins"}}
+		want := map[string][]string{"observer": {"kept"}, "admin": {"admins"}}
 		wantOwners(t, "the file when the accounts failed to save", inFile(t, held[TokensFile]), want)
 		wantOwners(t, "memory, which must hold what the file does", ownership(tk.List()), want)
 		if _, ok := s.Account("watcher"); !ok {
@@ -273,6 +277,25 @@ func TestRenameThatCannotBeSavedMovesTheTokensBack(t *testing.T) {
 		}
 		if _, ok := s.Account("observer"); ok {
 			t.Error("the new name was left behind")
+		}
+	})
+	t.Run("no tokens of its own, a stray under the new name", func(t *testing.T) {
+		t.Parallel()
+		s, tk, dir := tokenFixture(t)
+		withStrays(t, tk)
+		if err := s.CreateUser("idle", goodPassword, RoleViewer); err != nil {
+			t.Fatal(err)
+		}
+		breakAtUsersSave(t, s, dir, UsersFile)
+		err := RenameAccount(s, tk, "idle", "observer")
+		if err == nil || errors.Is(err, ErrUndoFailed) {
+			t.Fatalf("= %v, want the save's error alone", err)
+		}
+		want := map[string][]string{"watcher": {"kept"}, "admin": {"admins"}}
+		wantOwners(t, "memory", ownership(tk.List()), want)
+		wantOwners(t, "disk", onDisk(t, dir), want)
+		if _, ok := s.Account("idle"); !ok {
+			t.Error("the account lost its name")
 		}
 	})
 	t.Run("no tokens, nothing to undo", func(t *testing.T) {
@@ -757,5 +780,1075 @@ func TestOwnedTokenRacingADeleteIsNotLeftBehind(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// leftover is what a name with no account can have left behind: a token that
+// names it as owner, a session and a pending step.
+type leftover struct{ secret, session, step string }
+
+// leaveStrays makes the leftovers of the name "ghost", the token through a
+// second Tokens as another process would, and a token for a name that stays
+// without an account, which a birth must leave alone.
+func leaveStrays(t *testing.T, s *Service) leftover {
+	t.Helper()
+	const name = "ghost"
+	other, err := NewTokens(s.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, secret, err := other.Create("stray", RoleViewer, 0, "admin", name, Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := other.Create("bystander", RoleViewer, 0, "admin", "elsewhere", Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	return leftover{
+		secret:  secret,
+		session: s.sessions.create(name).ID,
+		step:    s.openPending(pendingSignIn{username: name, hash: "stale", role: RoleViewer}),
+	}
+}
+
+// stepHeld says whether the pending step is still held, with no look at the
+// account behind it.
+func stepHeld(s *Service, token string) bool {
+	s.mfa.mu.Lock()
+	defer s.mfa.mu.Unlock()
+	_, ok := s.mfa.pending[token]
+	return ok
+}
+
+// birthSetup, birthCreate and birthRename give a name its birth in the three
+// places a name comes to exist outside a restore.
+func birthSetup(s *Service, tk *Tokens, name string) error {
+	return SetupAccount(s, tk, name, goodPassword)
+}
+
+func birthCreate(s *Service, tk *Tokens, name string) error {
+	return CreateAccount(s, tk, name, goodPassword, RoleViewer)
+}
+
+func birthRename(s *Service, tk *Tokens, name string) error {
+	return RenameAccount(s, tk, "watcher", name)
+}
+
+// A name is born with nothing under it: the tokens, sessions and pending steps
+// an earlier life of the name left are gone, whichever way the name comes to
+// exist, and what belongs to another name is not touched.
+func TestANameIsBornEmpty(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		prepare func(t *testing.T) (*Service, *Tokens)
+		born    func(s *Service, tk *Tokens, name string) error
+		// carried is what the new name owns after the birth.
+		carried map[string][]string
+	}{
+		{"setup", func(t *testing.T) (*Service, *Tokens) {
+			s, _ := newService(t)
+			tk, err := NewTokens(s.Dir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return s, tk
+		}, birthSetup, map[string][]string{"elsewhere": {"bystander"}}},
+		{"create", func(t *testing.T) (*Service, *Tokens) {
+			s, tk, _ := tokenFixture(t)
+			return s, tk
+		}, birthCreate, map[string][]string{"watcher": {"kept"}, "elsewhere": {"bystander"}}},
+		{"the new name of a rename", func(t *testing.T) (*Service, *Tokens) {
+			s, tk, _ := tokenFixture(t)
+			return s, tk
+		}, birthRename, map[string][]string{"ghost": {"kept"}, "elsewhere": {"bystander"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, tk := tc.prepare(t)
+			dir := s.Dir()
+			left := leaveStrays(t, s)
+			var carriedSession string
+			if tc.name == "the new name of a rename" {
+				carriedSession = s.sessions.create("watcher").ID
+			}
+
+			if err := tc.born(s, tk, "ghost"); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := tk.Authenticate(left.secret); !errors.Is(err, ErrInvalidToken) {
+				t.Errorf("the stray token authenticates: %v", err)
+			}
+			wantOwners(t, "memory", ownership(tk.List()), tc.carried)
+			wantOwners(t, "disk", onDisk(t, dir), tc.carried)
+			if _, _, ok := s.Resolve(left.session, false); ok {
+				t.Error("a session made under the name before it was born resolves")
+			}
+			if stepHeld(s, left.step) {
+				t.Error("a pending step made under the name before it was born is still held")
+			}
+			if carriedSession != "" {
+				if sess, _, ok := s.Resolve(carriedSession, false); !ok || sess.Username != "ghost" {
+					t.Errorf("the renamed account's own session = %v, %v; want it kept under the new name", sess, ok)
+				}
+			}
+		})
+	}
+}
+
+// A rename ends the pending steps of both names: the old name's, as always,
+// and those of the new name that an earlier account of that name left.
+func TestRenameDropsThePendingStepsOfBothNames(t *testing.T) {
+	t.Parallel()
+	s, tk, _ := tokenFixture(t)
+	old := s.openPending(pendingSignIn{username: "watcher", hash: "stale", role: RoleViewer})
+	gone := s.openPending(pendingSignIn{username: "ghost", hash: "stale", role: RoleViewer})
+	if err := RenameAccount(s, tk, "watcher", "ghost"); err != nil {
+		t.Fatal(err)
+	}
+	for name, token := range map[string]string{"the old name's": old, "the new name's": gone} {
+		if stepHeld(s, token) {
+			t.Errorf("%s pending step is still held", name)
+		}
+	}
+}
+
+// A birth that is refused, because the name is taken or an account exists,
+// touches no token: the checks come before the carry, so not even the tokens
+// of the name asked for are revoked.
+func TestRefusedBirthLeavesTheTokens(t *testing.T) {
+	t.Parallel()
+	t.Run("create of a name that is taken", func(t *testing.T) {
+		t.Parallel()
+		s, tk, dir := tokenFixture(t)
+		if err := birthCreate(s, tk, "watcher"); !errors.Is(err, ErrUserExists) {
+			t.Fatalf("= %v, want ErrUserExists", err)
+		}
+		want := map[string][]string{"watcher": {"kept"}}
+		wantOwners(t, "memory", ownership(tk.List()), want)
+		wantOwners(t, "disk", onDisk(t, dir), want)
+	})
+	t.Run("setup when an account exists", func(t *testing.T) {
+		t.Parallel()
+		s, tk, dir := tokenFixture(t)
+		hashed := false
+		s.afterNewHash = func() { hashed = true }
+		leaveStrays(t, s)
+		if err := birthSetup(s, tk, "ghost"); !errors.Is(err, ErrSetupDone) {
+			t.Fatalf("= %v, want ErrSetupDone", err)
+		}
+		if hashed {
+			t.Error("a setup after setup was hashed")
+		}
+		want := map[string][]string{"watcher": {"kept"}, "ghost": {"stray"}, "elsewhere": {"bystander"}}
+		wantOwners(t, "memory", ownership(tk.List()), want)
+		wantOwners(t, "disk", onDisk(t, dir), want)
+	})
+	t.Run("setup that lost the race while it hashed", func(t *testing.T) {
+		t.Parallel()
+		s, _ := newService(t)
+		tk, err := NewTokens(s.Dir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaveStrays(t, s)
+		s.afterNewHash = func() {
+			other, err := NewService(s.Dir())
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if err := other.Setup("first", goodPassword); err != nil {
+				t.Error(err)
+			}
+		}
+		if err := birthSetup(s, tk, "ghost"); !errors.Is(err, ErrSetupDone) {
+			t.Fatalf("= %v, want ErrSetupDone", err)
+		}
+		want := map[string][]string{"ghost": {"stray"}, "elsewhere": {"bystander"}}
+		wantOwners(t, "memory", ownership(tk.List()), want)
+		wantOwners(t, "disk", onDisk(t, s.Dir()), want)
+	})
+}
+
+// The strays of a name stay revoked when the accounts then fail to save: that
+// name had no account to own them, so nothing puts them back.
+func TestBirthThatCannotBeSavedLeavesTheStraysRevoked(t *testing.T) {
+	t.Parallel()
+	s, tk, dir := tokenFixture(t)
+	left := leaveStrays(t, s)
+	breakAtUsersSave(t, s, dir, UsersFile)
+	err := birthCreate(s, tk, "ghost")
+	if err == nil || errors.Is(err, ErrUndoFailed) {
+		t.Fatalf("= %v, want the save's error alone", err)
+	}
+	if _, ok := s.Account("ghost"); ok {
+		t.Error("the account was made")
+	}
+	if _, err := tk.Authenticate(left.secret); err == nil {
+		t.Error("the stray token was put back")
+	}
+	want := map[string][]string{"watcher": {"kept"}, "elsewhere": {"bystander"}}
+	wantOwners(t, "memory", ownership(tk.List()), want)
+	wantOwners(t, "disk", onDisk(t, dir), want)
+}
+
+// A birth with tokens.json unreadable is refused with the accounts as they
+// were, whichever way the name would have come to exist.
+func TestBirthWithUnreadableTokensIsRefused(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		born func(s *Service, tk *Tokens, name string) error
+	}{
+		{"create", birthCreate},
+		{"rename", birthRename},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, tk, dir := tokenFixture(t)
+			if err := os.WriteFile(filepath.Join(dir, TokensFile), []byte("{\"tokens\": [oops"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.born(s, tk, "ghost"); !errors.Is(err, ErrStoreUnreadable) {
+				t.Fatalf("= %v, want ErrStoreUnreadable", err)
+			}
+			if _, ok := s.Account("ghost"); ok {
+				t.Error("the account was made")
+			}
+		})
+	}
+	t.Run("setup", func(t *testing.T) {
+		t.Parallel()
+		s, _ := newService(t)
+		tk, err := NewTokens(s.Dir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(s.Dir(), TokensFile), []byte("{\"tokens\": [oops"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := birthSetup(s, tk, "ghost"); !errors.Is(err, ErrStoreUnreadable) {
+			t.Fatalf("= %v, want ErrStoreUnreadable", err)
+		}
+		if !s.NeedsSetup() {
+			t.Error("the account was made")
+		}
+	})
+}
+
+// With no tokens to look at, a birth is the Service's own.
+func TestBirthWithoutTokensIsTheServices(t *testing.T) {
+	t.Parallel()
+	s, _ := newService(t)
+	if err := birthSetup(s, nil, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := birthCreate(s, nil, "watcher"); err != nil {
+		t.Fatal(err)
+	}
+	if err := birthSetup(s, nil, "other"); !errors.Is(err, ErrSetupDone) {
+		t.Errorf("setup after setup = %v, want ErrSetupDone", err)
+	}
+	if err := birthCreate(s, nil, "watcher"); !errors.Is(err, ErrUserExists) {
+		t.Errorf("create of a taken name = %v, want ErrUserExists", err)
+	}
+}
+
+// A command's birth edits sessions.json as it is: a session an earlier account
+// of the name left is ended in the file, so a restart does not give it to the
+// new account, and the daemon's other sessions stay.
+func TestBirthFromACommandEndsTheStraySessionsInTheFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		born func(s *Service, tk *Tokens) error
+	}{
+		{"create", func(s *Service, tk *Tokens) error { return birthCreate(s, tk, "ghost") }},
+		{"the new name of a rename", func(s *Service, tk *Tokens) error { return RenameAccount(s, tk, "bob", "ghost") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newOfflineRig(t)
+			stray := r.daemon.sessions.create("ghost").ID
+			aliceID := r.signIn(t, "alice")
+			tk, err := NewTokens(r.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := tc.born(commandSide(t, r.dir), tk); err != nil {
+				t.Fatal(err)
+			}
+
+			restarted := r.restart(t)
+			if resolves(restarted, stray) {
+				t.Error("the stray session came back to the new account after a restart")
+			}
+			if !resolves(restarted, aliceID) {
+				t.Error("another account's session was ended")
+			}
+		})
+	}
+}
+
+// resetUnderTest is the console reset as these tests call it.
+func resetUnderTest(s *Service, tk *Tokens, name, password string) (created bool, kept, err error) {
+	return ResetOrCreateAdminAccount(s, tk, name, password)
+}
+
+// shortWait sets how long a reset waits for the tokens lock. A test that calls
+// it is not parallel.
+func shortWait(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := tokensLockWait
+	tokensLockWait = d
+	t.Cleanup(func() { tokensLockWait = old })
+}
+
+// inStack waits until one goroutine is inside the named function and asleep in
+// time.Sleep, which lockTokensWithin reaches only after a try at the lock that
+// would have blocked. It says whether one was.
+func inStack(frame string, limit time.Duration) bool {
+	buf := make([]byte, 1<<20)
+	for deadline := time.Now().Add(limit); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		for _, stack := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			if strings.Contains(stack, frame) && strings.Contains(stack, "time.Sleep") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// tokensAsDirectory leaves a directory where tokens.json was, and returns what
+// the file held.
+func tokensAsDirectory(t *testing.T, dir string) []byte {
+	t.Helper()
+	path := filepath.Join(dir, TokensFile)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// Resetting an account that exists looks at no token and takes no tokens lock,
+// so it does not wait for another process and does not mind a file it cannot
+// read. Not parallel: it sets the wait.
+func TestResetOfAnAccountThatExistsAsksNothingOfTheTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		spoil func(t *testing.T, dir string)
+	}{
+		{"the tokens lock is held", func(t *testing.T, dir string) { holdTokensLock(t, dir) }},
+		{"tokens.json is a directory", func(t *testing.T, dir string) { tokensAsDirectory(t, dir) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shortWait(t, time.Minute)
+			s, _, dir := tokenFixture(t)
+			sess, err := s.SignIn("watcher")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.spoil(t, dir)
+
+			var created bool
+			var kept error
+			within(t, "the reset", func() { created, kept, err = resetUnderTest(s, OpenTokens(dir), "watcher", nextPassword) })
+
+			if err != nil || kept != nil || created {
+				t.Fatalf("= %v, %v, %v; want a reset with no warning", created, kept, err)
+			}
+			if got := s.Role("watcher"); got != RoleViewer {
+				t.Errorf("role = %q, want it left alone", got)
+			}
+			if _, ok := s.Session(sess.ID); ok {
+				t.Error("the old session survived")
+			}
+			if _, err := s.Login("watcher", goodPassword, "192.0.2.77"); !errors.Is(err, ErrInvalidCredentials) {
+				t.Errorf("old password: %v", err)
+			}
+			if _, err := s.Login("watcher", nextPassword, "192.0.2.77"); err != nil {
+				t.Errorf("new password: %v", err)
+			}
+		})
+	}
+}
+
+// A reset that makes an account while tokens.json cannot be read makes it and
+// says the tokens were not revoked; the strays stay in the file.
+func TestResetThatCreatesWithUnreadableTokensStillMakesTheAccount(t *testing.T) {
+	t.Parallel()
+	s, _, dir := tokenFixture(t)
+	left := leaveStrays(t, s)
+	raw := tokensAsDirectory(t, dir)
+
+	created, kept, err := resetUnderTest(s, OpenTokens(dir), "ghost", goodPassword)
+
+	if err != nil || !created {
+		t.Fatalf("= %v, %v, %v; want the account made", created, kept, err)
+	}
+	if !errors.Is(kept, ErrTokensNotRevoked) {
+		t.Errorf("kept = %v, want ErrTokensNotRevoked", kept)
+	}
+	if got := s.Role("ghost"); got != RoleAdmin {
+		t.Errorf("role = %q, want administrator", got)
+	}
+	if _, err := s.Login("ghost", goodPassword, "192.0.2.77"); err != nil {
+		t.Errorf("sign-in: %v", err)
+	}
+	if _, _, ok := s.Resolve(left.session, false); ok {
+		t.Error("a session the name left resolves")
+	}
+	if err := os.Remove(filepath.Join(dir, TokensFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, TokensFile), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := NewTokens(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fresh.Authenticate(left.secret); err != nil {
+		t.Errorf("the stray token was revoked after all: %v", err)
+	}
+}
+
+// A tokens lock another process keeps past the wait does not stop the account:
+// it is made after the wait, with the warning. Not parallel.
+func TestResetThatCreatesWithTheTokensLockHeldPastTheWaitMakesTheAccount(t *testing.T) {
+	const wait = 150 * time.Millisecond
+	shortWait(t, wait)
+	s, _, dir := tokenFixture(t)
+	left := leaveStrays(t, s)
+	release := holdTokensLock(t, dir)
+
+	start := time.Now()
+	created, kept, err := resetUnderTest(s, OpenTokens(dir), "ghost", goodPassword)
+	elapsed := time.Since(start)
+
+	if err != nil || !created {
+		t.Fatalf("= %v, %v, %v; want the account made", created, kept, err)
+	}
+	if !errors.Is(kept, ErrTokensNotRevoked) {
+		t.Errorf("kept = %v, want ErrTokensNotRevoked", kept)
+	}
+	if elapsed < wait {
+		t.Errorf("took %v, less than the wait of %v", elapsed, wait)
+	}
+	if _, err := s.Login("ghost", goodPassword, "192.0.2.77"); err != nil {
+		t.Errorf("sign-in: %v", err)
+	}
+	release()
+	fresh, err := NewTokens(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fresh.Authenticate(left.secret); err != nil {
+		t.Errorf("the stray token was revoked without the lock: %v", err)
+	}
+}
+
+// A holder that lets go inside the wait does not cost the revoke.
+func TestResetThatCreatesGetsTheTokensLockWhenItIsLetGoInsideTheWait(t *testing.T) {
+	shortWait(t, 20*time.Second)
+	s, _, dir := tokenFixture(t)
+	left := leaveStrays(t, s)
+	release := holdTokensLock(t, dir)
+	let := make(chan struct{})
+	go func() {
+		defer close(let)
+		if !inStack("auth.lockTokensWithin", 10*time.Second) {
+			t.Error("the reset never waited for the tokens lock")
+		}
+		release()
+	}()
+	t.Cleanup(func() { <-let })
+	tk := OpenTokens(dir)
+
+	created, kept, err := resetUnderTest(s, tk, "ghost", goodPassword)
+	<-let
+
+	if err != nil || !created || kept != nil {
+		t.Fatalf("= %v, %v, %v; want the account made and no warning", created, kept, err)
+	}
+	want := map[string][]string{"watcher": {"kept"}, "elsewhere": {"bystander"}}
+	wantOwners(t, "memory", ownership(tk.List()), want)
+	wantOwners(t, "disk", onDisk(t, dir), want)
+	if _, err := s.Login("ghost", goodPassword, "192.0.2.77"); err != nil {
+		t.Errorf("sign-in: %v", err)
+	}
+	if _, _, ok := s.Resolve(left.session, false); ok {
+		t.Error("a session the name left resolves")
+	}
+}
+
+// With everything readable, a reset that makes an account revokes the tokens
+// its name owned, ends the sessions and steps it left, and touches no other
+// account's.
+func TestResetThatCreatesStartsTheNameEmpty(t *testing.T) {
+	t.Parallel()
+	s, tk, dir := tokenFixture(t)
+	left := leaveStrays(t, s)
+	handle := OpenTokens(dir)
+
+	created, kept, err := resetUnderTest(s, handle, "ghost", goodPassword)
+
+	if err != nil || !created || kept != nil {
+		t.Fatalf("= %v, %v, %v; want the account made and no warning", created, kept, err)
+	}
+	if _, err := tk.Authenticate(left.secret); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("the stray token authenticates: %v", err)
+	}
+	want := map[string][]string{"watcher": {"kept"}, "elsewhere": {"bystander"}}
+	wantOwners(t, "memory", ownership(handle.List()), want)
+	wantOwners(t, "disk", onDisk(t, dir), want)
+	if _, _, ok := s.Resolve(left.session, false); ok {
+		t.Error("a session the name left resolves")
+	}
+	if stepHeld(s, left.step) {
+		t.Error("a pending step the name left is still held")
+	}
+	if got := s.Role("ghost"); got != RoleAdmin {
+		t.Errorf("role = %q, want administrator", got)
+	}
+}
+
+// An account made while the reset waits for the tokens lock is reset, and
+// nothing else is done: its role stays, no token is revoked, no warning.
+func TestResetThatLostTheNameWhileItWaitedResetsTheAccountAndNothingElse(t *testing.T) {
+	shortWait(t, 20*time.Second)
+	s, _, dir := tokenFixture(t)
+	left := leaveStrays(t, s)
+	release := holdTokensLock(t, dir)
+	type outcome struct {
+		created bool
+		kept    error
+		err     error
+	}
+	var o outcome
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		created, kept, err := resetUnderTest(s, OpenTokens(dir), "ghost", goodPassword)
+		o = outcome{created, kept, err}
+	}()
+	t.Cleanup(func() {
+		release()
+		<-done
+	})
+	if !inStack("auth.lockTokensWithin", 10*time.Second) {
+		t.Fatal("the reset never waited for the tokens lock")
+	}
+	other, err := NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.CreateUser("ghost", nextPassword, RoleViewer); err != nil {
+		t.Fatal(err)
+	}
+	release()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the reset did not finish after the lock was let go")
+	}
+	if o.err != nil || o.created || o.kept != nil {
+		t.Fatalf("= %v, %v, %v; want a reset and no warning", o.created, o.kept, o.err)
+	}
+	if got := s.Role("ghost"); got != RoleViewer {
+		t.Errorf("role = %q, want it left alone", got)
+	}
+	if _, err := s.Login("ghost", goodPassword, "192.0.2.77"); err != nil {
+		t.Errorf("the reset password: %v", err)
+	}
+	fresh, err := NewTokens(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fresh.Authenticate(left.secret); err != nil {
+		t.Errorf("a token was revoked by a reset: %v", err)
+	}
+}
+
+// A reset whose users save fails changes nothing the operator could see: the
+// error comes back, the old password still signs in, and no account is made.
+func TestResetThatCannotBeSavedChangesNothing(t *testing.T) {
+	t.Parallel()
+	t.Run("an account that exists", func(t *testing.T) {
+		t.Parallel()
+		s, _, dir := tokenFixture(t)
+		mend, reached := failSaveAt(t, filepath.Join(dir, UsersFile), &s.beforeSave)
+
+		created, kept, err := resetUnderTest(s, OpenTokens(dir), "watcher", nextPassword)
+		mend()
+
+		if err == nil || created || kept != nil {
+			t.Fatalf("= %v, %v, %v; want the save's error", created, kept, err)
+		}
+		if !reached() {
+			t.Error("the save was never reached")
+		}
+		if _, err := s.Login("watcher", goodPassword, "192.0.2.77"); err != nil {
+			t.Errorf("old password: %v", err)
+		}
+		if _, err := s.Login("watcher", nextPassword, "192.0.2.77"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Errorf("new password: %v", err)
+		}
+	})
+	t.Run("a name with no account", func(t *testing.T) {
+		t.Parallel()
+		s, _, dir := tokenFixture(t)
+		left := leaveStrays(t, s)
+		mend, reached := failSaveAt(t, filepath.Join(dir, UsersFile), &s.beforeSave)
+
+		created, kept, err := resetUnderTest(s, OpenTokens(dir), "ghost", goodPassword)
+		mend()
+
+		if err == nil || created || kept != nil {
+			t.Fatalf("= %v, %v, %v; want the save's error and no warning", created, kept, err)
+		}
+		if !reached() {
+			t.Error("the save was never reached")
+		}
+		if _, ok := s.Account("ghost"); ok {
+			t.Error("the account was made")
+		}
+		fresh, err := NewTokens(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fresh.Authenticate(left.secret); err == nil {
+			t.Error("the stray was put back")
+		}
+	})
+}
+
+// With no tokens, the reset is the Service's own.
+func TestResetWithoutTokensIsTheServices(t *testing.T) {
+	t.Parallel()
+	s, _ := newService(t)
+	created, kept, err := resetUnderTest(s, nil, "admin", goodPassword)
+	if err != nil || !created || kept != nil {
+		t.Fatalf("= %v, %v, %v; want the account made", created, kept, err)
+	}
+}
+
+// restoreUnderTest is the restore as these tests call it.
+func restoreUnderTest(s *Service, tk *Tokens, users []User) (revoked int, cleared, err error) {
+	return RestoreAccounts(s, tk, users)
+}
+
+// fileEpoch is the epoch the users file holds, empty when it has none.
+func fileEpoch(t *testing.T, dir string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, UsersFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return epochIn(t, raw)
+}
+
+func epochIn(t *testing.T, raw []byte) string {
+	t.Helper()
+	var f struct {
+		Epoch string `json:"epoch"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatalf("%v in %q", err, raw)
+	}
+	return f.Epoch
+}
+
+// restoreRig is the offline rig with an owned token for bob and a router token
+// that has no owner.
+type restoreRig struct {
+	*offlineRig
+	tk            *Tokens
+	owned, router string
+}
+
+func newRestoreRig(t *testing.T) *restoreRig {
+	t.Helper()
+	r := &restoreRig{offlineRig: newOfflineRig(t)}
+	tk, err := NewTokens(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.tk = tk
+	if _, r.owned, err = tk.Create("owned", RoleViewer, 0, "alice", "bob", Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, r.router, err = tk.Create("router", RoleViewer, 0, "alice", "", Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func (r *restoreRig) authenticates(secret string) bool {
+	_, err := r.tk.Authenticate(secret)
+	return err == nil
+}
+
+// A restore ends every session, in a running daemon whose account kept its
+// hash and in a store nothing is running on, and takes the held steps and
+// challenges with them. The owned tokens go, the router's stay.
+func TestRestoreEndsEverySessionAndStep(t *testing.T) {
+	t.Run("a daemon beside the command", func(t *testing.T) {
+		r := newRestoreRig(t)
+		id := r.signIn(t, "alice")
+		step := r.daemon.openPending(pendingSignIn{username: "alice", hash: r.daemon.Users()[0].Hash, role: RoleAdmin})
+		r.daemon.SetChallenge("a-challenge", []byte("x"))
+		cmd := commandSide(t, r.dir)
+
+		revoked, cleared, err := restoreUnderTest(cmd, r.tk, cmd.Users())
+		if err != nil || cleared != nil {
+			t.Fatalf("restore = %v, %v", cleared, err)
+		}
+
+		if resolves(r.daemon, id) {
+			t.Error("the daemon kept a session of an account whose hash did not change")
+		}
+		if stepHeld(r.daemon, step) {
+			t.Error("the daemon kept a pending step")
+		}
+		if _, ok := r.daemon.TakeChallenge("a-challenge"); ok {
+			t.Error("the daemon kept a challenge")
+		}
+		if revoked != 1 || r.authenticates(r.owned) || !r.authenticates(r.router) {
+			t.Errorf("revoked %d, owned token ok %v, router token ok %v; want 1, false, true", revoked, r.authenticates(r.owned), r.authenticates(r.router))
+		}
+	})
+	t.Run("no daemon", func(t *testing.T) {
+		r := newRestoreRig(t)
+		id := r.signIn(t, "alice")
+		cmd := commandSide(t, r.dir)
+
+		if _, cleared, err := restoreUnderTest(cmd, r.tk, cmd.Users()); err != nil || cleared != nil {
+			t.Fatalf("restore = %v, %v", cleared, err)
+		}
+
+		if resolves(r.restart(t), id) {
+			t.Error("a session came back after a restart")
+		}
+	})
+	t.Run("a sessions file that cannot be read is replaced", func(t *testing.T) {
+		r := newRestoreRig(t)
+		path := filepath.Join(r.dir, SessionsFile)
+		if err := os.WriteFile(path, []byte("{oops"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := commandSide(t, r.dir)
+
+		if _, cleared, err := restoreUnderTest(cmd, r.tk, cmd.Users()); err != nil || cleared != nil {
+			t.Fatalf("restore = %v, %v", cleared, err)
+		}
+
+		raw, err := os.ReadFile(path)
+		if err != nil || strings.Contains(string(raw), "oops") {
+			t.Errorf("sessions.json = %q, %v; want an empty store", raw, err)
+		}
+	})
+}
+
+// A running store that holds no session of its own still empties the sessions
+// file in a restore, since what is in it is another process's, or a file it
+// could not read; it makes no file where there is none.
+func TestRestoreEmptiesTheSessionsFileOfAStoreHoldingNoSession(t *testing.T) {
+	t.Run("sessions another process wrote", func(t *testing.T) {
+		r := newRestoreRig(t)
+		online := r.restart(t)
+		id := r.signIn(t, "alice")
+
+		if _, cleared, err := restoreUnderTest(online, r.tk, online.Users()); err != nil || cleared != nil {
+			t.Fatalf("restore = %v, %v", cleared, err)
+		}
+
+		if resolves(r.restart(t), id) {
+			t.Error("a session came back after a restart")
+		}
+	})
+	t.Run("a file that cannot be read", func(t *testing.T) {
+		r := newRestoreRig(t)
+		path := filepath.Join(r.dir, SessionsFile)
+		if err := os.WriteFile(path, []byte("{oops"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		online := r.restart(t)
+		if online.SessionLoadError == nil {
+			t.Fatal("the file was read")
+		}
+
+		if _, cleared, err := restoreUnderTest(online, r.tk, online.Users()); err != nil || cleared != nil {
+			t.Fatalf("restore = %v, %v", cleared, err)
+		}
+
+		if raw, err := os.ReadFile(path); err != nil || strings.Contains(string(raw), "oops") {
+			t.Errorf("sessions.json = %q, %v; want an empty store", raw, err)
+		}
+	})
+	t.Run("no file", func(t *testing.T) {
+		r := newRestoreRig(t)
+		path := filepath.Join(r.dir, SessionsFile)
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		online := r.restart(t)
+
+		if _, cleared, err := restoreUnderTest(online, r.tk, online.Users()); err != nil || cleared != nil {
+			t.Fatalf("restore = %v, %v", cleared, err)
+		}
+
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("sessions.json: %v, want none made", err)
+		}
+	})
+}
+
+// A session made after a restore survives a restart: the restart only adopts
+// the epoch the file holds.
+func TestSessionAfterARestoreSurvivesARestart(t *testing.T) {
+	r := newRestoreRig(t)
+	cmd := commandSide(t, r.dir)
+	if _, _, err := restoreUnderTest(cmd, r.tk, cmd.Users()); err != nil {
+		t.Fatal(err)
+	}
+	r.daemon.Accounts()
+	id := r.signIn(t, "alice")
+
+	if !resolves(r.restart(t), id) {
+		t.Error("a session made after the restore did not survive a restart")
+	}
+}
+
+// Opening the accounts and listing them is no write to the sessions, even when
+// another process restored meanwhile and the epoch the file holds moved.
+func TestOfflineStoreLeavesTheSessionsFileAloneOnAnEpochChange(t *testing.T) {
+	r := newRestoreRig(t)
+	first := commandSide(t, r.dir)
+	if _, _, err := restoreUnderTest(first, r.tk, first.Users()); err != nil {
+		t.Fatal(err)
+	}
+	listing := commandSide(t, r.dir)
+	other := commandSide(t, r.dir)
+	if _, _, err := restoreUnderTest(other, r.tk, other.Users()); err != nil {
+		t.Fatal(err)
+	}
+	r.daemon.Accounts()
+	r.signIn(t, "alice")
+	before := r.sessionsFile(t)
+
+	listing.Accounts()
+	listing.Users()
+
+	if after := r.sessionsFile(t); !bytes.Equal(after, before) {
+		t.Errorf("sessions.json changed from %s to %s", before, after)
+	}
+}
+
+// A restore whose users cannot be saved changes nothing: the owned tokens
+// authenticate, the old accounts and the old epoch stand, and no session ends.
+func TestRestoreThatCannotBeSavedChangesNothing(t *testing.T) {
+	r := newRestoreRig(t)
+	cmd := commandSide(t, r.dir)
+	if _, _, err := restoreUnderTest(cmd, r.tk, cmd.Users()); err != nil {
+		t.Fatal(err)
+	}
+	if _, r.owned, _ = r.tk.Create("owned-again", RoleViewer, 0, "alice", "bob", Limits{}); r.owned == "" {
+		t.Fatal("no token")
+	}
+	r.daemon.Accounts()
+	id := r.signIn(t, "alice")
+	epoch := cmd.epoch
+	if epoch == "" || epoch != fileEpoch(t, r.dir) {
+		t.Fatalf("epoch in memory %q, in the file %q", epoch, fileEpoch(t, r.dir))
+	}
+	held := breakAtUsersSave(t, cmd, r.dir, UsersFile)
+
+	revoked, _, err := restoreUnderTest(cmd, r.tk, cmd.Users()[:1])
+
+	if err == nil || errors.Is(err, ErrUndoFailed) {
+		t.Fatalf("restore = %v, want the save's error alone", err)
+	}
+	if revoked != 0 {
+		t.Errorf("revoked = %d, want 0", revoked)
+	}
+	if !r.authenticates(r.owned) {
+		t.Error("the owned token no longer authenticates")
+	}
+	wantOwners(t, "disk", onDisk(t, r.dir), map[string][]string{"bob": {"owned-again"}, "": {"router"}})
+	if _, ok := cmd.Account("bob"); !ok {
+		t.Error("the old accounts do not stand")
+	}
+	if cmd.epoch != epoch {
+		t.Errorf("epoch = %q, want the old %q", cmd.epoch, epoch)
+	}
+	if got := epochIn(t, []byte(held[UsersFile])); got != epoch {
+		t.Errorf("the file's epoch = %q, want %q", got, epoch)
+	}
+	if !resolves(r.daemon, id) {
+		t.Error("a session ended though nothing was restored")
+	}
+}
+
+// When the owned tokens cannot be put back either, the error says so, the
+// tokens are revoked, and memory holds what the file does.
+func TestRestoreThatCannotBeUndoneSaysSo(t *testing.T) {
+	r := newRestoreRig(t)
+	cmd := commandSide(t, r.dir)
+	held := breakAtUsersSave(t, cmd, r.dir, UsersFile, TokensFile)
+
+	revoked, _, err := restoreUnderTest(cmd, r.tk, cmd.Users()[:1])
+
+	if !errors.Is(err, ErrUndoFailed) {
+		t.Fatalf("restore = %v, want ErrUndoFailed", err)
+	}
+	if revoked != 1 {
+		t.Errorf("revoked = %d, want the 1 token left revoked", revoked)
+	}
+	want := map[string][]string{"": {"router"}}
+	wantOwners(t, "the file when the accounts failed to save", inFile(t, held[TokensFile]), want)
+	wantOwners(t, "memory, which must hold what the file does", ownership(r.tk.List()), want)
+	if _, ok := cmd.Account("bob"); !ok {
+		t.Error("the old accounts do not stand")
+	}
+}
+
+// A sessions file that cannot be written is removed, so no restart brings the
+// sessions back; when it cannot be removed either, the restore stands and the
+// error comes back.
+func TestRestoreWithSessionsThatCannotBeWritten(t *testing.T) {
+	t.Run("removed", func(t *testing.T) {
+		r := newRestoreRig(t)
+		id := r.signIn(t, "alice")
+		path := filepath.Join(r.dir, SessionsFile)
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cmd := commandSide(t, r.dir)
+
+		_, cleared, err := restoreUnderTest(cmd, r.tk, cmd.Users())
+
+		if err != nil || cleared != nil {
+			t.Fatalf("restore = %v, %v; want it to remove the file", cleared, err)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("sessions.json: %v, want it gone", err)
+		}
+		if resolves(r.restart(t), id) {
+			t.Error("a session came back after a restart")
+		}
+	})
+	t.Run("the error comes back", func(t *testing.T) {
+		r := newRestoreRig(t)
+		r.signIn(t, "alice")
+		path := filepath.Join(r.dir, SessionsFile)
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(path, "in"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cmd := commandSide(t, r.dir)
+
+		revoked, cleared, err := restoreUnderTest(cmd, r.tk, cmd.Users())
+
+		if err != nil {
+			t.Fatalf("restore = %v, want it to stand", err)
+		}
+		if cleared == nil {
+			t.Error("no error for a sessions file that could not be cleared")
+		}
+		if revoked != 1 || r.authenticates(r.owned) {
+			t.Errorf("revoked %d, owned token ok %v", revoked, r.authenticates(r.owned))
+		}
+		if cmd.epoch == "" || cmd.epoch != fileEpoch(t, r.dir) {
+			t.Errorf("the restore did not stand: epoch %q, file %q", cmd.epoch, fileEpoch(t, r.dir))
+		}
+	})
+}
+
+// A users file that is gone ends every session, step and challenge of a
+// running daemon, and the account made next starts with no epoch, not the old
+// file's.
+func TestSetupAfterTheUsersFileWasRemovedStartsWithoutAnEpoch(t *testing.T) {
+	r := newRestoreRig(t)
+	if _, _, err := restoreUnderTest(r.daemon, r.tk, r.daemon.Users()); err != nil {
+		t.Fatal(err)
+	}
+	if fileEpoch(t, r.dir) == "" {
+		t.Fatal("the restore left no epoch")
+	}
+	id := r.signIn(t, "alice")
+	r.daemon.SetChallenge("a-challenge", []byte("x"))
+	if err := os.Remove(filepath.Join(r.dir, UsersFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SetupAccount(r.daemon, r.tk, "carol", goodPassword); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := fileEpoch(t, r.dir); got != "" {
+		t.Errorf("the new file's epoch = %q, want none", got)
+	}
+	if resolves(r.daemon, id) {
+		t.Error("a session outlived the users file")
+	}
+	if _, ok := r.daemon.TakeChallenge("a-challenge"); ok {
+		t.Error("a challenge outlived the users file")
+	}
+}
+
+// A password change that was hashing while a restore of the same accounts
+// landed answers as a wrong password, whichever of its two hashes the restore
+// met: the restored hash stands and no session is made.
+func TestChangePasswordDuringARestoreOfTheSameHashes(t *testing.T) {
+	rows := []struct {
+		name string
+		hook func(s *Service, change func())
+	}{
+		{"the current password's hash", duringHash},
+		{"the new password's hash", duringNewHash},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			s := signInFixture(t)
+			tk, err := NewTokens(s.Dir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			row.hook(s, func() {
+				if _, _, err := restoreUnderTest(s, tk, s.Users()); err != nil {
+					t.Errorf("restore: %v", err)
+				}
+			})
+			var sess *Session
+			finishes(t, func() { sess, err = changeBobs(s, goodPassword, nextPassword) })
+
+			if !errors.Is(err, ErrInvalidCredentials) {
+				t.Errorf("change = %v, %v; want ErrInvalidCredentials", sess, err)
+			}
+			if n := len(s.sessions.list("bob")); n != 0 {
+				t.Errorf("%d sessions for bob", n)
+			}
+			if _, err := s.Login("bob", nextPassword, "192.0.2.77"); !errors.Is(err, ErrInvalidCredentials) {
+				t.Errorf("bob with the new password: %v", err)
+			}
+			if _, err := s.Login("bob", goodPassword, "192.0.2.77"); err != nil {
+				t.Errorf("bob with the restored password: %v", err)
+			}
+		})
 	}
 }

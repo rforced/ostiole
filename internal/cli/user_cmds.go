@@ -35,7 +35,7 @@ stdin with --password-stdin.`,
 			if err != nil {
 				return err
 			}
-			created, err := svc.ResetOrCreateAdmin(username, password)
+			created, kept, err := auth.ResetOrCreateAdminAccount(svc, auth.OpenTokens(g.configDir), username, password)
 			if err != nil {
 				return err
 			}
@@ -44,6 +44,9 @@ stdin with --password-stdin.`,
 				ev.Action, ev.Detail = audit.AccountCreate, string(auth.RoleAdmin)
 			}
 			g.audit().Add(ev)
+			if kept != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "warning: %v; removing %s revokes every token\n", kept, auth.TokensFile)
+			}
 			fmt.Fprintf(cmd.OutOrStdout(), "password set for %s\n", username)
 			return nil
 		},
@@ -121,11 +124,15 @@ reset-password to change an existing account's password.`,
 			if err != nil {
 				return err
 			}
+			tk, err := auth.NewTokens(g.configDir)
+			if err != nil {
+				return err
+			}
 			password, err := readPassword(fromStdin, cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}
-			if err := svc.CreateUser(args[0], password, auth.Role(role)); err != nil {
+			if err := auth.CreateAccount(svc, tk, args[0], password, auth.Role(role)); err != nil {
 				return err
 			}
 			g.audit().Add(audit.Event{Action: audit.AccountCreate, By: audit.ShellActor(), Target: args[0], Detail: role})

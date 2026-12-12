@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -97,8 +99,11 @@ func (u User) RoleOf() Role {
 }
 
 type usersFile struct {
-	Version int    `json:"version"`
-	Users   []User `json:"users"`
+	Version int `json:"version"`
+	// Epoch changes when accounts are restored. A running daemon that sees it
+	// change ends every session and pending step.
+	Epoch string `json:"epoch,omitempty"`
+	Users []User `json:"users"`
 }
 
 // Service is the authentication facade used by the API and CLI.
@@ -125,6 +130,10 @@ type Service struct {
 	mu     sync.RWMutex
 	users  map[string]User
 	loaded stamp
+	// epoch is the marker in users.json that a restore changes, and applied says
+	// the first reload has run.
+	epoch   string
+	applied bool
 	// failed is the stamp of a file that would not parse, so a broken file is
 	// read once and not on every request.
 	failed stamp
@@ -199,16 +208,20 @@ func (s *Service) restoreSessions() {
 // cannot land between the read and the apply and be undone by it. Unless
 // force is set it does nothing when the file is the one last read. When users
 // changed on disk (e.g. `ostiole reset-password` while the daemon runs) their
-// sessions are dropped, unless the store is offline (see OpenAccounts).
+// sessions are dropped, and when its epoch changed or the file went, every
+// session is, unless the store is offline (see OpenAccounts).
 func (s *Service) reloadLocked(force bool) error {
 	f, err := os.Open(s.path)
 	if errors.Is(err, os.ErrNotExist) {
-		for name := range s.users {
-			s.sessions.endAfterReload(name)
-			s.mfa.dropFor(name)
+		// Only a file that was there ends what it held; with none ever read,
+		// a writer's own birth drops what its name had, after its save.
+		if s.loaded != (stamp{}) || len(s.users) > 0 || s.epoch != "" {
+			s.endAllLocked()
 		}
+		s.epoch = ""
 		s.users = map[string]User{}
 		s.loaded, s.failed = stamp{}, stamp{}
+		s.applied = true
 		return nil
 	}
 	if err != nil {
@@ -241,6 +254,10 @@ func (s *Service) reloadLocked(force bool) error {
 	for _, u := range uf.Users {
 		next[u.Username] = u
 	}
+	if uf.Epoch != s.epoch {
+		s.endAllLocked()
+	}
+	s.epoch = uf.Epoch
 	for name, old := range s.users {
 		nu, ok := next[name]
 		if !ok || nu.Hash != old.Hash {
@@ -252,7 +269,21 @@ func (s *Service) reloadLocked(force bool) error {
 	}
 	s.users = next
 	s.loaded, s.failed = st, stamp{}
+	s.applied = true
 	return nil
+}
+
+// endAllLocked ends every session and pending step, with s.mu held. It is for
+// a file that changed in a way no account's own drop covers (a restore, a file
+// that went and came back), and does nothing in the first apply of a process,
+// which only adopts what is there, so a restart keeps the sessions made since a
+// restore, and nothing in an offline store, whose process leaves the daemon's
+// sessions to whoever changed the file.
+func (s *Service) endAllLocked() {
+	if s.applied && !s.sessions.offline {
+		_ = s.sessions.clear()
+		s.mfa.dropAll()
+	}
 }
 
 // refresh reloads the file if it changed, logging nothing on failure so a
@@ -326,7 +357,7 @@ func (s *Service) save() (err error) {
 	if s.beforeSave != nil {
 		s.beforeSave()
 	}
-	f := usersFile{Version: 1}
+	f := usersFile{Version: 1, Epoch: s.epoch}
 	for _, u := range s.users {
 		f.Users = append(f.Users, u)
 	}
@@ -427,8 +458,20 @@ func (s *Service) Users() []User {
 
 // Restore replaces every account with the given set, which is how a
 // backup brings its administrators back. An empty list is refused: that
-// would lock everyone out with no way in but the CLI.
+// would lock everyone out with no way in but the CLI. Every session, pending
+// step and challenge ends with it. It looks at no token; RestoreAccounts is the
+// one to call where tokens are kept.
 func (s *Service) Restore(users []User) error {
+	if err := checkRestore(users); err != nil {
+		return err
+	}
+	return s.exclusive(func() error {
+		_, err := s.restoreLocked(users, nil)
+		return err
+	})
+}
+
+func checkRestore(users []User) error {
 	if len(users) == 0 {
 		return errors.New("a restore needs at least one account")
 	}
@@ -440,18 +483,39 @@ func (s *Service) Restore(users []User) error {
 			return fmt.Errorf("account %q has no password", u.Username)
 		}
 	}
-	return s.exclusive(func() error {
-		old := s.users
-		s.users = make(map[string]User, len(users))
-		for _, u := range users {
-			s.users[u.Username] = u
-		}
-		if err := s.save(); err != nil {
-			s.users = old
-			return err
-		}
-		return nil
-	})
+	return nil
+}
+
+// restoreLocked replaces the accounts with s.mu held, under a new epoch. carry
+// is as for renameLocked: it runs before the save, and when the save fails what
+// it returned runs, and the old accounts and the old epoch come back. After a
+// save that worked every session, pending step and challenge ends; cleared is
+// the error of ending the stored sessions, which does not undo the restore.
+func (s *Service) restoreLocked(users []User, carry carry) (cleared, err error) {
+	undo, err := runCarry(carry)
+	if err != nil {
+		return nil, err
+	}
+	old, oldEpoch := s.users, s.epoch
+	s.users = make(map[string]User, len(users))
+	for _, u := range users {
+		s.users[u.Username] = u
+	}
+	s.epoch = newEpoch()
+	if err := s.save(); err != nil {
+		s.users, s.epoch = old, oldEpoch
+		return nil, undone(err, undo)
+	}
+	cleared = s.sessions.clear()
+	s.mfa.dropAll()
+	return cleared, nil
+}
+
+// newEpoch is a random marker, with no meaning outside users.json.
+func newEpoch() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // turn waits for a hashing slot; the caller gives it back.
@@ -487,26 +551,58 @@ func (s *Service) hash(password string) (string, error) {
 // running first-run setup has to be able to manage everything afterwards.
 // It fails once any account exists. The check is made again under the
 // lock the write takes, so two setups racing each other, or one racing
-// `ostiole reset-password`, leave one account rather than two.
+// `ostiole reset-password`, leave one account rather than two. It looks at no
+// token; SetupAccount is the one to call where tokens are kept.
 func (s *Service) Setup(username, password string) error {
-	// Cheap first, so a request after setup never costs a hash.
-	if !s.NeedsSetup() {
-		return ErrSetupDone
-	}
-	if !usernameRe.MatchString(username) {
-		return ErrInvalidUsername
-	}
-	hash, err := s.hash(password)
+	hash, err := s.setupHash(username, password)
 	if err != nil {
 		return err
 	}
-	return s.exclusive(func() error {
-		if len(s.users) > 0 {
-			return ErrSetupDone
-		}
-		now := s.now()
-		return s.putLocked(nil, User{Username: username, Hash: hash, Role: RoleAdmin, CreatedAt: now, UpdatedAt: now})
-	})
+	return s.exclusive(func() error { return s.setupLocked(username, hash, nil) })
+}
+
+// setupHash is what Setup does before it takes a lock: the cheap checks first,
+// so a request after setup never costs a hash, then the hash.
+func (s *Service) setupHash(username, password string) (string, error) {
+	if !s.NeedsSetup() {
+		return "", ErrSetupDone
+	}
+	if !usernameRe.MatchString(username) {
+		return "", ErrInvalidUsername
+	}
+	return s.hash(password)
+}
+
+// setupLocked makes the first account with s.mu held. carry is as for
+// renameLocked, except that what it did is never undone.
+func (s *Service) setupLocked(username, hash string, carry carry) error {
+	if len(s.users) > 0 {
+		return ErrSetupDone
+	}
+	return s.bornLocked(User{Username: username, Hash: hash, Role: RoleAdmin}, carry)
+}
+
+// bornLocked saves a new account with s.mu held, and ends whatever sessions
+// and pending steps the name had before, so the account does not inherit them.
+// carry runs after the caller's checks and before the save.
+func (s *Service) bornLocked(u User, carry carry) error {
+	if _, err := runCarry(carry); err != nil {
+		return err
+	}
+	u.CreatedAt = s.now()
+	u.UpdatedAt = u.CreatedAt
+	if err := s.putLocked(nil, u); err != nil {
+		return err
+	}
+	s.endAccessLocked(u.Username)
+	return nil
+}
+
+// endAccessLocked ends the sessions and the pending steps of a name, with s.mu
+// held and after the save that made the change they answer to.
+func (s *Service) endAccessLocked(username string) {
+	s.sessions.deleteUser(username)
+	s.mfa.dropFor(username)
 }
 
 // exclusive runs fn with the users file locked against other processes and
@@ -559,25 +655,34 @@ func lockFile(dir, name string) (release func(), err error) {
 
 // CreateUser adds an account. It is separate from SetPassword so that
 // creating an account is never something a typo does: a name that is
-// already taken is an error here, not a silent password reset.
+// already taken is an error here, not a silent password reset. It looks at no
+// token; CreateAccount is the one to call where tokens are kept.
 func (s *Service) CreateUser(username, password string, role Role) error {
-	if !usernameRe.MatchString(username) {
-		return ErrInvalidUsername
-	}
-	if !role.Valid() {
-		return fmt.Errorf("%w %q", ErrUnknownRole, role)
-	}
-	hash, err := s.hash(password)
+	hash, err := s.createHash(username, password, role)
 	if err != nil {
 		return err
 	}
-	return s.exclusive(func() error {
-		if _, taken := s.users[username]; taken {
-			return ErrUserExists
-		}
-		now := s.now()
-		return s.putLocked(nil, User{Username: username, Hash: hash, Role: role, CreatedAt: now, UpdatedAt: now})
-	})
+	return s.exclusive(func() error { return s.createLocked(username, hash, role, nil) })
+}
+
+// createHash is what CreateUser does before it takes a lock: the checks, then
+// the hash.
+func (s *Service) createHash(username, password string, role Role) (string, error) {
+	if !usernameRe.MatchString(username) {
+		return "", ErrInvalidUsername
+	}
+	if !role.Valid() {
+		return "", fmt.Errorf("%w %q", ErrUnknownRole, role)
+	}
+	return s.hash(password)
+}
+
+// createLocked adds the account with s.mu held. carry is as for setupLocked.
+func (s *Service) createLocked(username, hash string, role Role, carry carry) error {
+	if _, taken := s.users[username]; taken {
+		return ErrUserExists
+	}
+	return s.bornLocked(User{Username: username, Hash: hash, Role: role}, carry)
 }
 
 // setHashLocked gives the account a new password hash, saves, and ends its
@@ -588,8 +693,7 @@ func (s *Service) setHashLocked(u User, hash string) error {
 	if err := s.putLocked(nil, u); err != nil {
 		return err
 	}
-	s.sessions.deleteUser(u.Username)
-	s.mfa.dropFor(u.Username)
+	s.endAccessLocked(u.Username)
 	return nil
 }
 
@@ -616,6 +720,8 @@ func (s *Service) SetPassword(username, password string) error {
 // ResetOrCreateAdmin is the console's recovery, for a router nobody can sign
 // in to: it sets the password of an account that exists and leaves its role,
 // or makes the account as an administrator when there is none. It says which.
+// It looks at no token; ResetOrCreateAdminAccount is the one to call where
+// tokens are kept.
 func (s *Service) ResetOrCreateAdmin(username, password string) (created bool, err error) {
 	if !usernameRe.MatchString(username) {
 		return false, ErrInvalidUsername
@@ -625,18 +731,24 @@ func (s *Service) ResetOrCreateAdmin(username, password string) (created bool, e
 		return false, err
 	}
 	err = s.exclusive(func() error {
-		u, ok := s.users[username]
-		if !ok {
-			now := s.now()
-			u = User{Username: username, Role: RoleAdmin, CreatedAt: now}
-		}
-		if err := s.setHashLocked(u, hash); err != nil {
+		found, err := s.resetLocked(username, hash)
+		if err != nil || found {
 			return err
 		}
-		created = !ok
-		return nil
+		created = true
+		return s.bornLocked(User{Username: username, Hash: hash, Role: RoleAdmin}, nil)
 	})
 	return created && err == nil, err
+}
+
+// resetLocked gives an account that exists a new password hash, with s.mu held.
+// It says whether the account was there; when it was not, nothing is written.
+func (s *Service) resetLocked(username, hash string) (found bool, err error) {
+	u, ok := s.users[username]
+	if !ok {
+		return false, nil
+	}
+	return true, s.setHashLocked(u, hash)
 }
 
 // Rename changes an account's username, keeping its password, its role,
@@ -680,8 +792,11 @@ func (s *Service) renameLocked(username, next string, carry carry) error {
 	if err := s.putLocked([]string{username}, renamed); err != nil {
 		return undone(err, undo)
 	}
+	// The new name had no account, so what it left is not the account's: its
+	// sessions end as the old name's move onto it, and its steps with them.
 	s.sessions.rename(username, next)
 	s.mfa.dropFor(username)
+	s.mfa.dropFor(next)
 	return nil
 }
 
@@ -765,8 +880,7 @@ func (s *Service) deleteLocked(username string, carry carry) error {
 	if err := s.putLocked([]string{username}); err != nil {
 		return undone(err, undo)
 	}
-	s.sessions.deleteUser(username)
-	s.mfa.dropFor(username)
+	s.endAccessLocked(username)
 	return nil
 }
 
@@ -905,16 +1019,25 @@ func (s *Service) PasswordSignIn(username, password string, from Client) (sess *
 // new password is hashed before the lock is taken, so the account is looked
 // at again inside it: it must still exist with the hash the current password
 // matched, or the change lost to a rename, a reset or a delete and reads as a
-// wrong current password. The second look compares no role, so a demotion
-// during the new hash does not stop the change; the check of the current
-// password compares hash and role, so one during that first hash does, as it
-// does for any sign-in.
-func (s *Service) ChangePassword(username, current, next string, from Client) (*Session, error) {
+// wrong current password. So does a restore, even of the same hashes: the look
+// compares the epoch read before the current password was checked, so a
+// restore during either hash loses the change. The second look compares no
+// role, so a demotion during the new hash does not stop the change; the check
+// of the current password compares hash and role, so one during that first
+// hash does, as it does for any sign-in. The change is also the session's that
+// asked: one that ended before the write, by a restore, a sign-out or its own
+// expiry, loses it the same way, since the handler looked at the session
+// before it read the body.
+func (s *Service) ChangePassword(username, sessionID, current, next string, from Client) (*Session, error) {
 	// First, so the answer for a new password that is too weak never depends
 	// on whether the current one was right.
 	if err := checkPassword(next); err != nil {
 		return nil, err
 	}
+	s.refresh()
+	s.mu.RLock()
+	epoch := s.epoch
+	s.mu.RUnlock()
 	matched, err := s.verify(username, current, from.Address, nil, nil)
 	if err != nil {
 		return nil, err
@@ -926,7 +1049,10 @@ func (s *Service) ChangePassword(username, current, next string, from Client) (*
 	var sess *Session
 	err = s.exclusive(func() error {
 		u, ok := s.users[username]
-		if !ok || u.Hash != matched.Hash {
+		if !ok || u.Hash != matched.Hash || s.epoch != epoch {
+			return errChangeLost
+		}
+		if asker, live := s.sessions.peek(sessionID); !live || asker.Username != username {
 			return errChangeLost
 		}
 		if err := s.setHashLocked(u, hash); err != nil {

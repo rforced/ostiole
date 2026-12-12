@@ -14,6 +14,14 @@ var (
 	ErrCertificateOwner = errors.New("a certificate token hands out private keys, so only an administrator can own one")
 )
 
+// ErrTokensNotRevoked is what a console reset reports, with the cause, when it
+// made an account and could not revoke the tokens its name owned.
+var ErrTokensNotRevoked = errors.New("tokens the name owned were not revoked")
+
+// tokensLockWait is how long a console reset that makes an account waits for
+// the tokens lock. A test shortens it.
+var tokensLockWait = 3 * time.Second
+
 // DeleteAccount deletes an account and revokes its tokens, so that an account
 // and its tokens part together or not at all. Both stores are locked first
 // and every check on the account has passed before a token is touched, so a
@@ -33,8 +41,130 @@ func DeleteAccount(svc *Service, tokens *Tokens, username string) error {
 	})
 }
 
+// CreateAccount adds an account as Service.CreateUser does, and revokes the
+// tokens that name the new account as their owner, which an account of that
+// name made earlier left. Both stores are locked and read first, so a
+// tokens.json that cannot be read refuses the account (ErrStoreUnreadable). The
+// tokens go after every check on the name has passed, so a name that is taken
+// revokes nothing; they are not put back when the accounts then cannot be
+// saved, since a name with no account owns none. tokens may be nil.
+func CreateAccount(svc *Service, tokens *Tokens, username, password string, role Role) error {
+	if tokens == nil {
+		return svc.CreateUser(username, password, role)
+	}
+	hash, err := svc.createHash(username, password, role)
+	if err != nil {
+		return err
+	}
+	return lockBoth(svc, tokens, func() error {
+		return svc.createLocked(username, hash, role, tokens.revokeStraysLocked(username))
+	})
+}
+
+// SetupAccount makes the first account as Service.Setup does, and revokes the
+// tokens that name it as their owner, as CreateAccount does. A setup after
+// setup is refused before it costs a hash, and again under the locks. tokens
+// may be nil.
+func SetupAccount(svc *Service, tokens *Tokens, username, password string) error {
+	if tokens == nil {
+		return svc.Setup(username, password)
+	}
+	hash, err := svc.setupHash(username, password)
+	if err != nil {
+		return err
+	}
+	return lockBoth(svc, tokens, func() error {
+		return svc.setupLocked(username, hash, tokens.revokeStraysLocked(username))
+	})
+}
+
+// ResetOrCreateAdminAccount is the console's recovery as
+// Service.ResetOrCreateAdmin does it, and when it makes the account it revokes
+// the tokens that name the new account as their owner. Recovery depends on the
+// users lock alone: an account that exists is reset under that lock, and no
+// token file or lock is looked at. A name with no account takes the tokens
+// lock, waiting for it up to tokensLockWait, then the users lock, and looks
+// again. When the tokens lock stays busy, or tokens.json cannot be read or
+// saved, the account is made all the same and kept wraps ErrTokensNotRevoked
+// and the cause. kept is set only when an account was made; err means none was
+// made or changed, though strays may already be revoked. tokens may be nil.
+func ResetOrCreateAdminAccount(svc *Service, tokens *Tokens, username, password string) (created bool, kept, err error) {
+	if tokens == nil {
+		created, err = svc.ResetOrCreateAdmin(username, password)
+		return created, nil, err
+	}
+	if !usernameRe.MatchString(username) {
+		return false, nil, ErrInvalidUsername
+	}
+	hash, err := svc.hash(password)
+	if err != nil {
+		return false, nil, err
+	}
+	found := false
+	err = svc.exclusive(func() (err error) {
+		found, err = svc.resetLocked(username, hash)
+		return err
+	})
+	if err != nil || found {
+		return false, nil, err
+	}
+	return createResetAdmin(svc, tokens, username, hash)
+}
+
+// createResetAdmin is the second phase of ResetOrCreateAdminAccount, for a name
+// that had no account when the first looked. The locks are taken in the order of
+// lockBoth, and the tokens mutex is never taken under the accounts'.
+func createResetAdmin(svc *Service, tokens *Tokens, username, hash string) (created bool, kept, err error) {
+	releaseTokens, cause := lockTokensWithin(filepath.Dir(tokens.path), tokensLockWait)
+	if cause == nil {
+		defer releaseTokens()
+	}
+	releaseUsers, err := lockFile(filepath.Dir(svc.path), usersLockFile)
+	if err != nil {
+		return false, nil, &UnsavedError{File: UsersFile, Err: err}
+	}
+	defer releaseUsers()
+
+	var strays carry
+	if cause == nil {
+		tokens.mu.Lock()
+		defer tokens.mu.Unlock()
+		strays = func() (func() error, error) {
+			if err := tokens.reloadLocked(true); err != nil {
+				cause = err
+				return nil, nil
+			}
+			if _, err := tokens.revokeLocked(username); err != nil {
+				cause = err
+			}
+			return nil, nil
+		}
+	}
+	err = svc.exclusiveHeld(func() error {
+		found, err := svc.resetLocked(username, hash)
+		if err != nil || found {
+			return err
+		}
+		if err := svc.bornLocked(User{Username: username, Hash: hash, Role: RoleAdmin}, strays); err != nil {
+			return err
+		}
+		created = true
+		return nil
+	})
+	if err != nil {
+		return false, nil, err
+	}
+	if created && cause != nil {
+		kept = fmt.Errorf("%w: %w", ErrTokensNotRevoked, cause)
+	}
+	return created, kept, nil
+}
+
 // RenameAccount renames an account and moves its tokens to the new name, or
-// does neither, as DeleteAccount does. tokens may be nil.
+// does neither, as DeleteAccount does. The tokens that name the new name as
+// their owner, which an account of that name made earlier left, are revoked in
+// the same save, and not put back if the accounts then cannot be saved. tokens
+// may be nil.
 func RenameAccount(svc *Service, tokens *Tokens, username, next string) error {
 	if tokens == nil {
 		return svc.Rename(username, next)
@@ -47,6 +177,40 @@ func RenameAccount(svc *Service, tokens *Tokens, username, next string) error {
 			return tokens.moveLocked(username, next)
 		})
 	})
+}
+
+// RestoreAccounts replaces every account as Service.Restore does, and revokes
+// every token an account owns, since each belonged to an account the backup
+// replaces; tokens with no owner stay. Both stores are locked and read first,
+// so a tokens.json that cannot be read refuses the restore (ErrStoreUnreadable).
+// When the accounts then cannot be saved the old accounts and the old epoch
+// stand and the tokens are put back; if that fails too, the error joins
+// ErrUndoFailed and revoked counts the tokens left revoked, which is 0 for any
+// other error. cleared is why the stored sessions could not be ended, when they
+// could not: the restore stands. tokens may be nil.
+func RestoreAccounts(svc *Service, tokens *Tokens, users []User) (revoked int, cleared, err error) {
+	if err := checkRestore(users); err != nil {
+		return 0, nil, err
+	}
+	if tokens == nil {
+		err = svc.exclusive(func() (err error) {
+			cleared, err = svc.restoreLocked(users, nil)
+			return err
+		})
+		return 0, cleared, err
+	}
+	err = lockBoth(svc, tokens, func() (err error) {
+		cleared, err = svc.restoreLocked(users, func() (func() error, error) {
+			n, undo, err := tokens.revokeOwnedLocked()
+			revoked = n
+			return undo, err
+		})
+		return err
+	})
+	if err != nil && !errors.Is(err, ErrUndoFailed) {
+		revoked = 0
+	}
+	return revoked, cleared, err
 }
 
 // CreateOwnedToken mints a token that belongs to owner, as Tokens.Create does.
@@ -101,6 +265,15 @@ func lockBoth(svc *Service, tokens *Tokens, fn func() error) error {
 	return tokens.exclusiveHeld(func() error { return svc.exclusiveHeld(fn) })
 }
 
+// revokeStraysLocked is a carry that revokes the tokens owned by a name that
+// has no account, with t.mu held, and offers no undo: nothing owns them.
+func (t *Tokens) revokeStraysLocked(name string) carry {
+	return func() (func() error, error) {
+		_, err := t.revokeLocked(name)
+		return nil, err
+	}
+}
+
 // revokeLocked deletes the tokens the owner has and saves, with t.mu held.
 // It returns what puts them back, or nil when there were none.
 func (t *Tokens) revokeLocked(owner string) (undo func() error, err error) {
@@ -114,11 +287,33 @@ func (t *Tokens) revokeLocked(owner string) (undo func() error, err error) {
 	return func() error { return t.patchLocked(nil, had) }, nil
 }
 
-// moveLocked gives the tokens the owner has to next and saves, with t.mu
-// held. It returns what gives them back, or nil when there were none.
+// revokeOwnedLocked deletes every token that has an owner and saves, with t.mu
+// held. It returns how many there were and what puts them back, or nil when
+// there were none.
+func (t *Tokens) revokeOwnedLocked() (n int, undo func() error, err error) {
+	had := map[string]Token{}
+	for id, tok := range t.tokens {
+		if tok.Owner != "" {
+			had[id] = tok
+		}
+	}
+	if len(had) == 0 {
+		return 0, nil, nil
+	}
+	if err := t.patchLocked(had, nil); err != nil {
+		return 0, nil, err
+	}
+	return len(had), func() error { return t.patchLocked(nil, had) }, nil
+}
+
+// moveLocked gives the tokens the owner has to next and saves, with t.mu held,
+// and takes out the tokens next owns already in the same save: next has no
+// account, so they are strays. It returns what gives the moved tokens back, or
+// nil when there were none; the strays are not part of it.
 func (t *Tokens) moveLocked(owner, next string) (undo func() error, err error) {
 	had := t.ownedLocked(owner)
-	if len(had) == 0 {
+	strays := t.ownedLocked(next)
+	if len(had) == 0 && len(strays) == 0 {
 		return nil, nil
 	}
 	moved := make(map[string]Token, len(had))
@@ -126,8 +321,13 @@ func (t *Tokens) moveLocked(owner, next string) (undo func() error, err error) {
 		tok.Owner = next
 		moved[id] = tok
 	}
-	if err := t.patchLocked(had, moved); err != nil {
+	out := maps.Clone(had)
+	maps.Copy(out, strays)
+	if err := t.patchLocked(out, moved); err != nil {
 		return nil, err
+	}
+	if len(moved) == 0 {
+		return nil, nil
 	}
 	return func() error { return t.patchLocked(moved, had) }, nil
 }

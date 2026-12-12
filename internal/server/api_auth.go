@@ -151,7 +151,7 @@ func (a *api) setup(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(r, &c); err != nil {
 		return err
 	}
-	if err := a.auth.Setup(c.Username, c.Password); err != nil {
+	if err := auth.SetupAccount(a.auth, a.tokens, c.Username, c.Password); err != nil {
 		if storeUnreadable(w, err) {
 			return nil
 		}
@@ -308,7 +308,7 @@ func (a *api) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(r, &req); err != nil {
 		return err
 	}
-	fresh, err := a.auth.ChangePassword(sess.Username, req.Current, req.New, clientOf(r))
+	fresh, err := a.auth.ChangePassword(sess.Username, sess.ID, req.Current, req.New, clientOf(r))
 	if err != nil {
 		if storeUnreadable(w, err) {
 			return nil

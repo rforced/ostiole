@@ -350,6 +350,9 @@ func TestAccountSentencesNeverReadAFailureAsDone(t *testing.T) {
 		{Event{Action: AccountRename, Target: "bob", Detail: "carol"}, "Renamed the account bob to carol"},
 		{Event{Action: TokensRevoked, Target: "bob"}, "Revoked the tokens of the account bob, which could not be deleted"},
 		{Event{Action: TokensMoved, Target: "bob", Detail: "carol"}, "Moved the tokens of the account bob to carol, but could not rename the account"},
+		{Event{Action: AccountsRestore, Detail: RestoreDetail(3, 1)}, "Restored the accounts from a backup: 3 accounts, 1 owned token revoked"},
+		{Event{Action: AccountsRestoreFailed, Detail: RestoreFailedDetail(2)}, "Could not restore the accounts from a backup; they are unchanged, but 2 owned tokens could not be put back"},
+		{Event{Action: AccountsRestoreFailed, Detail: RestoreFailedDetail(1)}, "Could not restore the accounts from a backup; they are unchanged, but 1 owned token could not be put back"},
 	} {
 		if got := c.ev.Sentence(); got != c.want {
 			t.Errorf("%s: %q, want %q", c.ev.Action, got, c.want)

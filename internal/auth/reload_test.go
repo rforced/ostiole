@@ -75,11 +75,11 @@ func TestReloadsNeverUndoSaves(t *testing.T) {
 	if err := s.Setup("busy", goodPassword); err != nil {
 		t.Fatal(err)
 	}
+	padAccounts(t, s, 300)
 	busy, err := s.SignIn("busy")
 	if err != nil {
 		t.Fatal(err)
 	}
-	padAccounts(t, s, 300)
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
