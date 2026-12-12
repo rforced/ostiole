@@ -36,7 +36,12 @@ const eth1 = link('eth1', [])
 const eth2 = link('eth2', ['198.51.100.2/24'])
 
 /** What the router answers for one interface: one zone, the link's addressing, Quad9. */
-function singleReply(over: Partial<Config['system']> = {}, sources: string[] = []) {
+function singleReply(
+  over: Partial<Config['system']> = {},
+  sources: string[] = [],
+  link: Partial<NonNullable<Config['interfaces']>[number]> = {},
+  gateways: Config['gateways'] = [],
+) {
   return configOf({
     version: 17,
     system: {
@@ -60,8 +65,10 @@ function singleReply(over: Partial<Config['system']> = {}, sources: string[] = [
         enabled: true,
         ipv4: { mode: 'static', address: '192.0.2.10/24' },
         ipv6: { mode: 'slaac' },
+        ...link,
       },
     ],
+    gateways,
     rules: [],
   })
 }
@@ -255,6 +262,36 @@ describe('WizardView single interface', () => {
       'Everything else inbound is dropped. Management ports 9443 and 22 stay open on eth0, from any address.',
     )
     expect(w.text()).not.toContain('SSH accepts passwords')
+  })
+
+  it('shows the IPv6 address and the gateways the router found', async () => {
+    vi.mocked(api.config.starter).mockResolvedValue(
+      singleReply({}, [], { ipv6: { mode: 'static', address: '2001:db8::5/64' } }, [
+        { name: 'gw_eth0', enabled: true, interface: 'eth0', address: '192.0.2.1' },
+        { name: 'gw6_eth0', enabled: true, interface: 'eth0', address: 'fe80::1' },
+      ]),
+    )
+    const w = await page([eth0])
+    await preview(w)
+    const items = w.findAll('li').map((li) => li.text())
+    expect(items).toContain('eth0 in wan: IPv4 static 192.0.2.10/24, IPv6 static 2001:db8::5/64')
+    expect(items).toContain('Gateway gw_eth0 (192.0.2.1): measured at its next hop')
+    expect(items).toContain('Gateway gw6_eth0 (fe80::1): measured at its next hop')
+  })
+
+  it('shows the host part a SLAAC address is kept by', async () => {
+    vi.mocked(api.config.starter).mockResolvedValue(
+      singleReply({}, [], { ipv6: { mode: 'slaac', token: '::1a2b:3c4d' } }, [
+        { name: 'gw_eth0', enabled: true, interface: 'eth0' },
+      ]),
+    )
+    const w = await page([eth0])
+    await preview(w)
+    const items = w.findAll('li').map((li) => li.text())
+    expect(items).toContain(
+      'eth0 in wan: IPv4 static 192.0.2.10/24, IPv6 slaac with host part ::1a2b:3c4d',
+    )
+    expect(items).toContain('Gateway gw_eth0: measured at its next hop')
   })
 
   it('previews a source list as the limit', async () => {

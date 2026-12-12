@@ -15,7 +15,7 @@ import type { ApiIssue } from '@/lib/api'
 import { applyWithConfirm } from '@/lib/apply'
 import type { ApplyOutcome } from '@/lib/apply'
 import { errorMessage } from '@/lib/async'
-import type { Config, HostReport, LiveLink, TailscaleStatus } from '@/lib/types.gen'
+import type { Config, HostReport, Interface, LiveLink, TailscaleStatus } from '@/lib/types.gen'
 import { VIA_TAILNET_NOTICE } from '@/lib/tailscaleStatus'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
@@ -187,6 +187,17 @@ async function finish() {
 
 function reverted() {
   applied.value = null
+}
+
+/** Each family's mode with what the interface keeps in it: an address, or the host part of SLAAC's. */
+function addressing(i: Interface) {
+  const v4 = i.ipv4.address ? ` ${i.ipv4.address}` : ''
+  const v6 = i.ipv6.address
+    ? ` ${i.ipv6.address}`
+    : i.ipv6.token
+      ? ` with host part ${i.ipv6.token}`
+      : ''
+  return `IPv4 ${i.ipv4.mode}${v4}, IPv6 ${i.ipv6.mode}${v6}`
 }
 
 /** The zones management stays open from, as the preview has them. */
@@ -394,8 +405,7 @@ const openFrom = computed(() => {
         </li>
         <li v-for="i in preview.interfaces" :key="i.name">
           <span class="font-mono">{{ i.name }}</span> in <span class="font-mono">{{ i.zone }}</span
-          >: IPv4 {{ i.ipv4.mode }}<span v-if="i.ipv4.address"> {{ i.ipv4.address }}</span
-          >, IPv6 {{ i.ipv6.mode }}
+          >: {{ addressing(i) }}
         </li>
         <li v-for="r in preview.rules" :key="r.id">
           Rule <span class="font-mono">{{ r.id }}</span
@@ -403,7 +413,7 @@ const openFrom = computed(() => {
         </li>
         <li v-for="g in preview.gateways ?? []" :key="g.name">
           Gateway <span class="font-mono">{{ g.name }}</span
-          >: measured at its next hop
+          ><span v-if="g.address"> ({{ g.address }})</span>: measured at its next hop
         </li>
         <li v-if="single && preview.system.dnsServers?.length">
           DNS servers: <span class="font-mono">{{ preview.system.dnsServers.join(', ') }}</span>
