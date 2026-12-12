@@ -18,7 +18,9 @@ func TestAHandoverThatLostTheRaceIsNotConfirmed(t *testing.T) {
 		kept   bool
 	}{
 		{"the timer is armed", map[string]bool{install.NetworkdUnit: true, revertTimer: true}, "confirmed: systemd-networkd stays in charge", true},
-		{"the timer already fired", map[string]bool{install.NetworkdUnit: true, install.RevertTimerUnit + ".service": true}, "nothing to confirm", false},
+		{"nothing is armed and nothing reverts", map[string]bool{install.NetworkdUnit: true}, "nothing to confirm", false},
+		{"its revert has stopped the timer", map[string]bool{install.NetworkdUnit: true, install.RevertTimerUnit + ".service": true}, "the revert had already started", false},
+		{"a manual revert has stopped the timer", map[string]bool{install.NetworkdUnit: true, install.RevertNowUnit + ".service": true}, "the revert had already started", false},
 		{"the timer is armed and its revert has begun", map[string]bool{install.NetworkdUnit: true, revertTimer: true, install.RevertTimerUnit + ".service": true}, "the revert had already started", false},
 		{"a manual revert has begun", map[string]bool{install.NetworkdUnit: true, revertTimer: true, install.RevertNowUnit + ".service": true}, "the revert had already started", false},
 	} {

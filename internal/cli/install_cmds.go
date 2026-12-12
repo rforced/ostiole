@@ -888,11 +888,13 @@ func keepHandover(ctx context.Context, g *globals, out io.Writer) error {
 func confirmHandover(ctx context.Context, g *globals, out io.Writer) error {
 	armed, reverting := settleRevert(ctx)
 	switch {
-	case !armed:
-		fmt.Fprintln(out, "no revert timer was armed; nothing to confirm")
-		return nil
+	// The revert's first step stops its own timer, so a revert that is
+	// running reads as unarmed.
 	case reverting:
 		fmt.Fprintln(out, "the revert had already started: the previous network manager is coming back, and nothing was removed")
+		return nil
+	case !armed:
+		fmt.Fprintln(out, "no revert timer was armed; nothing to confirm")
 		return nil
 	}
 	fmt.Fprintln(out, "confirmed: systemd-networkd stays in charge; revert timer disarmed")
