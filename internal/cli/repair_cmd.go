@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -82,8 +84,7 @@ func runScript(ctx context.Context, stdout, stderr io.Writer, env []string, args
 	// The binary is already here, so nothing of ostiole's is fetched; the
 	// version is passed anyway, because the sidecar has to match the
 	// release this binary came from.
-	sh.Env = append(append(os.Environ(), "OSTIOLE_NO_DOWNLOAD=1",
-		"OSTIOLE_BIN_DIR="+filepath.Dir(self), "OSTIOLE_VERSION="+version.Version), env...)
+	sh.Env = scriptEnv(os.Environ(), self, env)
 	// No stdin: under the documented install the script comes down a
 	// pipe that is already at its end, so nothing it runs can read the
 	// terminal, and it asks its own question on /dev/tty. Handing it a
@@ -95,6 +96,25 @@ func runScript(ctx context.Context, stdout, stderr io.Writer, env []string, args
 		return fmt.Errorf("the install script failed: %w", err)
 	}
 	return nil
+}
+
+// scriptModeVars are the variables that make the script do something other
+// than a repair, and answer before the plan: remove what an install left,
+// run a Tailscale job, or stop after the binary is placed.
+var scriptModeVars = []string{"OSTIOLE_REMOVE", "OSTIOLE_TAILSCALE", "OSTIOLE_NO_INSTALL"}
+
+// scriptEnv is the environment the script runs in: the caller's own, less the
+// variables that pick a mode, so that only the Go caller picks one, then what
+// runScript sets and env.
+func scriptEnv(environ []string, self string, env []string) []string {
+	out := make([]string, 0, len(environ)+len(env)+3)
+	for _, kv := range environ {
+		if name, _, _ := strings.Cut(kv, "="); !slices.Contains(scriptModeVars, name) {
+			out = append(out, kv)
+		}
+	}
+	out = append(out, "OSTIOLE_NO_DOWNLOAD=1", "OSTIOLE_BIN_DIR="+filepath.Dir(self), "OSTIOLE_VERSION="+version.Version)
+	return append(out, env...)
 }
 
 // writeScript puts the embedded installer somewhere sh can read it.
