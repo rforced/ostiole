@@ -551,6 +551,46 @@ func TestARemovalRunsBeforeAWaitingInstallAndEachIsAudited(t *testing.T) {
 	}
 }
 
+// A removal that waits while the last apply left Tailscale on is a turn-off's
+// that a turn-on did not get to cancel. Running it would log the node out and
+// delete its state under a router that runs Tailscale: it is dropped, and an
+// install order beside it is carried out.
+func TestAWaitingRemovalIsDroppedWhileTailscaleIsApplied(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	g.be.with(func() { g.be.applied, g.be.installed = true, true })
+	g.write(services.TailscaleOrders{Remove: g.order("alice")})
+	g.pass()
+	if got := g.jobs.calls(); len(got) != 0 {
+		t.Errorf("jobs started: %v", got)
+	}
+	if o := g.orders(); !o.Empty() {
+		t.Errorf("orders = %+v, want none", o)
+	}
+	if got := g.events(); len(got) != 0 {
+		t.Errorf("audit = %+v, want nothing", got)
+	}
+
+	g.be.with(func() { g.be.applied, g.be.installed = true, false })
+	g.write(services.TailscaleOrders{Remove: g.order("alice"), Install: g.order("bob")})
+	g.pass()
+	if got := g.jobs.units(); !slices.Equal(got, []string{InstallUnit}) {
+		t.Errorf("units started = %v, want the install only", got)
+	}
+	if o := g.orders(); o.Remove != nil || o.Install == nil {
+		t.Errorf("orders = %+v, want the install only", o)
+	}
+
+	// With env gone the same order runs.
+	g2 := newRig(t)
+	g2.be.with(func() { g2.be.installed = true })
+	g2.write(services.TailscaleOrders{Remove: g2.order("alice")})
+	g2.pass()
+	if got := g2.jobs.units(); !slices.Equal(got, []string{RemoveUnit}) {
+		t.Errorf("units started = %v, want the removal", got)
+	}
+}
+
 // A commit that writes a new order while the job for the old one runs must
 // not have that order dropped when the job ends.
 func TestAnOrderReplacedDuringItsJobIsNotDropped(t *testing.T) {

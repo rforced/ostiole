@@ -410,8 +410,22 @@ func (r *Runner) act(ctx context.Context) error {
 		return err
 	}
 	if orders.Remove != nil {
-		r.start(ctx, kindRemove, &orders)
-		return nil
+		if !r.Backend.Applied() {
+			r.start(ctx, kindRemove, &orders)
+			return nil
+		}
+		// The last apply left Tailscale on, so the removal that waits is
+		// one a turn-off wrote and a later turn-on did not get to cancel.
+		// Dropping it creates nothing.
+		r.log().Warn("dropped a waiting Tailscale removal, since the last apply left Tailscale on",
+			"by", orders.Remove.By)
+		orders.Remove = nil
+		if err := orders.Save(r.dir()); err != nil {
+			return err
+		}
+		r.mu.Lock()
+		delete(r.holds, kindRemove.name)
+		r.mu.Unlock()
 	}
 	if orders.Install != nil {
 		if !r.Backend.Installed(ctx) {
