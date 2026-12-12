@@ -1262,8 +1262,9 @@ func (a *api) starterSingle(w http.ResponseWriter, r *http.Request, req starterR
 
 // SeedSingle describes the link a single-interface configuration is built
 // on, as it is addressed now, with the gateways its default routes make. It
-// refuses a link with no global address and one with no default route, which
-// would leave the router unreachable or without a way out.
+// refuses a link with no global address and one with no default route in a
+// family it has an address in, which would leave the router unreachable or
+// without a way out.
 func SeedSingle(name string) (*model.Interface, []model.Gateway, error) {
 	return seedSingle(name, install.SeedInterface, network.DefaultRoutes)
 }
@@ -1281,10 +1282,16 @@ func seedSingle(
 	if err != nil {
 		return nil, nil, err
 	}
-	if !v4[name].IsValid() && !v6[name].IsValid() {
-		return nil, nil, fmt.Errorf("%s has no default route", name)
+	addressed := func(m model.AddrMode) bool { return m != "" && m != model.AddrNone }
+	switch {
+	case addressed(in.IPv4.Mode) && v4[name].IsValid(), addressed(in.IPv6.Mode) && v6[name].IsValid():
+		return in, gateways, nil
+	case v4[name].IsValid() || v6[name].IsValid():
+		// The first configuration gives the link the addresses it has, so a
+		// route in the other family is one nothing sends traffic to.
+		return nil, nil, fmt.Errorf("%s has a default route only in an address family it has no address in", name)
 	}
-	return in, gateways, nil
+	return nil, nil, fmt.Errorf("%s has no default route", name)
 }
 
 // uiPort is the port this request reached the UI on, which is the one the

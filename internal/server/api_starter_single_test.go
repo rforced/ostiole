@@ -207,27 +207,39 @@ func TestStarterWithALanIsUnchanged(t *testing.T) {
 
 func TestSeedSingleNeedsADefaultRoute(t *testing.T) {
 	t.Parallel()
-	in := &model.Interface{Name: "eth0", Enabled: true}
-	seed := func(string) (*model.Interface, []model.Gateway, error) { return in, nil, nil }
+	addressed := func(v4, v6 model.AddrMode) *model.Interface {
+		return &model.Interface{Name: "eth0", Enabled: true, IPv4: model.IPv4{Mode: v4}, IPv6: model.IPv6{Mode: v6}}
+	}
 	routes := func(v4, v6 map[string]netip.Addr) func() (map[string]netip.Addr, map[string]netip.Addr, error) {
 		return func() (map[string]netip.Addr, map[string]netip.Addr, error) { return v4, v6, nil }
 	}
 	gw4, gw6 := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("fe80::1")
+	on4, on6 := map[string]netip.Addr{"eth0": gw4}, map[string]netip.Addr{"eth0": gw6}
 	for _, tc := range []struct {
 		name   string
+		in     *model.Interface
 		routes func() (map[string]netip.Addr, map[string]netip.Addr, error)
 		ok     bool
+		text   string
 	}{
-		{"an IPv4 default route", routes(map[string]netip.Addr{"eth0": gw4}, nil), true},
-		{"an IPv6 default route", routes(nil, map[string]netip.Addr{"eth0": gw6}), true},
-		{"a default route on another link", routes(map[string]netip.Addr{"eth1": gw4}, nil), false},
-		{"no default route", routes(nil, nil), false},
+		{"an IPv4 default route", addressed(model.AddrDHCP, model.AddrSLAAC), routes(on4, nil), true, ""},
+		{"an IPv6 default route", addressed(model.AddrDHCP, model.AddrSLAAC), routes(nil, on6), true, ""},
+		{"a default route on another link", addressed(model.AddrDHCP, model.AddrSLAAC), routes(map[string]netip.Addr{"eth1": gw4}, nil), false, "has no default route"},
+		{"no default route", addressed(model.AddrDHCP, model.AddrSLAAC), routes(nil, nil), false, "has no default route"},
+		{"a route in the one family the link is addressed in", addressed(model.AddrStatic, model.AddrNone), routes(on4, nil), true, ""},
+		// A link-local router advertisement route beside a static IPv4 address
+		// that has none: the seed ignores link-local IPv6.
+		{"a route only in the family the link has no address in", addressed(model.AddrStatic, model.AddrNone), routes(nil, on6), false, "only in an address family it has no address in"},
+		{"the same the other way round", addressed(model.AddrNone, model.AddrSLAAC), routes(on4, nil), false, "only in an address family it has no address in"},
+		{"a route in one of two families the link is addressed in", addressed(model.AddrStatic, model.AddrSLAAC), routes(nil, on6), true, ""},
 	} {
-		got, _, err := seedSingle("eth0", seed, tc.routes)
-		if tc.ok != (err == nil) || (err != nil && !strings.Contains(err.Error(), "eth0")) || (err == nil && got != in) {
-			t.Errorf("%s: %v, want ok=%v and an error that names the link", tc.name, err, tc.ok)
+		got, _, err := seedSingle("eth0", func(string) (*model.Interface, []model.Gateway, error) { return tc.in, nil, nil }, tc.routes)
+		if tc.ok != (err == nil) || (err != nil && (!strings.Contains(err.Error(), "eth0") || !strings.Contains(err.Error(), tc.text))) || (err == nil && got != tc.in) {
+			t.Errorf("%s: %v, want ok=%v and an error that names the link and says %q", tc.name, err, tc.ok, tc.text)
 		}
 	}
+	in := addressed(model.AddrDHCP, model.AddrSLAAC)
+	seed := func(string) (*model.Interface, []model.Gateway, error) { return in, nil, nil }
 	want := errors.New("no interface named eth9")
 	if _, _, err := seedSingle("eth9", func(string) (*model.Interface, []model.Gateway, error) { return nil, nil, want }, routes(nil, nil)); !errors.Is(err, want) {
 		t.Errorf("seed error = %v, want it passed on", err)
