@@ -636,13 +636,22 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 		err     error
 		daemon  string
 	}
-	do := func(t *testing.T, r run) (out, errOut string, env []string, calls int) {
+	type result struct {
+		out, errOut string
+		env         []string
+		events      []string
+	}
+	do := func(t *testing.T, r run) result {
 		t.Helper()
-		prevScript, prevFind := purgeScript, purgeFindTailscaled
-		t.Cleanup(func() { purgeScript, purgeFindTailscaled = prevScript, prevFind })
+		prevRun, prevScript, prevFind := purgeRun, purgeScript, purgeFindTailscaled
+		t.Cleanup(func() { purgeRun, purgeScript, purgeFindTailscaled = prevRun, prevScript, prevFind })
+		var res result
+		purgeRun = purgeRunner(func(name string, args ...string) {
+			res.events = append(res.events, name+" "+strings.Join(args, " "))
+		})
 		purgeScript = func(_ context.Context, stdout, _ io.Writer, e []string, args ...string) error {
-			calls++
-			env = e
+			res.events = append(res.events, "script")
+			res.env = e
 			if len(args) != 0 {
 				t.Errorf("the script was given arguments: %v", args)
 			}
@@ -657,39 +666,62 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 		}
 		var o, e bytes.Buffer
 		purgeTailscaleRepo(t.Context(), &o, &e)
-		return o.String(), e.String(), env, calls
+		res.out, res.errOut = o.String(), e.String()
+		return res
 	}
 	const sentence = "Tailscale's package stays. Its repository and key are gone, so it gets no more updates from Tailscale.\n"
 
 	t.Run("a repository removed while the package stays", func(t *testing.T) {
-		out, errOut, env, calls := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled})
-		if out != sentence || errOut != "" || calls != 1 {
-			t.Errorf("out = %q, err = %q, calls = %d", out, errOut, calls)
+		res := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled})
+		if res.out != sentence || res.errOut != "" {
+			t.Errorf("out = %q, err = %q", res.out, res.errOut)
 		}
 		for _, want := range []string{"OSTIOLE_TAILSCALE=repo-remove", "OSTIOLE_IGNORE_KERNEL=1"} {
-			if !slices.Contains(env, want) {
-				t.Errorf("env %v lacks %s", env, want)
+			if !slices.Contains(res.env, want) {
+				t.Errorf("env %v lacks %s", res.env, want)
 			}
 		}
 	})
+	t.Run("the daemon and the job units stop before the script runs, whether or not they stop cleanly", func(t *testing.T) {
+		res := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled})
+		want := []string{
+			"systemctl stop ostiole.service",
+			"systemctl stop ostiole-tailscale-install",
+			"systemctl stop ostiole-tailscale-remove",
+			"systemctl stop ostiole-tailscale-repo",
+			"script",
+		}
+		if !slices.Equal(res.events, want) {
+			t.Errorf("steps:\n%s\nwant:\n%s", strings.Join(res.events, "\n"), strings.Join(want, "\n"))
+		}
+	})
 	t.Run("a repository removed and no daemon", func(t *testing.T) {
-		if out, _, _, _ := do(t, run{printed: "repo=removed\n"}); out != "" {
-			t.Errorf("out = %q", out)
+		if res := do(t, run{printed: "repo=removed\n"}); res.out != "" {
+			t.Errorf("out = %q", res.out)
 		}
 	})
 	t.Run("nothing to remove: Arch, or a router on its distribution's package", func(t *testing.T) {
-		out, errOut, _, calls := do(t, run{daemon: fakeTailscaled})
-		if out != "" || errOut != "" || calls != 1 {
-			t.Errorf("out = %q, err = %q, calls = %d", out, errOut, calls)
+		res := do(t, run{daemon: fakeTailscaled})
+		if res.out != "" || res.errOut != "" {
+			t.Errorf("out = %q, err = %q", res.out, res.errOut)
 		}
 	})
 	t.Run("a failure is a warning and says nothing of the repository", func(t *testing.T) {
-		out, errOut, _, _ := do(t, run{printed: "repo=removed\n", err: errors.New("the install script failed: exit status 1"), daemon: fakeTailscaled})
-		if out != "" {
-			t.Errorf("out = %q", out)
+		res := do(t, run{printed: "repo=removed\n", err: errors.New("the install script failed: exit status 1"), daemon: fakeTailscaled})
+		if res.out != "" {
+			t.Errorf("out = %q", res.out)
 		}
-		if !strings.HasPrefix(errOut, "warning: ") || !strings.Contains(errOut, "exit status 1") {
-			t.Errorf("err = %q", errOut)
+		if !strings.HasPrefix(res.errOut, "warning: ") || !strings.Contains(res.errOut, "exit status 1") {
+			t.Errorf("err = %q", res.errOut)
 		}
 	})
+}
+
+// purgeRunner is a systemctl whose every stop fails, as one for a unit that
+// is not loaded does.
+type purgeRunner func(name string, args ...string)
+
+func (r purgeRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	r(name, args...)
+	return []byte("Unit not loaded.\n"), errors.New("exit status 5")
 }

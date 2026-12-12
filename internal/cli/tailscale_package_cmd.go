@@ -341,11 +341,12 @@ func firstLine(s string) string {
 	return s
 }
 
-// How a purge runs the script's repository removal and looks for the daemon.
-// A test replaces them.
+// How a purge stops units, runs the script's repository removal and looks for
+// the daemon. A test replaces them.
 var (
-	purgeScript         = runScript
-	purgeFindTailscaled = services.FindTailscaleBinary
+	purgeRun            services.Runner = install.ExecRunner{}
+	purgeScript                         = runScript
+	purgeFindTailscaled                 = services.FindTailscaleBinary
 )
 
 // purgeTailscaleRepo takes Ostiole's Tailscale repository and key off the
@@ -353,7 +354,16 @@ var (
 // failure is a warning and the purge goes on. The package stays, so when a
 // repository was removed and tailscaled is still here the router is told it
 // gets no more updates from Tailscale.
+//
+// The daemon stops first, so it starts no job, and then the three job units,
+// which outlive it: one still running, or one the daemon started a moment
+// before, would write the repository back. Errors are ignored: a unit that is
+// not loaded is not running.
 func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) {
+	for _, unit := range []string{install.DaemonUnit,
+		services.TailscaleInstallUnit, services.TailscaleRemoveUnit, services.TailscaleRepoUnit} {
+		_, _ = purgeRun.Run(ctx, "systemctl", "stop", unit)
+	}
 	var printed bytes.Buffer
 	env := []string{"OSTIOLE_TAILSCALE=repo-remove", "OSTIOLE_IGNORE_KERNEL=1"}
 	if err := purgeScript(ctx, &printed, errOut, env); err != nil {
