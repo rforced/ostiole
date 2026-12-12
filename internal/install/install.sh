@@ -183,12 +183,11 @@ trap 'rm -rf "$TMP"' EXIT
 
 ### the package tables
 
-# Where Tailscale comes from when it is asked for. Debian, Ubuntu and
-# Enterprise Linux need Tailscale's own repository; the rest package it.
+# Where Tailscale comes from when it is asked for: Tailscale's own
+# repository, except on Arch, which packages it.
 case "$MANAGER" in
-apt-get) TAILSCALE_NOTE="tailscale from pkgs.tailscale.com" ;;
-dnf) [ "$EL" -eq 1 ] && TAILSCALE_NOTE="tailscale from pkgs.tailscale.com" || TAILSCALE_NOTE="tailscale" ;;
-*) TAILSCALE_NOTE="tailscale" ;;
+pacman) TAILSCALE_NOTE="tailscale" ;;
+*) TAILSCALE_NOTE="tailscale from pkgs.tailscale.com" ;;
 esac
 # Enterprise Linux has OpenVPN in EPEL and its kernel data channel in
 # ELRepo; the rest package OpenVPN and leave the data channel to the kernel.
@@ -572,6 +571,423 @@ added_repo() {
 		return 0
 	fi
 	(umask 077 && echo "$1" >>"$ADDED_REPOS") && chmod 0600 "$ADDED_REPOS"
+}
+
+# added_repo_remove drops one id; an emptied file goes with it.
+added_repo_remove() {
+	[ -f "$ADDED_REPOS" ] || return 0
+	grep -vxF "$1" "$ADDED_REPOS" >"$TMP/added-repos" || true
+	if [ -s "$TMP/added-repos" ]; then
+		cat "$TMP/added-repos" >"$ADDED_REPOS"
+	else
+		rm -f "$ADDED_REPOS"
+	fi
+}
+
+### Tailscale
+
+# Tailscale's package signing key, which signs the apt archives, the rpm
+# metadata and the rpms. It travels here so nothing fetches a key at run
+# time: a changed upstream key fails every signature check until a release
+# carries the new one. scripts/update-tailscale-key.sh writes this block.
+# BEGIN Tailscale signing key
+# shellcheck disable=SC2034 # read by scripts/update-tailscale-key.sh and the install test
+TAILSCALE_KEY_FPR=2596A99EAAB33821893C0A79458CA832957F5868 # gitleaks:allow (key fingerprint)
+TAILSCALE_KEY='-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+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
+=AIVM
+-----END PGP PUBLIC KEY BLOCK-----'
+# END Tailscale signing key
+
+TS_RPM_KEY=/etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale
+TS_DNF_REPO=/etc/yum.repos.d/ostiole-tailscale.repo
+TS_APT_KEY=/usr/share/keyrings/ostiole-tailscale.asc
+TS_APT_SOURCE=/etc/apt/sources.list.d/ostiole-tailscale.sources
+TS_APT_PIN=/etc/apt/preferences.d/ostiole-tailscale
+# What rpm's summary calls Tailscale's key, whichever key that is.
+TS_KEY_NAME='Tailscale Inc. (Package repository signing key)'
+
+tailscale_here() { PATH="$PATH:/usr/sbin:/sbin" command -v tailscaled >/dev/null 2>&1; }
+
+# tailscale_known asks the package manager afresh. `matching` reads the
+# list taken when the script started.
+tailscale_known() {
+	case "$MANAGER" in
+	apt-get)
+		ts_state="$(dpkg-query -W -f '${db:Status-Status}' "$1" 2>/dev/null)" || ts_state=""
+		case "$ts_state" in '' | not-installed) return 1 ;; esac
+		return 0
+		;;
+	dnf) rpm -q "$1" >/dev/null 2>&1 ;;
+	pacman) pacman -Q "$1" >/dev/null 2>&1 ;;
+	esac
+}
+
+# tailscaled.service is the package's own unit and never runs here:
+# Ostiole writes its own. It stays masked for as long as the package's
+# unit file is on the router.
+tailscale_mask() { systemctl mask tailscaled.service >/dev/null 2>&1; }
+
+tailscale_unmask() {
+	[ -f /usr/lib/systemd/system/tailscaled.service ] || [ -f /lib/systemd/system/tailscaled.service ] ||
+		systemctl unmask tailscaled.service >/dev/null 2>&1 || true
+}
+
+tailscale_apt() { DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 "$@"; }
+
+# tailscale_other_source names a file that sets up pkgs.tailscale.com and is
+# neither Ostiole's nor the one Tailscale's own instructions write, which an
+# older release left behind.
+tailscale_other_source() {
+	for ts_file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources /etc/yum.repos.d/*.repo; do
+		[ -f "$ts_file" ] || continue
+		case "$ts_file" in
+		"$TS_APT_SOURCE" | "$TS_DNF_REPO" | /etc/apt/sources.list.d/tailscale.list | /etc/yum.repos.d/tailscale.repo) continue ;;
+		esac
+		if grep -v '^[[:space:]]*#' "$ts_file" 2>/dev/null | grep -q 'pkgs\.tailscale\.com'; then
+			echo "$ts_file"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# tailscale_legacy_files removes what older releases wrote: the names
+# Tailscale's own instructions use.
+tailscale_legacy_files() {
+	rm -f /etc/yum.repos.d/tailscale.repo /etc/apt/sources.list.d/tailscale.list /usr/share/keyrings/tailscale-archive-keyring.gpg
+}
+
+# The release to fall back on when this one has no repository of its own.
+# They carry the same packages.
+tailscale_fallback() {
+	case "$1" in
+	debian) echo bookworm ;;
+	*) echo noble ;;
+	esac
+}
+
+# tailscale_suite prints the apt suite for this release: its own codename
+# when pkgs.tailscale.com has one, else the fallback. Only a plain "not
+# there" falls back; any other answer is an error.
+tailscale_suite() {
+	# shellcheck source=/dev/null
+	ts_codename="$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-}")"
+	if [ -z "$ts_codename" ]; then
+		tailscale_fallback "$1"
+		return 0
+	fi
+	ts_code="$(curl -sS -o /dev/null -w '%{http_code}' -I --max-time 15 \
+		"https://pkgs.tailscale.com/stable/$1/dists/$ts_codename/InRelease")" || return 1
+	case "$ts_code" in
+	200) echo "$ts_codename" ;;
+	404)
+		echo "note: pkgs.tailscale.com serves no $ts_codename release; using $(tailscale_fallback "$1"), which carries the same packages" >&2
+		tailscale_fallback "$1"
+		;;
+	*)
+		echo "pkgs.tailscale.com answered $ts_code for the $ts_codename release" >&2
+		return 1
+		;;
+	esac
+}
+
+tailscale_rpm_forget() {
+	for ts_key in $(rpm -qa 'gpg-pubkey*' --qf '%{NAME}-%{VERSION}-%{RELEASE}\t%{SUMMARY}\n' 2>/dev/null |
+		grep -F "$TS_KEY_NAME" | cut -f1); do
+		rpm -e "$ts_key" >/dev/null 2>&1 || return 1
+	done
+}
+
+# tailscale_dnf_clean empties the cached metadata of a repository whose
+# file is there, and the keyring dnf checks that metadata with, which a
+# clean leaves behind. Failing to is no reason to stop.
+tailscale_dnf_clean() {
+	[ -f "$2" ] || return 0
+	pkg_dnf clean all --repo="$1" >/dev/null 2>&1 || true
+	rm -rf /var/cache/libdnf5/"$1"-* /var/cache/dnf/"$1"-*
+}
+
+# tailscale_dnf_repo_file writes the repository file for the path under
+# pkgs.tailscale.com/stable. skip_if_unavailable=1 keeps an outage, or a
+# rotated key, from failing every update check; the commands that touch
+# Tailscale turn it off. priority=90 hides the distribution's own build
+# while the repository loads.
+tailscale_dnf_repo_file() {
+	cat >"$TMP/tailscale.repo" <<EOF || return 1
+[ostiole-tailscale]
+name=Tailscale stable (added by Ostiole)
+baseurl=https://pkgs.tailscale.com/stable/$1/\$basearch
+enabled=1
+type=rpm
+repo_gpgcheck=1
+gpgcheck=1
+gpgkey=file://$TS_RPM_KEY
+priority=90
+skip_if_unavailable=1
+countme=0
+EOF
+	install -D -m 0644 "$TMP/tailscale.repo" "$TS_DNF_REPO"
+}
+
+tailscale_repo_write_dnf() {
+	if [ "$EL" -eq 1 ]; then
+		ts_path="rhel/${OS_VERSION%%.*}"
+	else
+		ts_path=fedora
+	fi
+	# A first write or a rotation: the old key is found in the rpm keyring
+	# by its name, since the pin already holds the new one. dnf's own keyring
+	# for the repository is filled by the makecache, so no later check has
+	# to ask.
+	if [ -f "$TS_RPM_KEY" ] && [ "$(cat "$TS_RPM_KEY")" = "$TAILSCALE_KEY" ]; then
+		tailscale_dnf_repo_file "$ts_path" || return 1
+	else
+		tailscale_rpm_forget || return 1
+		tailscale_dnf_clean ostiole-tailscale "$TS_DNF_REPO"
+		if ! {
+			printf '%s\n' "$TAILSCALE_KEY" >"$TMP/tailscale.key" &&
+				install -D -m 0644 "$TMP/tailscale.key" "$TS_RPM_KEY" &&
+				tailscale_dnf_repo_file "$ts_path" &&
+				rpm --import "$TS_RPM_KEY" &&
+				pkg_dnf -y --repo=ostiole-tailscale --setopt=ostiole-tailscale.skip_if_unavailable=0 makecache >"$TMP/tailscale.log" 2>&1
+		}; then
+			[ ! -f "$TMP/tailscale.log" ] || tail -5 "$TMP/tailscale.log" >&2
+			# With the new key left in place nothing would ever write it again.
+			rm -f "$TS_RPM_KEY"
+			return 1
+		fi
+	fi
+	added_repo ostiole-tailscale
+}
+
+tailscale_repo_write_apt() {
+	ts_distro="$OS_ID"
+	case "$ts_distro" in
+	ubuntu | debian) ;;
+	*)
+		ts_distro=""
+		for ts_like in $OS_LIKE; do
+			case "$ts_like" in ubuntu | debian) ts_distro="$ts_like"; break ;; esac
+		done
+		;;
+	esac
+	[ -n "$ts_distro" ] || { echo "no Tailscale repository for $OS_ID" >&2; return 1; }
+	# A repo job keeps the suite a first write chose, unless that was the
+	# fallback, which is asked about once more.
+	ts_suite=""
+	if [ "${OSTIOLE_TAILSCALE:-}" = repo ] && [ -f "$TS_APT_SOURCE" ]; then
+		ts_suite="$(sed -n 's/^Suites: *//p' "$TS_APT_SOURCE" | head -1)"
+		[ "$ts_suite" != "$(tailscale_fallback "$ts_distro")" ] || ts_suite=""
+	fi
+	[ -n "$ts_suite" ] || ts_suite="$(tailscale_suite "$ts_distro")" || return 1
+	printf '%s\n' "$TAILSCALE_KEY" >"$TMP/tailscale.key" &&
+		install -D -m 0644 "$TMP/tailscale.key" "$TS_APT_KEY" || return 1
+	# The package recommends a keyring of its own, a second and unpinned
+	# key file; the pin keeps it off the router at install and at every
+	# upgrade.
+	cat >"$TMP/tailscale.pin" <<'EOF' || return 1
+Package: tailscale-archive-keyring
+Pin: version *
+Pin-Priority: -1
+EOF
+	install -D -m 0644 "$TMP/tailscale.pin" "$TS_APT_PIN" || return 1
+	cat >"$TMP/tailscale.sources" <<EOF || return 1
+Types: deb
+URIs: https://pkgs.tailscale.com/stable/$ts_distro
+Suites: $ts_suite
+Components: main
+Signed-By: $TS_APT_KEY
+EOF
+	install -D -m 0644 "$TMP/tailscale.sources" "$TS_APT_SOURCE" || return 1
+	added_repo ostiole-tailscale
+}
+
+# tailscale_repo_write writes the repository and its key and fetches
+# neither. Arch has no Tailscale repository; its own package is used.
+tailscale_repo_write() {
+	case "$MANAGER" in
+	dnf) tailscale_repo_write_dnf ;;
+	apt-get) tailscale_repo_write_apt ;;
+	esac
+}
+
+# tailscale_repo_remove takes out everything that makes this router poll
+# pkgs.tailscale.com, and nothing a hand-added source needs. Every step
+# tolerates what is already gone.
+tailscale_repo_remove() {
+	ts_removed=0
+	tailscale_dnf_clean ostiole-tailscale "$TS_DNF_REPO"
+	tailscale_dnf_clean tailscale-stable /etc/yum.repos.d/tailscale.repo
+	for ts_file in "$TS_DNF_REPO" /etc/yum.repos.d/tailscale.repo "$TS_APT_SOURCE" /etc/apt/sources.list.d/tailscale.list; do
+		[ ! -e "$ts_file" ] || ts_removed=1
+	done
+	rm -f "$TS_DNF_REPO" "$TS_RPM_KEY" "$TS_APT_SOURCE" "$TS_APT_KEY" "$TS_APT_PIN"
+	tailscale_legacy_files
+	added_repo_remove ostiole-tailscale
+	if ! tailscale_other_source >/dev/null; then
+		[ "$MANAGER" != dnf ] || tailscale_rpm_forget || true
+		[ "$MANAGER" != apt-get ] || rm -f /var/lib/apt/lists/pkgs.tailscale.com_*
+	fi
+	[ "$ts_removed" -eq 0 ] || echo "repo=removed"
+	return 0
+}
+
+tailscale_version() {
+	ts_version=""
+	case "$MANAGER" in
+	apt-get) ts_version="$(dpkg-query -W -f '${Version}' tailscale 2>/dev/null)" || ts_version="" ;;
+	dnf) ts_version="$(rpm -q --qf '%{VERSION}' tailscale 2>/dev/null)" || ts_version="" ;;
+	pacman)
+		ts_version="$(pacman -Q tailscale 2>/dev/null | awk '{print $2}')"
+		ts_version="${ts_version%-*}"
+		;;
+	esac
+	if [ -z "$ts_version" ]; then
+		ts_version="$(PATH="$PATH:/usr/sbin:/sbin" tailscaled --version 2>/dev/null | head -1)" || ts_version=""
+	fi
+	echo "$ts_version"
+}
+
+# tailscale_report prints what the daemon reads: where the package on the
+# router came from, and its version.
+tailscale_report() {
+	if [ "$MANAGER" = pacman ]; then
+		echo "source=distribution"
+	elif [ -f "$TS_DNF_REPO" ] || [ -f "$TS_APT_SOURCE" ]; then
+		echo "source=tailscale"
+	else
+		echo "source=existing"
+	fi
+	echo "version=$(tailscale_version)"
+}
+
+# tailscale_install_failed leaves no half-added repository polling a third
+# party. The mask comes off only when the package's unit file is not here:
+# a transaction that failed after unpacking leaves it masked.
+tailscale_install_failed() {
+	tailscale_repo_remove >/dev/null
+	tailscale_unmask
+}
+
+# tailscale_install puts Tailscale on, from Tailscale's repository on
+# Debian, Ubuntu, Fedora and Enterprise Linux and from Arch's own package
+# on Arch. A tailscaled that is here already is left as it is, whatever it
+# came from. A failure is an exit status; nothing here relies on set -e.
+tailscale_install() {
+	tailscale_mask || { echo "could not mask tailscaled.service" >&2; return 1; }
+	if tailscale_here; then
+		pkg_explicit tailscale
+		tailscale_report
+		return 0
+	fi
+	if ts_other="$(tailscale_other_source)"; then
+		echo "another Tailscale source is set up in $ts_other; remove it, or install tailscale from it by hand, then try again" >&2
+		tailscale_unmask
+		return 1
+	fi
+	if [ "$MANAGER" = apt-get ] && tailscale_known tailscale-archive-keyring; then
+		tailscale_apt remove --purge -y -q tailscale-archive-keyring || { tailscale_unmask; return 1; }
+	fi
+	tailscale_legacy_files
+	tailscale_repo_write || { tailscale_install_failed; return 1; }
+	case "$MANAGER" in
+	apt-get)
+		{ tailscale_apt update -qq && tailscale_apt install -y -q tailscale; } ||
+			{ tailscale_install_failed; return 1; }
+		;;
+	dnf)
+		pkg_dnf -y --setopt=ostiole-tailscale.skip_if_unavailable=0 install tailscale ||
+			{ tailscale_install_failed; return 1; }
+		;;
+	pacman)
+		pacman -S --noconfirm --needed tailscale || {
+			echo "install the waiting updates under System › Updates, then try again" >&2
+			tailscale_install_failed
+			return 1
+		}
+		;;
+	esac
+	tailscale_here || { echo "tailscaled is not on the router after the install" >&2; tailscale_install_failed; return 1; }
+	# Fedora's own build must not have been taken in Tailscale's place.
+	if [ "$MANAGER" = dnf ] &&
+		! pkg_dnf repoquery --installed --qf '%{from_repo}\n' tailscale 2>/dev/null | grep -qx ostiole-tailscale; then
+		echo "tailscale did not come from Tailscale's repository; removing it" >&2
+		pkg_dnf -y remove tailscale >/dev/null 2>&1 || true
+		tailscale_install_failed
+		return 1
+	fi
+	pkg_explicit tailscale
+	tailscale_report
+}
+
+# tailscale_remove takes the package off, whatever it came from, then the
+# repository. The mask stays: the caller deletes the node's unit and lifts
+# it.
+tailscale_remove() {
+	if tailscale_known tailscale; then
+		case "$MANAGER" in
+		apt-get) tailscale_apt remove --purge -y -q tailscale || return 1 ;;
+		dnf) pkg_dnf -y remove tailscale || return 1 ;;
+		pacman) pacman -Rns --noconfirm tailscale || return 1 ;;
+		esac
+	fi
+	if [ "$MANAGER" = apt-get ] && tailscale_known tailscale-archive-keyring; then
+		tailscale_apt remove --purge -y -q tailscale-archive-keyring || return 1
+	fi
+	if tailscale_known tailscale; then
+		echo "tailscale is still installed" >&2
+		return 1
+	fi
+	tailscale_repo_remove
 }
 
 ### what the last uninstall kept
@@ -998,71 +1414,6 @@ fedora_key() {
 	done
 	return 1
 }
-# Tailscale, only when it was asked for: a router that never wanted a
-# tailnet has no reason to poll a third-party repository on every update
-# check. Nothing here is fatal; a router without it still routes.
-tailscale_install() {
-	command -v tailscaled >/dev/null 2>&1 && return 0
-	case "$MANAGER" in
-	apt-get)
-		distro="$OS_ID"
-		case "$distro" in
-		ubuntu | debian) ;;
-		*)
-			distro=""
-			for d in $OS_LIKE; do
-				case "$d" in ubuntu | debian) distro="$d"; break ;; esac
-			done
-			;;
-		esac
-		[ -n "$distro" ] || { echo "warning: no Tailscale repository for $OS_ID; no Tailscale" >&2; return 0; }
-		# shellcheck source=/dev/null
-		codename="$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-}")"
-		[ -n "$codename" ] || codename="$(tailscale_fallback "$distro")"
-		if ! tailscale_apt_repo "$distro" "$codename"; then
-			codename="$(tailscale_fallback "$distro")"
-			echo "note: pkgs.tailscale.com serves no $OS_ID release by that name; using $codename, which carries the same packages"
-			tailscale_apt_repo "$distro" "$codename" ||
-				{ echo "warning: could not add Tailscale's repository; no Tailscale" >&2; return 0; }
-		fi
-		pkg_refresh
-		pkg_install tailscale || { echo "warning: tailscale did not install; no Tailscale" >&2; return 0; }
-		;;
-	dnf)
-		if [ "$EL" -eq 1 ]; then
-			# The repository file carries gpgkey=, and dnf imports it.
-			curl -fsSL -o /etc/yum.repos.d/tailscale.repo \
-				"https://pkgs.tailscale.com/stable/rhel/${OS_VERSION%%.*}/tailscale.repo" ||
-				{ echo "warning: could not fetch Tailscale's repository; no Tailscale" >&2; return 0; }
-		fi
-		pkg_install tailscale || { echo "warning: tailscale did not install; no Tailscale" >&2; return 0; }
-		;;
-	*)
-		pkg_install tailscale || { echo "warning: tailscale did not install; no Tailscale" >&2; return 0; }
-		;;
-	esac
-	pkg_explicit tailscale
-}
-
-# tailscale_apt_repo places the keyring and the source list for one
-# release, and fails without leaving either behind when there is no such
-# release upstream.
-tailscale_apt_repo() {
-	base="https://pkgs.tailscale.com/stable/$1"
-	curl -fsSL -o "$TMP/tailscale.gpg" "$base/$2.noarmor.gpg" || return 1
-	curl -fsSL -o "$TMP/tailscale.list" "$base/$2.tailscale-keyring.list" || return 1
-	install -m 0644 "$TMP/tailscale.gpg" /usr/share/keyrings/tailscale-archive-keyring.gpg
-	install -m 0644 "$TMP/tailscale.list" /etc/apt/sources.list.d/tailscale.list
-}
-
-# The release to fall back on when this one has no repository of its own.
-# They carry the same packages.
-tailscale_fallback() {
-	case "$1" in
-	debian) echo bookworm ;;
-	*) echo noble ;;
-	esac
-}
 
 # OpenVPN, only when it was asked for, and nothing here is fatal either.
 # On Enterprise Linux ELRepo's kmod-ovpn gives it the kernel data channel;
@@ -1120,7 +1471,7 @@ if [ "${OSTIOLE_NO_INSTALL:-}" != "1" ]; then
 	elif [ "$MANAGER" = pacman ]; then
 		aur_miniupnpd
 	fi
-	[ "$TAILSCALE" -eq 0 ] || tailscale_install
+	[ "$TAILSCALE" -eq 0 ] || tailscale_install || echo "warning: tailscale did not install; no Tailscale" >&2
 	[ "$OPENVPN" -eq 0 ] || openvpn_install
 fi
 

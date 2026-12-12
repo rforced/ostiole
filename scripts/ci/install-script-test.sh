@@ -89,6 +89,11 @@ if ! OSTIOLE_BASE_URL="$BASE" sh /tmp/install.sh --dry-run --with-tailscale >/tm
 fi
 grep -q "^  tailscale: " /tmp/plan-ts.txt ||
 	{ cat /tmp/plan-ts.txt; fail "the plan does not say where Tailscale comes from"; }
+# Every distribution but Arch takes it from Tailscale's own repository.
+if [ "$(manager)" != pacman ]; then
+	grep -q "^  tailscale: tailscale from pkgs.tailscale.com" /tmp/plan-ts.txt ||
+		{ cat /tmp/plan-ts.txt; fail "the plan does not name Tailscale's repository"; }
+fi
 
 step "the plan names the wireless packages when they are asked for"
 if ! OSTIOLE_BASE_URL="$BASE" sh /tmp/install.sh --dry-run --with-wireless >/tmp/plan-wifi.txt 2>&1; then

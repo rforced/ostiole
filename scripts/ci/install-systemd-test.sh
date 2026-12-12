@@ -160,35 +160,89 @@ assert_router() {
 }
 
 # assert_tailscale is the end state of the opt-in daemon: on the router,
-# with a unit of ours, and nothing started it.
+# from Tailscale's own repository where there is one, with a unit of ours,
+# and nothing started it.
 assert_tailscale() {
 	step "$1: tailscaled is on this router"
 	command -v tailscaled >/dev/null 2>&1 || PATH="$PATH:/usr/sbin:/sbin" command -v tailscaled >/dev/null 2>&1 ||
 		fail "tailscaled is not on this router"
 	systemctl cat ostiole-tailscaled.service >/dev/null 2>&1 ||
 		fail "ostiole-tailscaled.service was not written"
+	# The package's own unit never runs here: Ostiole's does.
 	state=$(systemctl is-enabled tailscaled.service 2>&1 || true)
-	case "$state" in
-	masked | not-found | *"No such file"*) ;;
-	*) fail "tailscaled.service is $state, want masked or gone" ;;
-	esac
+	[ "$state" = masked ] || fail "tailscaled.service is $state, want masked"
+	[ -z "$(systemctl show -P ExecMainStartTimestamp tailscaled.service)" ] ||
+		fail "the package's own tailscaled.service was started"
 	# Joining a tailnet is an apply, not an install: nothing here starts it.
 	! systemctl is-active ostiole-tailscaled.service >/dev/null 2>&1 ||
 		fail "ostiole-tailscaled.service is running, and nothing asked it to"
 
-	step "$1: the repository it came from is in place"
+	step "$1: it came from Tailscale's repository, which Ostiole wrote"
+	for legacy in /etc/yum.repos.d/tailscale.repo /etc/apt/sources.list.d/tailscale.list /usr/share/keyrings/tailscale-archive-keyring.gpg; do
+		[ ! -e "$legacy" ] || fail "$legacy, which older releases wrote, is still here"
+	done
 	case "$(manager)" in
 	apt-get)
-		[ -f /etc/apt/sources.list.d/tailscale.list ] || fail "no Tailscale apt source"
+		for f in /etc/apt/sources.list.d/ostiole-tailscale.sources /usr/share/keyrings/ostiole-tailscale.asc /etc/apt/preferences.d/ostiole-tailscale; do
+			[ -f "$f" ] || fail "$f was not written"
+		done
+		! pkg_present tailscale-archive-keyring ||
+			fail "tailscale-archive-keyring is installed, the pin should keep it off"
+		apt-cache policy tailscale | grep -q 'pkgs\.tailscale\.com' ||
+			fail "tailscale does not come from pkgs.tailscale.com: $(apt-cache policy tailscale)"
 		;;
 	dnf)
-		case "$(distro_id)" in
-		rocky | rhel | almalinux | centos)
-			[ -f /etc/yum.repos.d/tailscale.repo ] || fail "no Tailscale yum repository"
-			;;
-		esac
+		for f in /etc/yum.repos.d/ostiole-tailscale.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale; do
+			[ -f "$f" ] || fail "$f was not written"
+		done
+		# shellcheck disable=SC2016 # the literal $basearch is what is checked
+		grep -q '^baseurl=.*/\$basearch$' /etc/yum.repos.d/ostiole-tailscale.repo ||
+			fail "the repository file lost its \$basearch: $(cat /etc/yum.repos.d/ostiole-tailscale.repo)"
+		# Fedora packages tailscale too, and its build must not have been taken.
+		from=$(dnf_ci -q repoquery --installed --qf '%{from_repo}\n' tailscale 2>/dev/null)
+		[ "$from" = ostiole-tailscale ] || fail "tailscale was installed from ${from:-nowhere}, not ostiole-tailscale"
 		;;
 	esac
+
+	step "$1: the registry names the repository Ostiole added"
+	case "$(manager)" in
+	apt-get | dnf)
+		grep -qxF ostiole-tailscale /etc/ostiole/added-repos 2>/dev/null ||
+			fail "ostiole-tailscale is not in the registry of repositories the installer added"
+		[ "$(stat -c %a /etc/ostiole/added-repos)" = 600 ] ||
+			fail "the registry is mode $(stat -c %a /etc/ostiole/added-repos), want 600"
+		;;
+	pacman)
+		! grep -qxF ostiole-tailscale /etc/ostiole/added-repos 2>/dev/null ||
+			fail "the registry names a Tailscale repository on Arch, which has none"
+		;;
+	esac
+}
+
+# tailscale_key_check holds the pin to what Tailscale serves: the key the
+# script carries is the fingerprint it names, and that is the key
+# pkgs.tailscale.com hands out today. A rotation turns this red, which is
+# the alert: nothing watches for one.
+tailscale_key_check() {
+	step "the Tailscale key the script carries is the pinned one, and the one Tailscale serves"
+	command -v gpg >/dev/null 2>&1 || case "$(manager)" in
+	dnf) pkg_install gnupg2 ;;
+	*) pkg_install gnupg ;;
+	esac
+	keys=$(mktemp -d)
+	chmod 700 "$keys"
+	pinned=$(sed -n 's/^TAILSCALE_KEY_FPR=\([0-9A-F]*\).*/\1/p' /tmp/install.sh)
+	[ -n "$pinned" ] || fail "install.sh pins no Tailscale key"
+	sed -n "/^TAILSCALE_KEY='/,/^-----END PGP PUBLIC KEY BLOCK-----'\$/p" /tmp/install.sh |
+		sed "s/^TAILSCALE_KEY='//; s/'\$//" >"$keys/embedded.asc"
+	curl -fsSL --max-time 60 -o "$keys/served.asc" https://pkgs.tailscale.com/stable/fedora/repo.gpg ||
+		fail "could not fetch the key pkgs.tailscale.com serves"
+	for k in embedded served; do
+		fpr=$(GNUPGHOME="$keys" gpg --batch --show-keys --with-colons "$keys/$k.asc" 2>/dev/null |
+			awk -F: '$1 == "fpr" { print $10; exit }')
+		[ "$fpr" = "$pinned" ] || fail "the $k Tailscale key is ${fpr:-unreadable}, the pin is $pinned"
+	done
+	rm -rf "$keys"
 }
 
 # assert_openvpn is the end state of the opt-in client: on the router,
@@ -341,6 +395,8 @@ ostiole repair --yes >/tmp/repair.log 2>&1 ||
 no_warnings /tmp/repair.log
 
 assert_router "repair"
+
+tailscale_key_check
 
 step "ostiole repair --tailscale adds the tailnet daemon"
 ostiole repair --yes --tailscale >/tmp/tailscale.log 2>&1 ||

@@ -112,8 +112,8 @@ Where they differ:
 - **Where UPnP and Tailscale come from:** Arch builds miniupnpd from the AUR during the install and
   removes the build tools afterwards. Each release pins the AUR commit it reviewed and carries
   miniupnp's signing key, so a changed recipe, source or package is not installed. Rocky Linux uses
-  Fedora's miniupnpd package. Debian, Ubuntu and Rocky Linux get Tailscale from Tailscale's own
-  repository.
+  Fedora's miniupnpd package. Debian, Ubuntu, Fedora and Rocky Linux get Tailscale from Tailscale's
+  own repository, and each release carries the key that signs it. Arch uses its own package.
 
 ## Install
 
@@ -138,8 +138,7 @@ Options:
 - `--dry-run` prints the plan and stops.
 - `--yes` agrees in advance, for provisioning: `curl -fsSL … | sudo sh -s -- --yes`
 - `--keep <package>` spares a package from removal. Repeatable.
-- `--with-tailscale` installs tailscaled, from Tailscale's repository where the distribution has
-  no package.
+- `--with-tailscale` installs tailscaled, from Tailscale's repository except on Arch.
 - `--with-wireless` installs hostapd, iw and the card's firmware. A router with a wifi card gets
   them anyway.
 - `--with-proxy` installs the reverse proxy beside the binary.
