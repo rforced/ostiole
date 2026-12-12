@@ -360,8 +360,11 @@ func TestFiveWrongCodesEndTheSignIn(t *testing.T) {
 	}
 	// The right code is too late, and the password is turned away from the
 	// address that guessed.
-	s.refused(t, http.StatusUnauthorized, "authentication required", "", http.MethodPost, "/api/v1/auth/login/totp",
+	s.refused(t, http.StatusTooManyRequests, auth.ErrRateLimited.Error(), "", http.MethodPost, "/api/v1/auth/login/totp",
 		map[string]string{"pending": step.Token, "code": codeAt(t, secret, 0)})
+	if _, _, ok := s.as.PendingUser(step.Token); ok {
+		t.Error("the step is still open after five wrong codes")
+	}
 	if resp, raw := s.signIn(t, "", "admin"); resp.StatusCode != http.StatusTooManyRequests {
 		t.Errorf("password after five wrong codes: %d %s, want 429", resp.StatusCode, raw)
 	}
@@ -610,8 +613,11 @@ func TestFiveBadPasskeysEndTheSignIn(t *testing.T) {
 			t.Fatalf("bad passkey %d: %d %s", i+1, resp.StatusCode, raw)
 		}
 	}
-	s.refused(t, http.StatusUnauthorized, "authentication required", passkeyHost, http.MethodPost, "/api/v1/auth/login/passkey/options",
+	s.refused(t, http.StatusTooManyRequests, auth.ErrRateLimited.Error(), passkeyHost, http.MethodPost, "/api/v1/auth/login/passkey/options",
 		map[string]string{"pending": step.Token})
+	if _, _, ok := s.as.PendingUser(step.Token); ok {
+		t.Error("the step is still open after five bad passkeys")
+	}
 }
 
 func TestRemovingAPasskey(t *testing.T) {

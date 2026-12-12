@@ -117,6 +117,10 @@ func (l *limiter) blocked(remote string) bool {
 	key := limitKey(remote)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.blockedLocked(key)
+}
+
+func (l *limiter) blockedLocked(key string) bool {
 	now := l.now()
 	if b, ok := l.hits[key]; ok {
 		if now.Sub(b.start) > FailureWindow {
@@ -160,6 +164,23 @@ func (l *limiter) success(remote string) {
 	key := limitKey(remote)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.successLocked(key)
+}
+
+// admit is success for an address that is not blocked, in one hold, so a block
+// that lands meanwhile is not lifted. It reports whether it forgave.
+func (l *limiter) admit(remote string) bool {
+	key := limitKey(remote)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.blockedLocked(key) {
+		return false
+	}
+	l.successLocked(key)
+	return true
+}
+
+func (l *limiter) successLocked(key string) {
 	now := l.now()
 	delete(l.hits, key)
 	if len(l.trusted) > 1000 {

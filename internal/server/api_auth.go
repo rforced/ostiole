@@ -472,9 +472,15 @@ func (a *api) loginTOTP(w http.ResponseWriter, r *http.Request) error {
 	if a.auth == nil {
 		return &unavailable{errors.New("authentication not available")}
 	}
+	if a.auth.Blocked(remoteIP(r)) {
+		return auth.ErrRateLimited
+	}
 	var req loginTOTPRequest
 	if err := decodeJSON(r, &req); err != nil {
 		return err
+	}
+	if a.auth.Blocked(remoteIP(r)) {
+		return auth.ErrRateLimited
 	}
 	user, checked, ok := a.auth.PendingUser(req.Pending)
 	if !ok || !checked {
@@ -522,9 +528,15 @@ func (a *api) loginPasskeyOptions(w http.ResponseWriter, r *http.Request) error 
 	if a.auth == nil {
 		return &unavailable{errors.New("authentication not available")}
 	}
+	if a.auth.Blocked(remoteIP(r)) {
+		return auth.ErrRateLimited
+	}
 	var req loginPasskeyOptionsRequest
 	if err := decodeJSON(r, &req); err != nil {
 		return err
+	}
+	if a.auth.Blocked(remoteIP(r)) {
+		return auth.ErrRateLimited
 	}
 	user, checked, ok := a.auth.PendingUser(req.Pending)
 	if !ok || !checked {
@@ -559,9 +571,15 @@ func (a *api) loginPasskey(w http.ResponseWriter, r *http.Request) error {
 	if a.auth == nil {
 		return &unavailable{errors.New("authentication not available")}
 	}
+	if a.auth.Blocked(remoteIP(r)) {
+		return auth.ErrRateLimited
+	}
 	var req loginPasskeyRequest
 	if err := decodeJSON(r, &req); err != nil {
 		return err
+	}
+	if a.auth.Blocked(remoteIP(r)) {
+		return auth.ErrRateLimited
 	}
 	user, checked, ok := a.auth.PendingUser(req.Pending)
 	if !ok {

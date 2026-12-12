@@ -497,20 +497,29 @@ func (s *Service) ResolvePending(token, remote string) (*Session, error) {
 
 // ResolvePendingFrom ends a pending sign-in that got past the password with
 // a session and forgives the address its failures. The token works once. A
-// step whose account changed since it opened is gone.
+// step whose account changed since it opened is gone. An address that is
+// blocked, now or by the time the step is taken, is refused with
+// ErrRateLimited whatever the token, and is not forgiven.
 func (s *Service) ResolvePendingFrom(token string, from Client) (*Session, error) {
 	// Before any lock, so a change by another process counts at once.
 	s.refresh()
+	if s.limiter.blocked(from.Address) {
+		return nil, ErrRateLimited
+	}
 	var sess *Session
+	err := ErrPendingGone
 	s.mu.RLock()
 	if p, ok := s.mfa.take(token, false, s.now()); ok && s.pendingHolds(p) {
-		sess = s.sessions.createFrom(p.username, from)
+		if s.limiter.admit(from.Address) {
+			sess = s.sessions.createFrom(p.username, from)
+		} else {
+			err = ErrRateLimited
+		}
 	}
 	s.mu.RUnlock()
 	if sess == nil {
-		return nil, ErrPendingGone
+		return nil, err
 	}
-	s.limiter.success(from.Address)
 	return sess, nil
 }
 
@@ -521,23 +530,30 @@ func (s *Service) ResolvePendingFrom(token string, from Client) (*Session, error
 // deleted and made again is another account.
 func (s *Service) ResolvePasskeyFrom(token, username, handle, keyID string, from Client) (*Session, error) {
 	s.refresh()
+	if s.limiter.blocked(from.Address) {
+		return nil, ErrRateLimited
+	}
 	var sess *Session
 	var err error
 	s.mu.RLock()
-	if _, ok := s.mfa.take(token, true, s.now()); !ok {
+	_, taken := s.mfa.take(token, true, s.now())
+	cur, known := s.users[username]
+	switch {
+	case !taken:
 		err = ErrPendingGone
-	} else if cur, ok := s.users[username]; !ok {
+	case !known:
 		err = fmt.Errorf("%w %q", ErrNoSuchUser, username)
-	} else if cur.ID != handle || !slices.ContainsFunc(cur.Passkeys, func(k Passkey) bool { return k.ID == keyID }) {
+	case cur.ID != handle || !slices.ContainsFunc(cur.Passkeys, func(k Passkey) bool { return k.ID == keyID }):
 		err = ErrPendingGone
-	} else {
+	case !s.limiter.admit(from.Address):
+		err = ErrRateLimited
+	default:
 		sess = s.sessions.createFrom(username, from)
 	}
 	s.mu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
-	s.limiter.success(from.Address)
 	return sess, nil
 }
 
