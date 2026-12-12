@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -112,6 +113,9 @@ func (m *Manager) StartJob(ctx context.Context, unit string, argv []string, time
 		return nil, checkJobUnit(unit)
 	case timeout <= 0:
 		return nil, errors.New("a package job needs a time limit")
+	case slices.ContainsFunc(argv, func(arg string) bool { return strings.Contains(arg, "$") }):
+		// systemd expands $VAR in the command it runs.
+		return nil, errors.New("a package job's command cannot hold a $")
 	}
 	if err := m.claimJob(ctx, unit); err != nil {
 		return nil, err

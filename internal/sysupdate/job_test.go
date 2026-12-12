@@ -499,6 +499,27 @@ func TestNoJobCallTouchesAUnitThatCannotBeAJob(t *testing.T) {
 	}
 }
 
+// systemd expands $VAR in what a unit runs, so a configuration directory or
+// anything else with a $ in it would not reach the command as written.
+func TestStartJobRefusesACommandWithADollarInIt(t *testing.T) {
+	m, run := jobManager(t)
+	for _, argv := range [][]string{
+		{"/usr/bin/ostiole", "--config-dir", "/etc/$HOME/ostiole", "tailscale-package", "install"},
+		{"/usr/bin/ostiole", "--config-dir", "/etc/ostiole", "tailscale-package", "${ACTION}"},
+		{"/usr/bin/o$tiole", "tailscale-package", "install"},
+	} {
+		if _, err := m.StartJob(t.Context(), installUnit, argv, time.Minute); err == nil || !strings.Contains(err.Error(), "$") {
+			t.Errorf("%q: %v", argv, err)
+		}
+	}
+	if run.ranMatching("systemd-run") || m.Busy(t.Context()) {
+		t.Errorf("a refused command was started or kept the claim:\n%s", run.transcript())
+	}
+	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); err != nil {
+		t.Errorf("a command without one: %v", err)
+	}
+}
+
 func TestStartJobRefusesWhatItCannotRun(t *testing.T) {
 	m, _ := jobManager(t)
 	for name, tc := range map[string]struct {
