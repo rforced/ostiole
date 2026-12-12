@@ -1246,7 +1246,7 @@ func TestTheStartingRestartWaitsForWhatHoldsThePackageManager(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			g := newRig(t)
-			d := &fakeDaemon{running: "1.76.6", disk: "1.78.1"}
+			d := &fakeDaemon{replaced: true}
 			g.r.Daemon = d
 			g.be.with(func() { g.be.active = true })
 			c.setup(g)
