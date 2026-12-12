@@ -147,18 +147,34 @@ func (t *Tokens) ownedLocked(owner string) map[string]Token {
 }
 
 // patchLocked takes out the tokens in out and puts in the ones in in, then
-// saves. Memory is what the file holds: when the save fails the change is
-// undone in memory, so it never reads as made.
+// saves. Memory is what the file holds: when the save fails every ID it
+// touched gets back the entry it had, or none, whatever out and in hold.
 func (t *Tokens) patchLocked(out, in map[string]Token) error {
+	type prior struct {
+		tok Token
+		had bool
+	}
+	was := make(map[string]prior, len(out)+len(in))
+	for _, m := range []map[string]Token{out, in} {
+		for id := range m {
+			if _, seen := was[id]; !seen {
+				tok, had := t.tokens[id]
+				was[id] = prior{tok, had}
+			}
+		}
+	}
 	for id := range out {
 		delete(t.tokens, id)
 	}
 	maps.Copy(t.tokens, in)
 	if err := t.save(); err != nil {
-		for id := range in {
-			delete(t.tokens, id)
+		for id, p := range was {
+			if p.had {
+				t.tokens[id] = p.tok
+			} else {
+				delete(t.tokens, id)
+			}
 		}
-		maps.Copy(t.tokens, out)
 		return err
 	}
 	return nil

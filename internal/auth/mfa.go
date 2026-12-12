@@ -169,8 +169,7 @@ func (s *Service) edit(username string, fn func(u *User) error) error {
 		case err != nil:
 			return err
 		}
-		s.users[username] = u
-		return s.save()
+		return s.putLocked(nil, u)
 	})
 }
 

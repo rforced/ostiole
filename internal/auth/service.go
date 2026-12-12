@@ -244,6 +244,46 @@ func (s *Service) refresh() {
 	_ = s.reloadLocked(false)
 }
 
+// putLocked takes out the accounts named in out and puts in the ones in in,
+// then saves, with s.mu held. Memory is what the file holds: when the save
+// fails every name it touched gets back the entry it had, or none.
+func (s *Service) putLocked(out []string, in ...User) error {
+	type prior struct {
+		user User
+		had  bool
+	}
+	was := make(map[string]prior, len(out)+len(in))
+	note := func(name string) {
+		if _, seen := was[name]; !seen {
+			u, had := s.users[name]
+			was[name] = prior{u, had}
+		}
+	}
+	for _, name := range out {
+		note(name)
+	}
+	for _, u := range in {
+		note(u.Username)
+	}
+	for _, name := range out {
+		delete(s.users, name)
+	}
+	for _, u := range in {
+		s.users[u.Username] = u
+	}
+	if err := s.save(); err != nil {
+		for name, p := range was {
+			if p.had {
+				s.users[name] = p.user
+			} else {
+				delete(s.users, name)
+			}
+		}
+		return err
+	}
+	return nil
+}
+
 func (s *Service) save() error {
 	if s.beforeSave != nil {
 		s.beforeSave()
@@ -363,11 +403,16 @@ func (s *Service) Restore(users []User) error {
 		}
 	}
 	return s.exclusive(func() error {
+		old := s.users
 		s.users = make(map[string]User, len(users))
 		for _, u := range users {
 			s.users[u.Username] = u
 		}
-		return s.save()
+		if err := s.save(); err != nil {
+			s.users = old
+			return err
+		}
+		return nil
 	})
 }
 
@@ -422,8 +467,7 @@ func (s *Service) Setup(username, password string) error {
 			return ErrSetupDone
 		}
 		now := s.now()
-		s.users[username] = User{Username: username, Hash: hash, Role: RoleAdmin, CreatedAt: now, UpdatedAt: now}
-		return s.save()
+		return s.putLocked(nil, User{Username: username, Hash: hash, Role: RoleAdmin, CreatedAt: now, UpdatedAt: now})
 	})
 }
 
@@ -494,8 +538,7 @@ func (s *Service) CreateUser(username, password string, role Role) error {
 			return ErrUserExists
 		}
 		now := s.now()
-		s.users[username] = User{Username: username, Hash: hash, Role: role, CreatedAt: now, UpdatedAt: now}
-		return s.save()
+		return s.putLocked(nil, User{Username: username, Hash: hash, Role: role, CreatedAt: now, UpdatedAt: now})
 	})
 }
 
@@ -504,8 +547,7 @@ func (s *Service) CreateUser(username, password string, role Role) error {
 func (s *Service) setHashLocked(u User, hash string) error {
 	u.Hash = hash
 	u.UpdatedAt = s.now()
-	s.users[u.Username] = u
-	if err := s.save(); err != nil {
+	if err := s.putLocked(nil, u); err != nil {
 		return err
 	}
 	s.sessions.deleteUser(u.Username)
@@ -597,11 +639,7 @@ func (s *Service) renameLocked(username, next string, carry carry) error {
 	renamed := was
 	renamed.Username = next
 	renamed.UpdatedAt = s.now()
-	delete(s.users, username)
-	s.users[next] = renamed
-	if err := s.save(); err != nil {
-		delete(s.users, next)
-		s.users[username] = was
+	if err := s.putLocked([]string{username}, renamed); err != nil {
 		return undone(err, undo)
 	}
 	s.sessions.rename(username, next)
@@ -644,8 +682,7 @@ func (s *Service) SetRole(username string, role Role) error {
 		}
 		u.Role = role
 		u.UpdatedAt = s.now()
-		s.users[username] = u
-		if err := s.save(); err != nil {
+		if err := s.putLocked(nil, u); err != nil {
 			return err
 		}
 		s.mfa.dropFor(username)
@@ -687,9 +724,7 @@ func (s *Service) deleteLocked(username string, carry carry) error {
 	if err != nil {
 		return err
 	}
-	delete(s.users, username)
-	if err := s.save(); err != nil {
-		s.users[username] = gone
+	if err := s.putLocked([]string{username}); err != nil {
 		return undone(err, undo)
 	}
 	s.sessions.deleteUser(username)

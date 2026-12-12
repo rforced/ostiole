@@ -394,8 +394,7 @@ func (t *Tokens) Delete(ref string) error {
 	return t.exclusive(func() error {
 		for id, tok := range t.tokens {
 			if id == ref || strings.EqualFold(tok.Name, ref) {
-				delete(t.tokens, id)
-				return t.save()
+				return t.patchLocked(map[string]Token{id: tok}, nil)
 			}
 		}
 		return ErrTokenNotFound
@@ -418,8 +417,7 @@ func (t *Tokens) DeleteOf(owner, ref string) error {
 	return t.exclusive(func() error {
 		for id, tok := range t.tokens {
 			if owner != "" && tok.Owner == owner && (id == ref || strings.EqualFold(tok.Name, ref)) {
-				delete(t.tokens, id)
-				return t.save()
+				return t.patchLocked(map[string]Token{id: tok}, nil)
 			}
 		}
 		return ErrTokenNotFound
@@ -484,22 +482,20 @@ func (t *Tokens) change(lookFirst bool, drop, edit func(tok *Token) bool) error 
 		}
 	}
 	return t.exclusive(func() error {
-		changed := false
+		out, in := map[string]Token{}, map[string]Token{}
 		for id, tok := range t.tokens {
 			if drop != nil && drop(&tok) {
-				delete(t.tokens, id)
-				changed = true
+				out[id] = tok
 				continue
 			}
 			if edit != nil && edit(&tok) {
-				t.tokens[id] = tok
-				changed = true
+				in[id] = tok
 			}
 		}
-		if !changed {
+		if len(out) == 0 && len(in) == 0 {
 			return nil
 		}
-		return t.save()
+		return t.patchLocked(out, in)
 	})
 }
 
@@ -588,8 +584,7 @@ func (t *Tokens) recordUse(id, sum string, seen Token) (Token, error) {
 	if lastUsedDue(tok, now) {
 		used := now.Truncate(time.Second)
 		tok.LastUsedAt = &used
-		t.tokens[id] = tok
-		_ = t.save()
+		_ = t.patchLocked(nil, map[string]Token{id: tok})
 	}
 	return withoutHash(tok), nil
 }
