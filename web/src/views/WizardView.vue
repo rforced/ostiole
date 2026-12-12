@@ -162,6 +162,7 @@ async function buildPreview() {
 async function apply() {
   if (!preview.value) return
   error.value = ''
+  issues.value = []
   busy.value = 'apply'
   try {
     applied.value = await applyWithConfirm(preview.value, config.base || 'none', CONFIRM_SECONDS)

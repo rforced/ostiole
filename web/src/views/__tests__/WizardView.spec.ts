@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
 
 import { ApiError, api } from '@/lib/api'
+import { applyWithConfirm } from '@/lib/apply'
 import type { Config, HostReport, LiveLink, TailscaleStatus } from '@/lib/types.gen'
 import { useAuthStore } from '@/stores/auth'
 import { configOf, fixture, must, sessionOf } from '@/test/fixtures'
@@ -27,6 +28,8 @@ vi.mock('@/lib/api', () => ({
     }
   },
 }))
+
+vi.mock('@/lib/apply', () => ({ applyWithConfirm: vi.fn() }))
 
 const link = (name: string, addresses: string[]) =>
   fixture<LiveLink>({ name, kind: 'ether', carrier: true, addresses })
@@ -333,6 +336,25 @@ describe('WizardView single interface', () => {
     await preview(w)
     expect(w.get('[role="alert"]').text()).toContain('eth0 has no default route')
     expect(w.text()).not.toContain('What Will Be Applied')
+  })
+
+  it('clears the issues of a refused apply when the next one fails another way', async () => {
+    const refused = Object.assign(new ApiError(400, 'refused'), {
+      issues: [{ path: 'zones[0]', message: 'not allowed' }],
+    })
+    vi.mocked(applyWithConfirm)
+      .mockRejectedValueOnce(refused)
+      .mockRejectedValueOnce(new Error('connection lost'))
+    const w = await page([eth0])
+    await preview(w)
+    const apply = () => must(w.findAll('button').find((b) => b.text().startsWith('Apply with')))
+    await apply().trigger('click')
+    await flushPromises()
+    expect(w.get('[role="alert"]').text()).toContain('zones[0]: not allowed')
+    await apply().trigger('click')
+    await flushPromises()
+    expect(w.get('[role="alert"]').text()).toContain('connection lost')
+    expect(w.get('[role="alert"]').text()).not.toContain('zones[0]')
   })
 
   it('drops a preview when the other way is chosen', async () => {
