@@ -230,8 +230,10 @@ function save() {
   else if (!out.ipv4.sendHostname) delete out.ipv4.sendHostname
   out.ipv4.vendorClass = (out.ipv4.vendorClass || '').trim()
   if (!out.ipv4.vendorClass || out.ipv4.mode !== 'dhcp') delete out.ipv4.vendorClass
-  if (out.ipv6.mode !== 'slaac' && out.ipv6.mode !== 'dhcp') delete out.ipv6.temporaryAddresses
-  else if (!out.ipv6.temporaryAddresses) delete out.ipv6.temporaryAddresses
+  if (out.ipv6.mode !== 'slaac' && out.ipv6.mode !== 'dhcp') {
+    delete out.ipv6.temporaryAddresses
+    delete out.ipv6.token
+  } else if (!out.ipv6.temporaryAddresses) delete out.ipv6.temporaryAddresses
   config.upsertInterface(out)
   emit('saved', out)
   open.value = false

@@ -478,6 +478,23 @@ func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRout
 	return b.String()
 }
 
+// tokenLine is the host part of an address made from a router
+// advertisement. The default is RFC 7217: derived from the prefix and a
+// secret rather than from the hardware address, so the card's serial number
+// is not inside the router's global address.
+func tokenLine(token string) string {
+	switch token {
+	case "":
+	case "eui64":
+		return "Token=eui64"
+	default:
+		if a, err := netip.ParseAddr(token); err == nil && a.Is6() && a.Zone() == "" {
+			return "Token=static:" + a.String()
+		}
+	}
+	return "Token=prefixstable"
+}
+
 // delegationSections writes the DHCP and router-advertisement blocks: the
 // route metrics a gateway needs, the prefix an upstream should ask for,
 // which piece of it an inside interface takes, and what the router tells
@@ -513,10 +530,7 @@ func delegationSections(in model.Interface, gateways []model.Gateway) string {
 		dhcp6 = append(dhcp6, "DUIDType=link-layer")
 	}
 	if in.IPv6.Mode == model.AddrSLAAC || in.IPv6.Mode == model.AddrDHCP {
-		// RFC 7217: the host part is derived from the prefix and a secret
-		// rather than from the hardware address, so the card's serial
-		// number is no longer inside the router's global address.
-		ra = append(ra, "Token=prefixstable")
+		ra = append(ra, tokenLine(in.IPv6.Token))
 	}
 	for _, g := range gateways {
 		if g.Address != "" {

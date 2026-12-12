@@ -1,0 +1,18 @@
+{
+  "version": 16,
+  "system": { "hostname": "fw", "management": { "webPort": 443, "sshPort": 22 } },
+  "zones": [
+    { "name": "wan", "external": true },
+    { "name": "lan", "antiLockout": true }
+  ],
+  "interfaces": [
+    { "name": "eth0", "zone": "wan", "enabled": true, "ipv4": { "mode": "dhcp" }, "ipv6": { "mode": "slaac", "token": "eui64" } },
+    { "name": "eth1", "zone": "wan", "enabled": true, "ipv4": { "mode": "static", "address": "198.51.100.5/24" }, "ipv6": { "mode": "slaac", "token": "::a00:27ff:FE12:3456" } },
+    { "name": "eth2", "zone": "wan", "enabled": true, "ipv4": { "mode": "none" }, "ipv6": { "mode": "dhcp", "token": "::1" } },
+    { "name": "eth3", "zone": "lan", "enabled": true, "ipv4": { "mode": "static", "address": "192.168.1.1/24" }, "ipv6": { "mode": "slaac" } }
+  ],
+  "rules": [
+    { "id": "allow-lan", "description": "Allow LAN to any", "enabled": true, "zone": "lan", "action": "accept", "protocol": "any", "source": {}, "destination": {} }
+  ],
+  "nat": { "outbound": { "mode": "automatic" } }
+}

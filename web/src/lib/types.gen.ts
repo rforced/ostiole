@@ -132,6 +132,7 @@ export interface IPv6 {
   address?: string
   gateway?: string
   temporaryAddresses?: boolean
+  token?: string
   prefixHint?: string
   delegatedFrom?: string
   subnetId?: number

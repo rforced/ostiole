@@ -2,6 +2,8 @@ package install
 
 import (
 	"errors"
+	"fmt"
+	"net"
 	"net/netip"
 	"strings"
 
@@ -54,6 +56,32 @@ func SeedNetwork() (*model.Config, error) {
 	return cfg, nil
 }
 
+// SeedInterface describes one link by its live addresses, in the form
+// SeedNetwork gives each interface, with the gateways its default routes
+// make. It is an error when the link does not exist or carries no global
+// address.
+func SeedInterface(name string) (*model.Interface, []model.Gateway, error) {
+	links, err := network.Discover()
+	if err != nil {
+		return nil, nil, err
+	}
+	v4gw, v6gw, err := network.DefaultRoutes()
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, l := range links {
+		if l.Name != name {
+			continue
+		}
+		in, gws := seedInterface(l, v4gw[name], v6gw[name])
+		if in == nil {
+			return nil, nil, fmt.Errorf("%s carries no global address", name)
+		}
+		return in, gws, nil
+	}
+	return nil, nil, fmt.Errorf("no interface named %s", name)
+}
+
 // seedInterface describes one link the way it is addressed now, with a
 // gateway for each family that has a default route and a static address
 // to hang it on. It returns nil for a link with no global address.
@@ -62,7 +90,11 @@ func seedInterface(l network.Link, gw4, gw6 netip.Addr) (*model.Interface, []mod
 	for _, a := range l.DynamicAddresses {
 		dynamic[a] = true
 	}
-	var v4, v6 []string
+	transient := map[string]bool{}
+	for _, a := range l.TransientAddresses {
+		transient[a] = true
+	}
+	var v4, v6, live6 []string
 	anyDynamic4, anyDynamic6 := false, false
 	for _, a := range l.Addresses {
 		p, err := netip.ParsePrefix(a)
@@ -75,6 +107,9 @@ func seedInterface(l network.Link, gw4, gw6 netip.Addr) (*model.Interface, []mod
 		} else {
 			v6 = append(v6, a)
 			anyDynamic6 = anyDynamic6 || dynamic[a]
+			if dynamic[a] && !transient[a] && p.Bits() == 64 {
+				live6 = append(live6, a)
+			}
 		}
 	}
 	if len(v4) == 0 && len(v6) == 0 {
@@ -97,7 +132,7 @@ func seedInterface(l network.Link, gw4, gw6 netip.Addr) (*model.Interface, []mod
 	case anyDynamic4:
 		in.IPv4.Mode = model.AddrDHCP
 	case len(v4) > 0:
-		in.IPv4.Mode, in.IPv4.Address = model.AddrStatic, v4[0]
+		in.IPv4.Mode, in.IPv4.Address = model.AddrStatic, routedAddress(v4, gw4)
 		if gw4.IsValid() {
 			gws = append(gws, model.Gateway{
 				Name: gatewayName(l.Name, "v4"), Enabled: true, Interface: l.Name, Address: gw4.String(),
@@ -107,6 +142,12 @@ func seedInterface(l network.Link, gw4, gw6 netip.Addr) (*model.Interface, []mod
 	switch {
 	case anyDynamic6:
 		in.IPv6.Mode = model.AddrSLAAC
+		// networkd completes an advertised prefix with a suffix of its own
+		// choosing unless told which one the host has now, and a handover
+		// that changes the address is one the revert check refuses.
+		if len(live6) == 1 {
+			in.IPv6.Token = suffixToken(live6[0], l.MAC)
+		}
 	case len(v6) > 0:
 		in.IPv6.Mode, in.IPv6.Address = model.AddrStatic, v6[0]
 		if gw6.IsValid() {
@@ -116,6 +157,43 @@ func seedInterface(l network.Link, gw4, gw6 netip.Addr) (*model.Interface, []mod
 		}
 	}
 	return in, gws
+}
+
+// routedAddress is the address of a static interface the default gateway
+// is reached through. With none, as on a /32 whose gateway is on-link, the
+// first stands.
+func routedAddress(addrs []string, gw netip.Addr) string {
+	if gw.IsValid() {
+		for _, a := range addrs {
+			if p, err := netip.ParsePrefix(a); err == nil && p.Contains(gw) {
+				return a
+			}
+		}
+	}
+	return addrs[0]
+}
+
+// suffixToken is the token that keeps the host part of a SLAAC address:
+// "eui64" when it is the modified EUI-64 of the hardware address, else the
+// suffix as a literal. It is empty for an address with an all-zero suffix.
+func suffixToken(addr, mac string) string {
+	p, err := netip.ParsePrefix(addr)
+	if err != nil {
+		return ""
+	}
+	b := p.Addr().As16()
+	if hw, err := net.ParseMAC(mac); err == nil && len(hw) == 6 {
+		eui := [8]byte{hw[0] ^ 0x02, hw[1], hw[2], 0xff, 0xfe, hw[3], hw[4], hw[5]}
+		if [8]byte(b[8:]) == eui {
+			return "eui64"
+		}
+	}
+	var suffix [16]byte
+	copy(suffix[8:], b[8:])
+	if suffix == [16]byte{} {
+		return ""
+	}
+	return netip.AddrFrom16(suffix).String()
 }
 
 // gatewayName turns an interface name into one a configuration accepts:

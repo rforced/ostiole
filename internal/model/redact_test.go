@@ -14,7 +14,10 @@ import (
 var secretName = regexp.MustCompile(`(?i)(password|passphrase|privatekey|presharedkey|secret|authkey|hmac|keypem|token|licencekey)$`)
 
 // redactExempt are the matching fields a shared backup may keep, and why.
-var redactExempt []string
+var redactExempt = []string{
+	// The host part of an IPv6 address, which the address itself shows.
+	"Interfaces[].IPv6.Token",
+}
 
 func TestRedactedBlanksEverySecret(t *testing.T) {
 	cfg := &Config{}

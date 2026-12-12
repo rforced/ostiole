@@ -36,6 +36,11 @@ type Link struct {
 	// how a seeded interface knows to ask for DHCP instead of pinning
 	// somebody else's lease as a static address.
 	DynamicAddresses []string `json:"dynamicAddresses,omitempty"`
+	// TransientAddresses are the IPv6 ones in Addresses that the kernel
+	// marks temporary, deprecated, tentative or failed duplicate address
+	// detection. None of them is an address the host keeps being reached
+	// at.
+	TransientAddresses []string `json:"-"`
 	// Traffic the kernel counted since it made the link.
 	RXBytes   uint64 `json:"rxBytes"`
 	TXBytes   uint64 `json:"txBytes"`
@@ -47,6 +52,10 @@ type Link struct {
 	RXErrors uint64 `json:"-"`
 	TXErrors uint64 `json:"-"`
 }
+
+// transientFlags are the kernel's marks for an IPv6 address that is not
+// the one a host is reached at.
+const transientFlags = unix.IFA_F_TEMPORARY | unix.IFA_F_DEPRECATED | unix.IFA_F_TENTATIVE | unix.IFA_F_DADFAILED
 
 // helper reports whether a link is one Ostiole made for itself rather
 // than an interface anybody configured: the device that carries the
@@ -144,6 +153,9 @@ func Discover() ([]Link, error) {
 			li.Addresses = append(li.Addresses, ad.IPNet.String())
 			if ad.Flags&unix.IFA_F_PERMANENT == 0 {
 				li.DynamicAddresses = append(li.DynamicAddresses, ad.IPNet.String())
+			}
+			if ad.IPNet.IP.To4() == nil && ad.Flags&transientFlags != 0 {
+				li.TransientAddresses = append(li.TransientAddresses, ad.IPNet.String())
 			}
 		}
 		out = append(out, li)

@@ -301,3 +301,40 @@ describe('InterfaceDialog blockPrivate on anti-lockout zone', () => {
     )
   })
 })
+
+describe('InterfaceDialog IPv6 token', () => {
+  beforeEach(() => setActivePinia(createPinia()))
+
+  function edit(ipv6: Interface['ipv6']) {
+    const config = useConfigStore()
+    const cfg = {
+      ...emptyConfig(),
+      version: 3,
+      zones: [{ name: 'lan' }],
+      interfaces: [iface({ zone: 'lan', ipv6 })],
+    }
+    config.saved = JSON.parse(JSON.stringify(cfg)) as typeof cfg
+    config.replaceDraft(cfg)
+    const wrapper = mount(InterfaceDialog, {
+      props: { open: true, iface: must(config.findInterface('eth1')) },
+      global: { stubs },
+    })
+    return { wrapper, config }
+  }
+
+  it.each(['slaac', 'dhcp'] as const)('survives an untouched save in %s mode', async (mode) => {
+    const { wrapper, config } = edit({ mode, token: 'eui64' })
+    await wrapper.get('form').trigger('submit')
+    expect(must(config.findInterface('eth1')).ipv6.token).toBe('eui64')
+    expect(config.dirty).toBe(false)
+  })
+
+  it('is dropped when the interface leaves slaac and dhcp', async () => {
+    const { wrapper, config } = edit({ mode: 'slaac', token: '::a:b:c:d' })
+    await wrapper.get('#if-v6-mode').setValue('none')
+    await wrapper.get('form').trigger('submit')
+    const { ipv6 } = must(config.findInterface('eth1'))
+    expect(ipv6.mode).toBe('none')
+    expect(ipv6).not.toHaveProperty('token')
+  })
+})

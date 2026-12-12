@@ -3417,6 +3417,19 @@ func (v *validator) addr6(path string, a IPv6) {
 			v.add(path+".prefixHint", "asking for a prefix needs IPv6 mode dhcp, not %q", a.Mode)
 		}
 	}
+	if a.Token != "" {
+		ip, err := netip.ParseAddr(a.Token)
+		raw := ip.As16()
+		switch {
+		case a.Mode != AddrSLAAC && a.Mode != AddrDHCP:
+			v.add(path+".token", "a token belongs on an interface in IPv6 mode slaac or dhcp, not %q", a.Mode)
+		case a.Token == "eui64":
+		case err != nil || !ip.Is6() || ip.Zone() != "":
+			v.add(path+".token", "%q must be eui64 or an IPv6 address like ::a:b:c:d", a.Token)
+		case [8]byte(raw[:8]) != [8]byte{} || [8]byte(raw[8:]) == [8]byte{}:
+			v.add(path+".token", "%q must have zeros in its upper 64 bits and a host part below them", a.Token)
+		}
+	}
 	if a.SubnetID < 0 || a.SubnetID > 0xffff {
 		v.add(path+".subnetId", "%d must be 0-65535", a.SubnetID)
 	}

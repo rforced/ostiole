@@ -1327,6 +1327,10 @@ type IPv6 struct {
 	// TemporaryAddresses adds short-lived addresses and prefers them for
 	// outgoing traffic. Only with router advertisements.
 	TemporaryAddresses bool `json:"temporaryAddresses,omitempty"`
+	// Token is the host part a router advertisement's prefix is completed
+	// with: "" derives it from a secret (RFC 7217), "eui64" from the
+	// hardware address, "::a:b:c:d" is used as written.
+	Token string `json:"token,omitempty"`
 	// PrefixHint asks the upstream to delegate a prefix of this size,
 	// written like "::/56". It belongs on a WAN in dhcp mode; the
 	// interfaces behind it then take their own /64 out of it.

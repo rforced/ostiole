@@ -2,6 +2,7 @@ package install
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 
 	"ostiole/internal/model"
@@ -82,5 +83,105 @@ func TestSeedRendersAsAConfiguration(t *testing.T) {
 	}
 	if _, ok := files["00-ostiole-eth0.network"]; !ok {
 		t.Errorf("no unit for eth0: %v", files.Names())
+	}
+}
+
+// The suffix a box has is kept as the token, so networkd brings the same
+// address back and the revert check finds it. Only an address that is live
+// counts: a temporary or deprecated one is somebody's leftover.
+func TestSeedInterfaceKeepsTheIPv6Suffix(t *testing.T) {
+	t.Parallel()
+	const (
+		mac      = "00:00:5e:00:53:01"
+		eui      = "2001:db8:0:1:200:5eff:fe00:5301/64"
+		stable   = "2001:db8:0:1:1234:5678:9abc:def0/64"
+		leftover = "2001:db8:0:1:aaaa:bbbb:cccc:dddd/64"
+		private  = "2001:db8:0:1:f00d:1111:2222:3333/64"
+	)
+	for _, c := range []struct {
+		name      string
+		addrs     []string
+		dynamic   []string
+		transient []string
+		want      string
+	}{
+		{"modified EUI-64 of the MAC", []string{eui}, []string{eui}, nil, "eui64"},
+		{"a suffix of its own", []string{stable}, []string{stable}, nil, "::1234:5678:9abc:def0"},
+		{"the test bed after a revert", []string{eui, leftover}, []string{eui, leftover}, []string{leftover}, "eui64"},
+		{"a temporary address beside it", []string{private, stable}, []string{private, stable}, []string{private}, "::1234:5678:9abc:def0"},
+		{"only a deprecated address", []string{leftover}, []string{leftover}, []string{leftover}, ""},
+		{"a DHCPv6 address", []string{"2001:db8:0:1::5e/128"}, []string{"2001:db8:0:1::5e/128"}, nil, ""},
+		{"two live addresses", []string{eui, stable}, []string{eui, stable}, nil, ""},
+		{"a static address", []string{stable}, nil, nil, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			in, _ := seedInterface(network.Link{
+				Name: "eth0", Kind: "ethernet", MAC: mac,
+				Addresses: c.addrs, DynamicAddresses: c.dynamic, TransientAddresses: c.transient,
+			}, netip.Addr{}, netip.Addr{})
+			if in == nil {
+				t.Fatal("not seeded")
+			}
+			if in.IPv6.Token != c.want {
+				t.Errorf("token = %q, want %q", in.IPv6.Token, c.want)
+			}
+		})
+	}
+}
+
+func TestSeedInterfaceWritesTheTokenIntoTheUnit(t *testing.T) {
+	t.Parallel()
+	cfg := model.Starter(model.StarterOptions{})
+	in, _ := seedInterface(network.Link{
+		Name: "eth0", Kind: "ethernet", MAC: "00:00:5e:00:53:01",
+		Addresses:        []string{"2001:db8:0:1:200:5eff:fe00:5301/64"},
+		DynamicAddresses: []string{"2001:db8:0:1:200:5eff:fe00:5301/64"},
+	}, netip.Addr{}, netip.Addr{})
+	cfg.Interfaces = append(cfg.Interfaces, *in)
+	files, err := network.NewNetworkd().Render(cfg)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	if unit := files["00-ostiole-eth0.network"]; !strings.Contains(unit, "\nToken=eui64\n") {
+		t.Errorf("the unit does not keep the address:\n%s", unit)
+	}
+}
+
+// Several static addresses cannot all be kept; the one the default gateway
+// is reached through is, since a router with no way out has lost its
+// session.
+func TestSeedInterfacePicksTheAddressThatRoutes(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name  string
+		addrs []string
+		gw    string
+		want  string
+	}{
+		{"the second routes", []string{"192.0.2.10/24", "198.51.100.5/24"}, "198.51.100.1", "198.51.100.5/24"},
+		{"the first routes", []string{"198.51.100.5/24", "192.0.2.10/24"}, "198.51.100.1", "198.51.100.5/24"},
+		{"a /32 whose gateway is on-link keeps the first", []string{"203.0.113.5/32", "192.0.2.10/32"}, "203.0.113.1", "203.0.113.5/32"},
+		{"none routes", []string{"192.0.2.10/32", "198.51.100.5/32"}, "203.0.113.1", "192.0.2.10/32"},
+		{"no gateway", []string{"192.0.2.10/24", "198.51.100.5/24"}, "", "192.0.2.10/24"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			var gw netip.Addr
+			if c.gw != "" {
+				gw = netip.MustParseAddr(c.gw)
+			}
+			in, _ := seedInterface(network.Link{Name: "eth0", Kind: "ethernet", Addresses: c.addrs}, gw, netip.Addr{})
+			if in == nil || in.IPv4.Address != c.want {
+				t.Errorf("address = %+v, want %s", in, c.want)
+			}
+		})
+	}
+}
+
+func TestSeedInterfaceRefusesALinkItCannotSeed(t *testing.T) {
+	t.Parallel()
+	if _, _, err := SeedInterface("ostiole-no-such-link"); err == nil {
+		t.Error("an interface that does not exist was seeded")
 	}
 }
