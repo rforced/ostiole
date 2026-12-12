@@ -206,7 +206,7 @@ want of --yes.`,
 			// ReadWritePaths entry written with a leading dash is skipped
 			// while its path is missing. The service directories were made a
 			// moment ago, so the daemon running now cannot write them.
-			if state, err := sc.Run(ctx, "is-active", install.DaemonUnit); err == nil && state == "active" {
+			if install.ActiveState(ctx, sc, install.DaemonUnit) == "active" {
 				if o, err := sc.Run(ctx, "restart", install.DaemonUnit); err != nil {
 					fmt.Fprintf(cmd.ErrOrStderr(), "warning: could not restart %s: %v: %s\n", install.DaemonUnit, err, o)
 				} else {

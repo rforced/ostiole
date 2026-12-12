@@ -1,8 +1,10 @@
 package install
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -69,5 +71,84 @@ func TestCancelNetworkRevertReadsTheStateAfterAWarning(t *testing.T) {
 	idle := &timerRunner{out: "Warning: the unit file changed on disk\ninactive\n", err: errors.New("exit status 3")}
 	if CancelNetworkRevert(t.Context(), idle) {
 		t.Error("an idle timer behind a warning was taken for armed")
+	}
+	armedLate := &timerRunner{out: "activating\n", err: errors.New("exit status 3")}
+	if !CancelNetworkRevert(t.Context(), armedLate) {
+		t.Error("a timer that is still activating was not counted as armed, as RevertInFlight counts it")
+	}
+	if last := armedLate.calls[len(armedLate.calls)-1]; last[1] != "stop" {
+		t.Errorf("last call = %v, want the stop", last)
+	}
+}
+
+// warnedSystemctl prints a warning before the states, in a call for many
+// units and in a call for one.
+type warnedSystemctl map[string]string
+
+func (w warnedSystemctl) Run(_ context.Context, args ...string) (string, error) {
+	if args[0] != "is-active" {
+		return "", nil
+	}
+	lines := []string{"Warning: The unit file, source configuration file or drop-ins of " + args[1] + " changed on disk."}
+	for _, u := range args[1:] {
+		lines = append(lines, cmp.Or(w[u], "inactive"))
+	}
+	return strings.Join(lines, "\n") + "\n", errors.New("exit status 3")
+}
+
+// The per-unit fallback is for the very answer that has extra lines in it,
+// so it reads a state the way the rest do.
+func TestReadUnitsReadsEachStateAfterAWarning(t *testing.T) {
+	t.Parallel()
+	u := ReadUnits(t.Context(), warnedSystemctl{"a.service": "active", "b.service": "failed"}, "a.service", "b.service")
+	for unit, want := range map[string]string{"a.service": "active", "b.service": "failed", "c.service": ""} {
+		if got := u.Active(unit); got != want {
+			t.Errorf("%s = %q, want %q", unit, got, want)
+		}
+	}
+}
+
+func TestUnitStatesReadPastAWarning(t *testing.T) {
+	t.Parallel()
+	const warning = "Warning: the unit file changed on disk\n"
+	if got := EnabledState(t.Context(), textSystemctl(warning+"masked\n"), "a.service"); got != "masked" {
+		t.Errorf("EnabledState = %q, want masked", got)
+	}
+	if got := ActiveState(t.Context(), textSystemctl(warning+"active\n"), "a.service"); got != "active" {
+		t.Errorf("ActiveState = %q, want active", got)
+	}
+	if got := ActiveState(t.Context(), textSystemctl(""), "a.service"); got != "" {
+		t.Errorf("ActiveState with no answer = %q, want none", got)
+	}
+}
+
+// textSystemctl answers every question with the same text.
+type textSystemctl string
+
+func (s textSystemctl) Run(context.Context, ...string) (string, error) { return string(s), nil }
+
+// scriptedRunner answers is-active from a list, the last answer for good.
+type scriptedRunner struct{ answers []string }
+
+func (r *scriptedRunner) Run(_ context.Context, _ string, _ ...string) ([]byte, error) {
+	a := r.answers[0]
+	if len(r.answers) > 1 {
+		r.answers = r.answers[1:]
+	}
+	return []byte(a), errors.New("exit status 3")
+}
+
+// A unit that is already running is waited for, and a warning ahead of its
+// state does not read as a unit that is not there.
+func TestAwaitUnitReadsTheStateAfterAWarning(t *testing.T) {
+	t.Parallel()
+	const warning = "Warning: The unit file changed on disk.\n"
+	waited, err := awaitUnit(t.Context(), &scriptedRunner{[]string{warning + "active\n", warning + "inactive\n"}}, "finish")
+	if err != nil || !waited {
+		t.Errorf("a running unit: waited %v, err %v, want it to have waited", waited, err)
+	}
+	waited, err = awaitUnit(t.Context(), &scriptedRunner{[]string{warning + "activating\n", warning + "failed\n"}}, "finish")
+	if err == nil || !waited {
+		t.Errorf("a unit that failed while waited for: waited %v, err %v, want the failure", waited, err)
 	}
 }

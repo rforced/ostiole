@@ -197,9 +197,8 @@ func units(ctx context.Context, d Deps) []UnitState {
 	for _, name := range reportedUnits {
 		st := UnitState{Name: name, Active: "unknown", Enabled: "unknown"}
 		if d.Units != nil {
-			active, _ := d.Units.Run(ctx, "is-active", name)
-			enabled, _ := d.Units.Run(ctx, "is-enabled", name)
-			st.Active, st.Enabled = firstLine(active), firstLine(enabled)
+			st.Active = install.ActiveState(ctx, d.Units, name)
+			st.Enabled = install.EnabledState(ctx, d.Units, name)
 		}
 		out = append(out, st)
 	}
@@ -263,9 +262,4 @@ func revertArmed(ctx context.Context, d Deps) bool {
 		return false
 	}
 	return install.ActiveState(ctx, d.Units, install.RevertTimerUnit+".timer") == "active"
-}
-
-func firstLine(s string) string {
-	s, _, _ = strings.Cut(strings.TrimSpace(s), "\n")
-	return strings.TrimSpace(s)
 }

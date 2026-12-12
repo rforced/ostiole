@@ -633,8 +633,7 @@ func ReadUnits(ctx context.Context, sc Systemctl, units ...string) UnitStates {
 	}
 	// Something besides the answers came back: ask each unit on its own.
 	for _, n := range running {
-		s, _ := sc.Run(ctx, "is-active", n)
-		u.active[n] = firstLine(s)
+		u.active[n] = ActiveState(ctx, sc, n)
 	}
 	return u
 }
@@ -984,11 +983,6 @@ func removeGlobs(patterns []string) error {
 	return nil
 }
 
-func firstLine(s string) string {
-	s, _, _ = strings.Cut(strings.TrimSpace(s), "\n")
-	return strings.TrimSpace(s)
-}
-
 func sameFile(a, b string) (bool, error) {
 	ia, err := os.Stat(a)
 	if err != nil {
@@ -1137,6 +1131,13 @@ func stateWord(out string) string {
 // said nothing.
 func ActiveState(ctx context.Context, sc Systemctl, unit string) string {
 	out, _ := sc.Run(ctx, "is-active", unit)
+	return stateWord(out)
+}
+
+// EnabledState is the state systemctl is-enabled gives a unit, read as
+// ActiveState reads is-active's.
+func EnabledState(ctx context.Context, sc Systemctl, unit string) string {
+	out, _ := sc.Run(ctx, "is-enabled", unit)
 	return stateWord(out)
 }
 
@@ -1290,19 +1291,21 @@ func ScheduleNetworkRevert(ctx context.Context, run Runner, binary, configDir st
 
 // CancelNetworkRevert disarms the timer. It reports whether one was armed.
 func CancelNetworkRevert(ctx context.Context, run Runner) bool {
-	out, err := run.Run(ctx, "systemctl", "is-active", RevertTimerUnit+".timer")
-	armed := err == nil && stateWord(string(out)) == "active"
+	out, _ := run.Run(ctx, "systemctl", "is-active", RevertTimerUnit+".timer")
+	armed := timerArmed(stateWord(string(out)))
 	_, _ = run.Run(ctx, "systemctl", "stop", RevertTimerUnit+".timer")
 	return armed
 }
+
+// timerArmed reports whether a revert timer in this state will still fire.
+func timerArmed(state string) bool { return state == "active" || state == "activating" }
 
 // RevertInFlight reports whether a handover can still be undone or is being
 // undone: the revert timer is armed, or the switch, the timer's revert or a
 // manual revert is running or stopping. While it is true the replaced
 // managers' packages stay.
 func RevertInFlight(ctx context.Context, sc Systemctl) bool {
-	switch ActiveState(ctx, sc, RevertTimerUnit+".timer") {
-	case "active", "activating":
+	if timerArmed(ActiveState(ctx, sc, RevertTimerUnit+".timer")) {
 		return true
 	}
 	return busy(ctx, sc, RevertTimerUnit+".service", RevertNowUnit+".service", TakeoverUnit+".service")
@@ -1366,7 +1369,7 @@ func awaitUnit(ctx context.Context, run Runner, unit string) (bool, error) {
 	name := unit + ".service"
 	running := func() string {
 		out, _ := run.Run(ctx, "systemctl", "is-active", name)
-		return strings.TrimSpace(string(out))
+		return stateWord(string(out))
 	}
 	waited := false
 	for {
