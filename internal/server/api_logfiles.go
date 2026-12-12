@@ -112,6 +112,9 @@ func (a *api) clearables() []clearable {
 		add(traffic.DestinationsFile, a.traffic.ClearRows)
 		add(traffic.SeenFile, a.traffic.ClearSeen)
 	}
+	if a.seen != nil {
+		add(DevicesSeenFile, a.clearDevicesSeen)
+	}
 	if a.gatewayHistory != nil {
 		add(gateway.HistoryFileName, a.gatewayHistory.ClearHistory)
 		add(gateway.EventsFileName, a.gatewayHistory.Events.Clear)
@@ -201,6 +204,7 @@ var logFileNames = map[string]string{
 	traffic.DevicesFile:      "traffic per device",
 	traffic.DestinationsFile: "list of destinations",
 	traffic.SeenFile:         "record of first contacts",
+	DevicesSeenFile:          "record of devices first seen",
 	gateway.HistoryFileName:  "gateway history",
 	gateway.EventsFileName:   "gateway events",
 	audit.Name:               "audit log",

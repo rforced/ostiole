@@ -79,6 +79,7 @@ export const FILE_LOG_NAMES: Record<string, string> = {
   devices: 'Traffic per device',
   destinations: 'Destinations',
   'destinations-seen': 'Destinations seen',
+  'devices-seen': 'Devices seen',
   gateways: 'Gateway history',
   'gateway-events': 'Gateway events',
 }

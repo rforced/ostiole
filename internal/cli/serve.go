@@ -298,6 +298,9 @@ at your own.`,
 			// The crons the operator asked for, plus the work Ostiole does
 			// on its own account, reported together.
 			crons := cron.NewRunner(eng.Effective, actions, slog.Default(), g.configDir)
+			crons.System = append(crons.System, cron.SystemCron{
+				ID: "system:devices-seen", Description: "Note devices first seen on the leases", Every: 5 * time.Minute,
+			})
 			refresher.OnTick = func() { crons.Note("system:aliases") }
 			blocklists.OnTick = func() { crons.Note("system:blocklists") }
 			dyn.OnPass = func() { crons.Note("system:ddns") }
@@ -586,6 +589,17 @@ at your own.`,
 			reads.start(ctx, log, "DHCP log files", "DHCP log", func() {
 				readRing(reads.source(), dhcpLog, dhcplog.Files(dhcpLog), dhcplog.Settings, files, reads.skip, log)
 			}, dhcpFeed.Run)
+			// When each device was first seen on the leases, for the status
+			// report. The files hold it only while the log files are on.
+			if deps.Services != nil {
+				seen := server.NewDevicesSeen(sized, deps.Services.ReadLeases)
+				seen.Links = network.Discover
+				seen.OnPass = func() { crons.Note("system:devices-seen") }
+				deps.DevicesSeen = seen
+				reads.start(ctx, log, "devices-seen files", "first-seen watcher", func() {
+					readRing(reads.source(), seen.Ring(), seen.Files(), server.DevicesSeenSettings, files, reads.skip, log)
+				}, seen.Run)
+			}
 			// The wireless clients' coming and going, fed from every radio's
 			// access point while the level keeps it.
 			wirelessLog := wirelesslog.New()

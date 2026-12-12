@@ -154,7 +154,7 @@ func TestEveryLogInFilesHasAName(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{fwlog.FileName, dnslog.FileName, waflog.FileName, requestlog.FileName, dhcplog.FileName,
 		wirelesslog.FileName, discoverylog.FileName, peerlog.WireGuard.Name, peerlog.Tailscale.Name, smart.HistoryFileName,
-		traffic.LinksFile, traffic.DevicesFile, traffic.DestinationsFile, traffic.SeenFile} {
+		traffic.LinksFile, traffic.DevicesFile, traffic.DestinationsFile, traffic.SeenFile, DevicesSeenFile} {
 		if logFileNames[name] == "" {
 			t.Errorf("no name for %s", name)
 		}
@@ -214,6 +214,8 @@ func keepEveryLog(t *testing.T, d *Deps, dir string) map[string]func() int {
 	step(0, 1000)
 	step(5*time.Second, 51000)
 	d.Traffic = c
+	d.DevicesSeen = NewDevicesSeen(nil, nil)
+	d.DevicesSeen.ring.Add(DeviceSighting{Stamp: stamp, Key: "00005e005301"})
 	d.GatewayHistory = gateway.NewHistory()
 	d.GatewayHistory.Probe("wan", gateway.FamilyIPv4, "", now.Add(-2*time.Minute), time.Millisecond, true)
 	d.GatewayHistory.Advance(now)
@@ -262,6 +264,7 @@ func keepEveryLog(t *testing.T, d *Deps, dir string) map[string]func() int {
 			return len(d.GatewayHistory.Read("wan", gateway.Window24h, time.Now()).Families)
 		},
 		gateway.EventsFileName: held(d.GatewayHistory.Events.Held),
+		DevicesSeenFile:        held(d.DevicesSeen.ring.Held),
 	}
 	for name := range logs {
 		if logs[name]() == 0 {

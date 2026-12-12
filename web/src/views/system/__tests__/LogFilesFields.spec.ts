@@ -81,6 +81,21 @@ describe('LogFilesFields', () => {
     expect(draftOf(config).system.logging).toEqual({ level: 'info' })
   })
 
+  it('names the record of first sightings of devices as a log of its own', async () => {
+    const { wrapper } = await open({
+      system: { logging: { files: { enabled: true } } },
+      status: {
+        enabled: true,
+        logs: [
+          { name: 'devices-seen', bytes: 900, files: 1, written: '2026-09-27T17:45:00Z', lost: 5 },
+        ],
+      },
+    })
+    expect(wrapper.text()).toContain(
+      'Devices seen: 5 entries left memory before they were written.',
+    )
+  })
+
   it('says what the files hold once they are on', async () => {
     let { wrapper } = await open({
       system: { logging: { files: { enabled: true } } },

@@ -144,6 +144,9 @@ type Deps struct {
 	// WAFReadBack closes when the WAF log is filled from its files, which the
 	// tally waits for before its first read; nil does not wait.
 	WAFReadBack <-chan struct{}
+	// DevicesSeen remembers when each device was first seen on the leases;
+	// nil leaves devices out of a status report.
+	DevicesSeen *DevicesSeen
 	// Requests keeps what the proxy answered; nil hides the requests.
 	Requests *requestlog.Log
 	// DHCPLog keeps what the DHCP server says of its clients; nil hides
@@ -287,6 +290,7 @@ func build(d Deps) (http.Handler, *api) {
 		assistant:       d.AI,
 	}
 	api.gatewayHistory = d.GatewayHistory
+	api.seen = d.DevicesSeen
 	if d.WAFLog != nil {
 		api.waf = &wafTally{log: d.WAFLog, ready: d.WAFReadBack, keep: api.memoryKeep}
 		api.wafNotice = &wafNoticer{tally: api.waf}

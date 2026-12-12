@@ -161,6 +161,8 @@ type api struct {
 	// what it blocked per site and hour; nil without the log.
 	waflog *waflog.Log
 	waf    *wafTally
+	// seen remembers when each device was first seen; nil without DHCP.
+	seen *DevicesSeen
 	// wafNotice is the day's WAF count, sent as a notice once a day.
 	wafNotice *wafNoticer
 	// requests keeps what the proxy answered; nil answers 503.
