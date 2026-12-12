@@ -53,7 +53,8 @@ func (a *api) session(r *http.Request) (*auth.Session, bool) {
 	if err != nil {
 		return nil, false
 	}
-	return a.auth.Session(c.Value)
+	sess, _, ok := a.auth.Resolve(c.Value, true)
+	return sess, ok
 }
 
 // Secure follows the connection: the UI is served over TLS in production,

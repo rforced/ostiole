@@ -78,15 +78,11 @@ func (a *api) principal(r *http.Request, touch bool) (Principal, bool) {
 	if err != nil {
 		return Principal{}, false
 	}
-	lookup := a.auth.Session
-	if !touch {
-		lookup = a.auth.Peek
-	}
-	sess, ok := lookup(c.Value)
+	sess, role, ok := a.auth.Resolve(c.Value, touch)
 	if !ok {
 		return Principal{}, false
 	}
-	return Principal{Name: sess.Username, Role: a.auth.Role(sess.Username)}, true
+	return Principal{Name: sess.Username, Role: role}, true
 }
 
 // ownerRole is the role of the account a token belongs to, and false when the

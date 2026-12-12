@@ -170,44 +170,70 @@ func (s *sessionStore) createFrom(username string, from Client) *Session {
 	return sess
 }
 
-// get returns a live session and refreshes its idle timer.
-func (s *sessionStore) get(id string) (*Session, bool) {
+// lookup finds a live session and, when touch is set, moves its idle timer. It
+// changes memory only and says whether sessions.json is due a write: a touch a
+// minute of drift old, or an expired session it dropped. The caller writes,
+// with flush, after it lets go of any lock it holds, so no file is written
+// under one. A peek (no touch) leaves an expired session where it is.
+func (s *sessionStore) lookup(id string, touch bool) (sess *Session, ok, due bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := sessionKey(id)
-	sess, ok := s.sessions[key]
+	found, ok := s.sessions[key]
 	if !ok {
-		return nil, false
+		return nil, false, false
 	}
 	now := s.now()
-	if now.After(sess.Expires) || now.Sub(sess.LastSeen) > SessionIdleTimeout {
+	if !sessionLive(found, now) {
+		if !touch {
+			return nil, false, false
+		}
 		delete(s.sessions, key)
 		delete(s.persisted, key)
-		s.persist()
-		return nil, false
+		return nil, false, true
 	}
-	sess.LastSeen = now
-	if now.Sub(s.persisted[key]) >= persistIdle {
-		s.persisted[key] = now
-		s.persist()
+	if touch {
+		found.LastSeen = now
+		if now.Sub(s.persisted[key]) >= persistIdle {
+			s.persisted[key] = now
+			due = true
+		}
 	}
-	cp := *sess
+	cp := *found
 	cp.ID = id
-	return &cp, true
+	return &cp, true, due
+}
+
+// drop ends a session in memory only; flush writes the change.
+func (s *sessionStore) drop(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := sessionKey(id)
+	delete(s.sessions, key)
+	delete(s.persisted, key)
+}
+
+// flush writes the store as it is now, so what it puts in the file is never
+// older than what another caller ended meanwhile.
+func (s *sessionStore) flush() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.persist()
+}
+
+// get returns a live session and refreshes its idle timer.
+func (s *sessionStore) get(id string) (*Session, bool) {
+	sess, ok, due := s.lookup(id, true)
+	if due {
+		s.flush()
+	}
+	return sess, ok
 }
 
 // peek returns a live session without refreshing its idle timer.
 func (s *sessionStore) peek(id string) (*Session, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	sess, ok := s.sessions[sessionKey(id)]
-	now := s.now()
-	if !ok || now.After(sess.Expires) || now.Sub(sess.LastSeen) > SessionIdleTimeout {
-		return nil, false
-	}
-	cp := *sess
-	cp.ID = id
-	return &cp, true
+	sess, ok, _ := s.lookup(id, false)
+	return sess, ok
 }
 
 func (s *sessionStore) delete(id string) {

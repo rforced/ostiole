@@ -935,40 +935,8 @@ func (s *Service) Blocked(remote string) bool { return s.limiter.blocked(remote)
 
 // Session resolves a session ID, refreshing its idle timer.
 func (s *Service) Session(id string) (*Session, bool) {
-	if id == "" {
-		return nil, false
-	}
-	s.refresh()
-	sess, ok := s.sessions.get(id)
-	if !ok {
-		return nil, false
-	}
-	return s.withAccount(sess)
-}
-
-// withAccount passes a live session whose account exists. A session of no
-// account is ended, so nothing reaches the viewer fallback a missing account
-// gets. The cheap look comes first; only on a miss are the session and the
-// account looked at again in one hold of the lock, because a rename that
-// landed between the two looks has moved the session to a name that exists.
-func (s *Service) withAccount(sess *Session) (*Session, bool) {
-	s.mu.RLock()
-	_, ok := s.users[sess.Username]
-	s.mu.RUnlock()
-	if ok {
-		return sess, true
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	cur, ok := s.sessions.peek(sess.ID)
-	if !ok {
-		return nil, false
-	}
-	if _, known := s.users[cur.Username]; known {
-		return cur, true
-	}
-	s.sessions.delete(sess.ID)
-	return nil, false
+	sess, _, ok := s.Resolve(id, true)
+	return sess, ok
 }
 
 // SignIn starts a session for an account the caller has just created.
@@ -982,15 +950,8 @@ func (s *Service) SignIn(username string) (*Session, error) {
 // that stays open, like a log stream, checks it is still wanted this way,
 // and must not keep the session from idling out.
 func (s *Service) Peek(id string) (*Session, bool) {
-	if id == "" {
-		return nil, false
-	}
-	s.refresh()
-	sess, ok := s.sessions.peek(id)
-	if !ok {
-		return nil, false
-	}
-	return s.withAccount(sess)
+	sess, _, ok := s.Resolve(id, false)
+	return sess, ok
 }
 
 // Logout ends a session.

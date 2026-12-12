@@ -34,6 +34,40 @@ func (s *Service) signInLocked(username string, from Client) (*Session, error) {
 	return s.sessions.createFrom(username, from), nil
 }
 
+// Resolve looks a session up with the role of its account, both in one hold of
+// the accounts lock, so a change to the account cannot land between them and
+// leave the session with a role it never had. A session of no account is
+// ended and refused. A touch moves the session's idle timer; without one the
+// lookup counts as no use of it.
+func (s *Service) Resolve(id string, touch bool) (*Session, Role, bool) {
+	if id == "" {
+		return nil, "", false
+	}
+	s.refresh()
+	sess, role, ok, due := s.resolveLocked(id, touch)
+	if due {
+		s.sessions.flush()
+	}
+	return sess, role, ok
+}
+
+// resolveLocked is Resolve's lookup, which holds s.mu for reading, and says
+// whether sessions.json is due a write.
+func (s *Service) resolveLocked(id string, touch bool) (sess *Session, role Role, ok, due bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	sess, ok, due = s.sessions.lookup(id, touch)
+	if !ok {
+		return nil, "", false, due
+	}
+	u, known := s.users[sess.Username]
+	if !known {
+		s.sessions.drop(id)
+		return nil, "", false, true
+	}
+	return sess, u.RoleOf(), true, due
+}
+
 // Sessions lists the account's live sessions, most recently used first.
 func (s *Service) Sessions(username string) []SessionInfo {
 	if !s.accountExists(username) {

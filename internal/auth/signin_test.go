@@ -400,28 +400,6 @@ func TestSessionOfNoAccountIsRefused(t *testing.T) {
 	}
 }
 
-// A rename that lands between a session's first look and the account's has
-// moved the session to a name that exists; the second look must find it
-// there and leave it.
-func TestRenameBetweenTheLooksKeepsTheSession(t *testing.T) {
-	t.Parallel()
-	s := signInFixture(t)
-	sess, err := s.SignIn("bob")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Rename("bob", "robert"); err != nil {
-		t.Fatal(err)
-	}
-	got, ok := s.withAccount(&Session{ID: sess.ID, Username: "bob"})
-	if !ok || got.Username != "robert" {
-		t.Fatalf("withAccount = %+v, %v; want the session as robert's", got, ok)
-	}
-	if _, ok := s.Session(sess.ID); !ok {
-		t.Error("the session was ended")
-	}
-}
-
 // A sign-in refused for a change during its hash is counted like a wrong
 // password.
 func TestChangedAccountCountsLikeAWrongPassword(t *testing.T) {
