@@ -10,7 +10,7 @@ import (
 
 // The state is the last line of what systemctl printed, and what the
 // handover asks of it: networkd has the network and none of the managers it
-// replaced is in any state but inactive or failed.
+// replaced is in any state but inactive or failed, as systemctl read it.
 func TestHandoverHoldsReadsStatesPastWarnings(t *testing.T) {
 	t.Parallel()
 	managers := []string{"NetworkManager"}
@@ -32,7 +32,7 @@ func TestHandoverHoldsReadsStatesPastWarnings(t *testing.T) {
 		{"the manager refreshing", unitStates{NetworkdUnit: "active", nm: "refreshing"}, false},
 		{"the manager in maintenance", unitStates{NetworkdUnit: "active", nm: "maintenance"}, false},
 		{"the manager in a state not heard of", unitStates{NetworkdUnit: "active", nm: "paused"}, false},
-		{"the manager not loaded", unitStates{NetworkdUnit: "active", nm: "unknown"}, true},
+		{"the manager unknown to systemctl", unitStates{NetworkdUnit: "active", nm: "unknown"}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -44,6 +44,34 @@ func TestHandoverHoldsReadsStatesPastWarnings(t *testing.T) {
 				t.Errorf("HandoverHolds behind a warning = %v, want %v", got, c.want)
 			}
 		})
+	}
+}
+
+// silentManager is a systemctl that says nothing about one unit: it timed
+// out, or was killed.
+type silentManager struct {
+	unitStates
+	silent string
+}
+
+func (s silentManager) Run(ctx context.Context, args ...string) (string, error) {
+	if args[len(args)-1] == s.silent {
+		return "", errors.New("signal: killed")
+	}
+	return s.unitStates.Run(ctx, args...)
+}
+
+// A manager that systemctl did not answer for is not known to be stopped, so
+// its packages stay.
+func TestHandoverHoldsTakesNoAnswerAboutAManagerAsRunning(t *testing.T) {
+	t.Parallel()
+	const nm = "NetworkManager.service"
+	states := unitStates{NetworkdUnit: "active"}
+	if !HandoverHolds(t.Context(), silentManager{states, "other.service"}, []string{"NetworkManager"}) {
+		t.Error("a manager that answered inactive was taken for running")
+	}
+	if HandoverHolds(t.Context(), silentManager{states, nm}, []string{"NetworkManager"}) {
+		t.Error("a manager that gave no answer was taken for stopped")
 	}
 }
 

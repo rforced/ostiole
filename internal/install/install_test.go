@@ -70,7 +70,7 @@ func (f *fakeSystemctl) Run(_ context.Context, args ...string) (string, error) {
 			}
 			return v, nil
 		case "is-active":
-			return f.active[args[1]], nil
+			return cmp.Or(f.active[args[1]], "inactive"), nil
 		}
 	}
 	return "", nil

@@ -1168,16 +1168,15 @@ func busy(ctx context.Context, sc Systemctl, units ...string) bool {
 // HandoverHolds reports whether systemd-networkd has the network and none
 // of the managers it replaced is running again: what a confirmed handover
 // leaves, and a revert does not. Only then can their packages go, so a
-// manager counts as running in any state but the ones that say it is not:
-// a state this code has never heard of (systemd adds them) reads as running.
+// manager counts as running unless systemctl said it is inactive or failed:
+// no answer, and a state this code has never heard of (systemd adds them),
+// read as running.
 func HandoverHolds(ctx context.Context, sc Systemctl, managers []string) bool {
 	if state := ActiveState(ctx, sc, NetworkdUnit); state != "active" && state != "reloading" {
 		return false
 	}
 	for _, m := range managers {
-		switch ActiveState(ctx, sc, UnitName(m)) {
-		case "inactive", "failed", "unknown", "":
-		default:
+		if state := ActiveState(ctx, sc, UnitName(m)); state != "inactive" && state != "failed" {
 			return false
 		}
 	}
