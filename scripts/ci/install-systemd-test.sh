@@ -299,6 +299,13 @@ assert_no_tailscale() {
 		fail "ostiole-tailscale is still in the registry"
 	! ls /var/lib/apt/lists/pkgs.tailscale.com_* >/dev/null 2>&1 ||
 		fail "apt still holds lists from pkgs.tailscale.com"
+	case "$(manager)" in
+	dnf)
+		! ls -d /var/cache/libdnf5/ostiole-tailscale-* /var/cache/libdnf5/tailscale-stable-* \
+			/var/cache/dnf/ostiole-tailscale-* /var/cache/dnf/tailscale-stable-* >/dev/null 2>&1 ||
+			fail "dnf still holds a cache, or a keyring, for Tailscale's repository"
+		;;
+	esac
 }
 
 # assert_unmasked says tailscaled.service is not masked: with no package
@@ -648,6 +655,26 @@ pacman) ;;
 	;;
 esac
 
+# Another repository's cache, which only Tailscale's own may be taken from:
+# dnf's `clean all --repo=` empties every one.
+case "$(manager)" in
+dnf)
+	for d in /var/cache/libdnf5/bystander-0000 /var/cache/dnf/bystander-0000; do
+		mkdir -p "$d"
+		: >"$d/keep"
+	done
+	;;
+esac
+bystander_kept() {
+	case "$(manager)" in
+	dnf)
+		for d in /var/cache/libdnf5/bystander-0000 /var/cache/dnf/bystander-0000; do
+			[ -e "$d/keep" ] || fail "$1 emptied the cache of a repository that is not Tailscale's"
+		done
+		;;
+	esac
+}
+
 case "$(manager)" in
 dnf)
 	step "a rotated key is replaced everywhere it is trusted, and a cut network leaves nothing to retry on"
@@ -675,6 +702,7 @@ dnf)
 	rc=0
 	dnf_ci -q check-update </dev/null >/tmp/ts-check.log 2>&1 || rc=$?
 	case "$rc" in 0 | 100) ;; *) cat /tmp/ts-check.log; fail "dnf check-update could not read the repository unasked (exit $rc)" ;; esac
+	bystander_kept "the key rotation"
 
 	swap_in_old_key
 	echo '192.0.2.1 pkgs.tailscale.com' >>/etc/hosts
@@ -686,6 +714,7 @@ dnf)
 	cat /tmp/hosts.clean >/etc/hosts
 	[ ! -e /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale ] ||
 		fail "a failed key replacement left the key file, so nothing would try again"
+	bystander_kept "the failed key replacement"
 	ostiole tailscale-package repo >/tmp/ts-repo3.log 2>&1 ||
 		{ cat /tmp/ts-repo3.log; fail "the repo job did not recover once the network was back"; }
 	[ "$(cat /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale)" = "$(script_key TAILSCALE_KEY)" ] ||
@@ -733,6 +762,7 @@ assert_no_tailscale "remove"
 [ ! -e /var/lib/tailscale ] && [ ! -e /var/cache/tailscale ] ||
 	fail "the node's state is still on the router"
 assert_unmasked "remove"
+bystander_kept "the removal"
 assert_router "remove"
 
 step "a removal on a router with no Ostiole repository file still succeeds"
@@ -745,6 +775,8 @@ done
 ostiole tailscale-package remove >/tmp/ts-remove3.log 2>&1 ||
 	{ cat /tmp/ts-remove3.log; fail "ostiole tailscale-package remove failed without a repository file"; }
 assert_no_tailscale "remove without a repository file"
+bystander_kept "the removal without a repository file"
+rm -rf /var/cache/libdnf5/bystander-0000 /var/cache/dnf/bystander-0000
 
 step "ostiole repair --wireless adds what a radio needs"
 ostiole repair --yes --wireless >/tmp/wireless.log 2>&1 ||

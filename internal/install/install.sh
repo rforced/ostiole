@@ -742,13 +742,12 @@ tailscale_rpm_forget() {
 	done
 }
 
-# tailscale_dnf_clean empties the cached metadata of a repository whose
-# file is there, and the keyring dnf checks that metadata with, which a
-# clean leaves behind. Failing to is no reason to stop.
+# tailscale_dnf_clean removes one repository's cached metadata and the
+# keyring dnf checks that metadata with, whether or not its file is still
+# there. `dnf clean all --repo=` is not used: it empties every repository's
+# cache.
 tailscale_dnf_clean() {
-	[ -f "$2" ] || return 0
-	pkg_dnf clean all --repo="$1" >/dev/null 2>&1 || true
-	rm -rf /var/cache/libdnf5/"$1"-* /var/cache/dnf/"$1"-*
+	rm -rf /var/cache/libdnf5/"$1"-* /var/cache/dnf/"$1"-* /var/cache/dnf/"$1".solv
 }
 
 # tailscale_dnf_repo_file writes the repository file for the path under
@@ -787,7 +786,7 @@ tailscale_repo_write_dnf() {
 		tailscale_dnf_repo_file "$ts_path" || return 1
 	else
 		tailscale_rpm_forget || return 1
-		tailscale_dnf_clean ostiole-tailscale "$TS_DNF_REPO"
+		tailscale_dnf_clean ostiole-tailscale
 		if ! {
 			printf '%s\n' "$TAILSCALE_KEY" >"$TMP/tailscale.key" &&
 				install -D -m 0644 "$TMP/tailscale.key" "$TS_RPM_KEY" &&
@@ -860,8 +859,8 @@ tailscale_repo_write() {
 # tolerates what is already gone.
 tailscale_repo_remove() {
 	ts_removed=0
-	tailscale_dnf_clean ostiole-tailscale "$TS_DNF_REPO"
-	tailscale_dnf_clean tailscale-stable /etc/yum.repos.d/tailscale.repo
+	tailscale_dnf_clean ostiole-tailscale
+	tailscale_dnf_clean tailscale-stable
 	for ts_file in "$TS_DNF_REPO" /etc/yum.repos.d/tailscale.repo "$TS_APT_SOURCE" /etc/apt/sources.list.d/tailscale.list; do
 		[ ! -e "$ts_file" ] || ts_removed=1
 	done
