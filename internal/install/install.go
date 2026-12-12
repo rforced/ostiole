@@ -768,10 +768,14 @@ func Uninstall(ctx context.Context, sc Systemctl, run Runner, lay Layout, opts U
 			return err
 		}
 	}
-	if err := os.Remove(filepath.Join(lay.ConfigDir, auth.SessionsFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	// The accounts are kept as .bak, so a setup code made before would open
+	// setup on the next install.
+	for _, name := range []string{auth.SessionsFile, auth.SetupCodeFile} {
+		if err := os.Remove(filepath.Join(lay.ConfigDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
-	log.Info("configuration kept for a later install, sessions removed", "dir", lay.ConfigDir, "kept", strings.Join(kept, " "))
+	log.Info("configuration kept for a later install, sessions and setup code removed", "dir", lay.ConfigDir, "kept", strings.Join(kept, " "))
 	if err := os.Remove(lay.Binary()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

@@ -258,7 +258,7 @@ func TestUninstallLeftovers(t *testing.T) {
 			"multi-user.target.wants/ostiole-wombat@radio0.service"} {
 			units = append(units, filepath.Join(lay.UnitDir, u))
 		}
-		daemon := []string{lay.Binary(), cfg("config.json"), cfg("sessions.json"), filepath.Join(lay.UnitDir, DaemonUnit),
+		daemon := []string{lay.Binary(), cfg("config.json"), cfg("sessions.json"), cfg("setup-code.json"), filepath.Join(lay.UnitDir, DaemonUnit),
 			filepath.Join(lay.UnitDir, DaemonUnit+".d", "10-level.conf"), filepath.Join(lay.UnitDir, "multi-user.target.wants", DaemonUnit)}
 		firewall := filepath.Join(lay.UnitDir, FirewallUnit)
 		nft := at("sbin", "nft")
