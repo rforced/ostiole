@@ -2,8 +2,12 @@ package sysupdate
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -28,18 +32,114 @@ var aptConfirm = []string{
 }
 
 func (a apt) Check(ctx context.Context, run Runner) (Pending, error) {
+	return a.checkOwn(ctx, run, nil)
+}
+
+func (a apt) checkOwn(ctx context.Context, run Runner, ids []string) (Pending, error) {
 	// A stale index reports nothing waiting, which is the one wrong
 	// answer this page must never give. A refresh that fails is still
 	// worth simulating against what we have.
-	_, _ = run.Run(ctx, a.Name(), "-q", "update")
+	refreshed, _ := run.Run(ctx, a.Name(), "-q", "update")
 	out, err := run.Run(ctx, a.Name(), "-q", "-s", "upgrade", "--with-new-pkgs")
 	if err != nil {
 		return Pending{}, fmt.Errorf("apt-get -s upgrade: %w: %s", err, tail(out))
 	}
 	pkgs := parseAptSimulate(out)
+	pending := Pending{}
+	if slices.Contains(ids, tailscaleRepo) {
+		for i := range pkgs {
+			pkgs[i].OwnRepo = fromAptLabel(pkgs[i].Repo, tailscaleLabel)
+		}
+		if failedFetch(refreshed, tailscaleHost) {
+			pending.Note = unreadableNote([]string{tailscaleRepo})
+		}
+	}
 	sortPackages(pkgs)
-	return Pending{Packages: pkgs, Security: countSecurity(pkgs)}, nil
+	pending.Packages, pending.Security, pending.OwnRepo = pkgs, countSecurity(pkgs), countOwn(pkgs)
+	return pending, nil
 }
+
+const (
+	// tailscaleLabel is the label in the Release file of Tailscale's
+	// repository, which is what apt prints before the colon.
+	tailscaleLabel = "Tailscale"
+	tailscaleHost  = "pkgs.tailscale.com"
+)
+
+// Where apt reads its sources, swapped by tests.
+var (
+	aptSourcesList = "/etc/apt/sources.list"
+	aptSourcesDir  = "/etc/apt/sources.list.d"
+)
+
+// ostioleAptSource is the file Ostiole's install script writes for
+// Tailscale's repository.
+const ostioleAptSource = "ostiole-tailscale.sources"
+
+// fromAptLabel reports whether one of the origins of an Inst line, written
+// "label:version/archive" and joined by commas, carries this label.
+func fromAptLabel(repo, label string) bool {
+	for origin := range strings.SplitSeq(repo, ",") {
+		if l, _, ok := strings.Cut(strings.TrimSpace(origin), ":"); ok && l == label {
+			return true
+		}
+	}
+	return false
+}
+
+// failedFetch reports whether apt-get update said it could not fetch or
+// verify something from host: a line that apt opens with Err:, W: or E:.
+func failedFetch(out []byte, host string) bool {
+	for _, line := range lines(out) {
+		line = strings.TrimSpace(line)
+		if (strings.HasPrefix(line, "Err:") || strings.HasPrefix(line, "W:") || strings.HasPrefix(line, "E:")) &&
+			strings.Contains(strings.ToLower(line), host) {
+			return true
+		}
+	}
+	return false
+}
+
+// otherTailscaleSource reports whether any apt source apart from Ostiole's
+// own names Tailscale's host. Such a source carries the same label, and an
+// update from a repository somebody added by hand is not Ostiole's to
+// install. A file that cannot be read counts, because it might.
+func otherTailscaleSource() bool {
+	names := func(path string) bool {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return !errors.Is(err, fs.ErrNotExist)
+		}
+		return strings.Contains(strings.ToLower(string(raw)), tailscaleHost)
+	}
+	if names(aptSourcesList) {
+		return true
+	}
+	entries, err := os.ReadDir(aptSourcesDir)
+	if err != nil {
+		return !errors.Is(err, fs.ErrNotExist)
+	}
+	for _, e := range entries {
+		if e.Name() != ostioleAptSource && !e.IsDir() && names(filepath.Join(aptSourcesDir, e.Name())) {
+			return true
+		}
+	}
+	return false
+}
+
+func (apt) ownIDs(ids []string) []string {
+	if slices.Contains(ids, tailscaleRepo) && !otherTailscaleSource() {
+		return []string{tailscaleRepo}
+	}
+	return nil
+}
+
+func (apt) ownExcludes([]string) []string { return nil }
+
+func (apt) mainHasWork(bool, Pending) bool { return true }
+
+// OwnRepoArgvs is empty: one command names both kinds of update.
+func (apt) OwnRepoArgvs(bool, []string, Pending) [][]string { return nil }
 
 // parseAptSimulate reads the Inst lines of a simulated upgrade:
 //

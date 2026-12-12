@@ -1,0 +1,7 @@
+Errors during downloading metadata for repository 'ostiole-tailscale':
+  - Curl error (6): Could not resolve hostname for https://pkgs.tailscale.com/stable/centos/10/x86_64/repodata/repomd.xml [Could not resolve host: pkgs.tailscale.com]
+Error: Failed to download metadata for repo 'ostiole-tailscale': Cannot download repomd.xml: Cannot download repodata/repomd.xml: All mirrors were tried
+Ignoring repositories: ostiole-tailscale
+
+bash.x86_64                     5.2.26-4.el10                   baseos
+tailscale.x86_64                1.76.6-1.el10                   appstream

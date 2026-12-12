@@ -47,6 +47,9 @@ const disabled = computed(() => mode.value === 'disabled')
 const packages = computed(() => status.value?.pending?.packages ?? [])
 const securityCount = computed(() => status.value?.pending?.security ?? 0)
 const running = computed(() => status.value?.running === true)
+/** The repositories Ostiole added, whose updates security mode installs too. */
+const ownRepos = computed(() => status.value?.ownRepos ?? [])
+const note = computed(() => status.value?.pending?.note ?? '')
 
 const excludes = computed({
   get: () => (settings.value.exclude ?? []).join(', '),
@@ -61,7 +64,18 @@ const installSecurityOnly = computed(
 /** What the mode installs, which is what the Waiting card lists. */
 const waiting = computed(() => {
   if (disabled.value) return []
-  return installSecurityOnly.value ? packages.value.filter((p) => p.security) : packages.value
+  return installSecurityOnly.value
+    ? packages.value.filter((p) => p.security || p.ownRepo)
+    : packages.value
+})
+/**
+ * Only a check that answered can say nothing is waiting, and a note says part
+ * of it did not.
+ */
+const allClear = computed(() => {
+  if (!status.value?.lastCheck || status.value.checkError || waiting.value.length) return ''
+  if (packages.value.length) return 'No security updates are waiting.'
+  return note.value ? '' : 'Everything is up to date.'
 })
 const shown = computed(() => (showAll.value ? waiting.value : waiting.value.slice(0, SHOWN)))
 /** Whether a package is on Never upgrade: listed, but left alone by Install. */
@@ -184,6 +198,10 @@ async function reboot() {
             @update:check-schedule="config.setUpdates('system', { checkSchedule: $event })"
             @update:install-schedule="config.setUpdates('system', { installSchedule: $event })"
           />
+          <p v-if="ownRepos.length" class="text-sm text-ink-muted">
+            Updates from repositories Ostiole added ({{ ownRepos.join(', ') }}) are installed with
+            the security fixes. Those repositories publish no security advisories.
+          </p>
           <FormField
             id="os-upd-exclude"
             label="Never upgrade"
@@ -196,10 +214,8 @@ async function reboot() {
         <p v-if="running" role="status" class="text-ink-muted">Updating. This can take a while.</p>
 
         <template v-if="!disabled">
-          <!-- Only a check that answered can say nothing is waiting. -->
-          <p v-if="status?.lastCheck && !status.checkError && !waiting.length" class="text-ok">
-            {{ packages.length ? 'No security updates are waiting.' : 'Everything is up to date.' }}
-          </p>
+          <p v-if="allClear" class="text-ok">{{ allClear }}</p>
+          <AppNotice v-if="note">{{ note }}</AppNotice>
 
           <AppNotice v-if="status?.rebootRequired" kind="bad" title="This router wants a reboot">
             <p>{{ status.rebootReason }}</p>
@@ -237,13 +253,13 @@ async function reboot() {
       </div>
     </SectionCard>
 
-    <SectionCard v-if="waiting.length" title="Waiting" :count="waiting.length" flush>
-      <template #intro>
-        <template v-if="securityCount && !installSecurityOnly"
-          >{{ securityCount }} of them security.
-        </template>
-        <template v-if="status?.pending?.note">{{ status.pending.note }}</template>
-      </template>
+    <SectionCard
+      v-if="waiting.length"
+      title="Waiting"
+      :intro="securityCount && !installSecurityOnly ? `${securityCount} of them security.` : ''"
+      :count="waiting.length"
+      flush
+    >
       <table class="table table-stack">
         <thead>
           <tr>
@@ -259,6 +275,7 @@ async function reboot() {
               <span class="inline-flex items-center gap-1.5">
                 <span class="font-mono">{{ p.name }}</span>
                 <span v-if="p.security" class="badge badge-warn">security</span>
+                <span v-if="p.ownRepo" class="badge">added repository</span>
                 <span v-if="neverUpgrade(p)" class="badge">never upgrade</span>
               </span>
             </td>

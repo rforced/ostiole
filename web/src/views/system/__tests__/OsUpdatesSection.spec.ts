@@ -30,9 +30,11 @@ const waiting: SysupdateStatus = {
   securityCapable: true,
   mode: 'manual',
   running: false,
+  ownRepos: [],
   lastCheck: '2026-09-21T12:00:00Z',
   pending: {
     security: 1,
+    ownRepo: 0,
     packages: [
       { name: 'openssl', from: '3.2.1', to: '3.2.2', repo: 'updates', security: true },
       { name: 'vim', from: '9.1.1', to: '9.1.2', repo: 'updates' },
@@ -182,7 +184,7 @@ describe('OsUpdatesSection', () => {
     const w = await mountWith({
       ...waiting,
       mode: 'security',
-      pending: { security: 0, packages: [vim] },
+      pending: { security: 0, ownRepo: 0, packages: [vim] },
     })
     expect(findWaiting(w)).toBeUndefined()
     expect(w.text()).toContain('No security updates are waiting.')
@@ -232,7 +234,7 @@ describe('OsUpdatesSection', () => {
 
   // Only a check that answered can say nothing is waiting.
   it('calls nothing up to date before a check has answered', async () => {
-    const empty = { security: 0, packages: null }
+    const empty = { security: 0, ownRepo: 0, packages: null }
     let w = await mountWith({ ...waiting, lastCheck: undefined, pending: empty })
     expect(w.text()).not.toContain('up to date')
     w = await mountWith({ ...waiting, checkError: 'no route to the mirror', pending: empty })
@@ -270,6 +272,7 @@ describe('OsUpdatesSection', () => {
       ...waiting,
       pending: {
         security: 1,
+        ownRepo: 0,
         packages: waiting.pending.packages?.map((p) => ({ ...p, arch: 'x86_64' })) ?? null,
       },
     })
@@ -287,5 +290,92 @@ describe('OsUpdatesSection', () => {
     await flushPromises()
     expect(api.systemUpdates.apply).not.toHaveBeenCalled()
     expect(installButton(w).text()).toBe('Install all updates')
+  })
+
+  describe('with a repository Ostiole added', () => {
+    /** The same router with Tailscale's package waiting beside the other two. */
+    const tailscale = { name: 'tailscale', from: '1.96.0', to: '1.96.2', repo: 'ostiole-tailscale' }
+    const withOwn: SysupdateStatus = {
+      ...waiting,
+      mode: 'security',
+      ownRepos: ['Tailscale'],
+      pending: {
+        security: 1,
+        ownRepo: 1,
+        packages: [...(waiting.pending.packages ?? []), { ...tailscale, ownRepo: true }],
+      },
+    }
+
+    it('installs its updates with the security fixes and marks them', async () => {
+      const ask = vi.spyOn(useConfirmStore(), 'ask').mockResolvedValue(false)
+      const w = await mountWith(withOwn)
+      expect(waitingNames(w)).toEqual(['openssl', 'tailscale'])
+      const badges = waitingCard(w)
+        .findAll('tbody tr')
+        .map((r) => r.findAll('.badge').map((b) => b.text()))
+      expect(badges).toEqual([['security'], ['added repository']])
+      await installButton(w).trigger('click')
+      expect(ask).toHaveBeenCalledWith(expect.objectContaining({ question: 'Install 2 updates?' }))
+    })
+
+    it('lists everything outside security mode, the repository mark kept', async () => {
+      const w = await mountWith({ ...withOwn, mode: 'manual' })
+      expect(waitingNames(w)).toEqual(['openssl', 'vim', 'tailscale'])
+      expect(waitingCard(w).text()).toContain('added repository')
+    })
+
+    it('says which repositories the security mode covers, under the modes', async () => {
+      draftWith('security')
+      const w = await mountWith({ ...withOwn, ownRepos: ['Tailscale', 'ELRepo'] })
+      expect(w.text()).toContain(
+        'Updates from repositories Ostiole added (Tailscale, ELRepo) are installed with the security fixes. Those repositories publish no security advisories.',
+      )
+    })
+
+    it('leaves the line out when no repository is covered', async () => {
+      draftWith('security')
+      const w = await mountWith(waiting)
+      expect(w.text()).not.toContain('repositories Ostiole added')
+    })
+  })
+
+  // A note is about the whole check, so it is not a caption on the list.
+  describe('a note on the check', () => {
+    const note =
+      "Tailscale's repository could not be read at the last check, so its updates are not listed."
+    const noted = (over: Partial<SysupdateStatus> = {}, packages = waiting.pending.packages) =>
+      ({
+        ...waiting,
+        ...over,
+        pending: { security: 1, ownRepo: 0, packages, note },
+      }) as SysupdateStatus
+
+    it('shows in the main card, not the Waiting card', async () => {
+      const w = await mountWith(noted())
+      expect(waitingCard(w).text()).not.toContain('could not be read')
+      const notice = w.get('[role="note"]')
+      expect(notice.text()).toBe(note)
+      expect(w.find('section').text()).toContain(note)
+    })
+
+    it('shows with nothing waiting, and then nothing is called up to date', async () => {
+      const w = await mountWith(noted({}, null))
+      expect(findWaiting(w)).toBeUndefined()
+      expect(w.text()).toContain(note)
+      expect(w.text()).not.toContain('up to date')
+    })
+
+    it('still says no security fix is waiting when others are', async () => {
+      const vim = must(must(waiting.pending.packages)[1])
+      const w = await mountWith(noted({ mode: 'security' }, [vim]))
+      expect(findWaiting(w)).toBeUndefined()
+      expect(w.text()).toContain('No security updates are waiting.')
+      expect(w.text()).toContain(note)
+    })
+
+    it('is not there without one', async () => {
+      const w = await mountWith(waiting)
+      expect(w.find('[role="note"]').exists()).toBe(false)
+    })
   })
 })

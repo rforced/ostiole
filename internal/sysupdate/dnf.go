@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 )
 
@@ -26,17 +27,22 @@ const dnfPending = 100
 const noCountme = "--setopt=*.countme=0"
 
 func (d dnf) Check(ctx context.Context, run Runner) (Pending, error) {
+	return d.checkOwn(ctx, run, nil)
+}
+
+func (d dnf) checkOwn(ctx context.Context, run Runner, ids []string) (Pending, error) {
 	// --refresh so a weekly check does not report what the metadata
 	// happened to say last time.
-	all, err := d.checkUpdate(ctx, run, []string{"--refresh"}, nil)
+	all, refreshed, err := d.checkUpdate(ctx, run, []string{"--refresh"}, nil)
 	if err != nil {
 		return Pending{}, err
 	}
 	// The second pass reads the metadata the first one just downloaded.
-	sec, err := d.checkUpdate(ctx, run, []string{"--cacheonly"}, []string{"--security"})
+	sec, _, err := d.checkUpdate(ctx, run, []string{"--cacheonly"}, []string{"--security"})
 	if err != nil {
 		return Pending{}, err
 	}
+	all, sec = d.markOwn(all, ids), d.markOwn(sec, ids)
 	secure := map[string]bool{}
 	for _, p := range sec {
 		secure[p.Name] = true
@@ -46,22 +52,122 @@ func (d dnf) Check(ctx context.Context, run Runner) (Pending, error) {
 	}
 	d.fillInstalled(ctx, run, all)
 	sortPackages(all)
-	return Pending{Packages: all, Security: countSecurity(all)}, nil
+	return Pending{Packages: all, Security: countSecurity(all), OwnRepo: countOwn(all), Note: unreadableNote(d.skipped(refreshed, ids))}, nil
+}
+
+func (dnf) ownIDs(ids []string) []string { return ids }
+
+// markOwn flags the rows that come from a repository Ostiole added. With
+// Tailscale's repository registered, a `tailscale` row from any other
+// repository is dropped: when Tailscale's repository could not be loaded,
+// that is the distribution's build, which Ostiole will not install.
+func (dnf) markOwn(pkgs []Package, ids []string) []Package {
+	if len(ids) == 0 {
+		return pkgs
+	}
+	ours := slices.Contains(ids, tailscaleRepo)
+	out := make([]Package, 0, len(pkgs))
+	for _, p := range pkgs {
+		if ours && p.Name == "tailscale" && p.Repo != tailscaleRepo {
+			continue
+		}
+		p.OwnRepo = slices.Contains(ids, p.Repo)
+		out = append(out, p)
+	}
+	return out
+}
+
+// skipped names the registered repositories that the refresh's output says
+// were left out: a line that holds the id and a failure word, and is not a
+// package row.
+func (dnf) skipped(out []byte, ids []string) []string {
+	var bad []string
+	for _, line := range lines(out) {
+		fields := strings.Fields(line)
+		if _, arch := splitArch(fields[0]); len(fields) == 3 && arch != "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		if !slices.ContainsFunc(failureWords, func(w string) bool { return strings.Contains(lower, w) }) {
+			continue
+		}
+		tokens := strings.FieldsFunc(lower, func(r rune) bool { return !isIDRune(r) })
+		for _, id := range ids {
+			if slices.Contains(tokens, id) && !slices.Contains(bad, id) {
+				bad = append(bad, id)
+			}
+		}
+	}
+	return bad
+}
+
+// isIDRune is a character a repository id is made of.
+func isIDRune(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.'
+}
+
+// failureWords are what dnf's lines about a repository it skipped, or could
+// not verify, have in common. The wording differs between dnf 4 and 5.
+var failureWords = []string{"error", "fail", "ignor", "cannot", "could not", "unable", "skip", "signature", "verif"}
+
+func (dnf) ownExcludes(ids []string) []string {
+	if slices.Contains(ids, tailscaleRepo) {
+		return []string{"tailscale"}
+	}
+	return nil
+}
+
+func (dnf) mainHasWork(security bool, pending Pending) bool {
+	return !security || pending.Security > 0
+}
+
+// OwnRepoArgvs installs what waits in the repositories Ostiole added, each
+// in a command of its own so that one repository lagging or failing cannot
+// hold another back. Tailscale's repository is made mandatory for its
+// command: a repository that cannot be read is an error, and Tailscale
+// stays as it is. ELRepo has its own only in security mode, since the main
+// command of "all" mode covers it.
+func (d dnf) OwnRepoArgvs(security bool, exclude []string, pending Pending) [][]string {
+	var tailscale, elrepo []string
+	for _, p := range pending.Packages {
+		if !p.OwnRepo || p.held(exclude) {
+			continue
+		}
+		spec := p.Name
+		if p.Arch != "" {
+			spec += "." + p.Arch
+		}
+		switch {
+		case p.Repo == tailscaleRepo:
+			tailscale = append(tailscale, spec)
+		case p.Repo == elrepoRepo && security:
+			elrepo = append(elrepo, spec)
+		}
+	}
+	var argvs [][]string
+	if len(tailscale) > 0 {
+		argv := []string{d.Name(), noCountme, "--setopt=" + tailscaleRepo + ".skip_if_unavailable=0", "-y", "upgrade"}
+		argvs = append(argvs, append(argv, tailscale...))
+	}
+	if len(elrepo) > 0 {
+		argvs = append(argvs, append([]string{d.Name(), noCountme, "-y", "upgrade"}, elrepo...))
+	}
+	return argvs
 }
 
 // checkUpdate runs one pass of check-update. The global options go
 // before the command and the command's own after it, which is the one
 // arrangement both dnf 4 and dnf 5 accept.
-func (d dnf) checkUpdate(ctx context.Context, run Runner, global, extra []string) ([]Package, error) {
+func (d dnf) checkUpdate(ctx context.Context, run Runner, global, extra []string) ([]Package, []byte, error) {
 	argv := append([]string{"-q", noCountme}, global...)
 	argv = append(argv, "check-update")
 	argv = append(argv, extra...)
 	out, err := runOK(ctx, run, []int{dnfPending}, d.Name(), argv...)
 	switch code := exitCode(err); code {
 	case 0, dnfPending:
-		return parseDNFCheck(out), nil
+		return parseDNFCheck(out), out, nil
 	default:
-		return nil, fmt.Errorf("dnf check-update: %w: %s", err, tail(out))
+		return nil, nil, fmt.Errorf("dnf check-update: %w: %s", err, tail(out))
 	}
 }
 

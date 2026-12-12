@@ -49,6 +49,9 @@ type Package struct {
 	// Arch is the architecture dnf lists after the name, which its
 	// excludes may name too.
 	Arch string `json:"arch,omitempty"`
+	// OwnRepo marks an upgrade from a repository Ostiole added, which
+	// publishes no advisories: security mode installs it anyway.
+	OwnRepo bool `json:"ownRepo,omitempty"`
 }
 
 // Pending is everything a check found.
@@ -58,6 +61,9 @@ type Pending struct {
 	// number of packages marked Security, but on a manager that groups
 	// fixes into patches it counts those instead.
 	Security int `json:"security"`
+	// OwnRepo is how many of the packages come from a repository Ostiole
+	// added.
+	OwnRepo int `json:"ownRepo"`
 	// Note explains a distro quirk worth showing beside the numbers.
 	Note string `json:"note,omitempty"`
 }
@@ -347,11 +353,12 @@ func (p Package) held(exclude []string) bool {
 }
 
 // keepWanted drops the excluded packages and, when security is asked
-// for, everything that is not a security fix.
+// for, everything that is neither a security fix nor from a repository
+// Ostiole added.
 func keepWanted(pkgs []Package, security bool, exclude []string) []Package {
 	out := make([]Package, 0, len(pkgs))
 	for _, p := range pkgs {
-		if excluded(p.Name, exclude) || (security && !p.Security) {
+		if excluded(p.Name, exclude) || (security && !p.Security && !p.OwnRepo) {
 			continue
 		}
 		out = append(out, p)

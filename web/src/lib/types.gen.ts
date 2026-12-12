@@ -2430,11 +2430,13 @@ export interface SysupdateStatus {
   installSchedule?: string
   defaultMode?: string
   running: boolean
+  ownRepos: string[] | null
 }
 
 export interface Pending {
   packages: Package[] | null
   security: number
+  ownRepo: number
   note?: string
 }
 
@@ -2445,6 +2447,7 @@ export interface Package {
   repo?: string
   security?: boolean
   arch?: string
+  ownRepo?: boolean
 }
 
 export interface SystemUpdateApplyRequest {

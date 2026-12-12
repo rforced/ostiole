@@ -46,6 +46,9 @@ type Status struct {
 	DefaultMode string `json:"defaultMode,omitempty"`
 	// Running is true while a transaction is going.
 	Running bool `json:"running"`
+	// OwnRepos names the repositories Ostiole added whose updates security
+	// mode installs too, because they publish no advisories.
+	OwnRepos []string `json:"ownRepos"`
 }
 
 // Manager drives the package manager on this router for the API and the
@@ -156,6 +159,7 @@ func (m *Manager) Status() Status {
 		Distro:      m.Distro,
 		Available:   m.Available(),
 		Unavailable: m.Unavailable,
+		OwnRepos:    ownNames(m.ownIDs()),
 	}
 	if m.Driver != nil {
 		st.Manager = m.Driver.Name()
@@ -179,7 +183,13 @@ func (m *Manager) Check(ctx context.Context) (Pending, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, CheckTimeout)
 	defer cancel()
-	pending, err := m.Driver.Check(ctx, m.Run)
+	var pending Pending
+	var err error
+	if d, ok := m.Driver.(ownRepoDriver); ok {
+		pending, err = d.checkOwn(ctx, m.Run, d.ownIDs(addedRepos()))
+	} else {
+		pending, err = m.Driver.Check(ctx, m.Run)
+	}
 	now := time.Now()
 	if err != nil {
 		m.State.Update(func(s *Snapshot) {
@@ -261,7 +271,11 @@ func (m *Manager) CheckScheduled(ctx context.Context) (string, error) {
 // waitingLine is what a check found, in the words both scheduled runs
 // report it in.
 func waitingLine(p Pending) string {
-	return fmt.Sprintf("%d update(s) waiting, %d of them security fixes", len(p.Packages), p.Security)
+	line := fmt.Sprintf("%d update(s) waiting, %d of them security fixes", len(p.Packages), p.Security)
+	if p.OwnRepo > 0 {
+		line += fmt.Sprintf(", %d from repositories Ostiole added", p.OwnRepo)
+	}
+	return line
 }
 
 // RunScheduled is the scheduled cron: always check, then install only
@@ -286,26 +300,42 @@ func (m *Manager) RunScheduled(ctx context.Context, mode Mode, exclude []string)
 		return waiting + "; this router installs them by hand", nil
 	case len(pending.Packages) == 0:
 		return "nothing to install", nil
-	case security && pending.Security == 0:
+	case security && pending.Security == 0 && pending.OwnRepo == 0:
 		return waiting + "; nothing installed", nil
 	}
 	return m.install(ctx, security, exclude, pending)
 }
 
-// install runs the upgrade and records how it went.
+// install runs the upgrade and records how it went. A router with
+// repositories Ostiole added runs more than one command: the main upgrade,
+// then one for each repository whose updates it must not leave to the main
+// one. Every command runs, and every output and error is kept.
 func (m *Manager) install(ctx context.Context, security bool, exclude []string, pending Pending) (string, error) {
-	argv := m.Driver.UpgradeArgv(security, exclude, pending)
 	mode := string(ModeAll)
 	if security {
 		mode = string(ModeSecurity)
 	}
-	if len(argv) == 0 {
+	mainExclude, mainWork := exclude, true
+	var own ownRepoDriver
+	if d, ok := m.Driver.(ownRepoDriver); ok {
+		own = d
+		mainExclude = withExcludes(exclude, d.ownExcludes(d.ownIDs(addedRepos())))
+		mainWork = d.mainHasWork(security, pending)
+	}
+	var cmds [][]string
+	if argv := m.Driver.UpgradeArgv(security, mainExclude, pending); mainWork && len(argv) > 0 {
+		cmds = append(cmds, argv)
+	}
+	if own != nil {
+		cmds = append(cmds, own.OwnRepoArgvs(security, exclude, pending)...)
+	}
+	if len(cmds) == 0 {
 		out := "nothing to install"
 		m.record(mode, out, nil)
 		return out, nil
 	}
 
-	out, err := m.run(ctx, argv)
+	out, err := m.runAll(ctx, cmds)
 	m.record(mode, out, err)
 	// What is waiting and whether the router wants a reboot have both
 	// changed, and the page should not have to be told twice.
@@ -313,6 +343,24 @@ func (m *Manager) install(ctx context.Context, security bool, exclude []string, 
 		m.Log.Debug("could not re-check after an update", "err", checkErr)
 	}
 	return out, err
+}
+
+// runAll runs each command in turn, whatever became of the one before. With
+// more than one, each output is headed by the command that made it.
+func (m *Manager) runAll(ctx context.Context, cmds [][]string) (string, error) {
+	var outs []string
+	var errs []error
+	for _, argv := range cmds {
+		out, err := m.run(ctx, argv)
+		if len(cmds) > 1 {
+			out = "$ " + strings.Join(argv, " ") + "\n" + out
+		}
+		outs = append(outs, out)
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return strings.Join(outs, "\n\n"), errors.Join(errs...)
 }
 
 // begin claims the router for one update at a time.

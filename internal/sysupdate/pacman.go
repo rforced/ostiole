@@ -66,10 +66,7 @@ func (p pacman) Check(ctx context.Context, run Runner) (Pending, error) {
 func (pacman) pending(out []byte) Pending {
 	pkgs := parseArrowList(out)
 	sortPackages(pkgs)
-	return Pending{
-		Packages: pkgs,
-		Note:     "Arch has no security-only channel; every update is in one stream",
-	}
+	return Pending{Packages: pkgs}
 }
 
 // parseArrowList reads the "name old -> new" listing that both

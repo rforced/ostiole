@@ -1,0 +1,5 @@
+Hit:1 http://deb.debian.org/debian bookworm InRelease
+Get:2 https://pkgs.tailscale.com/stable/debian bookworm InRelease
+Ign:3 https://pkgs.tailscale.com/stable/debian bookworm/main amd64 Packages
+Fetched 6000 B in 1s (6000 B/s)
+Reading package lists...
