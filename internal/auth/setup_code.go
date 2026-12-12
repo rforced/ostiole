@@ -136,6 +136,9 @@ func normalizeSetupCode(code string) string {
 // lock.
 type typedSetupCode struct {
 	sum [sha256.Size]byte
+	// missing is a code with nothing in it, once spaces and hyphens are gone.
+	// Nothing was guessed, so it is not counted.
+	missing bool
 	// long is a code over setupCodeMaxInput bytes. It is not read: it is
 	// never hashed and never matches, and it counts as a wrong code.
 	long bool
@@ -145,12 +148,13 @@ func readTypedSetupCode(code string) typedSetupCode {
 	if len(code) > setupCodeMaxInput {
 		return typedSetupCode{long: true}
 	}
-	return typedSetupCode{sum: sha256.Sum256([]byte(normalizeSetupCode(code)))}
+	plain := normalizeSetupCode(code)
+	return typedSetupCode{sum: sha256.Sum256([]byte(plain)), missing: plain == ""}
 }
 
 // matches is a constant-time compare with the hash on file.
 func (c typedSetupCode) matches(hash []byte) bool {
-	return !c.long && subtle.ConstantTimeCompare(c.sum[:], hash) == 1
+	return !c.long && !c.missing && subtle.ConstantTimeCompare(c.sum[:], hash) == 1
 }
 
 // storedSetupCode is the hash on file, and false when there is no code that
@@ -184,7 +188,8 @@ func (s *Service) SetupCodeReady() bool {
 // admitSetup checks code for a setup from remote. A wrong code is counted
 // against the address, and the limit, the code and the count are one step. The
 // code is read before that step, which holds the limiter's mutex for a compare
-// and no more. Nothing is counted while no code works.
+// and no more. Nothing is counted while no code works on file, or for a request
+// with no code in it.
 func (s *Service) admitSetup(code, remote string) error {
 	hash, ok := storedSetupCode(filepath.Dir(s.path), s.now())
 	return s.setupLimit.attempt(remote, hash, ok, readTypedSetupCode(code))
@@ -238,7 +243,7 @@ func (l *setupLimiter) attempt(remote string, hash []byte, ok bool, code typedSe
 			return ErrSetupLimited
 		}
 	}
-	if !ok {
+	if !ok || code.missing {
 		return ErrSetupCode
 	}
 	if code.matches(hash) {

@@ -153,12 +153,35 @@ func TestSetupCodeThatDoesNotWorkIsRefusedAndNotCounted(t *testing.T) {
 	}
 }
 
+// A request with no code in it guessed nothing, so it is refused and not
+// counted, however often it comes.
+func TestSetupWithNoCodeInTheRequestIsRefusedAndNotCounted(t *testing.T) {
+	t.Parallel()
+	s, _, code, _ := setupRig(t)
+	for _, typed := range []string{"", " ", "-", " - -"} {
+		for range 2 * MaxFailures {
+			if err := s.admitSetup(typed, "192.0.2.1"); !errors.Is(err, ErrSetupCode) {
+				t.Fatalf("code %q: %v, want ErrSetupCode and never the limit", typed, err)
+			}
+		}
+	}
+	if got := s.setupLimit.failuresOf("192.0.2.1"); got != 0 {
+		t.Errorf("%d counted for requests with no code", got)
+	}
+	if err := SetupAccount(s, nil, "admin", goodPassword, "", "192.0.2.1"); !errors.Is(err, ErrSetupCode) {
+		t.Errorf("setup with no code: %v", err)
+	}
+	if err := s.admitSetup(code, "192.0.2.1"); err != nil {
+		t.Errorf("the right code after requests with none: %v", err)
+	}
+}
+
 // A code over setupCodeMaxInput bytes is wrong without being read, and is
 // counted as a wrong one.
 func TestSetupCodeOverTheLengthLimitIsWrongAndNotRead(t *testing.T) {
 	t.Parallel()
 	s, _, code, _ := setupRig(t)
-	if c := readTypedSetupCode(strings.Repeat("A", setupCodeMaxInput+1)); !c.long || c.sum != [sha256.Size]byte{} {
+	if c := readTypedSetupCode(strings.Repeat("A", setupCodeMaxInput+1)); !c.long || c.missing || c.sum != [sha256.Size]byte{} {
 		t.Errorf("a code over the limit was read: %+v", c)
 	}
 	if c := readTypedSetupCode(strings.Repeat("A", setupCodeMaxInput)); c.long {
