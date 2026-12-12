@@ -249,18 +249,28 @@ func (s *Service) setTOTP(username, secret string, step int64, at time.Time) err
 	if at.IsZero() {
 		at = s.now()
 	}
-	return s.edit(username, func(u *User) error {
+	return s.exclusive(func() error {
+		u, ok := s.users[username]
+		if !ok {
+			return fmt.Errorf("%w %q", ErrNoSuchUser, username)
+		}
 		u.TOTP = &TOTP{Secret: secret, EnabledAt: at, LastStep: step}
 		u.UpdatedAt = s.now()
+		if err := s.putLocked(nil, u); err != nil {
+			return err
+		}
+		s.mfa.dropFor(username)
 		return nil
 	})
 }
 
 // UseTOTPStep records an accepted step and refuses one at or before the
-// last (replay).
-func (s *Service) UseTOTPStep(username string, step int64) error {
+// last (replay). secret is the one TOTPSecret gave when the code was
+// checked: an app removed or replaced since is ErrNoMFA, and the new app's
+// last step stays.
+func (s *Service) UseTOTPStep(username, secret string, step int64) error {
 	return s.edit(username, func(u *User) error {
-		if u.TOTP == nil {
+		if u.TOTP == nil || u.TOTP.Secret != secret {
 			return ErrNoMFA
 		}
 		if step <= u.TOTP.LastStep {

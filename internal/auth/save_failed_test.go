@@ -174,7 +174,7 @@ func TestAFailedSaveLeavesTheAccountsAsTheyWere(t *testing.T) {
 			act: func(s *Service) error { _, err := s.UserID("watcher"); return err }},
 		{name: "UseTOTPStep",
 			arrange: withApp,
-			act:     func(s *Service) error { return s.UseTOTPStep("watcher", 7) }},
+			act:     func(s *Service) error { return s.UseTOTPStep("watcher", totpSecret, 7) }},
 		{name: "AddPasskey",
 			arrange: withApp,
 			act:     func(s *Service) error { return s.AddPasskey("watcher", laptopKey()) }},
@@ -364,5 +364,31 @@ func TestPatchLockedPutsBackWhatItFound(t *testing.T) {
 	}
 	if got := tokensText(t, tk); got != before {
 		t.Errorf("the tokens changed\n got %s\nwant %s", got, before)
+	}
+}
+
+// Setting an app up ends the account's open sign-in steps only once its save
+// worked: a refused setup changes nothing, steps included.
+func TestAFailedAppSetupKeepsTheOpenSteps(t *testing.T) {
+	t.Parallel()
+	s, _ := newService(t)
+	must(t, s.Setup("admin", goodPassword))
+	must(t, s.CreateUser("watcher", goodPassword, RoleViewer))
+	pending := openPending(t, s, "watcher")
+
+	mend, reached := failSaveAt(t, s.path, &s.beforeSave)
+	if err := s.ConfirmTOTP("watcher", totpSecret, 5, time.Time{}); err == nil {
+		t.Error("the setup answered nil though the file could not be written")
+	}
+	if !reached() {
+		t.Fatal("the setup never reached its save")
+	}
+	if _, _, ok := s.PendingUser(pending); !ok {
+		t.Error("a setup that failed ended the account's open step")
+	}
+	mend()
+	must(t, s.ConfirmTOTP("watcher", totpSecret, 5, time.Time{}))
+	if _, _, ok := s.PendingUser(pending); ok {
+		t.Error("a setup that worked left the open step")
 	}
 }

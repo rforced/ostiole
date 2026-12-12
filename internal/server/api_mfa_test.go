@@ -373,6 +373,61 @@ func TestFiveWrongCodesEndTheSignIn(t *testing.T) {
 	}
 }
 
+// A code checked against an app that was replaced or removed before the spend
+// is answered as a wrong code, and counted. The store does not change an app
+// on cue, so the spend is swapped for one that changes it first. These tests
+// are not parallel because they swap a variable.
+func TestACodeForAnAppThatChangedIsAWrongCode(t *testing.T) {
+	replace := func(t *testing.T, svc *auth.Service) {
+		secret, err := totp.NewSecret()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if err := svc.EnableTOTP("admin", secret, time.Now()); err != nil {
+			t.Error(err)
+		}
+	}
+	remove := func(t *testing.T, svc *auth.Service) {
+		if err := svc.ClearMFA("admin"); err != nil {
+			t.Error(err)
+		}
+	}
+	rows := []struct {
+		name   string
+		change func(t *testing.T, svc *auth.Service)
+	}{
+		{"replaced", replace},
+		{"removed", remove},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			s := newFactorSite(t)
+			secret := s.enableTOTP(t, "admin")
+			s.signOut(t)
+			step := s.asked(t, "")
+
+			was := useTOTPStep
+			t.Cleanup(func() { useTOTPStep = was })
+			useTOTPStep = func(svc *auth.Service, user, secret string, step int64) error {
+				row.change(t, svc)
+				return was(svc, user, secret, step)
+			}
+			resp, raw := s.codeSignIn(t, step.Token, codeAt(t, secret, 0))
+			if resp.StatusCode != http.StatusUnauthorized || errorOf(raw) != "invalid code" || sessionCookieOf(resp) != nil {
+				t.Errorf("a code for an app that changed: %d %s, want 401 \"invalid code\" and no session", resp.StatusCode, raw)
+			}
+			if got, _ := s.as.MFAOf("admin"); row.name == "replaced" && (got == nil || got.LastStep != 0) {
+				t.Errorf("the new app after the refusal: %+v, want its last step untouched", got)
+			}
+			if n := len(s.events(t, audit.SignIn)); n != 0 {
+				t.Errorf("%d sign-ins recorded", n)
+			}
+			failuresCounted(t, s.as, "127.0.0.1")
+		})
+	}
+}
+
 func TestABypassSkipsTheSecondStep(t *testing.T) {
 	t.Parallel()
 	s := newFactorSite(t)
@@ -1206,7 +1261,8 @@ func TestTheAppSaysWhenItWasSetUpAndLastUsed(t *testing.T) {
 		t.Errorf("an app never used reads %s", raw)
 	}
 	step := totp.Step(time.Now())
-	if err := s.as.UseTOTPStep("admin", step); err != nil {
+	secret, _ := s.as.TOTPSecret("admin")
+	if err := s.as.UseTOTPStep("admin", secret, step); err != nil {
 		t.Fatal(err)
 	}
 	if state, _ := s.state(t, ""); state.TOTP == nil || !state.TOTP.LastUsed.Equal(time.Unix(step*30, 0)) {

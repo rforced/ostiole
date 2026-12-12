@@ -336,9 +336,12 @@ var (
 	errNotItsHandle  = errors.New("the passkey answered for another account")
 )
 
-// The write a passkey sign-in ends with, as a variable so that a test can
-// change the account after the handler's checks and before the write.
-var passkeyUsed = (*auth.Service).PasskeyUsed
+// The writes a second step ends with, as variables so that a test can change
+// the account after the handler's checks and before the write.
+var (
+	passkeyUsed = (*auth.Service).PasskeyUsed
+	useTOTPStep = (*auth.Service).UseTOTPStep
+)
 
 // refusal is a sign-in step turned down in its own words. It answers 401 as
 // errUnauthorized does.
@@ -502,11 +505,14 @@ func (a *api) loginTOTP(w http.ResponseWriter, r *http.Request) error {
 		a.auth.FailPending(req.Pending, remoteIP(r))
 		return a.refused(r, user, &refusal{errInvalidCode})
 	}
-	switch err := a.auth.UseTOTPStep(user, step); {
+	switch err := useTOTPStep(a.auth, user, secret, step); {
 	case errors.Is(err, auth.ErrCodeUsed):
 		a.auth.FailPending(req.Pending, remoteIP(r))
 		return a.refused(r, user, &refusal{err})
-	case errors.Is(err, auth.ErrNoMFA), errors.Is(err, auth.ErrNoSuchUser):
+	case errors.Is(err, auth.ErrNoMFA):
+		a.auth.FailPending(req.Pending, remoteIP(r))
+		return a.refused(r, user, &refusal{errInvalidCode})
+	case errors.Is(err, auth.ErrNoSuchUser):
 		return errUnauthorized
 	case err != nil:
 		if storeUnreadable(w, err) {

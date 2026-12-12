@@ -152,10 +152,10 @@ func TestConfirmTOTPSpendsItsCodeInTheSameWrite(t *testing.T) {
 	if secret, ok := fresh.TOTPSecret("admin"); !ok || secret != testSecret {
 		t.Errorf("the saved app = %q, %v", secret, ok)
 	}
-	if err := fresh.UseTOTPStep("admin", step); !errors.Is(err, ErrCodeUsed) {
+	if err := fresh.UseTOTPStep("admin", testSecret, step); !errors.Is(err, ErrCodeUsed) {
 		t.Errorf("the code that proved the setup: %v, want ErrCodeUsed", err)
 	}
-	if err := fresh.UseTOTPStep("admin", step+1); err != nil {
+	if err := fresh.UseTOTPStep("admin", testSecret, step+1); err != nil {
 		t.Errorf("the next code: %v", err)
 	}
 	if err := s.ConfirmTOTP("ghost", testSecret, step, *now); !errors.Is(err, ErrNoSuchUser) {

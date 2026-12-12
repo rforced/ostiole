@@ -72,24 +72,24 @@ func TestTOTPCodesWorkOnce(t *testing.T) {
 		t.Errorf("MFAOf = %+v, %v", totp, keys)
 	}
 
-	if err := s.UseTOTPStep("admin", 100); err != nil {
+	if err := s.UseTOTPStep("admin", testSecret, 100); err != nil {
 		t.Fatal(err)
 	}
 	for _, step := range []int64{100, 99} {
-		if err := s.UseTOTPStep("admin", step); !errors.Is(err, ErrCodeUsed) {
+		if err := s.UseTOTPStep("admin", testSecret, step); !errors.Is(err, ErrCodeUsed) {
 			t.Errorf("step %d after 100: %v, want ErrCodeUsed", step, err)
 		}
 	}
-	if err := s.UseTOTPStep("admin", 101); err != nil {
+	if err := s.UseTOTPStep("admin", testSecret, 101); err != nil {
 		t.Errorf("the next step: %v", err)
 	}
 	if totp, _ := s.MFAOf("admin"); totp == nil || totp.LastStep != 101 {
 		t.Errorf("MFAOf after step 101 = %+v", totp)
 	}
-	if err := s.UseTOTPStep("watcher", 1); !errors.Is(err, ErrNoMFA) {
+	if err := s.UseTOTPStep("watcher", testSecret, 1); !errors.Is(err, ErrNoMFA) {
 		t.Errorf("step for an account with no app: %v, want ErrNoMFA", err)
 	}
-	if err := s.UseTOTPStep("ghost", 1); !errors.Is(err, ErrNoSuchUser) {
+	if err := s.UseTOTPStep("ghost", testSecret, 1); !errors.Is(err, ErrNoSuchUser) {
 		t.Errorf("step for an unknown account: %v, want ErrNoSuchUser", err)
 	}
 
@@ -98,7 +98,7 @@ func TestTOTPCodesWorkOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := restarted.UseTOTPStep("admin", 101); !errors.Is(err, ErrCodeUsed) {
+	if err := restarted.UseTOTPStep("admin", testSecret, 101); !errors.Is(err, ErrCodeUsed) {
 		t.Errorf("a used step after a restart: %v, want ErrCodeUsed", err)
 	}
 }
@@ -112,7 +112,7 @@ func TestSettingUpTheAppAgain(t *testing.T) {
 	if err := s.EnableTOTP("admin", testSecret, *now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.UseTOTPStep("admin", 5000); err != nil {
+	if err := s.UseTOTPStep("admin", testSecret, 5000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -136,9 +136,88 @@ func TestSettingUpTheAppAgain(t *testing.T) {
 	if secret, _ := s.TOTPSecret("admin"); secret != "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" {
 		t.Errorf("stored secret = %q", secret)
 	}
-	if err := s.UseTOTPStep("admin", 4000); err != nil {
+	if err := s.UseTOTPStep("admin", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 4000); err != nil {
 		t.Errorf("the new app inherited the old app's last step: %v", err)
 	}
+}
+
+// A step is spent against the secret that verified its code. An app replaced
+// or removed since the secret was read refuses the spend, and the new app's
+// last step stays where it was. Setting an app up ends the account's steps
+// that were open before.
+func TestASpentStepBelongsToItsSecret(t *testing.T) {
+	t.Parallel()
+	const second = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+	lastStep := func(t *testing.T, s *Service) int64 {
+		t.Helper()
+		totp, _ := s.MFAOf("admin")
+		if totp == nil {
+			t.Fatal("no app")
+		}
+		return totp.LastStep
+	}
+
+	t.Run("replaced", func(t *testing.T) {
+		t.Parallel()
+		s, now := withAccounts(t, "admin")
+		if err := s.EnableTOTP("admin", testSecret, *now); err != nil {
+			t.Fatal(err)
+		}
+		old, _ := s.TOTPSecret("admin")
+		pending := openPending(t, s, "admin")
+		if err := s.ConfirmTOTP("admin", second, 50, *now); err != nil {
+			t.Fatal(err)
+		}
+		current, _ := s.TOTPSecret("admin")
+		if _, _, ok := s.PendingUser(pending); ok {
+			t.Error("a sign-in step opened before the replacement is still open")
+		}
+		if err := s.UseTOTPStep("admin", old, 100); !errors.Is(err, ErrNoMFA) {
+			t.Errorf("a step spent for the old secret: %v, want ErrNoMFA", err)
+		}
+		if got := lastStep(t, s); got != 50 {
+			t.Errorf("the new app's last step moved to %d, want 50", got)
+		}
+		if err := s.UseTOTPStep("admin", current, 100); err != nil {
+			t.Errorf("a step spent for the current secret: %v", err)
+		}
+		if err := s.UseTOTPStep("admin", current, 100); !errors.Is(err, ErrCodeUsed) {
+			t.Errorf("a replay: %v, want ErrCodeUsed", err)
+		}
+	})
+
+	t.Run("removed", func(t *testing.T) {
+		t.Parallel()
+		s, now := withAccounts(t, "admin")
+		if err := s.EnableTOTP("admin", testSecret, *now); err != nil {
+			t.Fatal(err)
+		}
+		old, _ := s.TOTPSecret("admin")
+		if err := s.ClearMFA("admin"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UseTOTPStep("admin", old, 100); !errors.Is(err, ErrNoMFA) {
+			t.Errorf("a step spent after the app was removed: %v, want ErrNoMFA", err)
+		}
+		if s.HasMFA("admin") {
+			t.Error("the spend brought an app back")
+		}
+	})
+
+	t.Run("the first app", func(t *testing.T) {
+		t.Parallel()
+		s, now := withAccounts(t, "admin", "watcher")
+		pending, other := openPending(t, s, "admin"), openPending(t, s, "watcher")
+		if err := s.EnableTOTP("admin", testSecret, *now); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, ok := s.PendingUser(pending); ok {
+			t.Error("a sign-in step opened before the app was set up is still open")
+		}
+		if _, _, ok := s.PendingUser(other); !ok {
+			t.Error("another account's step ended")
+		}
+	})
 }
 
 // A passkey is bound to the name it was made on and a router is often opened
