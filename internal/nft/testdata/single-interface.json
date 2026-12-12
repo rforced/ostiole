@@ -1,0 +1,15 @@
+{
+  "version": 17,
+  "system": { "hostname": "edge", "dnsServers": ["9.9.9.9", "149.112.112.112"], "management": { "webPort": 9443, "sshPort": 22 } },
+  "zones": [
+    { "name": "wan", "description": "Internet", "external": true, "antiLockout": { "enabled": true } }
+  ],
+  "interfaces": [
+    { "name": "eth0", "zone": "wan", "enabled": true, "ipv4": { "mode": "static", "address": "192.0.2.10/24" }, "ipv6": { "mode": "slaac", "token": "eui64" } }
+  ],
+  "gateways": [
+    { "name": "gw_eth0_v4", "enabled": true, "interface": "eth0", "address": "192.0.2.1" }
+  ],
+  "protection": { "synFlood": { "rate": 30, "unit": "second", "burst": 60, "perSource": true } },
+  "nat": { "outbound": { "mode": "automatic" } }
+}

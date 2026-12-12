@@ -1092,11 +1092,13 @@ export interface RenewRequest {
 
 export interface StarterRequest {
   hostname: string
-  lan: string
-  lanAddress: string
+  lan?: string
+  lanAddress?: string
   wan: string
   managementFromWan: boolean
   services: boolean
+  dnsServers?: string[]
+  managementSources?: string[]
 }
 
 export interface ConfigRequest {

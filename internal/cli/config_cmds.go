@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
 	"os"
 	"os/signal"
 	"sort"
@@ -25,6 +26,7 @@ import (
 	"ostiole/internal/model"
 	"ostiole/internal/nft"
 	"ostiole/internal/policy"
+	"ostiole/internal/server"
 	"ostiole/internal/shaping"
 	"ostiole/internal/sshd"
 	"ostiole/internal/store"
@@ -79,17 +81,31 @@ func readConfigFile(path string) (*model.Config, error) {
 	return cfg, nil
 }
 
+// singleSeed reads the link a configuration without a LAN is built on. Tests
+// replace it.
+var singleSeed = server.SeedSingle
+
 func newInitCmd(g *globals) *cobra.Command {
 	var opts model.StarterOptions
 	var force bool
+	var dnsServers, sources []string
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Write a starter configuration (does not apply it)",
 		Long: `Writes a starter configuration with a lan zone (anti-lockout, allow all)
 and an external wan zone with automatic outbound NAT. The rendered ruleset is
-saved as the boot ruleset; run "ostiole apply" to load it now.`,
+saved as the boot ruleset; run "ostiole apply" to load it now.
+
+With --wan and no --lan it writes the configuration of a router with one
+interface instead: one external wan zone that keeps the address, gateway and
+IPv6 setting the link has now, with the web UI and SSH answering on it. It
+needs a link that has a global address and a default route.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			single, err := initIsSingle(cmd, opts, dnsServers, sources)
+			if err != nil {
+				return err
+			}
 			st := g.store()
 			if st.Exists() && !force {
 				return fmt.Errorf("%s already has a configuration (use --force to overwrite)", st.Dir)
@@ -101,7 +117,14 @@ saved as the boot ruleset; run "ostiole apply" to load it now.`,
 			}
 			// The anti-lockout rule opens the port the UI really listens on.
 			opts.WebPort = listenPortOf(installedListen())
-			cfg := model.Starter(opts)
+			var cfg *model.Config
+			if single {
+				if cfg, err = initSingleConfig(opts, dnsServers, sources); err != nil {
+					return err
+				}
+			} else {
+				cfg = model.Starter(opts)
+			}
 			ruleset, err := nft.Render(cfg)
 			if err != nil {
 				return err
@@ -111,23 +134,126 @@ saved as the boot ruleset; run "ostiole apply" to load it now.`,
 				return err
 			}
 			g.audit().Add(audit.Event{Action: audit.Init, By: by})
-			fmt.Fprintf(cmd.OutOrStdout(), "wrote %s\nnext: ostiole check && ostiole apply\n", st.Dir)
+			fmt.Fprintf(cmd.OutOrStdout(), "wrote %s\n", st.Dir)
+			if single {
+				fmt.Fprint(cmd.OutOrStdout(), singleKept(cfg, len(dnsServers) > 0))
+			}
+			fmt.Fprint(cmd.OutOrStdout(), "next: ostiole check && ostiole apply\n")
 			return nil
 		},
 	}
 	f := cmd.Flags()
-	f.StringVar(&opts.LAN, "lan", "", "LAN interface name (required)")
-	f.StringVar(&opts.LANAddress, "lan-address", "", "LAN IPv4 address in CIDR form, e.g. 192.168.1.1/24 (required)")
-	f.StringVar(&opts.WAN, "wan", "", "WAN interface name (DHCP)")
+	f.StringVar(&opts.LAN, "lan", "", "LAN interface name (--lan or --wan is required; --wan alone is a router with one interface)")
+	f.StringVar(&opts.LANAddress, "lan-address", "", "LAN IPv4 address in CIDR form, e.g. 192.168.1.1/24 (required with --lan)")
+	f.StringVar(&opts.WAN, "wan", "", "WAN interface name (DHCP with --lan; without --lan it keeps the address, gateway and IPv6 setting the link has now)")
 	f.StringVar(&opts.Hostname, "hostname", "", "hostname")
-	f.BoolVar(&opts.ManagementFromWAN, "management-from-wan", false, "turn anti-lockout on for the wan zone, so the web UI and SSH answer on the public side")
-	f.BoolVar(&opts.Services, "services", false, "enable DHCP and DNS on the LAN (pool derived from the LAN address)")
+	f.BoolVar(&opts.ManagementFromWAN, "management-from-wan", false, "turn anti-lockout on for the wan zone, so the web UI and SSH answer on the public side (always on without --lan)")
+	f.BoolVar(&opts.Services, "services", false, "enable DHCP and DNS on the LAN (pool derived from the LAN address; needs --lan)")
 	f.BoolVar(&opts.SSHPasswords, "ssh-passwords", true, "allow password logins over SSH (default: as this router is set now)")
 	f.StringSliceVar(&opts.DNSUpstreams, "dns-upstream", nil, "upstream resolvers for the DNS service (default Quad9, 9.9.9.9 and 149.112.112.112)")
+	f.StringSliceVar(&dnsServers, "dns-server", nil, "where the router's own lookups go, repeatable; without --lan only (default Quad9 in the family the link has, unencrypted)")
+	f.StringSliceVar(&sources, "management-source", nil, "limit the web UI and SSH to this address or network, repeatable; without --lan only (default any address; a list needs an address of yours that does not change)")
 	f.BoolVar(&force, "force", false, "overwrite an existing configuration")
-	_ = cmd.MarkFlagRequired("lan")
-	_ = cmd.MarkFlagRequired("lan-address")
 	return cmd
+}
+
+// initIsSingle checks the flags of init against each other and says whether
+// they ask for a router with one interface.
+func initIsSingle(cmd *cobra.Command, o model.StarterOptions, dnsServers, sources []string) (bool, error) {
+	switch {
+	case o.LAN == "" && o.WAN == "":
+		return false, errors.New("--lan or --wan is required")
+	case o.LAN != "" && o.LANAddress == "":
+		return false, errors.New("--lan needs --lan-address")
+	case o.LAN == "" && o.LANAddress != "":
+		return false, errors.New("--lan-address needs --lan")
+	case o.LAN != "":
+		if len(dnsServers) > 0 || len(sources) > 0 {
+			return false, errors.New("--dns-server and --management-source are for a router with one interface, which has no --lan")
+		}
+		return false, nil
+	case cmd.Flags().Changed("management-from-wan") && !o.ManagementFromWAN:
+		return false, errors.New("--management-from-wan cannot be off without --lan: the web UI and SSH answer on the one interface")
+	case o.Services:
+		return false, errors.New("--services needs --lan: there is no network for it to serve")
+	case cmd.Flags().Changed("dns-upstream"):
+		return false, errors.New("--dns-upstream is for the DNS service, which needs --lan; --dns-server sets where the router's own lookups go")
+	}
+	return true, nil
+}
+
+// initSingleConfig is the configuration of a router with one interface, the
+// way the link is addressed now.
+func initSingleConfig(o model.StarterOptions, dnsServers, sources []string) (*model.Config, error) {
+	in, gateways, err := singleSeed(o.WAN)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := model.StarterSingle(model.SingleOptions{
+		Hostname:          o.Hostname,
+		Interface:         *in,
+		Gateways:          gateways,
+		WebPort:           o.WebPort,
+		SSHPasswords:      o.SSHPasswords,
+		DNSServers:        dnsServers,
+		ManagementSources: sources,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// singleKept says what a configuration of one interface keeps and opens, so
+// what applying it does is not a surprise. dnsGiven is true when the
+// resolvers came from --dns-server.
+func singleKept(cfg *model.Config, dnsGiven bool) string {
+	in := cfg.Interfaces[0]
+	gateway := func(v6 bool) string {
+		for _, gw := range cfg.Gateways {
+			if addr, err := netip.ParseAddr(gw.Address); err == nil && gw.Interface == in.Name && addr.Is6() == v6 {
+				return ", gateway " + gw.Address
+			}
+		}
+		return ""
+	}
+	v4 := string(in.IPv4.Mode)
+	switch in.IPv4.Mode {
+	case model.AddrStatic:
+		v4 = "static " + in.IPv4.Address + gateway(false)
+	case model.AddrDHCP:
+		v4 = "DHCP"
+	}
+	v6 := string(in.IPv6.Mode)
+	switch in.IPv6.Mode {
+	case model.AddrStatic:
+		v6 = "static " + in.IPv6.Address + gateway(true)
+	case model.AddrSLAAC:
+		v6 = "router advertisements (SLAAC)"
+		if in.IPv6.Token != "" {
+			v6 += ", keeping the host part the address has now"
+		}
+	case model.AddrDHCP:
+		v6 = "DHCPv6"
+	}
+	from := "from any address"
+	for _, z := range cfg.Zones {
+		if z.Name == in.Zone && len(z.AntiLockout.Sources) > 0 {
+			from = "only from " + strings.Join(z.AntiLockout.Sources, ", ") + " (if your address changes, the provider's console is the way back)"
+		}
+	}
+	dns := strings.Join(cfg.System.DNSServers, ", ")
+	if !dnsGiven {
+		dns = "Quad9 (" + dns + ")"
+	}
+	m := cfg.System.Management
+	return fmt.Sprintf(`kept on %s: IPv4 %s; IPv6 %s
+the web UI (port %d) and SSH (port %d) answer on %s %s
+the router's own lookups go to %s, unencrypted
+`, in.Name, v4, v6, m.WebPort, m.SSHPort, in.Name, from, dns)
 }
 
 func newCheckCmd(g *globals) *cobra.Command {

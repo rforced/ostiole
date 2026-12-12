@@ -120,6 +120,9 @@ type api struct {
 	routes *router
 	// certHosts lists the names a regenerated certificate should cover.
 	certHosts func() []string
+	// seed reads the link a single-interface starter is built on; nil
+	// reads this router's.
+	seed func(name string) (*model.Interface, []model.Gateway, error)
 	// modems keeps the last status read from a cable modem for a minute.
 	modems *modem.Cache
 	// dial probes the DNS over TLS upstreams; dot remembers the answer
@@ -1161,14 +1164,21 @@ func (a *api) renewLease(w http.ResponseWriter, r *http.Request) error {
 }
 
 type starterRequest struct {
-	Hostname          string `json:"hostname"`
-	LAN               string `json:"lan"`
-	LANAddress        string `json:"lanAddress"`
+	Hostname string `json:"hostname"`
+	// LAN and LANAddress are left out for a router with one interface,
+	// which is then WAN alone.
+	LAN               string `json:"lan,omitempty"`
+	LANAddress        string `json:"lanAddress,omitempty"`
 	WAN               string `json:"wan"`
 	ManagementFromWAN bool   `json:"managementFromWan"`
 	// Services enables DHCP and DNS on the LAN with a pool derived from
 	// the LAN address and DNS forwarded to Quad9.
 	Services bool `json:"services"`
+	// DNSServers are where the router's own lookups go, and
+	// ManagementSources limit the web UI and SSH to these addresses or
+	// networks. Both are for the single-interface starter only.
+	DNSServers        []string `json:"dnsServers,omitempty"`
+	ManagementSources []string `json:"managementSources,omitempty"`
 }
 
 // starter builds (but does not save) a first configuration from the
@@ -1178,8 +1188,14 @@ func (a *api) starter(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(r, &req); err != nil {
 		return err
 	}
-	if req.LAN == "" || req.LANAddress == "" {
-		return &badRequest{errors.New("lan and lanAddress are required")}
+	if req.LAN == "" {
+		return a.starterSingle(w, r, req)
+	}
+	if req.LANAddress == "" {
+		return &badRequest{errors.New("lanAddress is required with lan")}
+	}
+	if len(req.DNSServers) > 0 || len(req.ManagementSources) > 0 {
+		return &badRequest{errors.New("dnsServers and managementSources are for a configuration without a lan")}
 	}
 	// How sshd lets people in now is what the first configuration keeps:
 	// the wizard is not the place to discover that SSH stopped working.
@@ -1199,6 +1215,73 @@ func (a *api) starter(w http.ResponseWriter, r *http.Request) error {
 	}
 	writeJSON(w, http.StatusOK, cfg)
 	return nil
+}
+
+// starterSingle builds the first configuration of a router with one
+// interface from the way the link is addressed now, so that applying it
+// changes nothing about how the router is reached.
+func (a *api) starterSingle(w http.ResponseWriter, r *http.Request, req starterRequest) error {
+	switch {
+	case req.LANAddress != "":
+		return &badRequest{errors.New("lanAddress is for a configuration with a lan")}
+	case req.WAN == "":
+		return &badRequest{errors.New("wan is required without a lan")}
+	case !req.ManagementFromWAN:
+		return &badRequest{errors.New("managementFromWan cannot be off without a lan: the web UI and SSH answer on the one interface")}
+	}
+	seed := a.seed
+	if seed == nil {
+		seed = SeedSingle
+	}
+	in, gateways, err := seed(req.WAN)
+	if err != nil {
+		return &badRequest{err}
+	}
+	passwords, _ := sshd.System{}.State(r.Context())
+	cfg, err := model.StarterSingle(model.SingleOptions{
+		Hostname:          req.Hostname,
+		Interface:         *in,
+		Gateways:          gateways,
+		WebPort:           uiPort(r),
+		SSHPasswords:      passwords,
+		DNSServers:        req.DNSServers,
+		ManagementSources: req.ManagementSources,
+	})
+	if err != nil {
+		return &badRequest{err}
+	}
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, cfg)
+	return nil
+}
+
+// SeedSingle describes the link a single-interface configuration is built
+// on, as it is addressed now, with the gateways its default routes make. It
+// refuses a link with no global address and one with no default route, which
+// would leave the router unreachable or without a way out.
+func SeedSingle(name string) (*model.Interface, []model.Gateway, error) {
+	return seedSingle(name, install.SeedInterface, network.DefaultRoutes)
+}
+
+func seedSingle(
+	name string,
+	seed func(string) (*model.Interface, []model.Gateway, error),
+	routes func() (v4, v6 map[string]netip.Addr, err error),
+) (*model.Interface, []model.Gateway, error) {
+	in, gateways, err := seed(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	v4, v6, err := routes()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !v4[name].IsValid() && !v6[name].IsValid() {
+		return nil, nil, fmt.Errorf("%s has no default route", name)
+	}
+	return in, gateways, nil
 }
 
 // uiPort is the port this request reached the UI on, which is the one the

@@ -199,8 +199,9 @@ test('schedule a rule, reflect a port forward, and map an address 1:1', async ({
   await expect(ruleset).toContainText('snat ip to 203.0.113.10')
 })
 
-// Protection is off until somebody turns it on, and then it is in the ruleset
-// the router runs, on the zone that faces the internet.
+// The first configuration limits connection floods on the zone that faces the
+// internet, since management is open there. Scan protection is off until
+// somebody turns it on, and then it is in the ruleset the router runs.
 test('flood and scan protection render into the ruleset', async ({ page }) => {
   await login(page)
   await page.goto('/firewall')
@@ -209,9 +210,9 @@ test('flood and scan protection render into the ruleset', async ({ page }) => {
   await expect(page.getByLabel(/^lan/)).not.toBeChecked()
   const flood = page.getByLabel('Connection flood enabled')
   const scan = page.getByLabel('Port scan enabled')
-  await expect(flood).not.toBeChecked()
-  await flood.check()
+  await expect(flood).toBeChecked()
   await expect(page.getByLabel('Connections', { exact: true })).toHaveValue('30')
+  await expect(scan).not.toBeChecked()
   await scan.check()
   await page.screenshot({ path: shot('35-protection'), fullPage: true })
   await applyAndConfirm(page)
@@ -225,10 +226,9 @@ test('flood and scan protection render into the ruleset', async ({ page }) => {
   await expect(ruleset).not.toContainText('synflood_lan')
   await expect(ruleset).not.toContainText('icmpflood')
 
-  // Off again, for the specs after this one.
+  // As seeded again, for the specs after this one.
   await page.goto('/firewall')
   await sidebar(page, 'Protection')
-  await flood.uncheck()
   await scan.uncheck()
   await applyAndConfirm(page)
 })

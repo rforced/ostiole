@@ -1,0 +1,239 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/netip"
+	"slices"
+	"strings"
+	"testing"
+
+	"ostiole/internal/auth"
+	"ostiole/internal/engine"
+	"ostiole/internal/model"
+	"ostiole/internal/nft/nfttest"
+	"ostiole/internal/store"
+)
+
+// seedStub answers for the link the starter asks about, and counts the asks.
+type seedStub struct {
+	in    model.Interface
+	gws   []model.Gateway
+	err   error
+	asked []string
+}
+
+func (s *seedStub) seed(name string) (*model.Interface, []model.Gateway, error) {
+	s.asked = append(s.asked, name)
+	if s.err != nil {
+		return nil, nil, s.err
+	}
+	in := s.in
+	return &in, s.gws, nil
+}
+
+// staticLink is a link as a cloud server has it: a static IPv4 address with
+// its gateway, and IPv6 by router advertisement.
+func staticLink() *seedStub {
+	return &seedStub{
+		in: model.Interface{
+			Name: "eth0", Enabled: true,
+			IPv4: model.IPv4{Mode: model.AddrStatic, Address: "192.0.2.10/24"},
+			IPv6: model.IPv6{Mode: model.AddrSLAAC, Token: "eui64"},
+		},
+		gws: []model.Gateway{{Name: "gw_eth0_v4", Enabled: true, Interface: "eth0", Address: "192.0.2.1"}},
+	}
+}
+
+func starterServer(t *testing.T, stub *seedStub) *httptest.Server {
+	t.Helper()
+	dir := t.TempDir()
+	eng := engine.New(store.New(dir), &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
+	as, err := auth.NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, a := build(Deps{Engine: eng, Auth: as})
+	a.seed = stub.seed
+	srv := httptest.NewServer(h)
+	jar, _ := cookiejar.New(nil)
+	srv.Client().Jar = jar
+	t.Cleanup(srv.Close)
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir)); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup: %d %s", resp.StatusCode, raw)
+	}
+	return srv
+}
+
+func starterConfig(t *testing.T, srv *httptest.Server, req starterRequest) model.Config {
+	t.Helper()
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/config/starter", req)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("starter %+v: %d %s", req, resp.StatusCode, raw)
+	}
+	var cfg model.Config
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatalf("starter reply %s: %v", raw, err)
+	}
+	return cfg
+}
+
+func TestStarterSingleKeepsTheLinkAsItIs(t *testing.T) {
+	t.Parallel()
+	stub := staticLink()
+	srv := starterServer(t, stub)
+	cfg := starterConfig(t, srv, starterRequest{Hostname: "edge", WAN: "eth0", ManagementFromWAN: true, Services: true})
+
+	if !slices.Equal(stub.asked, []string{"eth0"}) {
+		t.Errorf("the seed was asked about %v, want eth0", stub.asked)
+	}
+	if len(cfg.Zones) != 1 || cfg.Zones[0].Name != "wan" || !cfg.Zones[0].External || !cfg.Zones[0].AntiLockout.Enabled || len(cfg.Zones[0].AntiLockout.Sources) != 0 {
+		t.Errorf("zones = %+v, want one external wan with anti-lockout open to any address", cfg.Zones)
+	}
+	if len(cfg.Interfaces) != 1 {
+		t.Fatalf("interfaces = %+v, want the one link", cfg.Interfaces)
+	}
+	in := cfg.Interfaces[0]
+	if in.Name != "eth0" || in.Zone != "wan" || in.Description != "" || in.IPv4.Address != "192.0.2.10/24" || in.IPv6.Token != "eui64" || in.BlockPrivate {
+		t.Errorf("interface = %+v, want the seed's, in wan, with private sources let through", in)
+	}
+	if !slices.Equal(cfg.Gateways, stub.gws) {
+		t.Errorf("gateways = %+v, want the seed's %+v", cfg.Gateways, stub.gws)
+	}
+	if len(cfg.Rules) != 0 || cfg.Services.DHCP.Enabled || cfg.Services.DNS.Enabled {
+		t.Errorf("rules %d, dhcp %v, dns %v: services is ignored without a lan", len(cfg.Rules), cfg.Services.DHCP.Enabled, cfg.Services.DNS.Enabled)
+	}
+	if !slices.Equal(cfg.System.DNSServers, []string{"9.9.9.9", "149.112.112.112"}) {
+		t.Errorf("dnsServers = %v, want Quad9 over IPv4", cfg.System.DNSServers)
+	}
+	if cfg.Protection.SynFlood == nil {
+		t.Error("no connection flood limit, so the management hold would not render")
+	}
+	if want := srv.Listener.Addr().(*net.TCPAddr).Port; int(cfg.System.Management.WebPort) != want || cfg.System.Hostname != "edge" {
+		t.Errorf("webPort %d hostname %q, want the UI's own port %d and edge", cfg.System.Management.WebPort, cfg.System.Hostname, want)
+	}
+}
+
+func TestStarterSingleOnAnIPv6OnlyLink(t *testing.T) {
+	t.Parallel()
+	stub := &seedStub{
+		in: model.Interface{
+			Name: "eth0", Enabled: true,
+			IPv4: model.IPv4{Mode: model.AddrNone},
+			IPv6: model.IPv6{Mode: model.AddrStatic, Address: "2001:db8:2::10/64"},
+		},
+		gws: []model.Gateway{{Name: "gw_eth0_v6", Enabled: true, Interface: "eth0", Address: "2001:db8:2::1"}},
+	}
+	cfg := starterConfig(t, starterServer(t, stub), starterRequest{WAN: "eth0", ManagementFromWAN: true})
+	if !slices.Equal(cfg.System.DNSServers, []string{"2620:fe::fe", "2620:fe::9"}) {
+		t.Errorf("dnsServers = %v, want Quad9 over IPv6", cfg.System.DNSServers)
+	}
+}
+
+func TestStarterSingleTakesTheCallersListsAndServers(t *testing.T) {
+	t.Parallel()
+	cfg := starterConfig(t, starterServer(t, staticLink()), starterRequest{
+		WAN: "eth0", ManagementFromWAN: true,
+		DNSServers:        []string{"192.0.2.53"},
+		ManagementSources: []string{"203.0.113.7", "2001:db8:ffff::/48"},
+	})
+	if !slices.Equal(cfg.System.DNSServers, []string{"192.0.2.53"}) {
+		t.Errorf("dnsServers = %v", cfg.System.DNSServers)
+	}
+	if got := cfg.Zones[0].AntiLockout; !got.Enabled || !slices.Equal(got.Sources, []string{"203.0.113.7", "2001:db8:ffff::/48"}) {
+		t.Errorf("anti-lockout = %+v, want the list as given", got)
+	}
+}
+
+func TestStarterSingleRefusals(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		req  starterRequest
+		seed error
+		want int
+		text string
+	}{
+		{"no wan", starterRequest{ManagementFromWAN: true}, nil, http.StatusBadRequest, "wan is required"},
+		{"management from the wan off", starterRequest{WAN: "eth0"}, nil, http.StatusBadRequest, "managementFromWan"},
+		{"a lan address without a lan", starterRequest{WAN: "eth0", ManagementFromWAN: true, LANAddress: "192.0.2.1/24"}, nil, http.StatusBadRequest, "lanAddress"},
+		{"a link with no global address", starterRequest{WAN: "eth0", ManagementFromWAN: true}, errors.New("eth0 carries no global address"), http.StatusBadRequest, "eth0 carries no global address"},
+		{"a link with no default route", starterRequest{WAN: "eth0", ManagementFromWAN: true}, errors.New("eth0 has no default route"), http.StatusBadRequest, "eth0 has no default route"},
+		{"a link that is not there", starterRequest{WAN: "eth9", ManagementFromWAN: true}, errors.New("no interface named eth9"), http.StatusBadRequest, "eth9"},
+		{"an everywhere source", starterRequest{WAN: "eth0", ManagementFromWAN: true, ManagementSources: []string{"0.0.0.0/0"}}, nil, http.StatusUnprocessableEntity, "antiLockout"},
+		{"a mapped source", starterRequest{WAN: "eth0", ManagementFromWAN: true, ManagementSources: []string{"::ffff:198.51.100.7"}}, nil, http.StatusUnprocessableEntity, "antiLockout"},
+		{"a resolver that is no address", starterRequest{WAN: "eth0", ManagementFromWAN: true, DNSServers: []string{"resolver.example.com"}}, nil, http.StatusUnprocessableEntity, "dnsServers"},
+		{"servers with a lan", starterRequest{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0", DNSServers: []string{"192.0.2.53"}}, nil, http.StatusBadRequest, "dnsServers"},
+		{"sources with a lan", starterRequest{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0", ManagementSources: []string{"203.0.113.7"}}, nil, http.StatusBadRequest, "managementSources"},
+		{"a lan without its address", starterRequest{LAN: "eth1", WAN: "eth0"}, nil, http.StatusBadRequest, "lanAddress"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stub := staticLink()
+			stub.err = tc.seed
+			resp, raw := do(t, starterServer(t, stub), http.MethodPost, "/api/v1/config/starter", tc.req)
+			if resp.StatusCode != tc.want || !strings.Contains(string(raw), tc.text) {
+				t.Errorf("%d %s, want %d naming %q", resp.StatusCode, raw, tc.want, tc.text)
+			}
+		})
+	}
+}
+
+// A router with a lan is built as before and never reads the link: the one
+// difference is the flood limit that management from the WAN needs.
+func TestStarterWithALanIsUnchanged(t *testing.T) {
+	t.Parallel()
+	stub := staticLink()
+	srv := starterServer(t, stub)
+	closed := starterConfig(t, srv, starterRequest{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	open := starterConfig(t, srv, starterRequest{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0", ManagementFromWAN: true})
+	if len(stub.asked) != 0 {
+		t.Errorf("the seed was asked about %v for a router with a lan", stub.asked)
+	}
+	for name, cfg := range map[string]model.Config{"closed": closed, "open": open} {
+		if len(cfg.Zones) != 2 || len(cfg.Interfaces) != 2 || cfg.Interfaces[1].IPv4.Mode != model.AddrDHCP {
+			t.Errorf("%s: zones %d interfaces %+v, want lan and wan as the starter makes them", name, len(cfg.Zones), cfg.Interfaces)
+		}
+	}
+	if closed.Protection.SynFlood != nil || open.Protection.SynFlood == nil {
+		t.Errorf("flood limit: closed %v, open %v, want none and one", closed.Protection.SynFlood, open.Protection.SynFlood)
+	}
+}
+
+func TestSeedSingleNeedsADefaultRoute(t *testing.T) {
+	t.Parallel()
+	in := &model.Interface{Name: "eth0", Enabled: true}
+	seed := func(string) (*model.Interface, []model.Gateway, error) { return in, nil, nil }
+	routes := func(v4, v6 map[string]netip.Addr) func() (map[string]netip.Addr, map[string]netip.Addr, error) {
+		return func() (map[string]netip.Addr, map[string]netip.Addr, error) { return v4, v6, nil }
+	}
+	gw4, gw6 := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("fe80::1")
+	for _, tc := range []struct {
+		name   string
+		routes func() (map[string]netip.Addr, map[string]netip.Addr, error)
+		ok     bool
+	}{
+		{"an IPv4 default route", routes(map[string]netip.Addr{"eth0": gw4}, nil), true},
+		{"an IPv6 default route", routes(nil, map[string]netip.Addr{"eth0": gw6}), true},
+		{"a default route on another link", routes(map[string]netip.Addr{"eth1": gw4}, nil), false},
+		{"no default route", routes(nil, nil), false},
+	} {
+		got, _, err := seedSingle("eth0", seed, tc.routes)
+		if tc.ok != (err == nil) || (err != nil && !strings.Contains(err.Error(), "eth0")) || (err == nil && got != in) {
+			t.Errorf("%s: %v, want ok=%v and an error that names the link", tc.name, err, tc.ok)
+		}
+	}
+	want := errors.New("no interface named eth9")
+	if _, _, err := seedSingle("eth9", func(string) (*model.Interface, []model.Gateway, error) { return nil, nil, want }, routes(nil, nil)); !errors.Is(err, want) {
+		t.Errorf("seed error = %v, want it passed on", err)
+	}
+	broken := errors.New("list routes")
+	if _, _, err := seedSingle("eth0", seed, func() (map[string]netip.Addr, map[string]netip.Addr, error) { return nil, nil, broken }); !errors.Is(err, broken) {
+		t.Errorf("routes error = %v, want it passed on", err)
+	}
+}

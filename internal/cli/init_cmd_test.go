@@ -1,0 +1,218 @@
+package cli
+
+import (
+	"bytes"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"ostiole/internal/model"
+	"ostiole/internal/store"
+)
+
+// seedWith has init read this link instead of the router's. Tests that use it
+// cannot run in parallel. The names asked about are collected in asked.
+func seedWith(t *testing.T, in model.Interface, gws []model.Gateway, err error) *[]string {
+	t.Helper()
+	asked := new([]string)
+	old := singleSeed
+	singleSeed = func(name string) (*model.Interface, []model.Gateway, error) {
+		*asked = append(*asked, name)
+		if err != nil {
+			return nil, nil, err
+		}
+		return &in, gws, nil
+	}
+	t.Cleanup(func() { singleSeed = old })
+	return asked
+}
+
+func cloudLink() (model.Interface, []model.Gateway) {
+	return model.Interface{
+			Name: "eth0", Enabled: true,
+			IPv4: model.IPv4{Mode: model.AddrStatic, Address: "192.0.2.10/24"},
+			IPv6: model.IPv6{Mode: model.AddrSLAAC, Token: "eui64"},
+		},
+		[]model.Gateway{{Name: "gw_eth0_v4", Enabled: true, Interface: "eth0", Address: "192.0.2.1"}}
+}
+
+// runInit runs ostiole init in dir. ssh-passwords is given so the router the
+// test runs on is not asked how it lets people in.
+func runInit(t *testing.T, dir string, args ...string) (string, error) {
+	t.Helper()
+	cmd := newRootCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs(append([]string{"--config-dir", dir, "init", "--ssh-passwords=true"}, args...))
+	err := cmd.Execute()
+	return out.String(), err
+}
+
+func mustLoad(t *testing.T, dir string) *model.Config {
+	t.Helper()
+	cfg, err := store.New(dir).Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func TestInitWithOneInterfaceKeepsTheLink(t *testing.T) {
+	in, gws := cloudLink()
+	asked := seedWith(t, in, gws, nil)
+	dir := t.TempDir()
+	out, err := runInit(t, dir, "--wan", "eth0")
+	if err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	if !slices.Equal(*asked, []string{"eth0"}) {
+		t.Errorf("the seed was asked about %v", *asked)
+	}
+	for _, want := range []string{
+		"kept on eth0: IPv4 static 192.0.2.10/24, gateway 192.0.2.1; IPv6 router advertisements (SLAAC), keeping the host part",
+		"the web UI (port ", ") and SSH (port 22) answer on eth0 from any address",
+		"the router's own lookups go to Quad9 (9.9.9.9, 149.112.112.112), unencrypted",
+		"next: ostiole check && ostiole apply",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	cfg := mustLoad(t, dir)
+	if len(cfg.Zones) != 1 || cfg.Zones[0].Name != "wan" || !cfg.Zones[0].AntiLockout.Enabled || len(cfg.Interfaces) != 1 || len(cfg.Rules) != 0 {
+		t.Errorf("config = %d zones %+v, %d interfaces, %d rules", len(cfg.Zones), cfg.Zones, len(cfg.Interfaces), len(cfg.Rules))
+	}
+	if want := listenPortOf(installedListen()); cfg.System.Management.WebPort != want {
+		t.Errorf("webPort = %d, want the installed daemon's %d", cfg.System.Management.WebPort, want)
+	}
+	if !cfg.System.Management.SSHPasswords {
+		t.Error("sshPasswords was not carried from the flag")
+	}
+}
+
+func TestInitWithOneInterfaceTakesServersAndSources(t *testing.T) {
+	in, gws := cloudLink()
+	seedWith(t, in, gws, nil)
+	dir := t.TempDir()
+	out, err := runInit(t, dir, "--wan", "eth0", "--hostname", "edge", "--management-from-wan",
+		"--dns-server", "192.0.2.53", "--dns-server", "192.0.2.54",
+		"--management-source", "203.0.113.0/24", "--management-source", "2001:db8:ffff::/48")
+	if err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"answer on eth0 only from 203.0.113.0/24, 2001:db8:ffff::/48 (if your address changes, the provider's console is the way back)",
+		"the router's own lookups go to 192.0.2.53, 192.0.2.54, unencrypted",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	cfg := mustLoad(t, dir)
+	if got := cfg.Zones[0].AntiLockout.Sources; !slices.Equal(got, []string{"203.0.113.0/24", "2001:db8:ffff::/48"}) {
+		t.Errorf("sources = %v", got)
+	}
+	if !slices.Equal(cfg.System.DNSServers, []string{"192.0.2.53", "192.0.2.54"}) || cfg.System.Hostname != "edge" {
+		t.Errorf("dnsServers %v hostname %q", cfg.System.DNSServers, cfg.System.Hostname)
+	}
+}
+
+func TestInitWithOneInterfaceOnAnIPv6OnlyLink(t *testing.T) {
+	seedWith(t, model.Interface{
+		Name: "eth0", Enabled: true,
+		IPv4: model.IPv4{Mode: model.AddrNone},
+		IPv6: model.IPv6{Mode: model.AddrStatic, Address: "2001:db8:2::10/64"},
+	}, []model.Gateway{{Name: "gw_eth0_v6", Enabled: true, Interface: "eth0", Address: "2001:db8:2::1"}}, nil)
+	out, err := runInit(t, t.TempDir(), "--wan", "eth0")
+	if err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	for _, want := range []string{"IPv4 none; IPv6 static 2001:db8:2::10/64, gateway 2001:db8:2::1", "Quad9 (2620:fe::fe, 2620:fe::9), unencrypted"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+// Every refusal leaves the directory without a configuration and never reads
+// the link.
+func TestInitRefusals(t *testing.T) {
+	in, gws := cloudLink()
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"neither interface", nil, "--lan or --wan is required"},
+		{"a lan without its address", []string{"--lan", "eth1", "--wan", "eth0"}, "--lan needs --lan-address"},
+		{"a lan address without a lan", []string{"--wan", "eth0", "--lan-address", "192.0.2.1/24"}, "--lan-address needs --lan"},
+		{"one interface with management from the wan off", []string{"--wan", "eth0", "--management-from-wan=false"}, "--management-from-wan cannot be off"},
+		{"one interface with services", []string{"--wan", "eth0", "--services"}, "--services needs --lan"},
+		{"one interface with a DNS service upstream", []string{"--wan", "eth0", "--dns-upstream", "192.0.2.53"}, "--dns-upstream is for the DNS service"},
+		{"servers with a lan", []string{"--lan", "eth1", "--lan-address", "192.0.2.1/24", "--dns-server", "192.0.2.53"}, "--dns-server and --management-source are for a router with one interface"},
+		{"sources with a lan", []string{"--lan", "eth1", "--lan-address", "192.0.2.1/24", "--management-source", "203.0.113.7"}, "--dns-server and --management-source are for a router with one interface"},
+		{"an everywhere source", []string{"--wan", "eth0", "--management-source", "0.0.0.0/0"}, "antiLockout"},
+		{"a resolver that is no address", []string{"--wan", "eth0", "--dns-server", "resolver.example.com"}, "dnsServers"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			asked := seedWith(t, in, gws, nil)
+			dir := t.TempDir()
+			out, err := runInit(t, dir, tc.args...)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q\n%s", err, tc.want, out)
+			}
+			if store.New(dir).Exists() {
+				t.Error("a refused init wrote a configuration")
+			}
+			if strings.HasPrefix(tc.want, "--") && len(*asked) != 0 {
+				t.Errorf("a flag refusal read the link %v", *asked)
+			}
+		})
+	}
+}
+
+func TestInitWithOneInterfaceNamesALinkThatCannotBeUsed(t *testing.T) {
+	seedWith(t, model.Interface{}, nil, errors.New("eth0 has no default route"))
+	dir := t.TempDir()
+	if out, err := runInit(t, dir, "--wan", "eth0"); err == nil || !strings.Contains(err.Error(), "eth0 has no default route") {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	if store.New(dir).Exists() {
+		t.Error("a refused init wrote a configuration")
+	}
+}
+
+func TestInitKeepsAnExistingConfiguration(t *testing.T) {
+	in, gws := cloudLink()
+	seedWith(t, in, gws, nil)
+	dir := t.TempDir()
+	if out, err := runInit(t, dir, "--wan", "eth0"); err != nil {
+		t.Fatalf("first init: %v\n%s", err, out)
+	}
+	if _, err := runInit(t, dir, "--wan", "eth0"); err == nil || !strings.Contains(err.Error(), "already has a configuration") {
+		t.Errorf("second init: %v, want a refusal", err)
+	}
+	if out, err := runInit(t, dir, "--wan", "eth0", "--force"); err != nil {
+		t.Errorf("init --force: %v\n%s", err, out)
+	}
+}
+
+// A router with a lan is written as before, without reading any link.
+func TestInitWithALanIsUnchanged(t *testing.T) {
+	in, gws := cloudLink()
+	asked := seedWith(t, in, gws, nil)
+	dir := t.TempDir()
+	out, err := runInit(t, dir, "--lan", "eth1", "--lan-address", "192.0.2.1/24", "--wan", "eth0", "--services")
+	if err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "kept on") || len(*asked) != 0 {
+		t.Errorf("a router with a lan printed what one interface keeps, or read a link %v:\n%s", *asked, out)
+	}
+	cfg := mustLoad(t, dir)
+	if len(cfg.Zones) != 2 || len(cfg.Interfaces) != 2 || !cfg.Services.DHCP.Enabled {
+		t.Errorf("config = %d zones, %d interfaces, dhcp %v", len(cfg.Zones), len(cfg.Interfaces), cfg.Services.DHCP.Enabled)
+	}
+}

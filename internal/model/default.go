@@ -2,7 +2,10 @@ package model
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"net/netip"
+	"slices"
 
 	"ostiole/internal/timezone"
 )
@@ -38,8 +41,9 @@ type StarterOptions struct {
 
 // Starter returns a sane first configuration: a lan zone with anti-lockout
 // and an allow-all rule, an external wan zone with DHCP, automatic outbound
-// NAT, and management on the web UI's port and 22. It is what `ostiole
-// init` writes.
+// NAT, and management on the web UI's port and 22. With management from the
+// WAN it also holds new connections to those ports to the connection flood
+// limit. It is what `ostiole init` writes.
 func Starter(o StarterOptions) *Config {
 	web := o.WebPort
 	if web == 0 {
@@ -92,6 +96,10 @@ func Starter(o StarterOptions) *Config {
 			BlockPrivate: !o.ManagementFromWAN,
 		})
 		cfg.Gateways = append(cfg.Gateways, Gateway{Name: GatewayNameFor(o.WAN), Enabled: true, Interface: o.WAN})
+		if o.ManagementFromWAN {
+			limit := DefaultSynFlood
+			cfg.Protection.SynFlood = &limit
+		}
 	}
 	if o.Services && o.LAN != "" {
 		if start, end, ok := DefaultPool(o.LANAddress); ok {
@@ -113,10 +121,88 @@ func Starter(o StarterOptions) *Config {
 	return cfg
 }
 
+// SingleOptions parameterise StarterSingle.
+type SingleOptions struct {
+	Hostname string
+	// Interface is the one link as it is addressed now. Its zone,
+	// description and private-source block are set by StarterSingle.
+	Interface Interface
+	// Gateways are the link's default routes. With none, the address-less
+	// gateway of a link that learns its route is added.
+	Gateways []Gateway
+	// WebPort is where the web UI listens; zero means DefaultWebPort.
+	WebPort uint16
+	// SSHPasswords allows a password at the SSH prompt, as Starter's does.
+	SSHPasswords bool
+	// DNSServers are where the router's own lookups go. Empty means Quad9
+	// in the family the interface has.
+	DNSServers []string
+	// ManagementSources limits the web UI and SSH to these addresses or
+	// networks. Empty means any address.
+	ManagementSources []string
+}
+
+// StarterSingle returns the first configuration of a router with one
+// interface: one external wan zone with anti-lockout on, the link as it is,
+// and nothing else. There is no lan, no rule and no DHCP, DNS or NTP
+// service. Private sources are let through, as the web UI may be reached
+// over a provider's private network, and new connections to the management
+// ports are held to the connection flood limit.
+func StarterSingle(o SingleOptions) (*Config, error) {
+	in := o.Interface
+	if in.Name == "" {
+		return nil, errors.New("the interface has no name")
+	}
+	hasV4 := in.IPv4.Mode != "" && in.IPv4.Mode != AddrNone
+	if !hasV4 && (in.IPv6.Mode == "" || in.IPv6.Mode == AddrNone) {
+		return nil, fmt.Errorf("interface %s has no addressing in either family", in.Name)
+	}
+	web := o.WebPort
+	if web == 0 {
+		web = DefaultWebPort
+	}
+	in.Zone, in.Description, in.Enabled, in.BlockPrivate = "wan", "", true, false
+	servers := slices.Clone(o.DNSServers)
+	switch {
+	case len(servers) > 0:
+	case hasV4:
+		servers = Quad9()
+	default:
+		servers = Quad9v6()
+	}
+	gateways := slices.Clone(o.Gateways)
+	if len(gateways) == 0 {
+		gateways = []Gateway{{Name: GatewayNameFor(in.Name), Enabled: true, Interface: in.Name}}
+	}
+	limit := DefaultSynFlood
+	return &Config{
+		Version: SchemaVersion,
+		System: System{
+			Hostname:   o.Hostname,
+			Timezone:   timezone.Default,
+			Management: Management{WebPort: web, SSHPort: 22, SSHPasswords: o.SSHPasswords},
+			DNSServers: servers,
+		},
+		Zones: []Zone{{
+			Name: "wan", Description: "Internet", External: true,
+			AntiLockout: AntiLockout{Enabled: true, Sources: slices.Clone(o.ManagementSources)},
+		}},
+		Interfaces: []Interface{in},
+		Gateways:   gateways,
+		Protection: Protection{SynFlood: &limit},
+		NAT:        NAT{Outbound: OutboundNAT{Mode: OutboundAutomatic}},
+	}, nil
+}
+
 // Quad9 is where a new router forwards the names it does not know. IPv4
 // only, which every router can reach.
 func Quad9() []string {
 	return []string{"9.9.9.9", "149.112.112.112"}
+}
+
+// Quad9v6 is Quad9 over IPv6, for a router that has no IPv4 address.
+func Quad9v6() []string {
+	return []string{"2620:fe::fe", "2620:fe::9"}
 }
 
 // DefaultPool picks a DHCP range inside the interface's subnet: hosts 100
