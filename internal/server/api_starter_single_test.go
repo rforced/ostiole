@@ -135,6 +135,22 @@ func TestStarterSingleOnAnIPv6OnlyLink(t *testing.T) {
 	}
 }
 
+// The router's own lookups go out by a family the link has a default route
+// in: an IPv4 address with no route beside a router-advertised IPv6 one
+// cannot reach Quad9 over IPv4.
+func TestStarterSingleSendsLookupsOutByTheRoutedFamily(t *testing.T) {
+	t.Parallel()
+	stub := staticLink()
+	stub.gws = nil
+	cfg := starterConfig(t, starterServer(t, stub), starterRequest{WAN: "eth0", ManagementFromWAN: true})
+	if !slices.Equal(cfg.System.DNSServers, []string{"2620:fe::fe", "2620:fe::9"}) {
+		t.Errorf("dnsServers = %v, want Quad9 over IPv6", cfg.System.DNSServers)
+	}
+	if len(cfg.Gateways) != 1 || cfg.Gateways[0].Address != "" {
+		t.Errorf("gateways = %+v, want the one the router advertisement gives", cfg.Gateways)
+	}
+}
+
 // A static address the seed found no gateway for has none to be reached by,
 // and the configuration that follows would not validate.
 func TestStarterSingleRefusesAStaticLinkWithNoGateway(t *testing.T) {

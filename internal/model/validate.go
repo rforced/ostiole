@@ -2194,11 +2194,15 @@ func (v *validator) pppoe(path string, in Interface) {
 // traffic by the other end: DHCP, a router advertisement, or a dialled
 // session all do that, a static address does not.
 func learnsGateway(in Interface) bool {
-	for _, m := range []AddrMode{in.IPv4.Mode, in.IPv6.Mode} {
-		switch m {
-		case AddrDHCP, AddrSLAAC, AddrPPP:
-			return true
-		}
+	return learnsRoute(in.IPv4.Mode) || learnsRoute(in.IPv6.Mode)
+}
+
+// learnsRoute reports whether an address mode is one whose other end says
+// where to send traffic.
+func learnsRoute(m AddrMode) bool {
+	switch m {
+	case AddrDHCP, AddrSLAAC, AddrPPP:
+		return true
 	}
 	return false
 }

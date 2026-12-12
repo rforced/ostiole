@@ -136,7 +136,7 @@ type SingleOptions struct {
 	// SSHPasswords allows a password at the SSH prompt, as Starter's does.
 	SSHPasswords bool
 	// DNSServers are where the router's own lookups go. Empty means Quad9
-	// in the family the interface has.
+	// in a family the interface has a default route in.
 	DNSServers []string
 	// ManagementSources limits the web UI and SSH to these addresses or
 	// networks. Empty means any address.
@@ -163,20 +163,21 @@ func StarterSingle(o SingleOptions) (*Config, error) {
 		web = DefaultWebPort
 	}
 	in.Zone, in.Description, in.Enabled, in.BlockPrivate = "wan", "", true, false
-	servers := slices.Clone(o.DNSServers)
-	switch {
-	case len(servers) > 0:
-	case hasV4:
-		servers = Quad9()
-	default:
-		servers = Quad9v6()
-	}
 	gateways := slices.Clone(o.Gateways)
 	if len(gateways) == 0 {
 		if !learnsGateway(in) {
 			return nil, fmt.Errorf("interface %s has a static address and no gateway; give the one it is reached through", in.Name)
 		}
 		gateways = []Gateway{{Name: GatewayNameFor(in.Name), Enabled: true, Interface: in.Name}}
+	}
+	routed4, routed6 := routedFamilies(in, gateways)
+	servers := slices.Clone(o.DNSServers)
+	switch {
+	case len(servers) > 0:
+	case routed4, !routed6 && hasV4:
+		servers = Quad9()
+	default:
+		servers = Quad9v6()
 	}
 	limit := DefaultSynFlood
 	return &Config{
@@ -196,6 +197,23 @@ func StarterSingle(o SingleOptions) (*Config, error) {
 		Protection: Protection{SynFlood: &limit},
 		NAT:        NAT{Outbound: OutboundNAT{Mode: OutboundAutomatic}},
 	}, nil
+}
+
+// routedFamilies says which families the interface has a default route in:
+// those it learns one for, and those a gateway of it names an address in.
+// An address in a family with no route is one the router's own lookups
+// cannot go out by.
+func routedFamilies(in Interface, gateways []Gateway) (v4, v6 bool) {
+	v4, v6 = learnsRoute(in.IPv4.Mode), learnsRoute(in.IPv6.Mode)
+	for _, g := range gateways {
+		if g.Interface != in.Name {
+			continue
+		}
+		if a, err := netip.ParseAddr(g.Address); err == nil {
+			v4, v6 = v4 || a.Is4(), v6 || a.Is6()
+		}
+	}
+	return v4, v6
 }
 
 // Quad9 is where a new router forwards the names it does not know. IPv4

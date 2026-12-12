@@ -68,6 +68,16 @@ func TestStarterSingle(t *testing.T) {
 		IPv4: IPv4{Mode: AddrDHCP},
 		IPv6: IPv6{Mode: AddrSLAAC},
 	}
+	both := Interface{
+		Name: "eth0", Enabled: true,
+		IPv4: IPv4{Mode: AddrStatic, Address: "192.0.2.10/24"},
+		IPv6: IPv6{Mode: AddrStatic, Address: "2001:db8:2::10/64"},
+	}
+	hetzner := Interface{
+		Name: "eth0", Enabled: true,
+		IPv4: IPv4{Mode: AddrDHCP},
+		IPv6: IPv6{Mode: AddrStatic, Address: "2001:db8:2::10/64"},
+	}
 
 	for _, tc := range []struct {
 		name     string
@@ -88,6 +98,21 @@ func TestStarterSingle(t *testing.T) {
 		{
 			name: "both dynamic gets the address-less gateway", opts: SingleOptions{Interface: dynamic},
 			dns: Quad9(), gateways: []Gateway{{Name: "gw_eth0", Enabled: true, Interface: "eth0"}}, web: DefaultWebPort,
+		},
+		{
+			name: "static IPv4 with no route beside a router-advertised IPv6 one gets Quad9 over IPv6",
+			opts: SingleOptions{Interface: static4},
+			dns:  Quad9v6(), gateways: []Gateway{{Name: "gw_eth0", Enabled: true, Interface: "eth0"}}, web: DefaultWebPort,
+		},
+		{
+			name: "static IPv4 with no route beside a static IPv6 gateway gets Quad9 over IPv6",
+			opts: SingleOptions{Interface: both, Gateways: []Gateway{gw6}},
+			dns:  Quad9v6(), gateways: []Gateway{gw6}, web: DefaultWebPort,
+		},
+		{
+			name: "IPv4 by DHCP beside a static IPv6 gateway gets Quad9 over IPv4",
+			opts: SingleOptions{Interface: hetzner, Gateways: []Gateway{{Name: "gw_eth0_v6", Enabled: true, Interface: "eth0", Address: "fe80::1"}}},
+			dns:  Quad9(), gateways: []Gateway{{Name: "gw_eth0_v6", Enabled: true, Interface: "eth0", Address: "fe80::1"}}, web: DefaultWebPort,
 		},
 		{
 			name: "sources, servers and a port as given",
