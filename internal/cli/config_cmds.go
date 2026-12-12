@@ -24,6 +24,7 @@ import (
 	"ostiole/internal/gateway"
 	"ostiole/internal/install"
 	"ostiole/internal/model"
+	"ostiole/internal/network"
 	"ostiole/internal/nft"
 	"ostiole/internal/policy"
 	"ostiole/internal/server"
@@ -85,9 +86,85 @@ func readConfigFile(path string) (*model.Config, error) {
 // replace it.
 var singleSeed = server.SeedSingle
 
+// discoverLinks lists the router's links for the SSH source check. Tests
+// replace it.
+var discoverLinks = network.Discover
+
+// sshClient reads the client and server addresses of the SSH session this
+// process runs in from $SSH_CONNECTION. It is false at the console.
+func sshClient() (client, server netip.Addr, ok bool) {
+	f := strings.Fields(os.Getenv("SSH_CONNECTION"))
+	if len(f) != 4 {
+		return netip.Addr{}, netip.Addr{}, false
+	}
+	c, err := netip.ParseAddr(f[0])
+	if err != nil {
+		return netip.Addr{}, netip.Addr{}, false
+	}
+	s, err := netip.ParseAddr(f[2])
+	if err != nil {
+		return netip.Addr{}, netip.Addr{}, false
+	}
+	return c.Unmap().WithZone(""), s.Unmap().WithZone(""), true
+}
+
+// guardSSHSource refuses a configuration whose management source list would
+// cut off the SSH session this command runs in, unless allow is set. The
+// session arrived on the link that carries the address it was sent to, which
+// is right for the usual one-address server and a good enough guess
+// otherwise; the ruleset judges it by that link's zone. fix says how to add
+// the address. At the console, or when the link cannot be found, it passes.
+func guardSSHSource(cfg *model.Config, allow bool, fix func(client netip.Addr) string) error {
+	if allow {
+		return nil
+	}
+	client, server, ok := sshClient()
+	if !ok || client.IsLoopback() {
+		return nil
+	}
+	limited := false
+	for _, z := range cfg.Zones {
+		limited = limited || (z.AntiLockout.Enabled && len(z.AntiLockout.Sources) > 0)
+	}
+	if !limited {
+		return nil
+	}
+	links, err := discoverLinks()
+	if err != nil {
+		return nil
+	}
+	arrival := ""
+	for _, l := range links {
+		for _, a := range l.Addresses {
+			p, err := netip.ParsePrefix(a)
+			if err != nil {
+				continue
+			}
+			if p.Addr() == client {
+				return nil
+			}
+			if p.Addr() == server && arrival == "" {
+				arrival = l.Name
+			}
+		}
+	}
+	for _, in := range cfg.Interfaces {
+		if !in.Enabled || in.Name != arrival {
+			continue
+		}
+		z, ok := cfg.Zone(in.Zone)
+		if !ok || !z.AntiLockout.Enabled || len(z.AntiLockout.Sources) == 0 || cfg.ManagementAdmitsOn(z.Name, client) {
+			return nil
+		}
+		return fmt.Errorf("your SSH session comes from %s, which the management sources of zone %s do not admit, so this would lock you out of the web UI and SSH (%s, or pass --allow-lockout to go on)",
+			client, z.Name, fix(client))
+	}
+	return nil
+}
+
 func newInitCmd(g *globals) *cobra.Command {
 	var opts model.StarterOptions
-	var force bool
+	var force, allowLockout bool
 	var dnsServers, sources []string
 	cmd := &cobra.Command{
 		Use:   "init",
@@ -99,7 +176,11 @@ saved as the boot ruleset; run "ostiole apply" to load it now.
 With --wan and no --lan it writes the configuration of a router with one
 interface instead: one external wan zone that keeps the address, gateway and
 IPv6 setting the link has now, with the web UI and SSH answering on it. It
-needs a link that has a global address and a default route.`,
+needs a link that has a global address and a default route.
+
+Over SSH it refuses a management source list that leaves out the address
+you are connected from, since the next boot would lock you out. Add the
+address with --management-source, or pass --allow-lockout.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			single, err := initIsSingle(cmd, opts, dnsServers, sources)
@@ -124,6 +205,10 @@ needs a link that has a global address and a default route.`,
 				}
 			} else {
 				cfg = model.Starter(opts)
+			}
+			err = guardSSHSource(cfg, allowLockout, func(c netip.Addr) string { return "add --management-source " + c.String() })
+			if err != nil {
+				return err
 			}
 			ruleset, err := nft.Render(cfg)
 			if err != nil {
@@ -154,6 +239,7 @@ needs a link that has a global address and a default route.`,
 	f.StringSliceVar(&dnsServers, "dns-server", nil, "where the router's own lookups go, repeatable; without --lan only (default Quad9 in the family the link has, unencrypted)")
 	f.StringSliceVar(&sources, "management-source", nil, "limit the web UI and SSH to this address or network, repeatable; without --lan only (default any address; a list needs an address of yours that does not change)")
 	f.BoolVar(&force, "force", false, "overwrite an existing configuration")
+	f.BoolVar(&allowLockout, "allow-lockout", false, "go on when the management sources leave out the address of your SSH session")
 	return cmd
 }
 
@@ -310,16 +396,25 @@ func newRenderCmd(g *globals) *cobra.Command {
 func newApplyCmd(g *globals) *cobra.Command {
 	src := &configSource{}
 	var timeout time.Duration
-	var yes bool
+	var yes, allowLockout bool
 	cmd := &cobra.Command{
 		Use:   "apply",
 		Short: "Load the configuration into the kernel with a confirmation window",
 		Long: `Applies the ruleset, then waits for you to press Enter. If you do not confirm
 within the timeout (for example because the change cut your session), the
-previous ruleset is restored automatically. Use --yes to commit immediately.`,
+previous ruleset is restored automatically. Use --yes to commit immediately.
+
+Over SSH it refuses a configuration whose management source list leaves out
+the address you are connected from; --allow-lockout goes on anyway.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, base, err := src.load(g.store())
+			if err != nil {
+				return err
+			}
+			err = guardSSHSource(cfg, allowLockout, func(c netip.Addr) string {
+				return "add " + c.String() + " to the zone's management sources"
+			})
 			if err != nil {
 				return err
 			}
@@ -352,6 +447,7 @@ previous ruleset is restored automatically. Use --yes to commit immediately.`,
 	src.addFlags(cmd)
 	cmd.Flags().DurationVar(&timeout, "confirm-timeout", 60*time.Second, "how long to wait for confirmation before reverting")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "commit immediately without a confirmation window")
+	cmd.Flags().BoolVar(&allowLockout, "allow-lockout", false, "go on when the management sources leave out the address of your SSH session")
 	return cmd
 }
 
