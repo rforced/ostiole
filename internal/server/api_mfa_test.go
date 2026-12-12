@@ -512,6 +512,34 @@ func TestSettingUpAnAuthenticatorApp(t *testing.T) {
 	}
 }
 
+// A setup whose save failed is still there once the store can be written, so
+// the app that already holds the secret does not have to be set up again.
+func TestASetupWhoseSaveFailedStaysForAnotherTry(t *testing.T) {
+	s, _ := newStoreSite(t, false)
+	made := jsonOf[struct {
+		Secret string `json:"secret"`
+	}](t, s.expect(t, http.StatusOK, "", http.MethodPost, "/api/v1/auth/mfa/totp/start", nil))
+	confirm := func(steps int64) (*http.Response, []byte) {
+		return s.call(t, "", http.MethodPost, "/api/v1/auth/mfa/totp/confirm", map[string]string{"code": codeAt(t, made.Secret, steps)})
+	}
+
+	mend := breakStore(t, s.dir)
+	resp, raw := confirm(0)
+	mend()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("confirm while the store could not be saved: %d %s", resp.StatusCode, raw)
+	}
+	if s.as.HasMFA("admin") {
+		t.Fatal("the app was on after a failed save")
+	}
+	if resp, raw := confirm(1); resp.StatusCode != http.StatusNoContent {
+		t.Errorf("confirm once the store was back: %d %s", resp.StatusCode, raw)
+	}
+	if !s.as.HasMFA("admin") {
+		t.Error("the app is off")
+	}
+}
+
 func TestAPasskeyNeedsTheAppAndAName(t *testing.T) {
 	t.Parallel()
 	s := newFactorSite(t)

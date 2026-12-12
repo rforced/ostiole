@@ -816,8 +816,8 @@ type totpConfirmRequest struct {
 }
 
 // totpConfirm turns the authenticator app on once it shows a code the secret
-// from totpStart gives. A wrong code leaves the secret for another try: the
-// app has it already.
+// from totpStart gives. A wrong code, or a write that failed, leaves the secret
+// for another try: the app has it already.
 func (a *api) totpConfirm(w http.ResponseWriter, r *http.Request) error {
 	sess, err := a.current(r)
 	if err != nil {
@@ -844,9 +844,8 @@ func (a *api) totpConfirm(w http.ResponseWriter, r *http.Request) error {
 	// One write turns the app on and spends the code that proved the setup,
 	// so it cannot also sign in.
 	if err := a.auth.ConfirmTOTP(sess.Username, secret, step, time.Now()); err != nil {
+		a.auth.SetChallenge(key, kept)
 		if storeUnreadable(w, err) {
-			// Kept for another try once the file can be read, as for a wrong code.
-			a.auth.SetChallenge(key, kept)
 			return nil
 		}
 		return err
