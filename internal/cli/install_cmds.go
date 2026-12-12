@@ -105,7 +105,7 @@ want of --yes.`,
 
 			bootstrap := !g.store().Exists() && !rulesetExists(g.configDir)
 			firewalls := conflictingFirewalls(ctx, sc)
-			owned := networkOwned(g.configDir)
+			owned := networkOwned(ctx, g.configDir, sc, install.ExecRunner{})
 			// What this router has already decided. `ostiole repair` runs
 			// this command again, so anything installed from a default here
 			// would quietly undo a setting the configuration holds.
@@ -346,10 +346,12 @@ func conflictingFirewalls(ctx context.Context, sc install.Systemctl) []string {
 	return out
 }
 
-// networkOwned reports whether a handover has already happened.
-func networkOwned(dir string) bool {
+// networkOwned reports whether Ostiole has the addresses: a handover was
+// made, networkd holds it, and no revert is waiting to undo it.
+func networkOwned(ctx context.Context, dir string, sc install.Systemctl, run install.Runner) bool {
 	rec, err := install.LoadTakeoverRecord(dir)
-	return err == nil && rec != nil
+	return err == nil && rec != nil &&
+		install.HandoverHolds(ctx, sc, rec.Managers) && !install.RevertInFlight(ctx, run)
 }
 
 // addressesKept polls until every global address that was there before is
@@ -540,8 +542,8 @@ type networkTakeoverOptions struct {
 
 // Transient unit names for the detached switch.
 const (
-	takeoverUnit = "ostiole-network-takeover"
-	revertUnit   = "ostiole-network-revert-now"
+	takeoverUnit = install.TakeoverUnit
+	revertUnit   = install.RevertNowUnit
 )
 
 // detach re-runs this command inside a transient systemd unit so that

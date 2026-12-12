@@ -1096,6 +1096,12 @@ func tail(out []byte) string {
 // unless it is confirmed in time.
 const RevertTimerUnit = "ostiole-network-revert"
 
+// The transient units the detached switch and the detached revert run in.
+const (
+	TakeoverUnit  = "ostiole-network-takeover"
+	RevertNowUnit = "ostiole-network-revert-now"
+)
+
 // TakeoverRecord remembers what the network takeover replaced so it can
 // be undone. It lives in the config directory.
 type TakeoverRecord struct {
@@ -1250,6 +1256,28 @@ func CancelNetworkRevert(ctx context.Context, run Runner) bool {
 	armed := err == nil && strings.TrimSpace(string(out)) == "active"
 	_, _ = run.Run(ctx, "systemctl", "stop", RevertTimerUnit+".timer")
 	return armed
+}
+
+// RevertInFlight reports whether a handover can still be undone or is being
+// undone: the revert timer is armed, or the switch, the timer's revert or a
+// manual revert is running. While it is true the replaced managers'
+// packages stay.
+func RevertInFlight(ctx context.Context, run Runner) bool {
+	for _, unit := range []string{
+		RevertTimerUnit + ".timer", RevertTimerUnit + ".service",
+		RevertNowUnit + ".service", TakeoverUnit + ".service",
+	} {
+		out, _ := run.Run(ctx, "systemctl", "is-active", unit)
+		// A warning about the unit file can come before the state.
+		fields := strings.Fields(string(out))
+		if len(fields) == 0 {
+			continue
+		}
+		if state := fields[len(fields)-1]; state == "active" || state == "activating" {
+			return true
+		}
+	}
+	return false
 }
 
 // CloudInitDropIn stops cloud-init from rendering network configuration

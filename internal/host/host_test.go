@@ -195,11 +195,15 @@ func TestStatusReadsTheRouter(t *testing.T) {
 	}
 }
 
-// Once the handover has happened the record is what the report reads, so
-// a masked manager is named as retired rather than as competing.
+// Once the handover has happened and networkd holds it, the record is what
+// the report reads, so a masked manager is named as retired rather than as
+// competing.
 func TestStatusFollowsTheTakeoverRecord(t *testing.T) {
 	t.Parallel()
-	d := testDeps(t, &fakeUnits{enabled: map[string]string{install.NetworkdUnit: "enabled"}})
+	d := testDeps(t, &fakeUnits{
+		enabled: map[string]string{install.NetworkdUnit: "enabled"},
+		active:  map[string]string{install.NetworkdUnit: "active"},
+	})
 	if err := install.SaveTakeoverRecord(d.Dir, install.TakeoverRecord{Managers: []string{"NetworkManager"}}); err != nil {
 		t.Fatal(err)
 	}

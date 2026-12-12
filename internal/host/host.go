@@ -232,7 +232,11 @@ func networkState(ctx context.Context, d Deps) NetworkState {
 			}
 		}
 	}
-	if rec, err := install.LoadTakeoverRecord(d.Dir); err == nil && rec != nil {
+	// A record alone is not ownership: a revert leaves it behind with the
+	// old manager running again, and while one is armed networkd may be
+	// about to lose the addresses.
+	if rec, err := install.LoadTakeoverRecord(d.Dir); err == nil && rec != nil && d.Units != nil &&
+		install.HandoverHolds(ctx, d.Units, rec.Managers) && !install.RevertInFlight(ctx, d.run()) {
 		st.Owned, st.Managers = true, rec.Managers
 	}
 	if !st.Owned && d.Units != nil {
