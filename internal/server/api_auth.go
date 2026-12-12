@@ -336,6 +336,10 @@ var (
 	errNotItsHandle  = errors.New("the passkey answered for another account")
 )
 
+// The write a passkey sign-in ends with, as a variable so that a test can
+// change the account after the handler's checks and before the write.
+var passkeyUsed = (*auth.Service).PasskeyUsed
+
 // refusal is a sign-in step turned down in its own words. It answers 401 as
 // errUnauthorized does.
 type refusal struct{ err error }
@@ -613,16 +617,26 @@ func (a *api) loginPasskey(w http.ResponseWriter, r *http.Request) error {
 		a.auth.FailPending(req.Pending, remoteIP(r))
 		return a.refused(r, user, &refusal{fmt.Errorf("passkey refused: %w", err)})
 	}
-	if err := a.auth.PasskeyUsed(user, key.ID, got.SignCount, time.Now()); err != nil {
-		if errors.Is(err, auth.ErrNoSuchPasskey) || errors.Is(err, auth.ErrNoSuchUser) {
-			return errUnauthorized
-		}
-		if storeUnreadable(w, err) {
-			return nil
-		}
-		return err
+	if err := passkeyUsed(a.auth, user, key.ID, got.SignCount, time.Now()); err != nil {
+		return a.passkeyNotRecorded(w, r, req.Pending, user, err)
 	}
 	return a.finishSignIn(w, r, req.Pending, "")
+}
+
+// passkeyNotRecorded answers a passkey whose use the store would not take. A
+// count that did not rise lost a race with another sign-in, and is refused as
+// VerifyAssertion refuses a counter that stood still.
+func (a *api) passkeyNotRecorded(w http.ResponseWriter, r *http.Request, pending, user string, err error) error {
+	switch {
+	case errors.Is(err, auth.ErrPasskeyCounter):
+		a.auth.FailPending(pending, remoteIP(r))
+		return a.refused(r, user, &refusal{fmt.Errorf("passkey refused: %w", webauthn.ErrCounter)})
+	case errors.Is(err, auth.ErrNoSuchPasskey), errors.Is(err, auth.ErrNoSuchUser):
+		return errUnauthorized
+	case storeUnreadable(w, err):
+		return nil
+	}
+	return err
 }
 
 // passkeyAlone finishes a sign-in that named no account. The passkey names
@@ -653,14 +667,8 @@ func (a *api) passkeyAlone(w http.ResponseWriter, r *http.Request, pending, id s
 		a.auth.FailPending(pending, remoteIP(r))
 		return a.refused(r, user, &refusal{fmt.Errorf("passkey refused: %w", err)})
 	}
-	if err := a.auth.PasskeyUsed(user, key.ID, got.SignCount, time.Now()); err != nil {
-		if errors.Is(err, auth.ErrNoSuchPasskey) || errors.Is(err, auth.ErrNoSuchUser) {
-			return errUnauthorized
-		}
-		if storeUnreadable(w, err) {
-			return nil
-		}
-		return err
+	if err := passkeyUsed(a.auth, user, key.ID, got.SignCount, time.Now()); err != nil {
+		return a.passkeyNotRecorded(w, r, pending, user, err)
 	}
 	sess, err := a.auth.ResolvePasskeyFrom(pending, user, handle, key.ID, clientOf(r))
 	if err != nil {

@@ -620,6 +620,70 @@ func TestFiveBadPasskeysEndTheSignIn(t *testing.T) {
 	}
 }
 
+// failuresCounted checks that the address has had exactly one failure
+// counted since the test began: four more do not block it, a fifth does.
+func failuresCounted(t *testing.T, as *auth.Service, address string) {
+	t.Helper()
+	for range auth.MaxFailures - 2 {
+		as.FailPending("none", address)
+	}
+	if as.Blocked(address) {
+		t.Error("the address is blocked with more than one failure counted")
+	}
+	as.FailPending("none", address)
+	if !as.Blocked(address) {
+		t.Error("the refusal was not counted as a failure")
+	}
+}
+
+// A count that rose under the sign-in, between the check and the write, is
+// refused as a counter that stood still is. The store does not move a count
+// on cue, so the write is swapped for one that raises it first. These tests
+// are not parallel because they swap a variable.
+func TestAPasskeyCountThatLostARaceIsRefused(t *testing.T) {
+	rows := []struct {
+		name   string
+		signIn func(t *testing.T, s *factorSite, key *webauthntest.Authenticator) (*http.Response, []byte)
+	}{
+		{"after the password", func(t *testing.T, s *factorSite, key *webauthntest.Authenticator) (*http.Response, []byte) {
+			return s.passkeySignIn(t, s.asked(t, passkeyHost).Token, passkeyOrigin, key)
+		}},
+		{"a passkey alone", func(t *testing.T, s *factorSite, key *webauthntest.Authenticator) (*http.Response, []byte) {
+			return s.passkeyAloneSignIn(t, s.start(t), key)
+		}},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			s := newFactorSite(t)
+			s.enableTOTP(t, "admin")
+			key := webauthntest.New("es256")
+			added := s.addPasskey(t, "Phone", key)
+			s.signOut(t)
+			key.SignCount = 1
+
+			was := passkeyUsed
+			t.Cleanup(func() { passkeyUsed = was })
+			passkeyUsed = func(svc *auth.Service, user, id string, count uint32, at time.Time) error {
+				if err := svc.PasskeyUsed(user, id, 5, at); err != nil {
+					t.Error(err)
+				}
+				return was(svc, user, id, count, at)
+			}
+			resp, raw := row.signIn(t, s, key)
+			if want := "passkey refused: " + webauthn.ErrCounter.Error(); resp.StatusCode != http.StatusUnauthorized || errorOf(raw) != want || sessionCookieOf(resp) != nil {
+				t.Errorf("a count that lost a race: %d %s, want 401 %q and no session", resp.StatusCode, raw, want)
+			}
+			if got := s.as.Passkeys("admin"); len(got) != 1 || got[0].ID != added.ID || got[0].SignCount != 5 {
+				t.Errorf("passkeys after the refusal: %+v, want the count the other write left", got)
+			}
+			if n := len(s.events(t, audit.SignIn)); n != 0 {
+				t.Errorf("%d sign-ins recorded", n)
+			}
+			failuresCounted(t, s.as, "127.0.0.1")
+		})
+	}
+}
+
 func TestRemovingAPasskey(t *testing.T) {
 	t.Parallel()
 	s := newFactorSite(t)

@@ -241,6 +241,56 @@ func TestPasskeysAreAddedListedUsedAndRemoved(t *testing.T) {
 	}
 }
 
+// A sign count that does not rise is a copy of the passkey, as in
+// webauthn.VerifyAssertion; the store checks it again under its lock, since
+// the handler read the stored count before. A key that counts nothing passes.
+func TestAPasskeyCountMustRise(t *testing.T) {
+	t.Parallel()
+	type use struct {
+		count   uint32
+		refused bool
+		stored  uint32
+	}
+	rows := []struct {
+		name string
+		uses []use
+	}{
+		{"rising", []use{{5, false, 5}, {7, false, 7}}},
+		{"lower than the stored one", []use{{5, false, 5}, {7, false, 7}, {6, true, 7}}},
+		{"equal to the stored one", []use{{7, false, 7}, {7, true, 7}}},
+		{"a key that counts nothing", []use{{0, false, 0}, {0, false, 0}}},
+		{"back to zero", []use{{3, false, 3}, {0, true, 3}}},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
+			s, now := withAccounts(t, "admin")
+			if err := s.EnableTOTP("admin", testSecret, *now); err != nil {
+				t.Fatal(err)
+			}
+			desk := testPasskey("desk")
+			if err := s.AddPasskey("admin", desk); err != nil {
+				t.Fatal(err)
+			}
+			for i, u := range row.uses {
+				before := s.Passkeys("admin")[0]
+				*now = now.Add(time.Minute)
+				err := s.PasskeyUsed("admin", desk.ID, u.count, *now)
+				if u.refused != errors.Is(err, ErrPasskeyCounter) || (!u.refused && err != nil) {
+					t.Errorf("use %d, count %d: %v, refused want %v", i+1, u.count, err, u.refused)
+				}
+				got := s.Passkeys("admin")[0]
+				if got.SignCount != u.stored {
+					t.Errorf("use %d, count %d: stored %d, want %d", i+1, u.count, got.SignCount, u.stored)
+				}
+				if u.refused && !got.LastUsed.Equal(before.LastUsed) {
+					t.Errorf("use %d: a refused count moved LastUsed to %v", i+1, got.LastUsed)
+				}
+			}
+		})
+	}
+}
+
 func TestClearingMFA(t *testing.T) {
 	t.Parallel()
 	s, now := withAccounts(t, "admin", "watcher")

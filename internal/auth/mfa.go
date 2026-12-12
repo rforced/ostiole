@@ -41,13 +41,14 @@ type Passkey struct {
 
 // Errors MFA can produce.
 var (
-	ErrTOTPFirst     = errors.New("set up an authenticator app before adding a passkey")
-	ErrCodeUsed      = errors.New("that code was used already")
-	ErrNoSuchPasskey = errors.New("no such passkey")
-	ErrNoMFA         = errors.New("this account has no multi-factor authentication")
-	ErrPasskeyExists = errors.New("that passkey is already registered")
-	ErrPendingGone   = errors.New("that sign-in timed out; enter the password again")
-	errNoPending     = errors.New("could not start the second step of the sign-in")
+	ErrTOTPFirst      = errors.New("set up an authenticator app before adding a passkey")
+	ErrCodeUsed       = errors.New("that code was used already")
+	ErrNoSuchPasskey  = errors.New("no such passkey")
+	ErrNoMFA          = errors.New("this account has no multi-factor authentication")
+	ErrPasskeyExists  = errors.New("that passkey is already registered")
+	ErrPasskeyCounter = errors.New("the passkey's sign count did not increase")
+	ErrPendingGone    = errors.New("that sign-in timed out; enter the password again")
+	errNoPending      = errors.New("could not start the second step of the sign-in")
 )
 
 var (
@@ -375,11 +376,16 @@ func (s *Service) PasskeysOn(rpID string) bool {
 }
 
 // PasskeyUsed records a sign-in with a passkey: its new sign count and when.
+// The count must rise above the stored one unless both are zero, which is
+// webauthn.VerifyAssertion's rule checked again under the lock.
 func (s *Service) PasskeyUsed(username, id string, signCount uint32, at time.Time) error {
 	return s.edit(username, func(u *User) error {
 		i := slices.IndexFunc(u.Passkeys, func(k Passkey) bool { return k.ID == id })
 		if i < 0 {
 			return ErrNoSuchPasskey
+		}
+		if stored := u.Passkeys[i].SignCount; (stored != 0 || signCount != 0) && signCount <= stored {
+			return ErrPasskeyCounter
 		}
 		keys := slices.Clone(u.Passkeys)
 		keys[i].SignCount, keys[i].LastUsed = signCount, at
