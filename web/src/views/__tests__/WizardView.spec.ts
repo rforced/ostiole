@@ -257,7 +257,7 @@ describe('WizardView single interface', () => {
     await preview(w)
     const items = w.findAll('li').map((li) => li.text())
     expect(items.filter((t) => t.startsWith('Zone '))).toEqual([
-      'Zone wan: Internet, external, anti-lockout on',
+      'Zone wan: Internet, external (outbound NAT), anti-lockout on',
     ])
     expect(items.some((t) => t.startsWith('Rule '))).toBe(false)
     expect(items).toContain('DNS servers: 9.9.9.9, 149.112.112.112')

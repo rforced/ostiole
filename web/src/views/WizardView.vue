@@ -404,8 +404,7 @@ const openFrom = computed(() => {
       <ul class="list-disc space-y-1 pl-5">
         <li v-for="z in preview.zones" :key="z.name">
           Zone <span class="font-mono">{{ z.name }}</span
-          >: {{ z.description
-          }}<span v-if="z.external">, external<span v-if="!single"> (outbound NAT)</span></span
+          >: {{ z.description }}<span v-if="z.external">, external (outbound NAT)</span
           ><span v-if="config.antiLockoutOn(z)">, anti-lockout on</span>
         </li>
         <li v-for="i in preview.interfaces" :key="i.name">
