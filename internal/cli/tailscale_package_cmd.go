@@ -178,14 +178,17 @@ func (p *tsPackage) install(ctx context.Context) error {
 	})
 }
 
-// scriptValue is the first `key=value` line the script printed.
+// scriptValue is the last `key=value` line the script printed, from the start
+// of a line. The script reports at its end, so a package manager's own output
+// that looks like one comes before it and loses.
 func scriptValue(printed, key string) string {
+	value := ""
 	for line := range strings.SplitSeq(printed, "\n") {
-		if v, ok := strings.CutPrefix(strings.TrimSpace(line), key+"="); ok {
-			return v
+		if v, ok := strings.CutPrefix(strings.TrimRight(line, " \t\r"), key+"="); ok {
+			value = v
 		}
 	}
-	return ""
+	return value
 }
 
 // remove takes the private parts first: the daemon stops, the node logs out,

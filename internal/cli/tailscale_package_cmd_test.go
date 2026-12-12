@@ -524,15 +524,36 @@ func TestTailscalePackageRepo(t *testing.T) {
 }
 
 func TestScriptValue(t *testing.T) {
-	out := "noise source=ignored\n  version=1.2.3 \nsource=tailscale\nsource=second\n"
+	out := "noise source=ignored\n  version=0.0.1\nversion=1.2.3 \nsource=tailscale\r\n"
 	if got := scriptValue(out, "source"); got != "tailscale" {
 		t.Errorf("source = %q", got)
 	}
 	if got := scriptValue(out, "version"); got != "1.2.3" {
-		t.Errorf("version = %q", got)
+		t.Errorf("version = %q: an indented line is not the script's", got)
 	}
 	if got := scriptValue(out, "repo"); got != "" {
 		t.Errorf("repo = %q", got)
+	}
+}
+
+// A package manager's output comes before what the script reports at its
+// end, so a line of it that looks like a report must not win.
+func TestScriptValueTakesTheLastLine(t *testing.T) {
+	out := "Setting up tailscale\nsource=ignored\nversion=0.0.1\nunpacking\nsource=tailscale\nversion=1.106.5\n"
+	if got := scriptValue(out, "source"); got != "tailscale" {
+		t.Errorf("source = %q", got)
+	}
+	if got := scriptValue(out, "version"); got != "1.106.5" {
+		t.Errorf("version = %q", got)
+	}
+
+	f := newTSFixture(t)
+	f.printed = "source=ignored\nversion=0.0.1\nsource=tailscale\nversion=1.106.5\n"
+	if err := f.p.install(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if doc := f.doc(); doc.Source != "tailscale" || doc.Version != "1.106.5" {
+		t.Errorf("package.json = %+v", doc)
 	}
 }
 
