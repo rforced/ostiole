@@ -75,25 +75,26 @@ cat /tmp/plan.txt
 grep -q "nftables" /tmp/plan.txt || fail "the plan does not install nftables"
 grep -qi "miniupnpd\|no UPnP" /tmp/plan.txt || fail "the plan says nothing about UPnP"
 [ ! -e /usr/local/bin/ostiole ] || fail "--dry-run installed a binary"
-! grep -q "tailscale" /tmp/plan.txt || fail "the plan offers Tailscale to a router that did not ask"
+! grep -q "tailscale" /tmp/plan.txt || fail "the plan names Tailscale, which is not the installer's to install"
 # A container shares the host's /sys, so a workstation with a wifi card
 # finds one in here. The assertion means something only where there is none.
 if ! has_wifi; then
 	! grep -q "^  wireless: " /tmp/plan.txt || fail "the plan offers wireless to a router with no card"
 fi
 
-step "the plan names Tailscale when it is asked for"
-if ! OSTIOLE_BASE_URL="$BASE" sh /tmp/install.sh --dry-run --with-tailscale >/tmp/plan-ts.txt 2>&1; then
-	cat /tmp/plan-ts.txt
-	fail "install.sh --dry-run --with-tailscale failed"
-fi
-grep -q "^  tailscale: " /tmp/plan-ts.txt ||
-	{ cat /tmp/plan-ts.txt; fail "the plan does not say where Tailscale comes from"; }
-# Every distribution but Arch takes it from Tailscale's own repository.
-if [ "$(manager)" != pacman ]; then
-	grep -q "^  tailscale: tailscale from pkgs.tailscale.com" /tmp/plan-ts.txt ||
-		{ cat /tmp/plan-ts.txt; fail "the plan does not name Tailscale's repository"; }
-fi
+step "the removed Tailscale flag is refused before anything changes"
+# Handed on to `ostiole install` it would fail there, with the packages and
+# the binary already on the router.
+for extra in "--dry-run" "--yes"; do
+	if OSTIOLE_BASE_URL="$BASE" OSTIOLE_NO_INSTALL=1 sh /tmp/install.sh $extra --with-tailscale >/tmp/plan-ts.txt 2>&1; then
+		cat /tmp/plan-ts.txt
+		fail "install.sh $extra --with-tailscale was accepted"
+	fi
+	grep -q "^--with-tailscale is gone: " /tmp/plan-ts.txt ||
+		{ cat /tmp/plan-ts.txt; fail "the refusal of $extra --with-tailscale does not name the flag"; }
+	! grep -q "^Ostiole will:" /tmp/plan-ts.txt || fail "$extra --with-tailscale printed a plan before refusing"
+	[ ! -e /usr/local/bin/ostiole ] || fail "$extra --with-tailscale still placed a binary"
+done
 
 step "the plan names the wireless packages when they are asked for"
 if ! OSTIOLE_BASE_URL="$BASE" sh /tmp/install.sh --dry-run --with-wireless >/tmp/plan-wifi.txt 2>&1; then

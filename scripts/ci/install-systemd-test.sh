@@ -503,37 +503,17 @@ assert_router "repair"
 
 tailscale_key_check
 
-step "ostiole repair --tailscale adds the tailnet daemon"
-ostiole repair --yes --tailscale >/tmp/tailscale.log 2>&1 ||
-	{ cat /tmp/tailscale.log; fail "ostiole repair --tailscale failed"; }
-no_warnings /tmp/tailscale.log
+step "ostiole repair --tailscale is refused before anything runs"
+if ostiole repair --yes --tailscale >/tmp/tailscale.log 2>&1; then
+	cat /tmp/tailscale.log
+	fail "ostiole repair accepted the removed --tailscale flag"
+fi
+grep -q 'unknown flag' /tmp/tailscale.log ||
+	{ cat /tmp/tailscale.log; fail "the refusal does not say the flag is unknown"; }
+! pkg_present tailscale || fail "a refused repair installed Tailscale"
 
-assert_tailscale "tailscale"
-assert_router "tailscale"
-
-step "a plain repair keeps Tailscale and its repository"
-ostiole repair --yes >/tmp/repair2.log 2>&1 ||
-	{ cat /tmp/repair2.log; fail "the repair after --tailscale failed"; }
-no_warnings /tmp/repair2.log
-
-assert_tailscale "plain repair"
-assert_router "plain repair"
-
-step "ostiole tailscale-package remove takes the package, its repository and the node off, twice"
-for n in 1 2; do
-	ostiole tailscale-package remove >"/tmp/ts-remove$n.log" 2>&1 ||
-		{ cat "/tmp/ts-remove$n.log"; fail "ostiole tailscale-package remove failed (run $n)"; }
-done
-assert_no_tailscale "remove"
-! systemctl cat ostiole-tailscaled.service >/dev/null 2>&1 ||
-	fail "ostiole-tailscaled.service is still written"
-[ ! -e /var/lib/tailscale ] && [ ! -e /var/cache/tailscale ] ||
-	fail "the node's state is still on the router"
-assert_unmasked "remove"
-assert_router "remove"
-
-# The cases below need a router that has no Tailscale, which is what the
-# removal left. Arch has no repository to get wrong, and no key.
+# The first cases need a router that has no Tailscale, which this one has not
+# yet. Arch has no repository to get wrong, and no key.
 case "$(manager)" in
 pacman) ;;
 *)
@@ -703,8 +683,23 @@ pkg_present tailscale || fail "the refused removal took the package anyway"
 state=$(systemctl is-enabled tailscaled.service 2>&1 || true)
 [ "$state" = masked ] || fail "tailscaled.service is $state after a refused removal, want masked"
 
+step "ostiole tailscale-package remove takes the package, its repository and the node off, twice"
+for n in 1 2; do
+	ostiole tailscale-package remove >"/tmp/ts-remove$n.log" 2>&1 ||
+		{ cat "/tmp/ts-remove$n.log"; fail "ostiole tailscale-package remove failed (run $n)"; }
+done
+assert_no_tailscale "remove"
+! systemctl cat ostiole-tailscaled.service >/dev/null 2>&1 ||
+	fail "ostiole-tailscaled.service is still written"
+[ ! -e /var/lib/tailscale ] && [ ! -e /var/cache/tailscale ] ||
+	fail "the node's state is still on the router"
+assert_unmasked "remove"
+assert_router "remove"
+
 step "a removal on a router with no Ostiole repository file still succeeds"
 # The shape of a router that got its package some other way.
+ostiole tailscale-package install >/tmp/ts-install3.log 2>&1 ||
+	{ cat /tmp/ts-install3.log; fail "ostiole tailscale-package install failed"; }
 for f in /etc/yum.repos.d/ostiole-tailscale.repo /etc/apt/sources.list.d/ostiole-tailscale.sources; do
 	rm -f "$f"
 done

@@ -15,7 +15,7 @@ import (
 )
 
 func newRepairCmd(_ *globals) *cobra.Command {
-	var yes, dryRun, tailscale, openvpn, wireless, proxy, noVerify bool
+	var yes, dryRun, openvpn, wireless, proxy, noVerify bool
 	cmd := &cobra.Command{
 		Use:   "repair",
 		Short: "Reinstall packages and units the way install does",
@@ -25,11 +25,11 @@ and updaters it replaces come off again. An existing ruleset, configuration
 and network handover are left alone.
 
 Run it on a router whose packages were changed by hand, or if the session
-dropped during the first install. --tailscale adds tailscaled and its unit;
---openvpn adds OpenVPN, its unit and, where the kernel lacks it, the data
-channel module; --wireless adds hostapd, iw and the firmware for the card in this router;
---proxy adds the reverse proxy sidecar, and --no-verify fetches it without
-checking the release signature.`,
+dropped during the first install. --openvpn adds OpenVPN, its unit and,
+where the kernel lacks it, the data channel module; --wireless adds hostapd,
+iw and the firmware for the card in this router; --proxy adds the reverse
+proxy sidecar, and --no-verify fetches it without checking the release
+signature. Tailscale is installed when it is turned on under VPN › Tailscale.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := requireRoot(); err != nil {
@@ -41,9 +41,6 @@ checking the release signature.`,
 			}
 			if dryRun {
 				args = append(args, "--dry-run")
-			}
-			if tailscale {
-				args = append(args, "--with-tailscale")
 			}
 			if openvpn {
 				args = append(args, "--with-openvpn")
@@ -62,7 +59,6 @@ checking the release signature.`,
 	}
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "do not ask for confirmation")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print the plan and change nothing")
-	cmd.Flags().BoolVar(&tailscale, "tailscale", false, "install Tailscale as well, from its own repository where a distribution packages none")
 	cmd.Flags().BoolVar(&openvpn, "openvpn", false, "install OpenVPN as well, with the kernel's data channel where the distribution has none")
 	cmd.Flags().BoolVar(&wireless, "wireless", false, "install what a wifi card needs as well, whether or not this router has one")
 	cmd.Flags().BoolVar(&proxy, "proxy", false, "install the reverse proxy as well")

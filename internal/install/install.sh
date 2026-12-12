@@ -5,8 +5,8 @@
 #   curl -fsSL https://github.com/rforced/ostiole/releases/latest/download/install.sh | sudo sh
 #   curl -fsSL … | sudo sh -s -- --yes      (agree to the plan in advance)
 #
-# Flags: --yes, --dry-run, --with-tailscale, --with-openvpn, --with-wireless,
-#        --with-proxy, --keep <package> (repeatable), --no-verify, --fresh.
+# Flags: --yes, --dry-run, --with-openvpn, --with-wireless, --with-proxy,
+#        --keep <package> (repeatable), --no-verify, --fresh.
 # Anything else is passed to `ostiole install` (--listen, --timezone).
 #
 # Environment: OSTIOLE_VERSION pins a version; OSTIOLE_BASE_URL downloads
@@ -68,7 +68,6 @@ BUILD_TOOLS=0
 
 YES=0
 DRY_RUN=0
-TAILSCALE=0
 OPENVPN=0
 WIRELESS=0
 PROXY=0
@@ -80,7 +79,12 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 	-y | --yes) YES=1 ;;
 	--dry-run) DRY_RUN=1 ;;
-	--with-tailscale) TAILSCALE=1 ;;
+	--with-tailscale)
+		# Passed on, it would fail in `ostiole install`, after the packages
+		# and the binary are on and before the handover.
+		echo "--with-tailscale is gone: Tailscale is installed when it is turned on under VPN › Tailscale. Run this again without the flag." >&2
+		exit 1
+		;;
 	--with-openvpn) OPENVPN=1 ;;
 	--with-wireless) WIRELESS=1 ;;
 	--with-proxy) PROXY=1 ;;
@@ -183,12 +187,6 @@ trap 'rm -rf "$TMP"' EXIT
 
 ### the package tables
 
-# Where Tailscale comes from when it is asked for: Tailscale's own
-# repository, except on Arch, which packages it.
-case "$MANAGER" in
-pacman) TAILSCALE_NOTE="tailscale" ;;
-*) TAILSCALE_NOTE="tailscale from pkgs.tailscale.com" ;;
-esac
 # Enterprise Linux has OpenVPN in EPEL and its kernel data channel in
 # ELRepo; the rest package OpenVPN and leave the data channel to the kernel.
 OPENVPN_NOTE="openvpn"
@@ -444,9 +442,6 @@ remove_packages() {
 	done
 }
 
-# A router that already has Tailscale keeps it through a plain repair, so
-# its repository is left alone and the flag stays the only way in.
-[ -z "$(matching tailscale)" ] || TAILSCALE=1
 [ -z "$(matching openvpn)" ] || OPENVPN=1
 
 # The proxy is sticky the same way, on the binary rather than a package:
@@ -1053,7 +1048,6 @@ case "$UPNP_NOTE" in
 "no UPnP"*) echo "  $UPNP_NOTE" ;;
 *) echo "  UPnP:     $UPNP_NOTE" ;;
 esac
-[ "$TAILSCALE" -eq 0 ] || echo "  tailscale: $TAILSCALE_NOTE"
 [ "$OPENVPN" -eq 0 ] || echo "  openvpn:  $OPENVPN_NOTE"
 [ "$WIRELESS" -eq 0 ] || echo "  wireless: hostapd iw wireless-regdb${WIRELESS_FW:+ $WIRELESS_FW}"
 [ "$PROXY" -eq 0 ] || echo "  proxy:    ostiole-proxy${OSTIOLE_VERSION:+ $OSTIOLE_VERSION} beside the binary"
@@ -1109,6 +1103,9 @@ if [ "${OSTIOLE_NO_INSTALL:-}" != "1" ]; then
 	fi
 	# shellcheck disable=SC2086 # the list is built to be split
 	pkg_explicit $WANT
+	# A Tailscale that is here is kept as wanted, so the autoremove below
+	# cannot take it. A repair installs and removes nothing of Tailscale's.
+	[ -z "$(matching tailscale)" ] || pkg_explicit tailscale
 	for fw in $WIRELESS_FW; do
 		grep -qxF "$fw" "$TMP/installed" && continue
 		if pkg_install "$fw"; then
@@ -1484,7 +1481,6 @@ if [ "${OSTIOLE_NO_INSTALL:-}" != "1" ]; then
 	elif [ "$MANAGER" = pacman ]; then
 		aur_miniupnpd
 	fi
-	[ "$TAILSCALE" -eq 0 ] || tailscale_install || echo "warning: tailscale did not install; no Tailscale" >&2
 	[ "$OPENVPN" -eq 0 ] || openvpn_install
 fi
 

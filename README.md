@@ -139,7 +139,6 @@ Options:
 - `--dry-run` prints the plan and stops.
 - `--yes` agrees in advance, for provisioning: `curl -fsSL … | sudo sh -s -- --yes`
 - `--keep <package>` spares a package from removal. Repeatable.
-- `--with-tailscale` installs tailscaled, from Tailscale's repository except on Arch.
 - `--with-wireless` installs hostapd, iw and the card's firmware. A router with a wifi card gets
   them anyway.
 - `--with-proxy` installs the reverse proxy beside the binary.
