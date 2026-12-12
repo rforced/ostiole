@@ -124,7 +124,7 @@ func (t transient) state(ctx context.Context) result {
 	status, _ := strconv.Atoi(fields["ExecMainStatus"])
 	return result{
 		Known:      true,
-		Active:     fields["ActiveState"] == "activating" || fields["SubState"] == "start",
+		Active:     fields["ActiveState"] == "activating" || fields["ActiveState"] == "deactivating" || fields["SubState"] == "start",
 		Result:     fields["Result"],
 		Status:     status,
 		Invocation: fields["InvocationID"],

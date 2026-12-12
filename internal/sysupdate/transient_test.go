@@ -50,6 +50,42 @@ func TestStartClearsAFinishedUnitAndRefusesARunningOne(t *testing.T) {
 	}
 }
 
+// A unit that timed out is stopped before it is failed, and while it is being
+// stopped the transaction still holds the package database: it is running,
+// and a new one must not start over it.
+func TestStateCountsAStoppingUnitAsActive(t *testing.T) {
+	t.Parallel()
+	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID"
+	for _, tc := range []struct {
+		name, out string
+		active    bool
+	}{
+		{"stopping", "LoadState=loaded\nActiveState=deactivating\nSubState=stop-sigterm\nResult=timeout\nExecMainStatus=0\nInvocationID=abc", true},
+		{"starting", "LoadState=loaded\nActiveState=activating\nSubState=start\nResult=\nExecMainStatus=0\nInvocationID=abc", true},
+		{"finished", "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=abc", false},
+		{"failed", "LoadState=loaded\nActiveState=failed\nSubState=failed\nResult=timeout\nExecMainStatus=0\nInvocationID=abc", false},
+	} {
+		tr := transient{unit: TransientUnit, run: &fakeRunner{out: map[string]string{show: tc.out}}}
+		st := tr.state(context.Background())
+		if !st.Known || st.Active != tc.active {
+			t.Errorf("%s: known %v, active %v, want active %v", tc.name, st.Known, st.Active, tc.active)
+		}
+	}
+
+	run := &fakeRunner{out: map[string]string{
+		show: "LoadState=loaded\nActiveState=deactivating\nSubState=stop-sigterm\nResult=timeout\nExecMainStatus=0\nInvocationID=abc",
+	}}
+	tr := transient{unit: TransientUnit, run: run}
+	if err := tr.start(context.Background(), []string{"apt-get", "-s", "remove", "ufw"}, time.Minute); !errors.Is(err, ErrBusy) {
+		t.Errorf("err = %v, want busy", err)
+	}
+	for _, c := range run.calls {
+		if strings.HasPrefix(c, "systemd-run") || strings.HasPrefix(c, "systemctl stop") {
+			t.Errorf("a stopping transaction was touched: %v", run.calls)
+		}
+	}
+}
+
 // systemd-run exiting 1 after the job was queued — the bus dropped under
 // it — is not a failure to start: the unit is there, and the state poll
 // takes it from here.
