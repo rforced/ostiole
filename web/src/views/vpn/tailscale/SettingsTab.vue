@@ -178,7 +178,7 @@ function addZone(zone: string) {
             <FormField
               id="ts-port"
               label="Port"
-              hint="41641 is the default. 0 still listens on it, but the firewall opens nothing, so peers reach this node only by hole punching."
+              hint="41641 is the default. 0 still listens on it, but the firewall opens nothing, so peers reach this node directly only by hole punching, otherwise through Tailscale's relays."
             >
               <input
                 id="ts-port"

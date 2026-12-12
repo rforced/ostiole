@@ -923,7 +923,8 @@ const PPPoEMTU = 1492
 // interface and addresses it; the zone and the rules are the interface's.
 type Tailscale struct {
 	// Port peers dial. 0: the daemon listens on 41641 and the firewall
-	// opens nothing, so peers reach it only by hole punching.
+	// opens nothing, so peers reach it directly only by hole punching,
+	// otherwise through Tailscale's relays.
 	Port uint16 `json:"port,omitempty"`
 	// Hostname on the tailnet; empty takes the router's.
 	Hostname string `json:"hostname,omitempty"`
