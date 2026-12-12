@@ -959,6 +959,20 @@ tailscale_from_own_repo() {
 	esac
 }
 
+# tailscale_apt_settle finishes a dpkg run a reboot cut short, so that a
+# repeated install does not report success over a half-configured package.
+# The dpkg lock is waited for through apt, which dpkg itself does not do.
+tailscale_apt_settle() {
+	ts_state="$(dpkg-query -W -f '${db:Status-Status}' tailscale 2>/dev/null)" || ts_state=""
+	case "$ts_state" in '' | not-installed | installed) return 0 ;; esac
+	DEBIAN_FRONTEND=noninteractive dpkg --configure -a >&2 || true
+	tailscale_apt install -f -y -q >&2 || true
+	ts_state="$(dpkg-query -W -f '${db:Status-Status}' tailscale 2>/dev/null)" || ts_state=""
+	[ "$ts_state" != installed ] || return 0
+	echo "tailscale is $ts_state, and dpkg could not finish configuring it" >&2
+	return 1
+}
+
 # tailscale_install puts Tailscale on, from Tailscale's repository on
 # Debian, Ubuntu, Fedora and Enterprise Linux and from Arch's own package
 # on Arch. A tailscaled that is here already is left as it is, whatever it
@@ -966,6 +980,9 @@ tailscale_from_own_repo() {
 tailscale_install() {
 	tailscale_mask || { echo "could not mask tailscaled.service" >&2; return 1; }
 	if tailscale_here; then
+		if [ "$MANAGER" = apt-get ]; then
+			tailscale_apt_settle || return 1
+		fi
 		pkg_explicit tailscale
 		tailscale_report
 		return 0

@@ -826,6 +826,32 @@ pkg_present tailscale || fail "the refused removal took the package anyway"
 state=$(systemctl is-enabled tailscaled.service 2>&1 || true)
 [ "$state" = masked ] || fail "tailscaled.service is $state after a refused removal, want masked"
 
+case "$(manager)" in
+apt-get)
+	step "an install over a package dpkg left half-configured finishes it, and fails when it cannot"
+	# What a reboot in the middle of an install leaves.
+	half_configured() {
+		awk '/^Package: tailscale$/ { t = 1 } t && /^Status:/ { print "Status: install ok half-configured"; t = 0; next } { print }' \
+			/var/lib/dpkg/status >/tmp/dpkg-status.new
+		cat /tmp/dpkg-status.new >/var/lib/dpkg/status
+	}
+	half_configured
+	[ "$(dpkg-query -W -f '${db:Status-Status}' tailscale)" = half-configured ] || fail "could not leave tailscale half-configured"
+	tailscale_script install || { cat /tmp/tailscale-script.log; fail "a repeated install did not finish the configuration"; }
+	[ "$(dpkg-query -W -f '${db:Status-Status}' tailscale)" = installed ] || fail "tailscale is still not configured after the install"
+	half_configured
+	cp -p /var/lib/dpkg/info/tailscale.postinst /tmp/tailscale.postinst
+	printf '#!/bin/sh\nexit 1\n' >/var/lib/dpkg/info/tailscale.postinst
+	if tailscale_script install; then
+		cat /tmp/tailscale-script.log
+		fail "an install reported success over a package that will not configure"
+	fi
+	cp -p /tmp/tailscale.postinst /var/lib/dpkg/info/tailscale.postinst
+	tailscale_script install || { cat /tmp/tailscale-script.log; fail "the install did not recover once the package could configure"; }
+	[ "$(dpkg-query -W -f '${db:Status-Status}' tailscale)" = installed ] || fail "tailscale is not configured after the recovery"
+	;;
+esac
+
 step "ostiole tailscale-package remove takes the package, its repository and the node off, twice"
 for n in 1 2; do
 	ostiole tailscale-package remove >"/tmp/ts-remove$n.log" 2>&1 ||
