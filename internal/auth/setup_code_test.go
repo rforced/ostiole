@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,21 +69,71 @@ func TestIssueSetupCodeShapeAndFile(t *testing.T) {
 	}
 }
 
-func TestSetupCodeIsReadAsTyped(t *testing.T) {
+// writeSetupCode puts the hash of plain on file, as the commands do.
+func writeSetupCode(t *testing.T, dir, plain string, created time.Time) {
+	t.Helper()
+	sum := sha256.Sum256([]byte(plain))
+	rec, err := json.Marshal(setupCodeRecord{Hash: hex.EncodeToString(sum[:]), Created: created})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, SetupCodeFile), rec, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNormalizeSetupCode(t *testing.T) {
 	t.Parallel()
-	s, _, code, _ := setupRig(t)
-	plain := strings.ReplaceAll(code, "-", "")
-	// A hand-copied code: lower case, spaces for dashes, I and L for 1, O for 0.
-	typed := strings.ToLower(strings.ReplaceAll(code, "-", " "))
-	typed = strings.NewReplacer("1", "l", "0", "o").Replace(typed)
-	for _, c := range []string{code, plain, typed, " " + code + " "} {
-		if err := s.setupCodeHolds(c); err != nil {
-			t.Errorf("code %q: %v", c, err)
+	for in, want := range map[string]string{
+		"0123456789AB":              "0123456789AB",
+		"0123-4567-89AB":            "0123456789AB",
+		" 0123 4567 89AB ":          "0123456789AB",
+		"abcd-efgh-jkmn":            "ABCDEFGHJKMN",
+		"o":                         "0",
+		"O":                         "0",
+		"i":                         "1",
+		"I":                         "1",
+		"l":                         "1",
+		"L":                         "1",
+		"0o0O":                      "0000",
+		"1iIlL":                     "11111",
+		"oOiIlL-0-1":                "00111101",
+		"\t01\n23\r\v\f45":          "012345",
+		"\u00a001\u200323\u3000-45": "012345",
+		"\u00850123":                "0123",
+		"\ufeff0123":                "0123",
+		"\u2028\u202f0123\u205f":    "0123",
+		"":                          "",
+		" - -\t":                    "",
+		"U":                         "U",
+	} {
+		if got := normalizeSetupCode(in); got != want {
+			t.Errorf("normalizeSetupCode(%q) = %q, want %q", in, got, want)
 		}
 	}
-	for _, c := range []string{"", plain[:11], plain + "0", "AAAA-AAAA-AAAA"} {
-		if err := s.setupCodeHolds(c); !errors.Is(err, ErrSetupCode) {
-			t.Errorf("code %q = %v, want ErrSetupCode", c, err)
+}
+
+// A code typed or pasted in any of the ways the page allows opens setup, and
+// the same code with one character changed does not.
+func TestSetupCodeIsReadAsTyped(t *testing.T) {
+	t.Parallel()
+	s, now := newService(t)
+	dir := filepath.Dir(s.path)
+	writeSetupCode(t, dir, "0123456789AB", *now)
+	for _, typed := range []string{
+		"0123456789AB", "0123-4567-89AB", "0123 4567 89AB", "  0123456789AB\n", "0123456789ab",
+		"o123456789AB", "O123456789AB", "0I23456789AB", "0i23456789AB", "0l23456789AB", "0L23456789AB",
+		"oi23-4567-89ab", "OL23 4567 89AB", "0123\t4567\u00a089AB", "\ufeff0123456789AB", "0123\u20034567\u30008 9AB",
+	} {
+		if err := s.setupCodeHolds(typed); err != nil {
+			t.Errorf("code %q: %v", typed, err)
+		}
+	}
+	for _, typed := range []string{
+		"", "0123456789A", "0123456789ABC", "0123456789AC", "0123456789A8", "0I23456789AC", "U123456789AB",
+	} {
+		if err := s.setupCodeHolds(typed); !errors.Is(err, ErrSetupCode) {
+			t.Errorf("code %q = %v, want ErrSetupCode", typed, err)
 		}
 	}
 }
@@ -158,7 +209,7 @@ func TestSetupCodeThatDoesNotWorkIsRefusedAndNotCounted(t *testing.T) {
 func TestSetupWithNoCodeInTheRequestIsRefusedAndNotCounted(t *testing.T) {
 	t.Parallel()
 	s, _, code, _ := setupRig(t)
-	for _, typed := range []string{"", " ", "-", " - -"} {
+	for _, typed := range []string{"", " ", "-", " - -", "\t\n", "\u00a0"} {
 		for range 2 * MaxFailures {
 			if err := s.admitSetup(typed, "192.0.2.1"); !errors.Is(err, ErrSetupCode) {
 				t.Fatalf("code %q: %v, want ErrSetupCode and never the limit", typed, err)

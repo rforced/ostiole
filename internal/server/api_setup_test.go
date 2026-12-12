@@ -202,6 +202,21 @@ func TestSetupStatusReportsNoCodeOnceAnAccountExists(t *testing.T) {
 	}
 }
 
+// The page counts a code's length without any space, and the server reads it
+// the same way.
+func TestSetupReadsACodeWithAnyWhitespaceAround(t *testing.T) {
+	t.Parallel()
+	s := newSetupSite(t, false)
+	code, err := s.as.IssueSetupCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	typed := " \t" + strings.ReplaceAll(strings.ToLower(code), "-", "\u00a0") + "\n\u3000"
+	if status, _, raw := s.call(t, http.MethodPost, "192.0.2.1:4000", setupRequest{Username: "admin", Password: testPassword, Code: typed}); status != http.StatusCreated {
+		t.Errorf("code %q: %d %s, want 201", typed, status, raw)
+	}
+}
+
 // A refused setup is kept in the log at every level, with where it came from
 // and why, and never with the code. Not parallel: it takes the default logger.
 func TestSetupRefusalsAreLoggedAtEveryLevelWithoutTheCode(t *testing.T) {

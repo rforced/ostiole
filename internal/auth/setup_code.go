@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"ostiole/internal/atomicfile"
 	"ostiole/internal/logging"
@@ -115,16 +116,20 @@ func removeSetupCode(dir string) {
 	_ = os.Remove(filepath.Join(dir, SetupCodeFile))
 }
 
-// normalizeSetupCode is the code as typed, read as Crockford writes it.
+// normalizeSetupCode is the code as typed, read as Crockford writes it: upper
+// case, with spaces of any kind and hyphens dropped, O as 0, and I and L as 1.
+// The setup page counts a code's length the same way. U+FEFF is dropped as the
+// page's \s drops it.
 func normalizeSetupCode(code string) string {
 	var b strings.Builder
+	b.Grow(len(code))
 	for _, r := range strings.ToUpper(code) {
-		switch r {
-		case '-', ' ':
+		switch {
+		case r == '-', r == '\ufeff', unicode.IsSpace(r):
 			continue
-		case 'O':
+		case r == 'O':
 			r = '0'
-		case 'I', 'L':
+		case r == 'I', r == 'L':
 			r = '1'
 		}
 		b.WriteRune(r)
