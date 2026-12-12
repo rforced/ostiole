@@ -46,6 +46,17 @@ func (m *Manager) guardActive(ctx context.Context, except string) bool {
 	return false
 }
 
+// updateUnitActive reports whether the update unit is running, whoever
+// started it: a daemon that has since gone, or the console.
+func (m *Manager) updateUnitActive(ctx context.Context) bool {
+	if !m.unit.supported() {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, guardTimeout)
+	defer cancel()
+	return m.unit.state(ctx).Active
+}
+
 // claimJob takes the package manager for a job. An update running is
 // ErrBusy; another job, or a guarded unit, is ErrManagerBusy.
 func (m *Manager) claimJob(ctx context.Context, unit string) error {
@@ -168,8 +179,7 @@ func (m *Manager) Busy(ctx context.Context) bool {
 	if held {
 		return true
 	}
-	// An update started by a daemon that has since gone, or from the console.
-	if m.unit.supported() && m.unit.state(ctx).Active {
+	if m.updateUnitActive(ctx) {
 		return true
 	}
 	return m.guardActive(ctx, "")

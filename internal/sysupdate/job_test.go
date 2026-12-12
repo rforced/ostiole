@@ -214,6 +214,41 @@ func TestAnUpdateUnitTheDaemonDoesNotKnowIsBusy(t *testing.T) {
 	}
 }
 
+// A check refreshes the repositories, which an update running in its unit
+// is reading from: the daemon refuses it whoever started that update.
+func TestNothingStartsBesideAnUpdateUnitTheDaemonDoesNotKnow(t *testing.T) {
+	for name, state := range map[string]string{"running": unitRunning, "being stopped": unitStopping} {
+		m, run := jobManager(t)
+		run.say(showOf(TransientUnit), state)
+
+		if _, err := m.CheckNow(t.Context()); !errors.Is(err, ErrBusy) || errors.Is(err, ErrManagerBusy) {
+			t.Errorf("%s: CheckNow = %v, want ErrBusy", name, err)
+		}
+		if _, err := m.CheckScheduled(t.Context()); !errors.Is(err, ErrBusy) {
+			t.Errorf("%s: CheckScheduled = %v, want ErrBusy", name, err)
+		}
+		if _, err := m.RunScheduled(t.Context(), ModeSecurity, nil); !errors.Is(err, ErrBusy) {
+			t.Errorf("%s: RunScheduled = %v, want ErrBusy", name, err)
+		}
+		if _, err := m.Apply(t.Context(), false, nil); !errors.Is(err, ErrBusy) {
+			t.Errorf("%s: Apply = %v, want ErrBusy", name, err)
+		}
+		if err := m.Start(false, nil); !errors.Is(err, ErrBusy) {
+			t.Errorf("%s: Start = %v, want ErrBusy", name, err)
+		}
+		if run.ranMatching("check-update") || run.ranMatching("systemd-run") || m.Status().Running {
+			t.Errorf("%s: something ran beside the update unit:\n%s", name, run.transcript())
+		}
+	}
+
+	// Once it is done, and keeps its name, the router is free again.
+	m, run := jobManager(t)
+	run.say(showOf(TransientUnit), unitExited)
+	if _, err := m.CheckNow(t.Context()); err != nil {
+		t.Errorf("CheckNow after the update unit: %v", err)
+	}
+}
+
 func TestAGuardedUnitBlocksEverythingUntilItEnds(t *testing.T) {
 	m, run := jobManager(t, finishUnit)
 	run.say(showOf(finishUnit), unitRunning)

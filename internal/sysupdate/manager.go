@@ -414,10 +414,11 @@ func (m *Manager) begin(security bool) error {
 		return errors.New(SecurityUnavailable(m.Driver))
 	}
 	guarded := m.guardActive(context.Background(), "")
+	updating := m.updateUnitActive(context.Background())
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch {
-	case m.running:
+	case m.running || updating:
 		return ErrBusy
 	case guarded || len(m.jobs) > 0:
 		return ErrManagerBusy
