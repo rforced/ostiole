@@ -50,6 +50,8 @@ type Log struct {
 	// lost is when the newest event the log let go of was logged, for its
 	// ceiling or its age: a count from before then is short.
 	lost time.Time
+	// lostSeq is the number of the newest numbered entry it let go of.
+	lostSeq uint64
 }
 
 // New returns an empty log of the default size.
@@ -81,7 +83,7 @@ func (l *Log) fit() {
 	}
 	held := min(l.n, l.size)
 	if held < l.n {
-		l.let(l.at(l.n - held - 1).Logged)
+		l.letGo(l.at(l.n - held - 1))
 	}
 	next := make([]Entry, min(l.size, max(held, initialRing)))
 	for i := range held {
@@ -134,6 +136,9 @@ func (l *Log) fill(entries []Entry) {
 	defer l.mu.Unlock()
 	if len(entries) > 0 && len(entries) >= l.size {
 		l.let(entries[len(entries)-1].Logged)
+		// What the journal held beyond the read has no numbers; a reader that
+		// follows by number learns of the gap when it reaches the first one.
+		l.lostSeq = max(l.lostSeq, l.seq+1)
 	}
 	for _, e := range slices.Backward(entries) {
 		l.send(l.put(e))
@@ -214,6 +219,8 @@ type Restorer struct {
 	size  int
 	last  uint64
 	lost  time.Time
+	// lostSeq is the number of the newest entry that gave way.
+	lostSeq uint64
 }
 
 // Restorer starts a read-back sized for count entries; it refuses once an entry is added.
@@ -244,6 +251,7 @@ func (s *Restorer) Push(e Entry) {
 		if t := s.ring[s.start].Logged; t.After(s.lost) {
 			s.lost = t
 		}
+		s.lostSeq = max(s.lostSeq, s.ring[s.start].Seq)
 		s.ring[s.start] = e
 		s.start = (s.start + 1) % len(s.ring)
 	}
@@ -266,6 +274,7 @@ func (s *Restorer) Done(newest uint64) (int, error) {
 	}
 	l.seq = max(newest, s.last)
 	l.let(s.lost)
+	l.lostSeq = max(l.lostSeq, s.lostSeq)
 	if s.n > 0 {
 		l.ring, l.start, l.n = s.ring, s.start, s.n
 		l.fit()
@@ -289,7 +298,7 @@ func (l *Log) put(e Entry) Entry {
 		l.ring[l.n] = e
 		l.n++
 	default:
-		l.let(l.ring[l.start].Logged)
+		l.letGo(&l.ring[l.start])
 		l.ring[l.start] = e
 		l.start = (l.start + 1) % len(l.ring)
 	}
@@ -302,6 +311,12 @@ func (l *Log) let(t time.Time) {
 	if t.After(l.lost) {
 		l.lost = t
 	}
+}
+
+// letGo notes that the log is letting go of e. The caller holds the lock.
+func (l *Log) letGo(e *Entry) {
+	l.let(e.Logged)
+	l.lostSeq = max(l.lostSeq, e.Seq)
 }
 
 // grow gives a full ring more places, doubling up to the ceiling, and puts
@@ -366,6 +381,22 @@ func (l *Log) Between(from, until time.Time, fn func(*Entry)) bool {
 	return l.lost.Before(from)
 }
 
+// AfterEach hands fn each entry numbered after seq, oldest first, and returns
+// the number to ask from next time. Whole is false once the log has let go of
+// an entry numbered after seq, for its ceiling or its age, which fn never saw.
+// It follows the log by number, so an entry that arrives late, with a Logged
+// from before the last look, is still handed over. fn runs under the lock, so
+// it only counts.
+func (l *Log) AfterEach(seq uint64, fn func(*Entry)) (next uint64, whole bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.expire(time.Now())
+	for i := sort.Search(l.n, func(k int) bool { return l.at(k).Seq > seq }); i < l.n; i++ {
+		fn(l.at(i))
+	}
+	return max(seq, l.seq), l.lostSeq <= seq
+}
+
 // Held is how many events the log holds and when the oldest of them was
 // logged.
 func (l *Log) Held() (int, time.Time) {
@@ -381,13 +412,21 @@ func (l *Log) Held() (int, time.Time) {
 // Clear empties the log. The numbers carry on, so what arrives next is
 // newer than anything a page read before, and what it held counts as let
 // go, so a count reaching back over it is short.
-func (l *Log) Clear() {
+func (l *Log) Clear() { _, _ = l.Empty() }
+
+// Empty clears the log as Clear does and returns the number of the newest
+// entry it took, zero before the first, and when the newest entry it has ever
+// let go of was logged: what arrives after has a higher number, so a reader
+// that goes on from it misses nothing, and a count that starts after that time
+// is whole.
+func (l *Log) Empty() (cleared uint64, lost time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.n > 0 {
-		l.let(l.at(l.n - 1).Logged)
+		l.letGo(l.at(l.n - 1))
 	}
 	l.ring, l.start, l.n = nil, 0, 0
+	return l.seq, l.lost
 }
 
 // Subscribe returns a channel of new entries and a cancel function.
@@ -418,7 +457,7 @@ func (l *Log) expire(now time.Time) {
 	}
 	cutoff := now.Add(-l.keep)
 	for l.n > 0 && l.ring[l.start].Logged.Before(cutoff) {
-		l.let(l.ring[l.start].Logged)
+		l.letGo(&l.ring[l.start])
 		l.ring[l.start] = Entry{}
 		l.start = (l.start + 1) % len(l.ring)
 		l.n--

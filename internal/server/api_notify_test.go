@@ -20,8 +20,6 @@ import (
 	"ostiole/internal/notify"
 	"ostiole/internal/store"
 	"ostiole/internal/sysupdate"
-	"ostiole/internal/wafevent"
-	"ostiole/internal/waflog"
 )
 
 // outbox is a sender that keeps what it is given, and refuses the
@@ -274,44 +272,6 @@ func TestWAFNotice(t *testing.T) {
 	c.capped = true
 	if e, _ := c.notice(time.UTC); !strings.Contains(e.Title, "at least 37") {
 		t.Errorf("capped title = %q", e.Title)
-	}
-}
-
-// The count is taken from the events log from where it left off, of what
-// was blocked alone, by site; once the log has let go of an event from the
-// stretch counted, the count is a floor.
-func TestWAFCountReadsFromWhereItLeftOff(t *testing.T) {
-	t.Parallel()
-	since := time.Now().Add(-time.Hour)
-	until := since.Add(30 * time.Minute)
-	at := func(ev wafevent.Event, t time.Time) wafevent.Event {
-		ev.Time = t
-		return ev
-	}
-	noSite := at(blockedEvent(), since.Add(2*time.Minute))
-	noSite.Site = ""
-	a := &api{waflog: eventLog(
-		at(blockedEvent(), since.Add(-time.Minute)),
-		at(blockedEvent(), since.Add(time.Minute)),
-		at(wouldBlockEvent(), since.Add(time.Minute)),
-		noSite,
-		at(blockedEvent(), until.Add(time.Minute)),
-	)}
-	c := wafCount{since: since, from: since, sites: map[string]int{}}
-	a.countBlocked(&c, until)
-	if c.sites["shop"] != 1 || c.sites["no site"] != 1 || len(c.sites) != 2 || c.capped || !c.since.Equal(until) {
-		t.Errorf("count = %+v", c)
-	}
-
-	small := waflog.New()
-	small.Configure(1, 0)
-	for _, logged := range []time.Time{until.Add(time.Minute), until.Add(2 * time.Minute)} {
-		small.Add(logged, at(blockedEvent(), logged))
-	}
-	c = wafCount{since: until, from: until, sites: map[string]int{}}
-	(&api{waflog: small}).countBlocked(&c, until.Add(time.Hour))
-	if c.sites["shop"] != 1 || !c.capped {
-		t.Errorf("count past what the log let go of = %+v", c)
 	}
 }
 

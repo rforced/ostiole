@@ -157,8 +157,12 @@ type api struct {
 	}
 	// querylog keeps what the DNS server answered; nil answers 503.
 	querylog *dnslog.Log
-	// waflog keeps what the proxy's WAF matched; nil answers 503.
+	// waflog keeps what the proxy's WAF matched; nil answers 503. waf counts
+	// what it blocked per site and hour; nil without the log.
 	waflog *waflog.Log
+	waf    *wafTally
+	// wafNotice is the day's WAF count, sent as a notice once a day.
+	wafNotice *wafNoticer
 	// requests keeps what the proxy answered; nil answers 503.
 	requests *requestlog.Log
 	// dhcplog keeps what the DHCP server says of its clients; nil answers

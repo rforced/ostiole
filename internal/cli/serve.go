@@ -554,8 +554,11 @@ at your own.`,
 			}
 			var proxyFiles sync.WaitGroup
 			proxyFiles.Add(2)
+			wafRead := make(chan struct{})
+			deps.WAFReadBack = wafRead
 			reads.start(ctx, log, "WAF event files", "proxy journal", func() {
 				defer proxyFiles.Done()
+				defer close(wafRead)
 				readWAFEvents(reads.source(), wafLog, files, reads.skip, log)
 			}, func(ctx context.Context) {
 				proxyFiles.Wait()

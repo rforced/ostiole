@@ -141,6 +141,9 @@ type Deps struct {
 	QueryLog *dnslog.Log
 	// WAFLog keeps what the proxy's WAF matched; nil hides the events.
 	WAFLog *waflog.Log
+	// WAFReadBack closes when the WAF log is filled from its files, which the
+	// tally waits for before its first read; nil does not wait.
+	WAFReadBack <-chan struct{}
 	// Requests keeps what the proxy answered; nil hides the requests.
 	Requests *requestlog.Log
 	// DHCPLog keeps what the DHCP server says of its clients; nil hides
@@ -284,6 +287,10 @@ func build(d Deps) (http.Handler, *api) {
 		assistant:       d.AI,
 	}
 	api.gatewayHistory = d.GatewayHistory
+	if d.WAFLog != nil {
+		api.waf = &wafTally{log: d.WAFLog, ready: d.WAFReadBack, keep: api.memoryKeep}
+		api.wafNotice = &wafNoticer{tally: api.waf}
+	}
 	if d.Tokens != nil && d.Auth != nil {
 		if err := d.Tokens.Adopt(func(name string) bool { _, ok := d.Auth.Account(name); return ok }); err != nil {
 			slog.Warn("give tokens their owners", "err", err)
@@ -354,14 +361,26 @@ func newHTTPServer(addr string, handler http.Handler, logger *slog.Logger, t htt
 	}
 }
 
+// watch starts what runs beside the requests. The WAF tally counts whether or
+// not notices are on; the watchers that send them need a notifier.
+func (a *api) watch(ctx context.Context, logger *slog.Logger) {
+	if a.engine == nil {
+		return
+	}
+	if a.waf != nil {
+		go panics.Loop(ctx, logger, "waf tally", a.waf.run)
+	}
+	if a.notifier != nil {
+		go panics.Loop(ctx, logger, "notification watcher", a.watchConditions)
+		go panics.Loop(ctx, logger, "waf count", a.watchWAF)
+	}
+}
+
 // Run serves until ctx is cancelled, then shuts down gracefully. With a
 // notifier it also watches for what to notify.
 func Run(ctx context.Context, cfg Config, d Deps, logger *slog.Logger) error {
 	handler, api := build(d)
-	if api.notifier != nil && api.engine != nil {
-		go panics.Loop(ctx, logger, "notification watcher", api.watchConditions)
-		go panics.Loop(ctx, logger, "waf count", api.watchWAF)
-	}
+	api.watch(ctx, logger)
 	srv := newHTTPServer(cfg.Listen, handler, logger, serveTimeouts)
 	srv.RegisterOnShutdown(api.endStreams)
 

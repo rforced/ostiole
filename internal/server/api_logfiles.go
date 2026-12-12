@@ -83,7 +83,7 @@ func (a *api) clearables() []clearable {
 		add(dnslog.FileName, a.querylog.Clear)
 	}
 	if a.waflog != nil {
-		add(waflog.FileName, a.waflog.Clear)
+		add(waflog.FileName, a.clearWAF)
 	}
 	if a.requests != nil {
 		add(requestlog.FileName, a.requests.Clear)

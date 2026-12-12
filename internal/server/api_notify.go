@@ -8,14 +8,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"ostiole/internal/feeds"
 	"ostiole/internal/model"
 	"ostiole/internal/network"
 	"ostiole/internal/notify"
-	"ostiole/internal/wafevent"
-	"ostiole/internal/waflog"
 )
 
 func (a *api) registerNotify(mux *router) {
@@ -209,57 +208,78 @@ func (a *api) feedConditions(cfg *model.Config) []notify.Condition {
 	return out
 }
 
-// The WAF's count is taken from the events log every ten minutes, before a
-// busy stretch can push what it counts out of the log, and sent once a day
+// The tally reads the WAF events log every ten minutes, before a busy stretch
+// can push what it counts out of the log, and the notice goes out once a day
 // at nine in the router's zone.
 const (
 	wafEvery = 10 * time.Minute
 	wafHour  = 9
 )
 
-// watchWAF counts what the web application firewall blocked and sends the
-// count once a day. It is counted per site only: which clients and which
-// addresses stay on the router.
+// watchWAF sends the day's count of what the web application firewall
+// blocked, which the tally keeps. It is counted per site only: which clients
+// and which addresses stay on the router.
 func (a *api) watchWAF(ctx context.Context) {
+	if a.wafNotice == nil {
+		return
+	}
 	tick := time.NewTicker(wafEvery)
 	defer tick.Stop()
-	var c wafCount
-	sentOn := ""
+	n := a.wafNotice
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
 		}
-		now := time.Now()
-		cfg := a.engine.Effective()
-		if cfg == nil || !cfg.Notifications.Enabled || !wafOn(cfg) {
-			c = wafCount{}
-			continue
-		}
-		if c.since.IsZero() {
-			c = wafCount{since: now, from: now, sites: map[string]int{}}
-			continue
-		}
-		a.countBlocked(&c, now)
-		local := now.In(cfg.System.Location())
-		day := local.Format(time.DateOnly)
-		if local.Hour() < wafHour || sentOn == day {
-			continue
-		}
-		sentOn = day
-		if e, ok := c.notice(cfg.System.Location()); ok {
+		if e, ok := n.step(a.engine.Effective(), time.Now()); ok {
 			a.notifier.Notify(e)
 		}
-		c = wafCount{since: now, from: now, sites: map[string]int{}}
 	}
+}
+
+// wafNoticer decides when the day's count goes out and what it holds: the
+// whole hours from where the last one stopped, since the tally counts by the
+// hour and the next count starts where this one ends.
+type wafNoticer struct {
+	tally *wafTally
+
+	mu     sync.Mutex
+	from   time.Time
+	sentOn string
+}
+
+// step is one look at the clock. It starts counting at the hour it first sees
+// notices and the WAF on, and forgets that count while either is off.
+func (n *wafNoticer) step(cfg *model.Config, now time.Time) (notify.Event, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if cfg == nil || !cfg.Notifications.Enabled || !wafOn(cfg) {
+		n.from = time.Time{}
+		return notify.Event{}, false
+	}
+	if n.from.IsZero() {
+		n.from = now.Truncate(time.Hour)
+		return notify.Event{}, false
+	}
+	loc := cfg.System.Location()
+	local := now.In(loc)
+	day := local.Format(time.DateOnly)
+	if local.Hour() < wafHour || n.sentOn == day {
+		return notify.Event{}, false
+	}
+	n.sentOn = day
+	to := now.Truncate(time.Hour)
+	w := n.tally.window(n.from, to)
+	n.from = to
+	return wafCount{from: w.Since, sites: w.Blocked, capped: w.Capped}.notice(loc)
 }
 
 // wafCount is what the WAF blocked from one moment on, by site.
 type wafCount struct {
-	// from is when the count began, since how far it has been read.
-	from, since time.Time
-	sites       map[string]int
+	// from is when the count began.
+	from  time.Time
+	sites map[string]int
 	// capped says the events log had let go of some of what was counted
 	// for, so the count is a floor.
 	capped bool
@@ -276,25 +296,6 @@ func wafOn(cfg *model.Config) bool {
 		}
 	}
 	return false
-}
-
-// countBlocked adds to c what the proxy blocked from c.since to until.
-func (a *api) countBlocked(c *wafCount, until time.Time) {
-	if a.waflog == nil {
-		return
-	}
-	whole := a.waflog.Between(c.since, until, func(e *waflog.Entry) {
-		if e.Verdict != wafevent.VerdictBlocked {
-			return
-		}
-		site := e.Site
-		if site == "" {
-			site = "no site"
-		}
-		c.sites[site]++
-	})
-	c.capped = c.capped || !whole
-	c.since = until
 }
 
 // notice is the count as a notice, false when nothing was blocked.
