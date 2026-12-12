@@ -95,6 +95,17 @@ describe('HostPage', () => {
     expect(wrapper.text()).toContain('ostiole takeover --network --confirm')
   })
 
+  it('says the old manager still has the addresses, in the shared notice', async () => {
+    const wrapper = await page()
+    expect(wrapper.find('[role="note"]').text()).toContain(
+      'Addressing is still with NetworkManager, so interface settings will not take effect.',
+    )
+    const owned = await page({
+      network: { backend: 'networkd', networkd: 'active', owned: true },
+    })
+    expect(owned.text()).not.toContain('Addressing is still with')
+  })
+
   it('says when the daemon is not root', async () => {
     const wrapper = await page({ root: false })
     expect(wrapper.text()).toContain('not running as root')

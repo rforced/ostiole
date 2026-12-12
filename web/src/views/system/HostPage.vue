@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 
 import AppNotice from '@/components/AppNotice.vue'
 import ErrorLine from '@/components/ErrorLine.vue'
+import HandoverNotice from '@/components/HandoverNotice.vue'
 import RefreshButton from '@/components/RefreshButton.vue'
 import SectionCard from '@/components/SectionCard.vue'
 import { api } from '@/lib/api'
@@ -97,11 +98,7 @@ function unitClass(u: UnitState) {
       <AppNotice v-if="report && !root">
         This daemon is not running as root, so it reports what it found and changes nothing.
       </AppNotice>
-      <AppNotice v-if="network?.pending">
-        A handover is waiting. On the console:
-        <code class="font-mono text-code">ostiole takeover --network --confirm</code> keeps it, or
-        the previous manager comes back on its own.
-      </AppNotice>
+      <HandoverNotice :report="report" />
 
       <ErrorLine v-if="refresh.error.value">{{ refresh.error.value }}</ErrorLine>
     </div>

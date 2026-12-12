@@ -1,0 +1,69 @@
+import { mount } from '@vue/test-utils'
+import { describe, expect, it } from 'vitest'
+
+import HandoverNotice from '@/components/HandoverNotice.vue'
+import type { HostReport, NetworkState } from '@/lib/types.gen'
+import { fixture } from '@/test/fixtures'
+
+/** A root daemon whose host still has NetworkManager holding the addresses. */
+function report(network: Partial<NetworkState> = {}, root = true) {
+  return fixture<HostReport>({
+    root,
+    network: {
+      backend: 'networkd',
+      networkd: 'inactive',
+      owned: false,
+      managers: ['NetworkManager'],
+      pending: false,
+      ...network,
+    },
+  })
+}
+
+const shown = (r: HostReport | null) =>
+  mount(HandoverNotice, { props: { report: r } }).find('[role="note"]')
+
+describe('HandoverNotice', () => {
+  it('says the addresses are still with the old manager, and how to take them', () => {
+    const text = shown(report()).text()
+    expect(text).toContain('Addressing is still with NetworkManager')
+    expect(text).toContain('interface settings will not take effect')
+    expect(text).toContain('ostiole takeover --network, then')
+    expect(text).toContain('ostiole takeover --network --confirm from a second session')
+    expect(text).toContain('within three minutes')
+  })
+
+  it('names every manager that is still running', () => {
+    const text = shown(report({ managers: ['NetworkManager', 'wicked'] })).text()
+    expect(text).toContain('Addressing is still with NetworkManager, wicked')
+  })
+
+  it('points a waiting handover at the confirm command', () => {
+    const text = shown(report({ pending: true, managers: [] })).text()
+    expect(text).toContain('A handover is waiting.')
+    expect(text).toContain('ostiole takeover --network --confirm')
+    expect(text).toContain('previous manager comes back on its own')
+  })
+
+  // The old manager is listed while a handover waits, so both rows hold.
+  it('says only the waiting handover while one is armed', () => {
+    const text = shown(report({ pending: true })).text()
+    expect(text).toContain('A handover is waiting.')
+    expect(text).not.toContain('Addressing is still with')
+  })
+
+  it.each([
+    ['Ostiole has the addresses', report({ owned: true })],
+    ['the daemon is not root', report({}, false)],
+    ['the daemon runs with no network backend', report({ backend: 'none' })],
+    ['no manager is listed', report({ managers: [] })],
+    ['the report has not arrived', null],
+  ])('says nothing when %s', (_, r) => {
+    expect(shown(r).exists()).toBe(false)
+  })
+
+  it('starts nothing: it has no button', () => {
+    const w = mount(HandoverNotice, { props: { report: report() } })
+    expect(w.find('button').exists()).toBe(false)
+  })
+})

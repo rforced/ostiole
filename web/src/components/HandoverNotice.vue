@@ -1,0 +1,41 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import type { PropType } from 'vue'
+
+import AppNotice from '@/components/AppNotice.vue'
+import type { HostReport } from '@/lib/types.gen'
+
+/**
+ * Who has the router's addresses, as the host report says. It reports and
+ * starts nothing: the handover is a command on the router, because it can
+ * drop the session that asks for it.
+ */
+const props = defineProps({
+  report: { type: Object as PropType<HostReport | null>, default: null },
+})
+
+const network = computed(() => props.report?.network)
+const managers = computed(() => network.value?.managers?.join(', ') ?? '')
+const pending = computed(() => network.value?.pending === true)
+const stillWithManager = computed(
+  () =>
+    props.report?.root === true &&
+    network.value?.backend !== 'none' &&
+    network.value?.owned === false &&
+    managers.value !== '',
+)
+</script>
+
+<template>
+  <AppNotice v-if="pending">
+    A handover is waiting. On the console:
+    <code class="font-mono text-code">ostiole takeover --network --confirm</code> keeps it, or the
+    previous manager comes back on its own.
+  </AppNotice>
+  <AppNotice v-else-if="stillWithManager">
+    Addressing is still with {{ managers }}, so interface settings will not take effect. On the
+    router: <code class="font-mono text-code">ostiole takeover --network</code>, then
+    <code class="font-mono text-code">ostiole takeover --network --confirm</code> from a second
+    session within three minutes.
+  </AppNotice>
+</template>

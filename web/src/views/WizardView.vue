@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 
 import ActionButton from '@/components/ActionButton.vue'
 import ApplyPending from '@/components/ApplyPending.vue'
+import AppNotice from '@/components/AppNotice.vue'
 import FormField from '@/components/FormField.vue'
+import HandoverNotice from '@/components/HandoverNotice.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import SectionCard from '@/components/SectionCard.vue'
 import ToggleRow from '@/components/ToggleRow.vue'
@@ -13,7 +15,8 @@ import type { ApiIssue } from '@/lib/api'
 import { applyWithConfirm } from '@/lib/apply'
 import type { ApplyOutcome } from '@/lib/apply'
 import { errorMessage } from '@/lib/async'
-import type { Config, LiveLink } from '@/lib/types.gen'
+import type { Config, HostReport, LiveLink } from '@/lib/types.gen'
+import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import { useSystemStore } from '@/stores/system'
 
@@ -22,14 +25,20 @@ const CONFIRM_SECONDS = 90
 const router = useRouter()
 const config = useConfigStore()
 const system = useSystemStore()
+const auth = useAuthStore()
 
 const links = ref<LiveLink[]>([])
+const host = ref<HostReport | null>(null)
+const mode = ref<'router' | 'single'>('router')
 const hostname = ref('')
 const lan = ref('')
 const lanAddress = ref('192.168.1.1/24')
 const wan = ref('')
 const managementFromWan = ref(false)
 const services = ref(true)
+const iface = ref('')
+const dnsServers = ref('')
+const managementSources = ref('')
 const preview = ref<Config | null>(null)
 const applied = ref<ApplyOutcome | null>(null)
 const error = ref('')
@@ -40,11 +49,24 @@ const busy = ref('')
 const finishing = ref(false)
 
 const candidates = computed(() => links.value.filter((l) => l.kind !== 'loopback' && !l.wireless))
-const canPreview = computed(
-  () => lan.value !== '' && lanAddress.value.trim() !== '' && lan.value !== wan.value,
+const single = computed(() => mode.value === 'single')
+const canPreview = computed(() =>
+  single.value
+    ? iface.value !== ''
+    : lan.value !== '' && lanAddress.value.trim() !== '' && lan.value !== wan.value,
+)
+const sourcesHint = computed(() =>
+  auth.user?.address
+    ? `Empty means any address. Yours is ${auth.user.address}, and a list needs one that does not change.`
+    : 'Empty means any address. A list needs an address that does not change.',
 )
 
 onMounted(async () => {
+  // The notice is a courtesy: a host that will not say who has the addresses shows none.
+  const hostRead = api.host.status().then(
+    (report) => (host.value = report),
+    () => undefined,
+  )
   try {
     links.value = await api.interfaces.live()
   } catch (e) {
@@ -58,6 +80,16 @@ onMounted(async () => {
   } else if (candidates.value.length >= 1) {
     lan.value = candidates.value[0]?.name ?? lan.value
   }
+  iface.value = withAddr[0]?.name ?? candidates.value[0]?.name ?? ''
+  // One link can only be a server's only interface.
+  if (candidates.value.length === 1) mode.value = 'single'
+  await hostRead
+})
+
+watch(mode, () => {
+  preview.value = null
+  error.value = ''
+  issues.value = []
 })
 
 function describe(l: LiveLink) {
@@ -65,19 +97,42 @@ function describe(l: LiveLink) {
   return `${l.name} (${l.carrier ? 'up' : 'down'}${l.mac ? ', ' + l.mac : ''}, ${addrs})`
 }
 
-async function buildPreview() {
-  error.value = ''
-  issues.value = []
-  busy.value = 'preview'
-  try {
-    preview.value = await api.config.starter({
-      hostname: hostname.value.trim(),
+const words = (text: string) => text.split(/[\s,]+/).filter(Boolean)
+
+/** What the router is asked to start from, by mode. */
+function starterRequest() {
+  const base = { hostname: hostname.value.trim() }
+  if (!single.value) {
+    return {
+      ...base,
       lan: lan.value,
       lanAddress: lanAddress.value.trim(),
       wan: wan.value,
       managementFromWan: wan.value !== '' && managementFromWan.value,
       services: services.value,
-    })
+    }
+  }
+  // Only what was typed is sent, so the router's choice by address family stands.
+  const dns = words(dnsServers.value)
+  const sources = words(managementSources.value)
+  return {
+    ...base,
+    lan: '',
+    lanAddress: '',
+    wan: iface.value,
+    managementFromWan: true,
+    services: false,
+    ...(dns.length ? { dnsServers: dns } : {}),
+    ...(sources.length ? { managementSources: sources } : {}),
+  }
+}
+
+async function buildPreview() {
+  error.value = ''
+  issues.value = []
+  busy.value = 'preview'
+  try {
+    preview.value = await api.config.starter(starterRequest())
   } catch (e) {
     preview.value = null
     if (e instanceof ApiError) {
@@ -118,13 +173,25 @@ async function finish() {
 function reverted() {
   applied.value = null
 }
+
+/** The zones management stays open from, as the preview has them. */
+const guarded = computed(() => (preview.value?.zones ?? []).filter((z) => config.antiLockoutOn(z)))
+const openOn = computed(() =>
+  (preview.value?.interfaces ?? [])
+    .filter((i) => guarded.value.some((z) => z.name === i.zone))
+    .map((i) => i.name),
+)
+const openFrom = computed(() => {
+  if (guarded.value.some((z) => !z.antiLockout?.sources?.length)) return 'any address'
+  return [...new Set(guarded.value.flatMap((z) => z.antiLockout?.sources ?? []))].join(', ')
+})
 </script>
 
 <template>
   <div class="mx-auto max-w-2xl space-y-5">
     <PageHeader
       title="Set Up This Router"
-      intro="Pick the interface facing your network and the one facing the internet."
+      intro="Choose how this machine is connected, then check what will be applied."
     />
 
     <p v-if="finishing" role="status" class="text-sm text-ink-muted">Confirmed.</p>
@@ -133,6 +200,31 @@ function reverted() {
     </template>
 
     <form v-else-if="!finishing" class="space-y-5" @submit.prevent="buildPreview">
+      <HandoverNotice :report="host" />
+
+      <fieldset class="field-group">
+        <legend>Mode</legend>
+        <ToggleRow
+          id="mode-router"
+          v-model="mode"
+          variant="radio"
+          name="mode"
+          value="router"
+          label="Router"
+          hint="A LAN and a WAN on separate interfaces."
+          :disabled="candidates.length === 1"
+        />
+        <ToggleRow
+          id="mode-single"
+          v-model="mode"
+          variant="radio"
+          name="mode"
+          value="single"
+          label="Single interface"
+          hint="A server with one interface, which keeps its addresses."
+        />
+      </fieldset>
+
       <FormField id="hostname" label="Hostname" hint="Optional.">
         <input
           id="hostname"
@@ -143,57 +235,103 @@ function reverted() {
         />
       </FormField>
 
-      <FormField
-        id="lan"
-        label="LAN interface"
-        hint="Anti-lockout keeps the UI and SSH reachable from here."
-      >
-        <select id="lan" v-model="lan" class="input" required>
-          <option value="" disabled>Choose</option>
-          <option v-for="l in candidates" :key="l.name" :value="l.name">{{ describe(l) }}</option>
-        </select>
-      </FormField>
+      <template v-if="!single">
+        <FormField
+          id="lan"
+          label="LAN interface"
+          hint="Anti-lockout keeps the UI and SSH reachable from here."
+        >
+          <select id="lan" v-model="lan" class="input" required>
+            <option value="" disabled>Choose</option>
+            <option v-for="l in candidates" :key="l.name" :value="l.name">{{ describe(l) }}</option>
+          </select>
+        </FormField>
 
-      <FormField
-        id="lan-address"
-        label="LAN address"
-        hint="Address and prefix length, like 192.168.1.1/24."
-      >
-        <input
+        <FormField
           id="lan-address"
-          v-model="lanAddress"
-          class="input font-mono"
-          required
-          spellcheck="false"
+          label="LAN address"
+          hint="Address and prefix length, like 192.168.1.1/24."
+        >
+          <input
+            id="lan-address"
+            v-model="lanAddress"
+            class="input font-mono"
+            required
+            spellcheck="false"
+          />
+        </FormField>
+
+        <FormField
+          id="wan"
+          label="WAN interface"
+          hint="Optional. Takes its address by DHCP and NATs outbound traffic."
+        >
+          <select id="wan" v-model="wan" class="input">
+            <option value="">None for now</option>
+            <option
+              v-for="l in candidates"
+              :key="l.name"
+              :value="l.name"
+              :disabled="l.name === lan"
+            >
+              {{ describe(l) }}
+            </option>
+          </select>
+        </FormField>
+
+        <ToggleRow
+          v-if="wan"
+          v-model="managementFromWan"
+          label="Allow management from the WAN side too"
+          hint="Turns anti-lockout on for the wan zone, for a router administered over its public
+            address. Untick it on the zone under Interfaces › Zones to take it away."
         />
-      </FormField>
 
-      <FormField
-        id="wan"
-        label="WAN interface"
-        hint="Optional. Takes its address by DHCP and NATs outbound traffic."
-      >
-        <select id="wan" v-model="wan" class="input">
-          <option value="">None for now</option>
-          <option v-for="l in candidates" :key="l.name" :value="l.name" :disabled="l.name === lan">
-            {{ describe(l) }}
-          </option>
-        </select>
-      </FormField>
+        <ToggleRow
+          v-model="services"
+          label="Run DHCP and DNS for the LAN"
+          hint="Hands out addresses and resolves names for LAN clients. Lookups go to Quad9, unencrypted."
+        />
+      </template>
 
-      <ToggleRow
-        v-if="wan"
-        v-model="managementFromWan"
-        label="Allow management from the WAN side too"
-        hint="Turns anti-lockout on for the wan zone, for a router administered over its public
-          address. Untick it on the zone under Interfaces › Zones to take it away."
-      />
+      <template v-else>
+        <FormField id="single-interface" label="Interface">
+          <select id="single-interface" v-model="iface" class="input" required>
+            <option value="" disabled>Choose</option>
+            <option v-for="l in candidates" :key="l.name" :value="l.name">
+              {{ describe(l) }}
+            </option>
+          </select>
+        </FormField>
 
-      <ToggleRow
-        v-model="services"
-        label="Run DHCP and DNS for the LAN"
-        hint="Hands out addresses and resolves names for LAN clients. Lookups go to Quad9, unencrypted."
-      />
+        <FormField
+          id="dns-servers"
+          label="DNS servers"
+          hint="Empty means Quad9. The router's own lookups go there, unencrypted."
+        >
+          <input
+            id="dns-servers"
+            v-model="dnsServers"
+            class="input font-mono"
+            placeholder="Quad9"
+            autocapitalize="none"
+            spellcheck="false"
+          />
+        </FormField>
+
+        <FormField id="management-sources" label="Management sources" :hint="sourcesHint">
+          <input
+            id="management-sources"
+            v-model="managementSources"
+            class="input font-mono"
+            placeholder="Any address"
+            autocapitalize="none"
+            spellcheck="false"
+          />
+        </FormField>
+
+        <AppNotice kind="info">The web UI and SSH stay open on this interface.</AppNotice>
+      </template>
 
       <div v-if="error" role="alert" class="text-sm text-bad">
         <p>{{ error }}</p>
@@ -235,7 +373,8 @@ function reverted() {
       <ul class="list-disc space-y-1 pl-5">
         <li v-for="z in preview.zones" :key="z.name">
           Zone <span class="font-mono">{{ z.name }}</span
-          >: {{ z.description }}<span v-if="z.external">, external (outbound NAT)</span
+          >: {{ z.description
+          }}<span v-if="z.external">, external<span v-if="!single"> (outbound NAT)</span></span
           ><span v-if="config.antiLockoutOn(z)">, anti-lockout on</span>
         </li>
         <li v-for="i in preview.interfaces" :key="i.name">
@@ -251,12 +390,24 @@ function reverted() {
           Gateway <span class="font-mono">{{ g.name }}</span
           >: measured at its next hop
         </li>
-        <li>
+        <li v-if="single && preview.system.dnsServers?.length">
+          DNS servers: <span class="font-mono">{{ preview.system.dnsServers.join(', ') }}</span>
+        </li>
+        <li v-if="single">
+          Everything else inbound is dropped. Management ports
+          {{ preview.system.management.webPort }} and {{ preview.system.management.sshPort }} stay
+          open on <span class="font-mono">{{ openOn.join(', ') }}</span
+          >, from {{ openFrom }}.
+        </li>
+        <li v-else>
           Everything else inbound is dropped. Management ports
           {{ preview.system.management.webPort }} and {{ preview.system.management.sshPort }} stay
           open from the LAN.
         </li>
       </ul>
+      <AppNotice v-if="single && preview.system.management.sshPasswords" class="mt-3">
+        SSH accepts passwords here. Turn that off under System › General once a key works.
+      </AppNotice>
     </SectionCard>
   </div>
 </template>

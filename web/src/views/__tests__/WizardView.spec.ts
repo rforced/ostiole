@@ -1,0 +1,272 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import type { VueWrapper } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createMemoryHistory, createRouter } from 'vue-router'
+
+import { ApiError, api } from '@/lib/api'
+import type { Config, HostReport, LiveLink } from '@/lib/types.gen'
+import { useAuthStore } from '@/stores/auth'
+import { configOf, fixture, must, sessionOf } from '@/test/fixtures'
+import WizardView from '@/views/WizardView.vue'
+
+vi.mock('@/lib/api', () => ({
+  api: {
+    interfaces: { live: vi.fn() },
+    host: { status: vi.fn() },
+    config: { starter: vi.fn() },
+  },
+  ApiError: class ApiError extends Error {
+    issues = []
+    constructor(
+      public status: number,
+      message: string,
+    ) {
+      super(message)
+    }
+  },
+}))
+
+const link = (name: string, addresses: string[]) =>
+  fixture<LiveLink>({ name, kind: 'ether', carrier: true, addresses })
+
+const eth0 = link('eth0', ['192.0.2.10/24'])
+const eth1 = link('eth1', [])
+const eth2 = link('eth2', ['198.51.100.2/24'])
+
+/** What the router answers for one interface: one zone, the link's addressing, Quad9. */
+function singleReply(over: Partial<Config['system']> = {}, sources: string[] = []) {
+  return configOf({
+    version: 17,
+    system: {
+      hostname: 'vps',
+      dnsServers: ['9.9.9.9', '149.112.112.112'],
+      management: { webPort: 9443, sshPort: 22, sshPasswords: false },
+      ...over,
+    },
+    zones: [
+      {
+        name: 'wan',
+        description: 'Internet',
+        external: true,
+        antiLockout: { enabled: true, ...(sources.length ? { sources } : {}) },
+      },
+    ],
+    interfaces: [
+      {
+        name: 'eth0',
+        zone: 'wan',
+        enabled: true,
+        ipv4: { mode: 'static', address: '192.0.2.10/24' },
+        ipv6: { mode: 'slaac' },
+      },
+    ],
+    rules: [],
+  })
+}
+
+/** The host report of a router whose old manager still has the addresses. */
+const heldByManager = fixture<HostReport>({
+  root: true,
+  network: {
+    backend: 'networkd',
+    networkd: 'inactive',
+    owned: false,
+    managers: ['NetworkManager'],
+    pending: false,
+  },
+})
+
+async function page(links: LiveLink[], address = '203.0.113.9') {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/wizard', component: WizardView },
+      { path: '/', component: { template: '<p />' } },
+    ],
+  })
+  await router.push('/wizard')
+  await router.isReady()
+  vi.mocked(api.interfaces.live).mockResolvedValue(links)
+  useAuthStore().user = sessionOf({ username: 'admin', role: 'admin', address })
+  const wrapper = mount(WizardView, { global: { plugins: [router] } })
+  await flushPromises()
+  return wrapper
+}
+
+const radio = (w: VueWrapper, label: 'Router' | 'Single interface') =>
+  w.get<HTMLInputElement>(label === 'Router' ? '#mode-router' : '#mode-single')
+
+async function choose(w: VueWrapper, label: 'Router' | 'Single interface') {
+  await radio(w, label).setValue(true)
+}
+
+const preview = async (w: VueWrapper) => {
+  await w.get('form').trigger('submit')
+  await flushPromises()
+}
+
+beforeEach(() => {
+  setActivePinia(createPinia())
+  vi.clearAllMocks()
+  vi.mocked(api.host.status).mockResolvedValue(fixture<HostReport>({ root: true, network: {} }))
+  vi.mocked(api.config.starter).mockResolvedValue(singleReply())
+})
+
+describe('WizardView modes', () => {
+  it('offers the router first when the box has several links', async () => {
+    const w = await page([eth0, eth1])
+    expect(radio(w, 'Router').element.checked).toBe(true)
+    expect(radio(w, 'Router').attributes('disabled')).toBeUndefined()
+    expect(w.find('#lan').exists()).toBe(true)
+    expect(w.find('#single-interface').exists()).toBe(false)
+    expect(w.text()).toContain('A LAN and a WAN on separate interfaces.')
+  })
+
+  it('preselects the single interface for the only link, and leaves the router no way in', async () => {
+    const w = await page([eth0])
+    expect(radio(w, 'Single interface').element.checked).toBe(true)
+    expect(radio(w, 'Router').attributes('disabled')).toBeDefined()
+    expect(w.find('#lan').exists()).toBe(false)
+    expect(w.find('#lan-address').exists()).toBe(false)
+    expect(w.text()).not.toContain('Allow management from the WAN')
+    expect(w.text()).not.toContain('Run DHCP and DNS')
+    expect(w.get<HTMLSelectElement>('#single-interface').element.value).toBe('eth0')
+    expect(w.text()).toContain('The web UI and SSH stay open on this interface.')
+  })
+
+  it('asks for the router as it always did', async () => {
+    const w = await page([eth0, eth2])
+    await w.get('#hostname').setValue('edge')
+    await w.get('#lan-address').setValue('192.168.50.1/24')
+    await preview(w)
+    expect(api.config.starter).toHaveBeenCalledWith({
+      hostname: 'edge',
+      lan: 'eth2',
+      lanAddress: '192.168.50.1/24',
+      wan: 'eth0',
+      managementFromWan: false,
+      services: true,
+    })
+  })
+})
+
+describe('WizardView single interface', () => {
+  it('sends no DNS servers or sources unless they were typed', async () => {
+    const w = await page([eth1, eth0])
+    await choose(w, 'Single interface')
+    // The interface that has an address is the one offered.
+    expect(w.get<HTMLSelectElement>('#single-interface').element.value).toBe('eth0')
+    await preview(w)
+    expect(api.config.starter).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(api.config.starter).mock.calls[0]?.[0]).toStrictEqual({
+      hostname: '',
+      lan: '',
+      lanAddress: '',
+      wan: 'eth0',
+      managementFromWan: true,
+      services: false,
+    })
+  })
+
+  it('sends the lists as typed, split on commas and spaces', async () => {
+    const w = await page([eth0])
+    await w.get('#dns-servers').setValue('192.0.2.53, 2001:db8::53')
+    await w.get('#management-sources').setValue('198.51.100.7  203.0.113.0/24,2001:db8::/32')
+    await preview(w)
+    expect(vi.mocked(api.config.starter).mock.calls[0]?.[0]).toMatchObject({
+      wan: 'eth0',
+      dnsServers: ['192.0.2.53', '2001:db8::53'],
+      managementSources: ['198.51.100.7', '203.0.113.0/24', '2001:db8::/32'],
+    })
+  })
+
+  it('says whose address the list would have to hold', async () => {
+    const w = await page([eth0], '198.51.100.7')
+    expect(w.text()).toContain(
+      'Empty means any address. Yours is 198.51.100.7, and a list needs one that does not change.',
+    )
+    expect(w.text()).toContain("Empty means Quad9. The router's own lookups go there, unencrypted.")
+  })
+
+  it('previews one zone, the DNS servers and where management stays open', async () => {
+    const w = await page([eth0])
+    await preview(w)
+    const items = w.findAll('li').map((li) => li.text())
+    expect(items.filter((t) => t.startsWith('Zone '))).toEqual([
+      'Zone wan: Internet, external, anti-lockout on',
+    ])
+    expect(items.some((t) => t.startsWith('Rule '))).toBe(false)
+    expect(items).toContain('DNS servers: 9.9.9.9, 149.112.112.112')
+    expect(items).toContain(
+      'Everything else inbound is dropped. Management ports 9443 and 22 stay open on eth0, from any address.',
+    )
+    expect(w.text()).not.toContain('SSH accepts passwords')
+  })
+
+  it('previews a source list as the limit', async () => {
+    vi.mocked(api.config.starter).mockResolvedValue(
+      singleReply({}, ['198.51.100.7', '203.0.113.0/24']),
+    )
+    const w = await page([eth0])
+    await preview(w)
+    expect(w.text()).toContain('stay open on eth0, from 198.51.100.7, 203.0.113.0/24.')
+  })
+
+  it('warns when SSH takes passwords', async () => {
+    vi.mocked(api.config.starter).mockResolvedValue(
+      singleReply({ management: { webPort: 9443, sshPort: 22, sshPasswords: true } }),
+    )
+    const w = await page([eth0])
+    await preview(w)
+    expect(w.text()).toContain(
+      'SSH accepts passwords here. Turn that off under System › General once a key works.',
+    )
+  })
+
+  it('shows the refusal of a link with no route', async () => {
+    const refused = new ApiError(400, 'eth0 has no default route')
+    vi.mocked(api.config.starter).mockRejectedValue(refused)
+    const w = await page([eth0])
+    await preview(w)
+    expect(w.get('[role="alert"]').text()).toContain('eth0 has no default route')
+    expect(w.text()).not.toContain('What Will Be Applied')
+  })
+
+  it('drops a preview when the other way is chosen', async () => {
+    const w = await page([eth0, eth2])
+    await choose(w, 'Single interface')
+    await preview(w)
+    expect(w.text()).toContain('What Will Be Applied')
+    await choose(w, 'Router')
+    expect(w.text()).not.toContain('What Will Be Applied')
+  })
+})
+
+describe('WizardView handover notice', () => {
+  const apply = (w: VueWrapper) =>
+    must(w.findAll('button').find((b) => b.text().startsWith('Apply with')))
+
+  it.each([
+    ['router', [eth2, eth1]],
+    ['single interface', [eth0]],
+  ] satisfies [string, LiveLink[]][])(
+    'says who has the addresses in %s mode and still lets the apply go',
+    async (_, links) => {
+      vi.mocked(api.host.status).mockResolvedValue(heldByManager)
+      const w = await page(links)
+      expect(w.text()).toContain('Addressing is still with NetworkManager')
+      if (w.find('#lan-address').exists()) await w.get('#lan-address').setValue('192.168.50.1/24')
+      await preview(w)
+      expect(apply(w).attributes('disabled')).toBeUndefined()
+    },
+  )
+
+  it('shows no notice and still works when the host will not say', async () => {
+    vi.mocked(api.host.status).mockRejectedValue(new Error('no'))
+    const w = await page([eth0])
+    expect(w.text()).not.toContain('Addressing is still with')
+    await preview(w)
+    expect(w.text()).toContain('What Will Be Applied')
+  })
+})
