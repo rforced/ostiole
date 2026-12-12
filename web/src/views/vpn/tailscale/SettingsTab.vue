@@ -168,7 +168,11 @@ function addZone(zone: string) {
                 </option>
               </select>
             </FormField>
-            <FormField id="ts-port" label="Port" hint="41641 is the default. 0 opens nothing.">
+            <FormField
+              id="ts-port"
+              label="Port"
+              hint="41641 is the default. 0 still listens on it, but the firewall opens nothing, so peers reach this node only by hole punching."
+            >
               <input
                 id="ts-port"
                 v-model.number="port"

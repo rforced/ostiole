@@ -922,7 +922,8 @@ const PPPoEMTU = 1492
 // Tailscale joins this router to a tailnet. tailscaled creates the
 // interface and addresses it; the zone and the rules are the interface's.
 type Tailscale struct {
-	// Port peers dial; 0 lets the daemon pick one and opens nothing.
+	// Port peers dial. 0: the daemon listens on 41641 and the firewall
+	// opens nothing, so peers reach it only by hole punching.
 	Port uint16 `json:"port,omitempty"`
 	// Hostname on the tailnet; empty takes the router's.
 	Hostname string `json:"hostname,omitempty"`
