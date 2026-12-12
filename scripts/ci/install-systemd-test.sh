@@ -281,6 +281,12 @@ TS_FILES="/etc/yum.repos.d/ostiole-tailscale.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-o
 /etc/apt/preferences.d/ostiole-tailscale /etc/yum.repos.d/tailscale.repo
 /etc/apt/sources.list.d/tailscale.list /usr/share/keyrings/tailscale-archive-keyring.gpg"
 
+# The ones Ostiole writes now, which a router with a package from elsewhere
+# must not get.
+TS_OSTIOLE_FILES="/etc/yum.repos.d/ostiole-tailscale.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale
+/etc/apt/sources.list.d/ostiole-tailscale.sources /usr/share/keyrings/ostiole-tailscale.asc
+/etc/apt/preferences.d/ostiole-tailscale"
+
 # tailscale_script runs one of install.sh's Tailscale modes straight from a
 # copy of the script, as `ostiole tailscale-package` runs the one built into
 # the binary. It is how a changed copy is run.
@@ -891,6 +897,54 @@ ostiole tailscale-package remove >/tmp/ts-remove3.log 2>&1 ||
 assert_no_tailscale "remove without a repository file"
 bystander_kept "the removal without a repository file"
 rm -rf /var/cache/libdnf5/bystander-0000 /var/cache/dnf/bystander-0000
+
+step "a package from elsewhere is kept: install writes nothing of Ostiole's, and says it is the router's own"
+case "$(manager)" in
+dnf)
+	case "$(distro_id)" in
+	rocky | rhel | almalinux | centos)
+		# A source of an older release: Tailscale's own, under its own name.
+		# shellcheck disable=SC2016 # $basearch is dnf's, not the shell's
+		printf '[tailscale-stable]\nname=Tailscale stable\nbaseurl=https://pkgs.tailscale.com/stable/rhel/%s/$basearch\nenabled=1\ntype=rpm\nrepo_gpgcheck=1\ngpgcheck=1\ngpgkey=https://pkgs.tailscale.com/stable/rhel/%s/repo.gpg\n' \
+			"$(. /etc/os-release && echo "${VERSION_ID%%.*}")" "$(. /etc/os-release && echo "${VERSION_ID%%.*}")" >/etc/yum.repos.d/tailscale.repo
+		;;
+	esac
+	# On Fedora this is Fedora's own build, with no repository of ours to hide it.
+	dnf_ci install -y -q tailscale >/dev/null 2>&1 || fail "could not install tailscale the router's own way"
+	;;
+apt-get)
+	. /etc/os-release
+	curl -fsSL -o /usr/share/keyrings/tailscale-archive-keyring.gpg \
+		"https://pkgs.tailscale.com/stable/$ID/$VERSION_CODENAME.noarmor.gpg" || fail "could not fetch the older release's keyring"
+	printf 'deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/%s %s main\n' \
+		"$ID" "$VERSION_CODENAME" >/etc/apt/sources.list.d/tailscale.list
+	apt-get update -qq >/dev/null 2>&1 || fail "apt-get update failed with the older release's source"
+	DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tailscale >/dev/null 2>&1 ||
+		fail "could not install tailscale the router's own way"
+	;;
+pacman)
+	pacman -S --noconfirm --needed tailscale >/dev/null 2>&1 || fail "could not install tailscale the router's own way"
+	;;
+esac
+legacy_before=$(ls /etc/yum.repos.d/tailscale.repo /etc/apt/sources.list.d/tailscale.list 2>/dev/null || true)
+OSTIOLE_TAILSCALE=install OSTIOLE_IGNORE_KERNEL=1 OSTIOLE_NO_DOWNLOAD=1 \
+	sh /tmp/install.sh </dev/null >/tmp/ts-existing.out 2>/tmp/ts-existing.err ||
+	{ cat /tmp/ts-existing.err; fail "the install failed on a router that has Tailscale from elsewhere"; }
+if [ "$(manager)" = pacman ]; then
+	grep -qx 'source=distribution' /tmp/ts-existing.out || { cat /tmp/ts-existing.out; fail "want source=distribution"; }
+else
+	grep -qx 'source=existing' /tmp/ts-existing.out || { cat /tmp/ts-existing.out; fail "want source=existing"; }
+fi
+for f in $TS_OSTIOLE_FILES; do
+	[ ! -e "$f" ] || fail "the install wrote $f beside a package that was here already"
+done
+! grep -qxF ostiole-tailscale /etc/ostiole/added-repos 2>/dev/null || fail "the install recorded a repository it did not add"
+[ "$legacy_before" = "$(ls /etc/yum.repos.d/tailscale.repo /etc/apt/sources.list.d/tailscale.list 2>/dev/null || true)" ] ||
+	fail "the install touched the source the package came from"
+ostiole tailscale-package remove >/tmp/ts-remove4.log 2>&1 ||
+	{ cat /tmp/ts-remove4.log; fail "ostiole tailscale-package remove failed"; }
+assert_no_tailscale "remove of a package from elsewhere"
+assert_unmasked "remove of a package from elsewhere"
 
 step "ostiole repair --wireless adds what a radio needs"
 ostiole repair --yes --wireless >/tmp/wireless.log 2>&1 ||
