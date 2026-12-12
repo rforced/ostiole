@@ -459,6 +459,46 @@ func TestAJobUnitBeingStoppedStillCountsAsActive(t *testing.T) {
 	}
 }
 
+// The update unit is the update's: a job API that took its name could attach
+// to it, and clear it, from outside Reattach.
+func TestNoJobCallTouchesAUnitThatCannotBeAJob(t *testing.T) {
+	m, run := jobManager(t, finishUnit)
+	run.say(showOf(TransientUnit), unitRunning)
+	for name, unit := range map[string]string{
+		"the update unit": TransientUnit,
+		"no name":         "",
+		"a space":         "a b",
+		"a newline":       "a\nb",
+		"an option":       "x=y",
+		"a path":          "../x",
+		"a dash":          "-all",
+	} {
+		if _, ok := m.AttachJob(t.Context(), unit); ok {
+			t.Errorf("%s: attached", name)
+		}
+		if m.JobActive(t.Context(), unit) {
+			t.Errorf("%s: active", name)
+		}
+		if _, err := m.StartJob(t.Context(), unit, installArgv, time.Minute); err == nil {
+			t.Errorf("%s: started", name)
+		}
+	}
+	if run.count() != 0 {
+		t.Errorf("systemd was asked about a name that cannot be a job:\n%s", run.transcript())
+	}
+	m.mu.Lock()
+	held := len(m.jobs)
+	m.mu.Unlock()
+	if held != 0 {
+		t.Error("a refused name kept the claim")
+	}
+	// A real job unit is still one.
+	run.say(showOf(finishUnit), unitRunning)
+	if !m.JobActive(t.Context(), finishUnit) {
+		t.Error("a job unit is not active")
+	}
+}
+
 func TestStartJobRefusesWhatItCannotRun(t *testing.T) {
 	m, _ := jobManager(t)
 	for name, tc := range map[string]struct {

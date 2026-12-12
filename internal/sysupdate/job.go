@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // guardTimeout bounds the questions put to systemd about the guarded units.
@@ -88,6 +89,16 @@ func (m *Manager) releaseJob(unit string) {
 	m.mu.Unlock()
 }
 
+// checkJobUnit says whether unit can name a job unit: not the update's own,
+// and nothing systemctl or systemd-run would read as something else.
+func checkJobUnit(unit string) error {
+	if unit == "" || unit == TransientUnit || strings.HasPrefix(unit, "-") ||
+		strings.ContainsFunc(unit, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) || r == '/' || r == '=' }) {
+		return fmt.Errorf("%q cannot name a job unit", unit)
+	}
+	return nil
+}
+
 // StartJob runs argv in the named transient unit and claims the package
 // manager. ErrBusy while an update runs, ErrManagerBusy while a job or a
 // guarded unit runs. Waiting for the result is Job.Wait's.
@@ -97,8 +108,8 @@ func (m *Manager) StartJob(ctx context.Context, unit string, argv []string, time
 		return nil, ErrNotRoot
 	case !m.unit.supported():
 		return nil, errors.New("a package job needs systemd")
-	case unit == "" || unit == TransientUnit || strings.ContainsAny(unit, " \t\n/="):
-		return nil, fmt.Errorf("%q cannot name a job unit", unit)
+	case checkJobUnit(unit) != nil:
+		return nil, checkJobUnit(unit)
 	case timeout <= 0:
 		return nil, errors.New("a package job needs a time limit")
 	}
@@ -125,7 +136,7 @@ func (m *Manager) StartJob(ctx context.Context, unit string, argv []string, time
 // update running does not keep it from being taken over: what ended must be
 // collected whatever else is going on.
 func (m *Manager) AttachJob(ctx context.Context, unit string) (*Job, bool) {
-	if !m.unit.supported() {
+	if !m.unit.supported() || checkJobUnit(unit) != nil {
 		return nil, false
 	}
 	t := m.jobUnit(unit)
@@ -168,9 +179,10 @@ func (j *Job) Wait(ctx context.Context) (string, error) {
 	return j.out, j.err
 }
 
-// JobActive reports whether a unit is still running, whoever started it.
+// JobActive reports whether a job unit is still running, whoever started it.
+// A name that cannot be a job unit, the update's own included, is not.
 func (m *Manager) JobActive(ctx context.Context, unit string) bool {
-	return m.unit.supported() && m.jobUnit(unit).state(ctx).Active
+	return m.unit.supported() && checkJobUnit(unit) == nil && m.jobUnit(unit).state(ctx).Active
 }
 
 // Busy reports whether an update, a check, a job or a guarded unit holds the
