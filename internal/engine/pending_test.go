@@ -21,6 +21,7 @@ import (
 	"ostiole/internal/network"
 	"ostiole/internal/services"
 	"ostiole/internal/store"
+	"ostiole/internal/sysctl"
 )
 
 // A daemon that dies inside the confirmation window starts again with no
@@ -160,6 +161,93 @@ func TestApplyStopsWithNoChangeWhenItsCallerLeavesDuringTheCheck(t *testing.T) {
 	}
 	if status, _ := e.Status(context.Background()); status.Pending != nil {
 		t.Error("an apply is pending")
+	}
+}
+
+// cancelNet cancels a context as its snapshot is taken, which is where a
+// caller leaves while begin waits for the store's lock and the snapshots.
+type cancelNet struct {
+	fakeNet
+	cancel context.CancelFunc
+}
+
+func (f *cancelNet) Snapshot() (network.Files, error) {
+	f.cancel()
+	return f.fakeNet.Snapshot()
+}
+
+// cancelKernel cancels a context as the kernel's settings are read.
+type cancelKernel struct {
+	kernelFake
+	cancel context.CancelFunc
+}
+
+func (f *cancelKernel) Current() (sysctl.Settings, error) {
+	f.cancel()
+	return f.kernelFake.Current()
+}
+
+// A caller that leaves while the apply is being recorded has had nothing
+// changed on its behalf: the record is taken back, and an earlier
+// unfinished apply's record, which this one inherits, is left as it was.
+func TestApplyStopsAndKeepsTheRecordWhenItsCallerLeavesDuringTheSnapshot(t *testing.T) {
+	t.Parallel()
+	st := store.New(t.TempDir())
+	ctx := context.Background()
+	first := New(st, &fakeRunner{}, &fakeNet{files: network.Files{}}, slog.New(slog.DiscardHandler))
+	if _, err := first.Apply(ctx, cfg("x"), ApplyOptions{ConfirmTimeout: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	left := func() string {
+		raw, err := st.ReadState(store.PendingFile)
+		if errors.Is(err, store.ErrNotFound) {
+			return ""
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &r); err != nil {
+			t.Fatal(err)
+		}
+		return r.ID
+	}
+	earlier := left()
+	if earlier == "" {
+		t.Fatal("no record of the first apply")
+	}
+
+	// The earlier record has the snapshots, so only the kernel is read here.
+	callerCtx, cancel := context.WithCancel(ctx)
+	fr := &fakeRunner{}
+	fn := &fakeNet{files: network.Files{}}
+	second := New(st, fr, fn, slog.New(slog.DiscardHandler)).WithSysctl(&cancelKernel{kernelFake: kernelFake{hostCalls: &hostCalls{}}, cancel: cancel})
+	if _, err := second.Apply(callerCtx, cfg("y"), ApplyOptions{ConfirmTimeout: time.Minute}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if fr.count() != 0 || len(fn.applies) != 0 {
+		t.Error("something was applied for a caller that had gone")
+	}
+	if got := left(); got != earlier {
+		t.Errorf("the record is %q, want the earlier apply's %q", got, earlier)
+	}
+
+	// With no earlier record, the one begin wrote goes.
+	if err := first.Revert(ctx, tester); err != nil {
+		t.Fatal(err)
+	}
+	if left() != "" {
+		t.Fatal("the record outlived the revert")
+	}
+	callerCtx, cancel = context.WithCancel(ctx)
+	third := New(st, &fakeRunner{}, &cancelNet{fakeNet: fakeNet{files: network.Files{}}, cancel: cancel}, slog.New(slog.DiscardHandler))
+	if _, err := third.Apply(callerCtx, cfg("z"), ApplyOptions{ConfirmTimeout: time.Minute}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if left() != "" {
+		t.Error("a record of the apply was left")
 	}
 }
 

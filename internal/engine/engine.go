@@ -568,7 +568,8 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 		return nil, err
 	}
 	// Nothing has changed yet. A caller that has gone since the check
-	// leaves the router as it is; from the record on, the apply finishes.
+	// leaves the router as it is; once the ruleset goes in, the apply
+	// finishes.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -578,6 +579,12 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 	}
 	rec, base, err := e.begin(cfg, opts.Base, opts.By)
 	if err != nil {
+		return nil, err
+	}
+	// Waiting for the store's lock and taking the snapshots can outlast the
+	// caller. Only the record has been written by now.
+	if err := ctx.Err(); err != nil {
+		e.keep(base)
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
