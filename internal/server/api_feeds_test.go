@@ -55,8 +55,17 @@ func newFeedServer(t *testing.T) (*httptest.Server, <-chan *model.Config) {
 		},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go refresher.Run(ctx)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		refresher.Run(ctx)
+	}()
+	// A pass still writing the cache when TempDir's cleanup runs leaves
+	// the directory not empty.
+	t.Cleanup(func() {
+		cancel()
+		<-stopped
+	})
 
 	srv := httptest.NewServer(Handler(Deps{Engine: eng, Auth: as, Feeds: refresher}))
 	jar, _ := cookiejar.New(nil)
