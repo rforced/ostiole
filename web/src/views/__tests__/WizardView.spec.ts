@@ -259,6 +259,23 @@ describe('WizardView single interface', () => {
     expect(w.text()).toContain('Yours is 10.0.0.7')
   })
 
+  // Apply sends the preview as it is, so one made from other answers must not stay.
+  it.each([
+    ['the interface', '#single-interface', 'eth2'],
+    ['the DNS servers', '#dns-servers', '192.0.2.53'],
+    ['the sources', '#management-sources', '198.51.100.7'],
+  ])('drops the preview when %s change', async (_what, field, value) => {
+    const w = await page([eth0, eth2])
+    await choose(w, 'Single interface')
+    await preview(w)
+    expect(w.text()).toContain('What Will Be Applied')
+    expect(w.text()).toContain('Apply with')
+
+    await w.get(field).setValue(value)
+    expect(w.text()).not.toContain('What Will Be Applied')
+    expect(w.text()).not.toContain('Apply with')
+  })
+
   it('previews one zone, the DNS servers and where management stays open', async () => {
     const w = await page([eth0])
     await preview(w)

@@ -104,6 +104,11 @@ watch(mode, () => {
   issues.value = []
 })
 
+// The preview is the router's answer to what was typed; Apply sends it as it is.
+watch([iface, dnsServers, managementSources], () => {
+  preview.value = null
+})
+
 function describe(l: LiveLink) {
   const addrs = l.addresses?.length ? l.addresses.join(', ') : 'no address'
   return `${l.name} (${l.carrier ? 'up' : 'down'}${l.mac ? ', ' + l.mac : ''}, ${addrs})`
