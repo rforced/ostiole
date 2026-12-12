@@ -147,12 +147,24 @@ func (d dnf) OwnRepoArgvs(security bool, exclude []string, pending Pending) [][]
 	var argvs [][]string
 	if len(tailscale) > 0 {
 		argv := []string{d.Name(), noCountme, "--setopt=" + tailscaleRepo + ".skip_if_unavailable=0", "-y", "upgrade"}
-		argvs = append(argvs, append(argv, tailscale...))
+		argvs = append(argvs, append(append(argv, tailscale...), excludeFlags(exclude)...))
 	}
 	if len(elrepo) > 0 {
-		argvs = append(argvs, append([]string{d.Name(), noCountme, "-y", "upgrade"}, elrepo...))
+		argv := []string{d.Name(), noCountme, "-y", "upgrade"}
+		argvs = append(argvs, append(append(argv, elrepo...), excludeFlags(exclude)...))
 	}
 	return argvs
+}
+
+// excludeFlags is the never-upgrade list as dnf's own option. A held package
+// is not named by a command of ours, but dnf can still pull it in as a
+// dependency of one that is.
+func excludeFlags(exclude []string) []string {
+	flags := make([]string, 0, len(exclude))
+	for _, e := range exclude {
+		flags = append(flags, "--exclude="+e)
+	}
+	return flags
 }
 
 // checkUpdate runs one pass of check-update. The global options go
@@ -258,10 +270,7 @@ func (d dnf) UpgradeArgv(security bool, exclude []string, _ Pending) []string {
 	if security {
 		argv = append(argv, "--security")
 	}
-	for _, e := range exclude {
-		argv = append(argv, "--exclude="+e)
-	}
-	return argv
+	return append(argv, excludeFlags(exclude)...)
 }
 
 func (d dnf) RebootRequired(ctx context.Context, run Runner) (bool, string) {

@@ -234,12 +234,22 @@ func TestDNFOwnRepoCommands(t *testing.T) {
 	if got := join(d.OwnRepoArgvs(false, nil, pending)); got != tailscale {
 		t.Errorf("all:\n%s", got)
 	}
-	// Held packages are named nowhere, by name, glob or arch.
-	if got := join(d.OwnRepoArgvs(true, []string{"tailscale"}, pending)); got != elrepo {
-		t.Errorf("tailscale held:\n%s", got)
+	// Held packages are named nowhere, by name, glob or arch, and every
+	// command hands the list to dnf, which would otherwise pull a held
+	// package in as a dependency.
+	if got, want := join(d.OwnRepoArgvs(true, []string{"tailscale"}, pending)), elrepo+" --exclude=tailscale"; got != want {
+		t.Errorf("tailscale held:\n%s\nwant\n%s", got, want)
 	}
 	if got := join(d.OwnRepoArgvs(true, []string{"kmod-*", "tailscale.x86_64"}, pending)); got != "" {
 		t.Errorf("both held:\n%s", got)
+	}
+	held := []string{"kernel*", "iproute"}
+	flags := " --exclude=kernel* --exclude=iproute"
+	if got, want := join(d.OwnRepoArgvs(true, held, pending)), tailscale+flags+"\n"+elrepo+flags; got != want {
+		t.Errorf("kernel held:\n%s\nwant\n%s", got, want)
+	}
+	if got, want := join(d.OwnRepoArgvs(false, held, pending)), tailscale+flags; got != want {
+		t.Errorf("kernel held, all mode:\n%s\nwant\n%s", got, want)
 	}
 	// A row that was not marked is not ours.
 	pending.Packages[2].OwnRepo = false
@@ -330,8 +340,20 @@ func TestDNFSecurityModeInstallsFromOwnRepositories(t *testing.T) {
 	if _, err := m.Apply(t.Context(), true, []string{"tailscale"}); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := upgrades(run), []string{mainSecurity, elrepoCmd}; !slices.Equal(got, want) {
+	if got, want := upgrades(run), []string{mainSecurity, elrepoCmd + " --exclude=tailscale"}; !slices.Equal(got, want) {
 		t.Errorf("tailscale held:\n%s", strings.Join(got, "\n"))
+	}
+
+	// A held kernel stays held in every command, so an ELRepo module that
+	// needs a newer one cannot drag it in.
+	m, run = dnfManager(t, "ostiole-tailscale\nelrepo\n", own, secure)
+	if _, err := m.Apply(t.Context(), true, []string{"kernel*"}); err != nil {
+		t.Fatal(err)
+	}
+	const held = " --exclude=kernel*"
+	mainHeld := "dnf --setopt=*.countme=0 -y upgrade --security" + held + " --exclude=tailscale"
+	if got, want := upgrades(run), []string{mainHeld, tailscaleCmd + held, elrepoCmd + held}; !slices.Equal(got, want) {
+		t.Errorf("kernel held:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 
 	// A router that never had the registry line is driven as before.
@@ -382,7 +404,7 @@ func TestDNFAllModeExcludesTailscaleFromTheMainCommand(t *testing.T) {
 	if _, err := m.Apply(t.Context(), false, []string{"bash"}); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"dnf --setopt=*.countme=0 -y upgrade --exclude=bash --exclude=tailscale", tailscaleCmd}
+	want := []string{"dnf --setopt=*.countme=0 -y upgrade --exclude=bash --exclude=tailscale", tailscaleCmd + " --exclude=bash"}
 	if got := upgrades(run); !slices.Equal(got, want) {
 		t.Errorf("commands:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
