@@ -162,7 +162,9 @@ type startCall struct {
 }
 
 type fakeJobs struct {
-	mu       sync.Mutex
+	mu sync.Mutex
+	// busy is an update, or whatever else holds the package manager.
+	busy     bool
 	started  []startCall
 	startErr map[string]error
 	jobs     map[string]*fakeJob
@@ -189,6 +191,12 @@ func (f *fakeJobs) AttachJob(_ context.Context, unit string) (Job, bool) {
 		return nil, false
 	}
 	return j, true
+}
+
+func (f *fakeJobs) Busy(context.Context) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.busy
 }
 
 func (f *fakeJobs) calls() []startCall {
@@ -1197,3 +1205,53 @@ func TestStatusDoesNotWaitForARealApply(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// runFor runs the runner until it has looked at the daemon, which it does at
+// its start if it does at all, and a few passes more.
+func (g *rig) runFor(d time.Duration) {
+	g.t.Helper()
+	g.r.Interval = 5 * time.Millisecond
+	ctx, cancel := context.WithCancel(g.ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); g.r.Run(ctx) }()
+	time.Sleep(d)
+	cancel()
+	<-done
+}
+
+// The first look at the daemon waits for what holds the package manager, which
+// restarts tailscaled itself when it is done: an update that outlived the
+// daemon, through its AfterInstall, and a job of ours.
+func TestTheStartingRestartWaitsForWhatHoldsThePackageManager(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name  string
+		setup func(g *rig)
+		want  int
+	}{
+		{"nothing holds it", func(*rig) {}, 1},
+		{"an update runs", func(g *rig) { g.jobs.busy = true }, 0},
+		{"a job was attached", func(g *rig) {
+			job := newJob()
+			g.jobs.attach[RemoveUnit] = job
+		}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			g := newRig(t)
+			d := &fakeDaemon{running: "1.76.6", disk: "1.78.1"}
+			g.r.Daemon = d
+			g.be.with(func() { g.be.active = true })
+			c.setup(g)
+			g.runFor(100 * time.Millisecond)
+			if got := d.count(); got != c.want {
+				t.Errorf("restarted %d times, want %d", got, c.want)
+			}
+		})
+	}
+}
+
+// The real package manager is the one that can say whether it is held.
+var _ interface {
+	Busy(ctx context.Context) bool
+} = manager{}

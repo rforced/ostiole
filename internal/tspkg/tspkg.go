@@ -129,6 +129,10 @@ func (m manager) StartJob(ctx context.Context, unit string, argv []string, timeo
 	return j, nil
 }
 
+// Busy says an update, a check, a job or a guarded unit holds the package
+// manager.
+func (m manager) Busy(ctx context.Context) bool { return m.m.Busy(ctx) }
+
 func (m manager) AttachJob(ctx context.Context, unit string) (Job, bool) {
 	j, ok := m.m.AttachJob(ctx, unit)
 	if !ok {
@@ -279,7 +283,13 @@ func (r *Runner) Run(ctx context.Context) {
 	r.mu.Unlock()
 	if r.Host.Available() {
 		r.attach(ctx)
-		r.Restart(ctx)
+		// Whatever holds the package manager now restarts tailscaled itself
+		// when it ends, if there is anything to restart: a reattached update
+		// through its AfterInstall, and a job of ours has no daemon running
+		// or takes it away.
+		if !r.holdsPackages(ctx) {
+			r.Restart(ctx)
+		}
 	}
 	interval := r.Interval
 	if interval <= 0 {
@@ -297,6 +307,19 @@ func (r *Runner) Run(ctx context.Context) {
 		case <-t.C:
 		}
 	}
+}
+
+// holdsPackages says a job of this daemon's is attached, or an OS update runs
+// or is being reattached. Only a package manager that says whether it is held
+// can tell the second; one that cannot is taken as free.
+func (r *Runner) holdsPackages(ctx context.Context) bool {
+	if r.tracking() {
+		return true
+	}
+	b, ok := r.Jobs.(interface {
+		Busy(ctx context.Context) bool
+	})
+	return ok && b.Busy(ctx)
 }
 
 // attach takes over the job units a previous daemon left running, or
