@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 )
 
@@ -33,6 +34,7 @@ func autoWith(t *testing.T, out string, err error) (*Auto, *replyCmd) {
 func TestAutoTellsAStoppedNetworkdFromAFailedCheck(t *testing.T) {
 	t.Parallel()
 	exit3 := errors.New("exit status 3")
+	warning := "Warning: The unit file, source configuration file or drop-ins of systemd-networkd.service changed on disk. Run 'systemctl daemon-reload' to reload units.\n"
 	for _, tc := range []struct {
 		name   string
 		out    string
@@ -41,12 +43,19 @@ func TestAutoTellsAStoppedNetworkdFromAFailedCheck(t *testing.T) {
 		failed bool
 	}{
 		{"active", "active\n", nil, true, false},
+		{"reloading", "reloading\n", nil, true, false},
+		{"refreshing", "refreshing\n", nil, true, false},
+		{"activating", "activating\n", exit3, true, false},
 		{"inactive", "inactive\n", exit3, false, false},
 		{"failed", "failed\n", exit3, false, false},
-		{"activating", "activating\n", exit3, false, false},
+		{"deactivating", "deactivating\n", exit3, false, false},
+		{"maintenance", "maintenance\n", exit3, false, false},
+		{"warning before active", warning + "active\n", nil, true, false},
+		{"warning before inactive", warning + "inactive\n", exit3, false, false},
 		{"killed", "", errors.New("signal: interrupt"), false, true},
 		{"timed out", "", context.DeadlineExceeded, false, true},
 		{"no bus", "Failed to connect to bus: No such file or directory\n", errors.New("exit status 1"), false, true},
+		{"only a warning", warning, exit3, false, true},
 		{"active but failing", "active\n", exit3, false, true},
 		{"silent success", "", nil, false, true},
 	} {
@@ -56,6 +65,9 @@ func TestAutoTellsAStoppedNetworkdFromAFailedCheck(t *testing.T) {
 			active, err := a.Active(context.Background())
 			if active != tc.active || (err != nil) != tc.failed {
 				t.Errorf("Active = %v, %v; want %v, failed=%v", active, err, tc.active, tc.failed)
+			}
+			if tc.name == "no bus" && (err == nil || !strings.Contains(err.Error(), "Failed to connect to bus")) {
+				t.Errorf("the error leaves out what systemctl said: %v", err)
 			}
 		})
 	}
@@ -74,9 +86,11 @@ func TestAutoSnapshotNilWhenStoppedAndAnErrorWhenUnknown(t *testing.T) {
 	if files, err := a.Snapshot(); err == nil || files != nil {
 		t.Errorf("unknown: Snapshot = %#v, %v; want an error", files, err)
 	}
-	a, _ = autoWith(t, "active\n", nil)
-	if files, err := a.Snapshot(); err != nil || files == nil {
-		t.Errorf("running: Snapshot = %#v, %v; want the (empty) set, not nil", files, err)
+	for _, state := range []string{"active\n", "reloading\n", "activating\n"} {
+		a, _ = autoWith(t, state, nil)
+		if files, err := a.Snapshot(); err != nil || files == nil {
+			t.Errorf("%q: Snapshot = %#v, %v; want the (empty) set, not nil", state, files, err)
+		}
 	}
 }
 

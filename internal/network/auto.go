@@ -24,25 +24,38 @@ func NewAuto() *Auto {
 	return &Auto{Networkd: NewNetworkd(), Log: slog.Default()}
 }
 
-// Active reports whether systemd-networkd is running. The error says the
-// check itself failed, which is not an answer: a systemctl that was killed
-// or timed out printed no state, and treating that as "stopped" would have a
-// revert wipe the units of a networkd that is running.
+// Active reports whether systemd-networkd is running, one that is coming up
+// or reloading its units included. The error says the check itself failed,
+// which is not an answer: a systemctl that was killed or timed out printed
+// no state, and treating that as "stopped" would have a revert wipe the
+// units of a networkd that is running.
 func (a *Auto) Active(ctx context.Context) (bool, error) {
 	out, err := a.Networkd.cmd().Run(ctx, "systemctl", "is-active", "systemd-networkd.service")
-	state := strings.TrimSpace(string(out))
+	state := lastLine(string(out))
 	switch state {
 	case "active":
 		if err == nil {
 			return true, nil
 		}
-	case "inactive", "failed", "activating", "deactivating", "reloading", "maintenance", "refreshing":
+	case "activating", "reloading", "refreshing":
+		return true, nil
+	case "inactive", "failed", "deactivating", "maintenance":
 		return false, nil
 	}
-	if err == nil {
+	switch {
+	case err == nil:
 		err = fmt.Errorf("it printed %q", state)
+	case state != "":
+		err = fmt.Errorf("%w: %s", err, state)
 	}
 	return false, fmt.Errorf("could not tell whether systemd-networkd is running: %w", err)
+}
+
+// lastLine is the last line of out that has anything in it. The state comes
+// last; systemd may warn about a unit file that changed on disk before it.
+func lastLine(out string) string {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	return strings.TrimSpace(lines[len(lines)-1])
 }
 
 // activeNow asks with no caller to bound the question.
