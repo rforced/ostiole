@@ -448,7 +448,7 @@ func (e *Engine) Check(ctx context.Context, cfg *model.Config) (*Plan, error) {
 		plan.Services = files
 		if p, ok := e.svc.(Preflighter); ok {
 			if err := p.Preflight(ctx, files); err != nil {
-				return nil, fmt.Errorf("services: %w", err)
+				return nil, preflightErr(ctx, "services", err)
 			}
 		}
 	}
@@ -460,14 +460,28 @@ func (e *Engine) Check(ctx context.Context, cfg *model.Config) (*Plan, error) {
 		plan.Shaping = files
 		if p, ok := e.shape.(Preflighter); ok {
 			if err := p.Preflight(ctx, files); err != nil {
-				return nil, fmt.Errorf("shaping: %w", err)
+				return nil, preflightErr(ctx, "shaping", err)
 			}
 		}
 	}
 	if err := e.nft.Check(ctx, ruleset); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
 		return nil, err
 	}
 	return plan, nil
+}
+
+// preflightErr is what a failed preflight says. A caller that has gone
+// makes a probe fail, as `systemctl cat` does when it is killed, and
+// "not on this router" would send the reader after a package that is
+// there, so the cancellation is the answer then.
+func preflightErr(ctx context.Context, what string, err error) error {
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	return fmt.Errorf("%s: %w", what, err)
 }
 
 // budget is the router's memory as the logs see it, unknown without
@@ -512,9 +526,10 @@ type ApplyResult struct {
 // installs the network units. With a confirm timeout the change stays
 // provisional until Confirm; otherwise it is committed to the store at once.
 //
-// The caller's context bounds the check. Once the router is being changed,
-// the apply finishes or goes back to where it started whatever the caller
-// does: a browser tab closed halfway must not leave half a configuration.
+// The caller's context bounds the check, and an apply whose caller has
+// gone by then changes nothing. Once the router is being changed, the apply
+// finishes or goes back to where it started whatever the caller does: a
+// browser tab closed halfway must not leave half a configuration.
 func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions) (*ApplyResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -524,6 +539,11 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 
 	plan, err := e.Check(ctx, cfg)
 	if err != nil {
+		return nil, err
+	}
+	// Nothing has changed yet. A caller that has gone since the check
+	// leaves the router as it is; from the record on, the apply finishes.
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	previous, err := e.previousRuleset()

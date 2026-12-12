@@ -8,8 +8,10 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/signal"
 	"sort"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -207,7 +209,9 @@ previous ruleset is restored automatically. Use --yes to commit immediately.`,
 			}
 			out := cmd.OutOrStdout()
 			by := audit.ShellActor()
-			res, err := eng.Apply(cmd.Context(), cfg, engine.ApplyOptions{ConfirmTimeout: timeout, Base: base, By: by})
+			ctx, stop := signalContext(cmd.Context())
+			defer stop()
+			res, err := eng.Apply(ctx, cfg, engine.ApplyOptions{ConfirmTimeout: timeout, Base: base, By: by})
 			if err != nil {
 				return err
 			}
@@ -216,7 +220,7 @@ previous ruleset is restored automatically. Use --yes to commit immediately.`,
 				return nil
 			}
 			fmt.Fprintf(out, "applied; press Enter within %s to confirm, or it reverts\n", timeout.Truncate(time.Second))
-			return waitForConfirmation(cmd.Context(), eng, by, res.Deadline, os.Stdin, out)
+			return waitForConfirmation(ctx, eng, by, res.Deadline, os.Stdin, out)
 		},
 	}
 	src.addFlags(cmd)
@@ -225,10 +229,64 @@ previous ruleset is restored automatically. Use --yes to commit immediately.`,
 	return cmd
 }
 
+// sessionSignals end a session. SIGHUP is what a dropped SSH session sends.
+var sessionSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT}
+
+// signalContext is cancelled by the signals that end a session, so a
+// command in a confirm window reverts instead of dying with the apply
+// unconfirmed. An apply whose context is cancelled before it has changed
+// anything stops there; one that has begun finishes whatever the context
+// does, and the commands it runs are in process groups of their own, out
+// of reach of the terminal's signals. stop gives the signals back to the
+// default action.
+func signalContext(parent context.Context) (ctx context.Context, stop context.CancelFunc) {
+	ctx, stopSignals := signal.NotifyContext(parent, sessionSignals...)
+	// Watched and never read, which keeps their default action from
+	// happening. SIGPIPE: a write to a closed pipe on stdout or stderr kills
+	// a Go process unless it is watched, and that would end a revert half
+	// way. SIGTSTP: a stopped process stops the timer that reverts the apply.
+	// The signal package drops what does not fit in the channel.
+	idle := make(chan os.Signal, 1)
+	signal.Notify(idle, syscall.SIGPIPE, syscall.SIGTSTP)
+	return ctx, func() {
+		signal.Stop(idle)
+		stopSignals()
+	}
+}
+
+// goBack puts the router back now and returns once it has, with why as the
+// line that tells the user to wait. The signals that cut a session are
+// ignored from here on, so a second Ctrl-C or the hangup that follows the
+// first cannot end the revert, and the commands it starts inherit that.
+// Nobody may be reading the terminal, so the line is best effort.
+func goBack(eng *engine.Engine, by audit.Actor, out io.Writer, why string) error {
+	signal.Ignore(sessionSignals...)
+	fmt.Fprintln(out, why+"; reverting...")
+	err := eng.Revert(context.Background(), by)
+	if errors.Is(err, engine.ErrNothingPending) {
+		// The window's own timer undid it first. Lapse waits for that to
+		// end and says how it went.
+		if err = eng.Lapse(); err != nil {
+			err = fmt.Errorf("going back failed: %w", err)
+		}
+	}
+	return err
+}
+
 // waitForConfirmation blocks until Enter is pressed (confirm), the
 // deadline passes (the engine goes back, and this waits until it has), or
-// ctx is cancelled (revert now).
+// ctx is cancelled (revert now, and this waits until it has). A ctx that is
+// already cancelled never confirms, whatever is waiting on the input.
 func waitForConfirmation(ctx context.Context, eng *engine.Engine, by audit.Actor, deadline time.Time, in io.Reader, out io.Writer) error {
+	interrupted := func() error {
+		if err := goBack(eng, by, out, "interrupted"); err != nil {
+			return err
+		}
+		return errors.New("interrupted; reverted to the previous ruleset")
+	}
+	if ctx.Err() != nil {
+		return interrupted()
+	}
 	enter := make(chan error, 1)
 	go func() {
 		_, err := bufio.NewReader(in).ReadString('\n')
@@ -238,10 +296,13 @@ func waitForConfirmation(ctx context.Context, eng *engine.Engine, by audit.Actor
 	case err := <-enter:
 		if err != nil {
 			// stdin closed without a newline: the session is gone, revert.
-			if rerr := eng.Revert(context.Background(), by); rerr != nil && !errors.Is(rerr, engine.ErrNothingPending) {
+			if rerr := goBack(eng, by, out, "input closed"); rerr != nil {
 				return rerr
 			}
 			return errors.New("input closed before confirmation; reverted")
+		}
+		if ctx.Err() != nil {
+			return interrupted()
 		}
 		if _, err := eng.Confirm(ctx, by); err != nil {
 			return err
@@ -254,10 +315,7 @@ func waitForConfirmation(ctx context.Context, eng *engine.Engine, by audit.Actor
 		}
 		return errors.New("not confirmed in time; reverted to the previous ruleset")
 	case <-ctx.Done():
-		if err := eng.Revert(context.Background(), by); err != nil && !errors.Is(err, engine.ErrNothingPending) {
-			return err
-		}
-		return errors.New("interrupted; reverted to the previous ruleset")
+		return interrupted()
 	}
 }
 

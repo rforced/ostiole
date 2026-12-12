@@ -95,7 +95,9 @@ rules and NAT written against it. What is switched off is kept.`,
 				return err
 			}
 			by := audit.ShellActor()
-			res, err := eng.Apply(cmd.Context(), &next, engine.ApplyOptions{ConfirmTimeout: timeout, Base: base, By: by})
+			ctx, stop := signalContext(cmd.Context())
+			defer stop()
+			res, err := eng.Apply(ctx, &next, engine.ApplyOptions{ConfirmTimeout: timeout, Base: base, By: by})
 			if err != nil {
 				return err
 			}
@@ -104,7 +106,7 @@ rules and NAT written against it. What is switched off is kept.`,
 				return nil
 			}
 			fmt.Fprintf(out, "removed; press Enter within %s to confirm, or it reverts\n", timeout.Truncate(time.Second))
-			return waitForConfirmation(cmd.Context(), eng, by, res.Deadline, os.Stdin, out)
+			return waitForConfirmation(ctx, eng, by, res.Deadline, os.Stdin, out)
 		},
 	}
 	cmd.Flags().BoolVar(&remove, "remove", false, "delete the unused items instead of only listing them")

@@ -214,7 +214,9 @@ this router's; no call is made to the endpoint.`,
 				return err
 			}
 			by := audit.ShellActor()
-			res, err := eng.Apply(cmd.Context(), archive.Config, engine.ApplyOptions{ConfirmTimeout: timeout, Base: base, By: by})
+			ctx, stop := signalContext(cmd.Context())
+			defer stop()
+			res, err := eng.Apply(ctx, archive.Config, engine.ApplyOptions{ConfirmTimeout: timeout, Base: base, By: by})
 			if err != nil {
 				return err
 			}
@@ -222,7 +224,7 @@ this router's; no call is made to the endpoint.`,
 			// been confirmed when it asked to be.
 			if res.Pending {
 				fmt.Fprintf(out, "restored; press Enter within %s to confirm, or it reverts\n", timeout.Truncate(time.Second))
-				if err := waitForConfirmation(cmd.Context(), eng, by, res.Deadline, os.Stdin, out); err != nil {
+				if err := waitForConfirmation(ctx, eng, by, res.Deadline, os.Stdin, out); err != nil {
 					return err
 				}
 			}

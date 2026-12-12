@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,13 +110,13 @@ func TestAnApplyInAnotherProcessIsLeftAlone(t *testing.T) {
 	}
 }
 
-// A caller that goes away mid-apply, like a browser tab closed while the
-// request runs, does not stop the apply halfway.
+// A caller that goes away once the router is being changed, like a browser
+// tab closed while the request runs, does not stop the apply halfway.
 func TestApplyOutlivesItsCaller(t *testing.T) {
 	t.Parallel()
 	e, fr, fn := newEngineWithNet(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	fr.onCheck = cancel
+	fr.onApply = cancel
 	res, err := e.Apply(ctx, cfg("x"), ApplyOptions{ConfirmTimeout: time.Minute})
 	if err != nil {
 		t.Fatalf("apply whose caller left: %v", err)
@@ -126,6 +127,49 @@ func TestApplyOutlivesItsCaller(t *testing.T) {
 	// Nor does a revert whose caller has already gone.
 	if err := e.Revert(ctx, tester); err != nil {
 		t.Fatalf("revert whose caller left: %v", err)
+	}
+}
+
+// A caller that has gone by the end of the check leaves the router as it
+// was: nothing loaded, no record of an apply, the error the caller's own.
+func TestApplyStopsWithNoChangeWhenItsCallerLeavesDuringTheCheck(t *testing.T) {
+	t.Parallel()
+	st := store.New(t.TempDir())
+	fr := &fakeRunner{}
+	fn := &fakeNet{files: network.Files{}}
+	e := New(st, fr, fn, slog.New(slog.DiscardHandler))
+	ctx, cancel := context.WithCancel(context.Background())
+	fr.onCheck = cancel
+	_, err := e.Apply(ctx, cfg("x"), ApplyOptions{ConfirmTimeout: time.Minute})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if fr.count() != 0 || len(fn.applies) != 0 {
+		t.Error("something was applied for a caller that had gone")
+	}
+	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("a record of the apply was left (%v)", err)
+	}
+	if status, _ := e.Status(context.Background()); status.Pending != nil {
+		t.Error("an apply is pending")
+	}
+}
+
+// A probe that fails because its caller went away is not a package that is
+// missing, and the error does not say so.
+func TestACancelledPreflightIsTheCancellation(t *testing.T) {
+	t.Parallel()
+	st := store.New(t.TempDir())
+	sh := &fakeShaper{files: network.Files{}, preflightErr: errors.New("tc is not on this router")}
+	e := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler)).WithShaping(sh)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := e.Check(ctx, shapedConfig("first", 200_000_000))
+	if !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "not on this router") {
+		t.Errorf("err = %v, want context.Canceled", err)
+	}
+	if _, err := e.Check(context.Background(), shapedConfig("first", 200_000_000)); err == nil || !strings.Contains(err.Error(), "not on this router") {
+		t.Errorf("the preflight's own refusal is gone: %v", err)
 	}
 }
 
