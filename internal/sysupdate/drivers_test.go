@@ -225,6 +225,24 @@ func TestParseDNFCheckIgnoresWarnings(t *testing.T) {
 	}
 }
 
+// A lone name waits for the indented rest of its row, and only for it: any
+// other line between the two means the rest belongs to something else.
+func TestParseDNFCheckForgetsALoneNameAtAnyOtherLine(t *testing.T) {
+	t.Parallel()
+	const rest = "                                1:1.52.0-3.el10                 appstream\n"
+	for name, between := range map[string]string{
+		"nothing":                  "",
+		"a four-word warning":      "Waiting for process lock held by another\n",
+		"a two-word warning":       "Metadata expired\n",
+		"a line that is not a row": "Last metadata expiration check: 0:05:00 ago on Sat Dec 12\n",
+	} {
+		got := parseDNFCheck([]byte("NetworkManager-libnm.x86_64\n" + between + rest))
+		if want := between == ""; (len(got) == 1) != want || len(got) > 1 {
+			t.Errorf("%s: parsed %+v", name, got)
+		}
+	}
+}
+
 func TestDNFUpgradeArgv(t *testing.T) {
 	t.Parallel()
 	d := dnf{}

@@ -92,6 +92,10 @@ func (dnf) skipped(out []byte, ids []string) []string {
 			continue
 		}
 		tokens := strings.FieldsFunc(lower, func(r rune) bool { return !isIDRune(r) })
+		for i, tok := range tokens {
+			// A full stop ends a sentence as often as it is part of an id.
+			tokens[i] = strings.TrimRight(tok, ".")
+		}
 		for _, id := range ids {
 			if slices.Contains(tokens, id) && !slices.Contains(bad, id) {
 				bad = append(bad, id)
@@ -214,6 +218,8 @@ func parseDNFCheck(out []byte) []Package {
 			if name, arch := splitArch(fields[0]); arch != "" {
 				pkgs = append(pkgs, Package{Name: name, Arch: arch, To: fields[1], Repo: fields[2]})
 			}
+		default:
+			pending, pendingArch = "", ""
 		}
 	}
 	return pkgs

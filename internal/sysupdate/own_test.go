@@ -202,6 +202,8 @@ func TestDNFNotesOnlyARepositoryThatFailed(t *testing.T) {
 		{"ELRepo skipped", "Ignoring repositories: elrepo\n", []string{"ostiole-tailscale", "elrepo"}, []string{"elrepo"}},
 		{"both", "Ignoring repositories: ostiole-tailscale, elrepo\n", []string{"ostiole-tailscale", "elrepo"}, []string{"ostiole-tailscale", "elrepo"}},
 		{"not registered", "Ignoring repositories: ostiole-tailscale\n", nil, nil},
+		{"the id ends a sentence", "Error: could not read ostiole-tailscale.\n", []string{"ostiole-tailscale", "elrepo"}, []string{"ostiole-tailscale"}},
+		{"an id with a dot in it", "Error: could not read elrepo.extra.\n", []string{"elrepo"}, nil},
 	} {
 		if got := d.skipped([]byte(tc.out), tc.ids); !slices.Equal(got, tc.want) {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
