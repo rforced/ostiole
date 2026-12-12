@@ -172,6 +172,13 @@ type entry struct {
 type state struct {
 	mu    sync.Mutex
 	table map[string]entry
+
+	// What the digest keeps: whether it was built, its text or the guard's
+	// refusal, and the item ids a pick may name.
+	built bool
+	text  string
+	err   error
+	ids   map[string]bool
 }
 
 // Failed is a summary that did not come about.
