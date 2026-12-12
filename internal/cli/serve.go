@@ -250,7 +250,7 @@ at your own.`,
 				PackageManager: g.packageManager,
 				StateDir:       g.updatesDir(),
 				Root:           os.Geteuid() == 0,
-				Guard:          []string{tspkg.InstallUnit, tspkg.RemoveUnit, tspkg.RepoUnit},
+				Guard:          packageGuard(),
 				AfterInstall:   func(ctx context.Context) { tsPackage.Restart(ctx) },
 				Log:            slog.Default(),
 			})
