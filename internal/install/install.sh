@@ -784,32 +784,33 @@ tailscale_repo_write_dnf() {
 	else
 		ts_path=fedora
 	fi
+	if [ -f "$TS_RPM_KEY" ] && [ "$(cat "$TS_RPM_KEY")" = "$TAILSCALE_KEY" ]; then
+		tailscale_dnf_repo_file "$ts_path" || return 1
+		added_repo ostiole-tailscale
+		return
+	fi
 	# A first write or a rotation: the old key is found in the rpm keyring
 	# by its name, and the pinned one by its id. dnf's own keyring for the
 	# repository is filled by the makecache, which takes the key from the
 	# file, so no later check has to ask; the rpm keyring gets it only once
 	# that has worked.
-	if [ -f "$TS_RPM_KEY" ] && [ "$(cat "$TS_RPM_KEY")" = "$TAILSCALE_KEY" ]; then
-		tailscale_dnf_repo_file "$ts_path" || return 1
-	else
-		tailscale_rpm_forget || return 1
+	tailscale_rpm_forget || return 1
+	tailscale_dnf_clean ostiole-tailscale
+	if ! {
+		printf '%s\n' "$TAILSCALE_KEY" >"$TMP/tailscale.key" &&
+			install -D -m 0644 "$TMP/tailscale.key" "$TS_RPM_KEY" &&
+			tailscale_dnf_repo_file "$ts_path" &&
+			pkg_dnf -y --repo=ostiole-tailscale --setopt=ostiole-tailscale.skip_if_unavailable=0 makecache >"$TMP/tailscale.log" 2>&1 &&
+			rpm --import "$TS_RPM_KEY" &&
+			added_repo ostiole-tailscale
+	}; then
+		[ ! -f "$TMP/tailscale.log" ] || tail -5 "$TMP/tailscale.log" >&2
+		# With the new key left in place nothing would ever write it again.
+		rm -f "$TS_RPM_KEY"
+		tailscale_rpm_forget || true
 		tailscale_dnf_clean ostiole-tailscale
-		if ! {
-			printf '%s\n' "$TAILSCALE_KEY" >"$TMP/tailscale.key" &&
-				install -D -m 0644 "$TMP/tailscale.key" "$TS_RPM_KEY" &&
-				tailscale_dnf_repo_file "$ts_path" &&
-				pkg_dnf -y --repo=ostiole-tailscale --setopt=ostiole-tailscale.skip_if_unavailable=0 makecache >"$TMP/tailscale.log" 2>&1 &&
-				rpm --import "$TS_RPM_KEY"
-		}; then
-			[ ! -f "$TMP/tailscale.log" ] || tail -5 "$TMP/tailscale.log" >&2
-			# With the new key left in place nothing would ever write it again.
-			rm -f "$TS_RPM_KEY"
-			tailscale_rpm_forget || true
-			tailscale_dnf_clean ostiole-tailscale
-			return 1
-		fi
+		return 1
 	fi
-	added_repo ostiole-tailscale
 }
 
 tailscale_repo_write_apt() {
@@ -832,6 +833,16 @@ tailscale_repo_write_apt() {
 		[ "$ts_suite" != "$(tailscale_fallback "$ts_distro")" ] || ts_suite=""
 	fi
 	[ -n "$ts_suite" ] || ts_suite="$(tailscale_suite "$ts_distro")" || return 1
+	# The key is what says the repository is whole, so a failure after it
+	# takes it away again: with it left in place nothing would write the
+	# rest.
+	if ! tailscale_apt_files "$ts_distro" "$ts_suite"; then
+		rm -f "$TS_APT_KEY"
+		return 1
+	fi
+}
+
+tailscale_apt_files() {
 	printf '%s\n' "$TAILSCALE_KEY" >"$TMP/tailscale.key" &&
 		install -D -m 0644 "$TMP/tailscale.key" "$TS_APT_KEY" || return 1
 	# The package recommends a keyring of its own, a second and unpinned
@@ -845,8 +856,8 @@ EOF
 	install -D -m 0644 "$TMP/tailscale.pin" "$TS_APT_PIN" || return 1
 	cat >"$TMP/tailscale.sources" <<EOF || return 1
 Types: deb
-URIs: https://pkgs.tailscale.com/stable/$ts_distro
-Suites: $ts_suite
+URIs: https://pkgs.tailscale.com/stable/$1
+Suites: $2
 Components: main
 Signed-By: $TS_APT_KEY
 EOF

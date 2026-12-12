@@ -676,6 +676,42 @@ bystander_kept() {
 }
 
 case "$(manager)" in
+pacman) ;;
+*)
+	step "a repo job that fails after the key is written takes the key away, so the next one tries again"
+	if [ "$(manager)" = dnf ]; then
+		ts_key_file=/etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale
+	else
+		ts_key_file=/usr/share/keyrings/ostiole-tailscale.asc
+	fi
+	# A directory where the registry's file goes: the last write fails.
+	mv /etc/ostiole/added-repos /tmp/added-repos.keep
+	mkdir /etc/ostiole/added-repos
+	# A key that differs is what makes dnf write it all again.
+	echo junk >>"$ts_key_file"
+	if ostiole tailscale-package repo >/tmp/ts-repo-fail.log 2>&1; then
+		cat /tmp/ts-repo-fail.log
+		fail "a repo job that could not record the repository succeeded"
+	fi
+	rmdir /etc/ostiole/added-repos
+	mv /tmp/added-repos.keep /etc/ostiole/added-repos
+	[ ! -e "$ts_key_file" ] || fail "the key file was left after a failed job: nothing would rewrite the rest"
+	case "$(manager)" in
+	dnf)
+		! rpm_summaries | grep -qF '<info@tailscale.com>' || fail "the failed job left its key in the rpm keyring"
+		! ls -d /var/cache/libdnf5/ostiole-tailscale-* /var/cache/dnf/ostiole-tailscale-* >/dev/null 2>&1 ||
+			fail "the failed job left dnf's cache for the repository"
+		bystander_kept "the failed job"
+		;;
+	esac
+	ostiole tailscale-package repo >/tmp/ts-repo-fail2.log 2>&1 ||
+		{ cat /tmp/ts-repo-fail2.log; fail "the next repo job did not recover"; }
+	[ "$(cat "$ts_key_file")" = "$(script_key TAILSCALE_KEY)" ] ||
+		fail "the key file is not the one the release carries after the retry"
+	;;
+esac
+
+case "$(manager)" in
 dnf)
 	step "a rotated key is replaced everywhere it is trusted, and a cut network leaves nothing to retry on"
 	# An earlier key of Tailscale's, which nothing here can sign with: the
