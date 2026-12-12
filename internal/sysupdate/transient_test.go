@@ -133,6 +133,110 @@ func (s *sequencedRunner) Run(ctx context.Context, name string, args ...string) 
 	return s.inner.Run(ctx, name, args...)
 }
 
+// failingRunner fails the commands fail picks, the way a systemctl does that
+// cannot reach the bus or was killed with its context: with an error and no
+// output.
+type failingRunner struct {
+	inner Runner
+	fail  func(line string) bool
+}
+
+func (f *failingRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if f.fail(strings.TrimSpace(name + " " + strings.Join(args, " "))) {
+		return nil, errors.New("exit status 1")
+	}
+	return f.inner.Run(ctx, name, args...)
+}
+
+// A unit that does not exist or is inactive is an answer, which systemctl show
+// gives with status 0. A command that failed is not one, and must never read
+// as a unit that is gone.
+func TestAFailedReadIsNotAUnitThatIsGone(t *testing.T) {
+	t.Parallel()
+	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID"
+	run := &fakeRunner{out: map[string]string{show: "LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nInvocationID=\n"}}
+	tr := transient{unit: TransientUnit, run: run}
+	if st, err := tr.read(t.Context()); err != nil || st.Known || st.Active {
+		t.Errorf("a unit that is gone: %+v, %v", st, err)
+	}
+
+	run.code = map[string]int{show: 1}
+	run.out[show] = "Failed to connect to bus: No such file or directory"
+	if _, err := tr.read(t.Context()); err == nil {
+		t.Error("a failed systemctl was read as an answer")
+	}
+	if st := tr.state(t.Context()); st.Known || st.Active {
+		t.Errorf("state of a failed read: %+v", st)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := tr.read(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("a read with its context done: %v", err)
+	}
+}
+
+// The wait is the one place where taking "I could not ask" for "it ended"
+// stops a transaction in the middle: the unit is cleared, which stops it.
+func TestWaitNeverTakesAFailedReadForTheEnd(t *testing.T) {
+	t.Parallel()
+	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID"
+	const running = "LoadState=loaded\nActiveState=activating\nSubState=start\nResult=success\nExecMainStatus=0\nInvocationID=abc\n"
+	const exited = "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=abc\n"
+
+	// The context ends: that is its answer, whatever the unit does.
+	run := &fakeRunner{out: map[string]string{show: running}}
+	tr := transient{unit: TransientUnit, run: run, poll: time.Millisecond}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if st, err := tr.wait(ctx); !errors.Is(err, context.Canceled) || st.Known {
+		t.Errorf("a done context: %+v, %v", st, err)
+	}
+
+	// A few failed reads in a row are asked again.
+	reads := 0
+	tr.run = &failingRunner{inner: run, fail: func(line string) bool {
+		if line != show {
+			return false
+		}
+		reads++
+		if reads == readRetries {
+			run.say(show, exited)
+		}
+		return reads < readRetries
+	}}
+	if st, err := tr.wait(t.Context()); err != nil || !st.Known || st.Active || reads != readRetries {
+		t.Errorf("failed reads then an answer: %+v, %v after %d reads", st, err, reads)
+	}
+
+	// An answer in between starts the count again.
+	reads = 0
+	run.say(show, running)
+	tr.run = &failingRunner{inner: run, fail: func(line string) bool {
+		if line != show {
+			return false
+		}
+		reads++
+		if reads == 3*readRetries {
+			run.say(show, exited)
+		}
+		return reads%readRetries != 0 && reads < 3*readRetries
+	}}
+	if _, err := tr.wait(t.Context()); err != nil {
+		t.Errorf("failures with answers between them: %v", err)
+	}
+
+	// Never an answer: an error, and the unit is left alone.
+	run = &fakeRunner{out: map[string]string{show: running}}
+	tr = transient{unit: TransientUnit, run: &failingRunner{inner: run, fail: func(line string) bool { return line == show }}, poll: time.Millisecond}
+	if st, err := tr.wait(t.Context()); !errors.Is(err, ErrUnitUnreadable) || st.Known {
+		t.Errorf("no answer at all: %+v, %v", st, err)
+	}
+	if run.count() != 0 {
+		t.Errorf("a unit that could not be read was touched:\n%s", run.transcript())
+	}
+}
+
 func TestLocateReturnsNothingForAnUnknownCommand(t *testing.T) {
 	t.Parallel()
 	if got := Locate("definitely-not-a-command-anywhere"); got != "" {

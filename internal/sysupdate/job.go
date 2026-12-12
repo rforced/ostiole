@@ -140,8 +140,9 @@ func (m *Manager) AttachJob(ctx context.Context, unit string) (*Job, bool) {
 }
 
 // Wait blocks until the job ends, returns its output, clears the unit and
-// releases the claim. When ctx ends first it returns ctx's error, the job and
-// its claim stay as they are, and Wait can be called again.
+// releases the claim. When ctx ends first it returns ctx's error, and when
+// systemd stops answering about the unit ErrUnitUnreadable: either way the
+// job and its claim stay as they are, and Wait can be called again.
 func (j *Job) Wait(ctx context.Context) (string, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()

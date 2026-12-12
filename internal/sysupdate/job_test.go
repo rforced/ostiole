@@ -179,6 +179,100 @@ func TestAWaitThatIsCancelledLeavesTheJobHeld(t *testing.T) {
 	}
 }
 
+// The daemon stopping ends the context of a Wait, and kills the systemctl it
+// is asking just then, which answers nothing. That is not a unit that ended:
+// clearing it would stop dnf or apt in the middle of a transaction.
+func TestAWaitThatIsCancelledWhileAskingDoesNotStopTheJob(t *testing.T) {
+	m, run := jobManager(t)
+	run.say(showOf(installUnit), unitRunning)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	armed := false
+	m.unit.run = &sequencedRunner{inner: run, before: func(line string) {
+		if armed && line == showOf(installUnit) {
+			cancel()
+		}
+	}}
+	job, ok := m.AttachJob(t.Context(), installUnit)
+	if !ok {
+		t.Fatal("not attached")
+	}
+	armed = true
+	if _, err := job.Wait(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("Wait = %v, want the context's error", err)
+	}
+	if run.ranMatching("systemctl stop") || run.ranMatching("reset-failed") {
+		t.Errorf("a running job was cleared:\n%s", run.transcript())
+	}
+	if !m.Busy(t.Context()) {
+		t.Error("the claim was let go while the job runs")
+	}
+
+	armed = false
+	run.say(showOf(installUnit), unitExited)
+	run.say(journalOf, "installed")
+	if out, err := job.Wait(t.Context()); out != "installed" || err != nil {
+		t.Errorf("Wait again: %q, %v", out, err)
+	}
+}
+
+func TestAWaitAsksAgainAfterAFailedRead(t *testing.T) {
+	m, run := jobManager(t)
+	run.say(showOf(installUnit), unitRunning)
+	reads, armed := 0, false
+	m.unit.run = &failingRunner{inner: run, fail: func(line string) bool {
+		if !armed || line != showOf(installUnit) {
+			return false
+		}
+		if reads++; reads > 2 {
+			run.say(showOf(installUnit), unitExited)
+		}
+		return reads <= 2
+	}}
+	job, ok := m.AttachJob(t.Context(), installUnit)
+	if !ok {
+		t.Fatal("not attached")
+	}
+	armed = true
+	run.say(journalOf, "installed")
+	if out, err := job.Wait(t.Context()); out != "installed" || err != nil {
+		t.Errorf("Wait = %q, %v", out, err)
+	}
+	if reads != 3 {
+		t.Errorf("asked %d times", reads)
+	}
+}
+
+func TestAWaitThatCannotReadTheUnitLeavesItRunning(t *testing.T) {
+	m, run := jobManager(t)
+	run.say(showOf(installUnit), unitRunning)
+	broken := false
+	m.unit.run = &failingRunner{inner: run, fail: func(line string) bool { return broken && line == showOf(installUnit) }}
+	job, ok := m.AttachJob(t.Context(), installUnit)
+	if !ok {
+		t.Fatal("not attached")
+	}
+	broken = true
+	if _, err := job.Wait(t.Context()); !errors.Is(err, ErrUnitUnreadable) {
+		t.Errorf("Wait = %v, want ErrUnitUnreadable", err)
+	}
+	if run.ranMatching("systemctl stop") {
+		t.Errorf("a job that could not be read was stopped:\n%s", run.transcript())
+	}
+	if !m.Busy(t.Context()) {
+		t.Error("the claim was let go while the job may run")
+	}
+
+	broken = false
+	run.say(showOf(installUnit), unitExited)
+	if _, err := job.Wait(t.Context()); err != nil {
+		t.Errorf("Wait once systemd answers: %v", err)
+	}
+	if m.Busy(t.Context()) {
+		t.Error("still held")
+	}
+}
+
 func TestAJobAndAnUpdateExcludeEachOther(t *testing.T) {
 	m, run := jobManager(t)
 	if err := m.begin(false); err != nil {

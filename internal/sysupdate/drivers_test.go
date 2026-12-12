@@ -30,7 +30,11 @@ type fakeRunner struct {
 	calls []string
 }
 
-func (f *fakeRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+func (f *fakeRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	// A command whose context is done is not run, as exec does it.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	line := strings.TrimSpace(name + " " + strings.Join(args, " "))
 	f.mu.Lock()
 	defer f.mu.Unlock()

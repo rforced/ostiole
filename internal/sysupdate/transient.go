@@ -104,13 +104,24 @@ func (t transient) start(ctx context.Context, argv []string, timeout time.Durati
 	return nil
 }
 
-// state reads what systemd knows about the unit.
-func (t transient) state(ctx context.Context) result {
+// ErrUnitUnreadable means systemd could not be asked about a unit, which says
+// nothing about whether it is still running.
+var ErrUnitUnreadable = errors.New("systemd did not answer about the unit")
+
+// readRetries is how many reads in a row may fail before a wait gives up. A
+// package's scriptlet can reload systemd's bus for a moment.
+const readRetries = 5
+
+// read asks systemd about the unit. A unit that does not exist or is inactive
+// is an answer, which systemctl show gives with status 0 and Known false. A
+// command that fails, or whose context ended, is an error, and says nothing
+// about the unit.
+func (t transient) read(ctx context.Context) (result, error) {
 	out, err := t.systemctl(ctx, "show", t.unit,
 		"-p", "LoadState", "-p", "ActiveState", "-p", "SubState",
 		"-p", "Result", "-p", "ExecMainStatus", "-p", "InvocationID")
-	if err != nil && out == "" {
-		return result{}
+	if err != nil {
+		return result{}, err
 	}
 	fields := map[string]string{}
 	for _, line := range lines([]byte(out)) {
@@ -119,7 +130,7 @@ func (t transient) state(ctx context.Context) result {
 		}
 	}
 	if fields["LoadState"] == "not-found" || fields["ActiveState"] == "" || fields["ActiveState"] == "inactive" {
-		return result{}
+		return result{}, nil
 	}
 	status, _ := strconv.Atoi(fields["ExecMainStatus"])
 	return result{
@@ -128,23 +139,42 @@ func (t transient) state(ctx context.Context) result {
 		Result:     fields["Result"],
 		Status:     status,
 		Invocation: fields["InvocationID"],
-	}
+	}, nil
 }
 
-// wait blocks until the unit stops running.
+// state is read for a caller that has no better answer to a failed read than
+// that the unit is not running. A wait must not use it.
+func (t transient) state(ctx context.Context) result {
+	st, _ := t.read(ctx)
+	return st
+}
+
+// wait blocks until the unit stops running. It returns ctx's error when ctx
+// ends, and ErrUnitUnreadable when systemd fails to answer readRetries times
+// in a row; it never takes a failed read for the unit having ended.
 func (t transient) wait(ctx context.Context) (result, error) {
 	poll := t.poll
 	if poll <= 0 {
 		poll = 2 * time.Second
 	}
+	failed := 0
 	for {
-		st := t.state(ctx)
-		if !st.Known || !st.Active {
+		st, err := t.read(ctx)
+		switch {
+		case ctx.Err() != nil:
+			return result{}, ctx.Err()
+		case err != nil:
+			if failed++; failed >= readRetries {
+				return result{}, fmt.Errorf("%w: %s: %w", ErrUnitUnreadable, t.unit, err)
+			}
+		case !st.Known || !st.Active:
 			return st, nil
+		default:
+			failed = 0
 		}
 		select {
 		case <-ctx.Done():
-			return st, ctx.Err()
+			return result{}, ctx.Err()
 		case <-time.After(poll):
 		}
 	}

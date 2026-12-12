@@ -630,6 +630,41 @@ func TestAfterInstallIsCalledForAReattachedUpdate(t *testing.T) {
 	}
 }
 
+// A daemon that is stopped again while an update still runs leaves the update
+// alone: the unit is not cleared, no result is recorded for it, and the next
+// daemon takes it up.
+func TestReattachLeavesTheUpdateRunningWhenTheDaemonStopsAgain(t *testing.T) {
+	withSystemd(t, true)
+	run := dnfRunner(t)
+	run.say(showUnit, "LoadState=loaded\nActiveState=activating\nSubState=start\nResult=success\nExecMainStatus=0\nInvocationID=ghi789\n")
+	h := &hookLog{}
+	var m *Manager
+	m = New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true, Log: discard(),
+		AfterInstall: h.hook(func() *Manager { return m })})
+	m.unit.poll = time.Millisecond
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reads := 0
+	m.unit.run = &sequencedRunner{inner: run, before: func(line string) {
+		// The first read is Reattach's own; the second is the wait's.
+		if line == showUnit {
+			if reads++; reads == 2 {
+				cancel()
+			}
+		}
+	}}
+
+	m.Reattach(ctx)
+	waitUntil(t, func() bool { return ctx.Err() != nil })
+	waitUntil(t, func() bool { return !m.Status().Running })
+	if run.ranMatching("systemctl stop") {
+		t.Errorf("the update was stopped:\n%s", run.transcript())
+	}
+	if st := m.Status(); !st.LastRun.IsZero() || st.LastError != "" || h.count() != 0 {
+		t.Errorf("a result was recorded for an update that is still going: %+v, %d hook calls", st.Snapshot, h.count())
+	}
+}
+
 // waitUntil spins until something becomes true, or the test fails.
 func waitUntil(t *testing.T, done func() bool) {
 	t.Helper()

@@ -467,12 +467,14 @@ func (m *Manager) run(ctx context.Context, argv []string) (string, error) {
 	return m.collect(context.WithoutCancel(ctx))
 }
 
-// collect waits for the transient unit, reads its output and clears it.
+// collect waits for the transient unit, reads its output and clears it. When
+// ctx ends first, or systemd cannot be asked, the unit is left as it is.
 func (m *Manager) collect(ctx context.Context) (string, error) {
 	res, err := m.unit.wait(ctx)
 	if err != nil {
 		return "", err
 	}
+	ctx = context.WithoutCancel(ctx)
 	out := m.unit.output(ctx, res.Invocation)
 	m.unit.clear(ctx)
 	return out, res.err()
@@ -507,6 +509,16 @@ func (m *Manager) Reattach(ctx context.Context) {
 		defer m.end()
 		defer panics.Recover(m.Log, "system update")
 		out, err := m.collect(ctx)
+		switch {
+		case err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()):
+			// The daemon is stopping again: the update goes on in its unit
+			// and the next daemon picks it up.
+			return
+		case errors.Is(err, ErrUnitUnreadable):
+			// Whether it ended is not known, so nothing runs after it.
+			m.record("", "", err)
+			return
+		}
 		m.record("", out, err)
 		m.installed(ctx)
 		if _, checkErr := m.Check(ctx); checkErr != nil {
