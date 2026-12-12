@@ -61,14 +61,15 @@ const INSTALL_FROM_TAILSCALE =
 const INSTALL_FROM_DISTRIBUTION = "Applying this installs Tailscale from Arch's repositories."
 const EXISTING_PACKAGE =
   "This router runs the package it had before. Turn Tailscale off and on to move to Tailscale's repository. That logs the router out."
+const KEY_NOT_REPLACED = "Tailscale's repository key could not be replaced."
 
 /** What the page says about the package, in the shape of one notice. */
 interface PackageNotice {
   kind: 'info' | 'warn' | 'bad'
   title?: string
   text: string
-  /** The line under the text: what the last job said. */
-  detail?: string
+  /** The lines under the text: what the last job said, and when it is tried again. */
+  details?: string[]
   busy?: boolean
   /** The button that asks for the job again, and what it is called to an operator. */
   retry?: { label: string; denied: string }
@@ -83,13 +84,17 @@ const leaving = computed(
 /** An apply that turns Tailscale off and logs the router out, still in the draft. */
 const turnsOff = computed(() => Boolean(pkg.value?.applied) && !inDraft.value)
 
+function nextTry(): string[] {
+  const at = pkg.value?.nextTry
+  return at ? [`Next try at ${formatWhen(at)}.`] : []
+}
+
 function failed(title: string, again: string): PackageNotice {
-  const p = pkg.value
   return {
     kind: 'bad',
     title,
-    text: p?.error ?? '',
-    detail: p?.nextTry ? `Next try at ${formatWhen(p.nextTry)}.` : undefined,
+    text: pkg.value?.error ?? '',
+    details: nextTry(),
     retry: { label: 'Try again', denied: adminOnly('try', again) },
   }
 }
@@ -142,10 +147,15 @@ const notice = computed<PackageNotice | null>(() => {
         ? null
         : { kind: 'info', text: 'This router cannot install Tailscale from here.' }
     case 'installed':
-      // The package from before the repository was Ostiole's stays until Tailscale is turned off and on.
-      return p.source === 'existing' && p.error
-        ? { kind: 'warn', text: EXISTING_PACKAGE, detail: p.error }
-        : null
+      // A key that could not be replaced shows on every router, whatever its package came from.
+      if (!p.error) return null
+      return {
+        kind: 'warn',
+        // The package from before the repository was Ostiole's stays until Tailscale is turned off and on.
+        text: p.source === 'existing' ? EXISTING_PACKAGE : KEY_NOT_REPLACED,
+        details: [p.error, ...nextTry()],
+        retry: { label: 'Try again', denied: adminOnly('try', 'the key replacement again') },
+      }
   }
   return null
 })
@@ -182,7 +192,7 @@ const removalWord = computed(() => {
         <LoaderCircle v-if="notice.busy" class="size-4 animate-spin" aria-hidden="true" />
         {{ notice.text }}
       </p>
-      <p v-if="notice.detail">{{ notice.detail }}</p>
+      <p v-for="line in notice.details" :key="line">{{ line }}</p>
       <template v-if="notice.retry && !auth.readOnly">
         <ActionButton
           class="mt-1"

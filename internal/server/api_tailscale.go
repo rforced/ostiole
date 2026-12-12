@@ -396,24 +396,36 @@ func tailscaleDaemonExpected(st tspkg.Status) bool { return st.State == tspkg.St
 
 // tailscalePackageWarnings are the dashboard's warnings for a package job
 // that failed, and for a package that went missing under a configuration
-// that wants it.
+// that wants it. A failed key rotation is an error on a package that is
+// installed, whatever its source.
 func tailscalePackageWarnings(st tspkg.Status) []Warning {
-	const where = "Details under VPN › Tailscale."
+	detail := func(why string) string {
+		const where = "Details under VPN › Tailscale."
+		return strings.TrimLeft(strings.TrimRight(strings.TrimSpace(why), ".")+". "+where, " .")
+	}
 	switch st.State {
 	case tspkg.StateInstallFailed:
 		return []Warning{{
 			Kind: "service-down", Level: "warn", Title: "Tailscale could not be installed",
-			Detail: strings.TrimLeft(strings.TrimRight(strings.TrimSpace(st.Error), ".")+". "+where, " ."),
+			Detail: detail(st.Error),
 		}}
 	case tspkg.StateRemoveFailed:
 		return []Warning{{
 			Kind: "service-down", Level: "warn", Title: "Tailscale could not be removed",
-			Detail: strings.TrimLeft(strings.TrimRight(strings.TrimSpace(st.Error), ".")+". "+where, " ."),
+			Detail: detail(st.Error),
 		}}
 	case tspkg.StateMissing:
 		return []Warning{{
 			Kind: "service-down", Level: "warn", Title: "Tailscale is not installed",
 			Detail: "Tailscale is on in the configuration, and its package is not on this router. Install it under VPN › Tailscale.",
+		}}
+	case tspkg.StateInstalled:
+		if st.Error == "" {
+			return nil
+		}
+		return []Warning{{
+			Kind: "service-down", Level: "warn", Title: "Tailscale's repository key could not be replaced",
+			Detail: detail(st.Error),
 		}}
 	}
 	return nil

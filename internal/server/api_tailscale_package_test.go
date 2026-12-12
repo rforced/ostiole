@@ -27,11 +27,11 @@ import (
 )
 
 // pkgHost is the router the runner thinks it is on.
-type pkgHost struct{ unavailable bool }
+type pkgHost struct{ unavailable, stale bool }
 
 func (h pkgHost) Available() bool { return !h.unavailable }
 func (pkgHost) Origin() string    { return "tailscale" }
-func (pkgHost) RepoStale() bool   { return false }
+func (h pkgHost) RepoStale() bool { return h.stale }
 
 // pkgJobs refuses every job with err, which is how a failed install shows.
 type pkgJobs struct{ err error }
@@ -542,6 +542,24 @@ func TestTailscalePackageWarnings(t *testing.T) {
 			if len(got) != 1 || got[0].Title != tc.title || !strings.Contains(got[0].Detail, "the repository could not be read. Details under VPN › Tailscale.") {
 				t.Errorf("%s: warnings = %+v", tc.title, got)
 			}
+		}
+	})
+	t.Run("a key rotation that failed", func(t *testing.T) {
+		t.Parallel()
+		rig := newPkgRig(t, pkgOptions{
+			cfg: tailscaleConfig(), unit: tsUnit{installed: true, active: true}, host: pkgHost{stale: true},
+			jobs: pkgJobs{err: errors.New("the signing key could not be read")},
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); rig.runner.Run(ctx) }()
+		waitFor(t, func() bool { return rig.runner.Status(ctx).Error != "" }, "the rotation never failed")
+		got := run(t, rig, nil)
+		cancel()
+		<-done
+		if len(got) != 1 || got[0].Title != "Tailscale's repository key could not be replaced" ||
+			!strings.Contains(got[0].Detail, "the signing key could not be read. Details under VPN › Tailscale.") {
+			t.Errorf("warnings = %+v", got)
 		}
 	})
 	t.Run("no runner", func(t *testing.T) {

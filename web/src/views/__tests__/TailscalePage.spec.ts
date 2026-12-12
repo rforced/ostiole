@@ -382,6 +382,45 @@ describe('TailscaleStatus package', () => {
     expect(notice.text()).toContain('the key file is not writable')
   })
 
+  it('shows a failed key replacement on a router that uses the repository, and tries again on request', async () => {
+    const both = on()
+    const wrapper = await strip(
+      status({
+        package: pkg({
+          error: 'the signing key could not be read',
+          nextTry: '2026-12-12T10:00:00Z',
+        }),
+      }),
+      { draft: both, saved: both },
+    )
+    const notice = wrapper.get('[role="note"]')
+    expect(notice.text()).toContain("Tailscale's repository key could not be replaced.")
+    expect(notice.text()).toContain('the signing key could not be read')
+    expect(notice.text()).toContain('Next try at')
+    expect(notice.text()).not.toContain('the package it had before')
+
+    vi.mocked(api.tailscale.retryPackage).mockResolvedValue(status())
+    await must(button(wrapper, 'Try again')).trigger('click')
+    await flushPromises()
+    expect(api.tailscale.retryPackage).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[role="note"]').exists()).toBe(false)
+  })
+
+  it("leaves the key replacement's retry to an administrator", async () => {
+    const both = on()
+    const failedKey = status({ package: pkg({ error: 'the signing key could not be read' }) })
+    useAuthStore().user = { username: 'ops', role: 'operator' } as Session
+    const operator = await strip(failedKey, { draft: both, saved: both })
+    const retry = must(button(operator, 'Try again'))
+    expect(retry.attributes('disabled')).toBeDefined()
+    expect(retry.attributes('title')).toBe('Only an admin can try the key replacement again.')
+
+    useAuthStore().user = { username: 'view', role: 'viewer' } as Session
+    const viewer = await strip(failedKey, { draft: both, saved: both })
+    expect(viewer.get('[role="note"]').text()).toContain('the signing key could not be read')
+    expect(button(viewer, 'Try again')).toBeUndefined()
+  })
+
   it.each([
     [
       'failed: no route to host',
