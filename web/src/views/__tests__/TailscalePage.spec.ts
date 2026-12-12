@@ -422,26 +422,28 @@ describe('TailscaleStatus package', () => {
   })
 
   it.each([
-    [
-      'failed: no route to host',
-      'The tailnet could not be told. Remove this router in the admin console.',
-    ],
-    [
-      'not attempted',
-      "This router's node key was deleted without telling the tailnet. Remove it in the admin console.",
-    ],
-  ])('says after a removal that was %s', async (logout, text) => {
+    ['failed: no route to host', 'The tailnet could not be told.'],
+    ['not attempted', "This router's node key was deleted without telling the tailnet."],
+    ['skipped', 'This router was not signed in when Tailscale was removed.'],
+  ])('says after a removal whose logout was %s', async (logout, text) => {
     const wrapper = await strip(gone({ logout }))
     expect(wrapper.text()).toContain(text)
+    expect(wrapper.text()).toContain('Remove it in the admin console if it is still listed.')
   })
 
-  it.each(['ok', 'skipped'])(
-    'says nothing about the tailnet after a logout that was %s',
-    async (logout) => {
-      const wrapper = await strip(gone({ logout }))
-      expect(wrapper.text()).not.toContain('admin console')
-    },
-  )
+  it('says nothing about the tailnet after a logout that went through', async () => {
+    const wrapper = await strip(gone({ logout: 'ok' }))
+    expect(wrapper.text()).not.toContain('admin console')
+  })
+
+  it('says nothing about the last removal once Tailscale is back', async () => {
+    const both = on()
+    const wrapper = await strip(status({ package: pkg({ logout: 'failed: no route to host' }) }), {
+      draft: both,
+      saved: both,
+    })
+    expect(wrapper.text()).not.toContain('admin console')
+  })
 
   describe('turning it off', () => {
     const off = () => config({ interfaces: [{ ...node(), enabled: false }] })

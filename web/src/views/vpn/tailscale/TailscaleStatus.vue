@@ -173,10 +173,12 @@ const origin = computed(() => {
 const removalWord = computed(() => {
   const word = pkg.value?.logout ?? ''
   if (status.value?.setUp) return ''
-  if (word.startsWith('failed'))
-    return 'The tailnet could not be told. Remove this router in the admin console.'
+  const listed = 'Remove it in the admin console if it is still listed.'
+  if (word.startsWith('failed')) return `The tailnet could not be told. ${listed}`
   if (word === 'not attempted')
-    return "This router's node key was deleted without telling the tailnet. Remove it in the admin console."
+    return `This router's node key was deleted without telling the tailnet. ${listed}`
+  if (word === 'skipped')
+    return `This router was not signed in when Tailscale was removed. ${listed}`
   return ''
 })
 </script>
