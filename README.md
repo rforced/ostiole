@@ -151,26 +151,37 @@ Options:
   it is.
 - `OSTIOLE_VERSION=v1.6.1` pins a release: `curl -fsSL … | sudo OSTIOLE_VERSION=v1.6.1 sh`
 
-Then open `https://<host>:9443/` and create the admin account right away: until one exists,
-anyone who reaches the port can create it. Run the wizard to pick the WAN and LAN. The router
+The install ends by printing a setup code and a link to `https://<host>:9443/`. Nobody can create
+the first account without the code. It works once and for a week, and `ostiole setup-code` prints
+a new one. `ostiole reset-password` creates the account at the shell instead. Behind a provider's
+NAT, use the server's public address. Then run the wizard to pick the interfaces. The router
 forwards nothing until that first apply is confirmed. If a previous `ostiole uninstall` kept the
 configuration, the plan offers it back with its accounts, and none of this is needed.
 
 Two steps can cut off the session you install from:
 
 - **The handover to systemd-networkd.** It is the install's last step, and the old network
-  manager is removed once it holds. The install waits about 20 seconds for every address to come
-  back. If one does not, the previous network manager returns after three minutes unless
+  manager is removed once it holds. The machine keeps the IPv6 address it has now. The install
+  waits about 20 seconds for every address to come back. If one does not, the previous network manager returns after three minutes unless
   `ostiole takeover --network --confirm` runs. If the SSH session drops, reconnect and confirm:
   that finishes the install. If you cannot reconnect, wait: the old manager comes back with the
   old addresses.
 - **The first apply.** Anti-lockout keeps the web UI and SSH open from the LAN only. If you manage
   the router over its public address, tick "Allow management from the WAN side too" in the
-  wizard. Otherwise the apply cuts you off, is never confirmed, and reverts on its own.
+  wizard. Otherwise the apply cuts you off, is never confirmed, and reverts on its own. In
+  single-interface mode they stay open on that interface.
+
+On a machine with one interface, such as a VPS, choose Single interface in the wizard or run
+`ostiole init --wan eth0`. The interface keeps its addresses and gateway, and the web UI and SSH
+stay open on it. Limit them with Management sources in the zone's settings, or with the
+provider's firewall in front, which is the stronger limit. A source list needs a fixed address at
+your end. Give every admin a second sign-in step. A second address on the interface, as
+DigitalOcean's images have, is not kept.
 
 At the console, or over SSH from the LAN:
 
-- `ostiole reset-password` sets a new password for admin.
+- `ostiole reset-password` sets a new password for admin, or creates the account.
+- `ostiole setup-code` prints a new setup code and its links while no account exists.
 - `ostiole revisions` lists earlier configurations, newest first. `ostiole apply --revision <id>`
   loads one, with a confirmation window.
 - `ostiole takeover --network --revert` hands addressing back to the previous network manager, if
@@ -178,6 +189,8 @@ At the console, or over SSH from the LAN:
 
 The same binary is the command line:
 
+- `ostiole init`: write a starter configuration without applying it. `--wan eth0` alone writes
+  one for a single interface.
 - `ostiole status`: the configuration and the kernel's state, and what an apply would change
   (`--changes` lists the lines).
 - `ostiole check`: validate the configuration and dry-run the ruleset through nft.
