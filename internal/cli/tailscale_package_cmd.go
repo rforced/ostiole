@@ -338,6 +338,30 @@ func firstLine(s string) string {
 	return s
 }
 
+// How a purge runs the script's repository removal and looks for the daemon.
+// A test replaces them.
+var (
+	purgeScript         = runScript
+	purgeFindTailscaled = services.FindTailscaleBinary
+)
+
+// purgeTailscaleRepo takes Ostiole's Tailscale repository and key off the
+// router, by running the script's own removal. It touches no network. A
+// failure is a warning and the purge goes on. The package stays, so when a
+// repository was removed and tailscaled is still here the router is told it
+// gets no more updates from Tailscale.
+func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) {
+	var printed bytes.Buffer
+	env := []string{"OSTIOLE_TAILSCALE=repo-remove", "OSTIOLE_IGNORE_KERNEL=1"}
+	if err := purgeScript(ctx, &printed, errOut, env); err != nil {
+		fmt.Fprintf(errOut, "warning: could not remove Ostiole's Tailscale repository: %v\n", err)
+		return
+	}
+	if scriptValue(printed.String(), "repo") == "removed" && purgeFindTailscaled("tailscaled") != "" {
+		fmt.Fprintln(out, "Tailscale's package stays. Its repository and key are gone, so it gets no more updates from Tailscale.")
+	}
+}
+
 type execChild struct {
 	cmd  *exec.Cmd
 	done chan struct{}

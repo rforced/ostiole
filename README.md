@@ -212,8 +212,9 @@ The same binary is the command line:
   /etc, the networkd units, the `inet ostiole` table, policy routing and shaping, /etc/ostiole, the
   log files, the services' state (proxy certificates, Tailscale's node, DHCP leases), the binaries
   and the `ostiole-proxy` account, unmasks the distribution's units Ostiole had masked and enables
-  a resolver and a clock service. The backups in /var/backups/ostiole stay. Packages the script
-  removed are not reinstalled.
+  a resolver and a clock service. It also removes the Tailscale repository Ostiole added; the
+  package stays. The backups in /var/backups/ostiole stay. Packages the script removed are not
+  reinstalled.
 
 `ostiole --help` lists the rest.
 

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -605,4 +606,69 @@ func TestSpawnedTailscaledIsStoppedWithABoundedWait(t *testing.T) {
 	if took := time.Since(start); took > 10*time.Second {
 		t.Errorf("a daemon that ends on request took %v", took)
 	}
+}
+
+// Not parallel: it swaps what the purge runs and looks for.
+func TestPurgeTailscaleRepo(t *testing.T) {
+	type run struct {
+		printed string
+		err     error
+		daemon  string
+	}
+	do := func(t *testing.T, r run) (out, errOut string, env []string, calls int) {
+		t.Helper()
+		prevScript, prevFind := purgeScript, purgeFindTailscaled
+		t.Cleanup(func() { purgeScript, purgeFindTailscaled = prevScript, prevFind })
+		purgeScript = func(_ context.Context, stdout, _ io.Writer, e []string, args ...string) error {
+			calls++
+			env = e
+			if len(args) != 0 {
+				t.Errorf("the script was given arguments: %v", args)
+			}
+			_, _ = io.WriteString(stdout, r.printed)
+			return r.err
+		}
+		purgeFindTailscaled = func(name string) string {
+			if name != "tailscaled" {
+				t.Errorf("looked for %q", name)
+			}
+			return r.daemon
+		}
+		var o, e bytes.Buffer
+		purgeTailscaleRepo(t.Context(), &o, &e)
+		return o.String(), e.String(), env, calls
+	}
+	const sentence = "Tailscale's package stays. Its repository and key are gone, so it gets no more updates from Tailscale.\n"
+
+	t.Run("a repository removed while the package stays", func(t *testing.T) {
+		out, errOut, env, calls := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled})
+		if out != sentence || errOut != "" || calls != 1 {
+			t.Errorf("out = %q, err = %q, calls = %d", out, errOut, calls)
+		}
+		for _, want := range []string{"OSTIOLE_TAILSCALE=repo-remove", "OSTIOLE_IGNORE_KERNEL=1"} {
+			if !slices.Contains(env, want) {
+				t.Errorf("env %v lacks %s", env, want)
+			}
+		}
+	})
+	t.Run("a repository removed and no daemon", func(t *testing.T) {
+		if out, _, _, _ := do(t, run{printed: "repo=removed\n"}); out != "" {
+			t.Errorf("out = %q", out)
+		}
+	})
+	t.Run("nothing to remove: Arch, or a router on its distribution's package", func(t *testing.T) {
+		out, errOut, _, calls := do(t, run{daemon: fakeTailscaled})
+		if out != "" || errOut != "" || calls != 1 {
+			t.Errorf("out = %q, err = %q, calls = %d", out, errOut, calls)
+		}
+	})
+	t.Run("a failure is a warning and says nothing of the repository", func(t *testing.T) {
+		out, errOut, _, _ := do(t, run{printed: "repo=removed\n", err: errors.New("the install script failed: exit status 1"), daemon: fakeTailscaled})
+		if out != "" {
+			t.Errorf("out = %q", out)
+		}
+		if !strings.HasPrefix(errOut, "warning: ") || !strings.Contains(errOut, "exit status 1") {
+			t.Errorf("err = %q", errOut)
+		}
+	})
 }

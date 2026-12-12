@@ -609,6 +609,41 @@ no_warnings /tmp/repair6.log
 
 assert_tailscale "plain repair after the package install"
 
+step "repo-remove, which the purge runs, takes the repository out and leaves the package"
+repo_remove_out=$(OSTIOLE_TAILSCALE=repo-remove OSTIOLE_IGNORE_KERNEL=1 OSTIOLE_NO_DOWNLOAD=1 \
+	sh /tmp/install.sh </dev/null 2>/tmp/ts-reporemove.err) ||
+	{ cat /tmp/ts-reporemove.err; fail "repo-remove failed"; }
+case "$(manager)" in
+pacman) [ -z "$repo_remove_out" ] || fail "repo-remove said '$repo_remove_out' on Arch, which has no repository" ;;
+*) [ "$repo_remove_out" = repo=removed ] || fail "repo-remove said '$repo_remove_out', want repo=removed" ;;
+esac
+hash -r
+{ command -v tailscaled || PATH="$PATH:/usr/sbin:/sbin" command -v tailscaled; } >/dev/null 2>&1 ||
+	fail "repo-remove took tailscaled off the router"
+pkg_present tailscale || fail "repo-remove took the tailscale package off the router"
+for f in $TS_FILES; do
+	[ ! -e "$f" ] || fail "repo-remove left $f"
+done
+! grep -qxF ostiole-tailscale /etc/ostiole/added-repos 2>/dev/null || fail "repo-remove left its registry line"
+! ls /var/lib/apt/lists/pkgs.tailscale.com_* >/dev/null 2>&1 || fail "repo-remove left apt's lists from pkgs.tailscale.com"
+case "$(manager)" in
+dnf) ! rpm_summaries | grep -qF 'Tailscale Inc.' || fail "repo-remove left Tailscale's key in the rpm keyring" ;;
+esac
+repo_remove_out=$(OSTIOLE_TAILSCALE=repo-remove OSTIOLE_IGNORE_KERNEL=1 OSTIOLE_NO_DOWNLOAD=1 \
+	sh /tmp/install.sh </dev/null 2>/tmp/ts-reporemove.err) ||
+	{ cat /tmp/ts-reporemove.err; fail "a second repo-remove failed"; }
+[ -z "$repo_remove_out" ] || fail "a second repo-remove said '$repo_remove_out', want nothing"
+# The removals below are meant to find the repository, its key and its pin
+# there, so they are put back first.
+case "$(manager)" in
+pacman) ;;
+*)
+	ostiole tailscale-package repo >/tmp/ts-repo-back.log 2>&1 ||
+		{ cat /tmp/ts-repo-back.log; fail "ostiole tailscale-package repo failed"; }
+	grep -qxF ostiole-tailscale /etc/ostiole/added-repos 2>/dev/null || fail "the repo job did not record the repository"
+	;;
+esac
+
 case "$(manager)" in
 dnf)
 	step "a rotated key is replaced everywhere it is trusted, and a cut network leaves nothing to retry on"

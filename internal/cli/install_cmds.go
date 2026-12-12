@@ -991,11 +991,12 @@ networkd units. It clears traffic shaping and policy routing, deletes the
 Ostiole nftables table, unmasks the distribution's units Ostiole masked to
 run its own (its resolver, unbound, miniupnpd, tailscaled, hostapd, time
 services, bluetooth and update timers) and starts systemd-resolved and a
-time service where the host has them. The configuration directory, the
-log files, the services' state, the ostiole and ostiole-proxy binaries and
-the ostiole-proxy account are removed too; the backups in
-/var/backups/ostiole stay. Competitors the install removed or masked are
-not restored; run for example
+time service where the host has them. Ostiole's Tailscale repository and
+its key are removed; the Tailscale package stays. The configuration
+directory, the log files, the services' state, the ostiole and
+ostiole-proxy binaries and the ostiole-proxy account are removed too; the
+backups in /var/backups/ostiole stay. Competitors the install removed or
+masked are not restored; run for example
 "systemctl unmask firewalld && systemctl enable --now firewalld".`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -1033,6 +1034,7 @@ not restored; run for example
 				}
 				return nil
 			}
+			purgeTailscaleRepo(cmd.Context(), out, cmd.ErrOrStderr())
 			// Undo a network takeover first, detached, so the router keeps its
 			// addressing even if this session drops during the switch.
 			if rec, err := install.LoadTakeoverRecord(g.configDir); err == nil && rec != nil {

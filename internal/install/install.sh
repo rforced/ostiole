@@ -987,14 +987,16 @@ tailscale_remove() {
 
 # The daemon runs these through `ostiole tailscale-package`, one at a time
 # in a unit of its own, and reads the exit status. install prints source=
-# and version= for it. Like OSTIOLE_REMOVE above, this answers before the
-# plan and the question. A name it does not know is refused: falling
-# through would run the whole installer.
+# and version= for it. repo-remove is what `ostiole uninstall --purge`
+# runs: it touches no network and leaves the package. Like OSTIOLE_REMOVE
+# above, this answers before the plan and the question. A name it does not
+# know is refused: falling through would run the whole installer.
 case "${OSTIOLE_TAILSCALE:-}" in
 '') ;;
 install) tailscale_install || exit 1; exit 0 ;;
 remove) tailscale_remove || exit 1; exit 0 ;;
 repo) tailscale_repo_write || exit 1; exit 0 ;;
+repo-remove) tailscale_repo_remove || exit 1; exit 0 ;;
 *) echo "unknown OSTIOLE_TAILSCALE mode: $OSTIOLE_TAILSCALE" >&2; exit 1 ;;
 esac
 

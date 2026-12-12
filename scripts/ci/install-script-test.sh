@@ -156,6 +156,42 @@ grep -qi "no signature" /tmp/err.txt ||
 	{ cat /tmp/err.txt; fail "the refusal does not name the signature"; }
 [ ! -e /usr/local/bin/ostiole ] || fail "a refused download still left a binary"
 
+step "repo-remove takes Tailscale's repository back out, says so once, and touches no package"
+# The mode the purge runs. repo writes what install would, without the
+# package, so there is something to take out; Arch has nothing to write.
+ts_files="/etc/yum.repos.d/ostiole-tailscale.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale
+/etc/apt/sources.list.d/ostiole-tailscale.sources /usr/share/keyrings/ostiole-tailscale.asc
+/etc/apt/preferences.d/ostiole-tailscale"
+ts_mode() { OSTIOLE_NO_INSTALL=1 OSTIOLE_TAILSCALE="$1" sh /tmp/install.sh </dev/null; }
+ts_mode repo >/tmp/ts-repo.txt 2>&1 || { cat /tmp/ts-repo.txt; fail "the repo mode failed"; }
+written=0
+for f in $ts_files; do
+	[ ! -e "$f" ] || written=1
+done
+if [ "$(manager)" = pacman ]; then
+	[ "$written" -eq 0 ] || fail "repo wrote a repository on Arch, which has none"
+else
+	[ "$written" -eq 1 ] || { cat /tmp/ts-repo.txt; fail "repo wrote no repository"; }
+fi
+out=$(ts_mode repo-remove 2>/tmp/ts-repo-remove.err) ||
+	{ cat /tmp/ts-repo-remove.err; fail "repo-remove failed"; }
+if [ "$(manager)" = pacman ]; then
+	[ -z "$out" ] || fail "repo-remove said '$out' on Arch, which has no repository"
+else
+	[ "$out" = repo=removed ] || fail "repo-remove said '$out', want repo=removed"
+fi
+for f in $ts_files; do
+	[ ! -e "$f" ] || fail "repo-remove left $f"
+done
+! grep -qxF ostiole-tailscale /etc/ostiole/added-repos 2>/dev/null || fail "repo-remove left its registry line"
+if [ "$(manager)" = dnf ]; then
+	! rpm -qa 'gpg-pubkey*' --qf '%{SUMMARY}\n' | grep -qF 'Tailscale Inc.' ||
+		fail "repo-remove left Tailscale's key in the rpm keyring"
+fi
+out=$(ts_mode repo-remove 2>/tmp/ts-repo-remove.err) ||
+	{ cat /tmp/ts-repo-remove.err; fail "a second repo-remove failed"; }
+[ -z "$out" ] || fail "a second repo-remove said '$out', want nothing"
+
 step "a router without curl is told so"
 hide_curl
 if OSTIOLE_BASE_URL="$BASE" sh /tmp/install.sh --yes 2>/tmp/err.txt; then
