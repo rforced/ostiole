@@ -82,11 +82,12 @@ func TestSetupAnswers503WhileTheFileCannotBeRead(t *testing.T) {
 	}
 	srv := httptest.NewServer(Handler(Deps{Engine: eng, Auth: as}))
 	t.Cleanup(srv.Close)
+	body := setupBody(t, dir)
 	path := filepath.Join(dir, auth.UsersFile)
 	if err := os.WriteFile(path, brokenUsers, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir))
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", body)
 	unreadableAnswer(t, resp, raw, dir, auth.UsersFile)
 	if now, _ := os.ReadFile(path); !bytes.Equal(now, brokenUsers) {
 		t.Errorf("the broken file was written over: %q", now)
@@ -405,6 +406,9 @@ func TestSetupAnswers500WhileTheStoreCannotBeSaved(t *testing.T) {
 	// lock the save takes is the part that fails: a link to nowhere.
 	body := setupBody(t, dir)
 	lock := filepath.Join(dir, ".users.lock")
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink(filepath.Join(dir, "gone", "lock"), lock); err != nil {
 		t.Fatal(err)
 	}

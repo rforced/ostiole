@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"ostiole/internal/auth"
 	"ostiole/internal/engine"
@@ -22,6 +23,7 @@ import (
 type setupSite struct {
 	h   http.Handler
 	dir string
+	as  *auth.Service
 }
 
 func newSetupSite(t *testing.T, withTokens bool) *setupSite {
@@ -38,7 +40,7 @@ func newSetupSite(t *testing.T, withTokens bool) *setupSite {
 			t.Fatal(err)
 		}
 	}
-	return &setupSite{h: Handler(deps), dir: dir}
+	return &setupSite{h: Handler(deps), dir: dir, as: as}
 }
 
 func (s *setupSite) call(t *testing.T, method, remote string, body any) (int, errorResponse, []byte) {
@@ -80,7 +82,7 @@ func TestSetupStatusSaysWhetherACodeIsOnFile(t *testing.T) {
 	if !strings.Contains(string(raw), `"code":false`) {
 		t.Errorf("the reply leaves out code: %s", raw)
 	}
-	if _, err := auth.NewSetupCode(s.dir); err != nil {
+	if _, err := s.as.IssueSetupCode(); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.status(t); !got.Needed || !got.Code {
@@ -98,7 +100,7 @@ func TestSetupNeedsTheCodeFromEverySource(t *testing.T) {
 	t.Parallel()
 	for _, tokens := range []bool{false, true} {
 		s := newSetupSite(t, tokens)
-		code, err := auth.NewSetupCode(s.dir)
+		code, err := s.as.IssueSetupCode()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -132,7 +134,7 @@ func TestSetupNeedsTheCodeFromEverySource(t *testing.T) {
 func TestSetupLimitsWrongCodesPerAddress(t *testing.T) {
 	t.Parallel()
 	s := newSetupSite(t, false)
-	code, err := auth.NewSetupCode(s.dir)
+	code, err := s.as.IssueSetupCode()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +163,7 @@ func TestSetupLimitsWrongCodesPerAddress(t *testing.T) {
 func TestSetupAfterSetupIs409EvenWithAWrongCode(t *testing.T) {
 	t.Parallel()
 	s := newSetupSite(t, false)
-	code, err := auth.NewSetupCode(s.dir)
+	code, err := s.as.IssueSetupCode()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,5 +174,29 @@ func TestSetupAfterSetupIs409EvenWithAWrongCode(t *testing.T) {
 		if status, _, raw := s.call(t, http.MethodPost, "192.0.2.3:4000", setupRequest{Username: "other", Password: testPassword, Code: "AAAA-AAAA-AAAA"}); status != http.StatusConflict {
 			t.Fatalf("setup after setup: %d %s, want 409", status, raw)
 		}
+	}
+}
+
+// A code left on file beside an account is not reported: the page asks for one
+// only where setup is still to be done.
+func TestSetupStatusReportsNoCodeOnceAnAccountExists(t *testing.T) {
+	t.Parallel()
+	s := newSetupSite(t, false)
+	code, err := s.as.IssueSetupCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, _, raw := s.call(t, http.MethodPost, "192.0.2.1:4000", setupRequest{Username: "admin", Password: testPassword, Code: code}); status != http.StatusCreated {
+		t.Fatalf("setup: %d %s", status, raw)
+	}
+	stale := `{"hash":"` + strings.Repeat("0", 64) + `","created":"` + time.Now().UTC().Format(time.RFC3339) + `"}`
+	if err := os.WriteFile(filepath.Join(s.dir, auth.SetupCodeFile), []byte(stale), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !s.as.SetupCodeReady() {
+		t.Fatal("the stale code does not read as on file")
+	}
+	if got := s.status(t); got.Needed || got.Code {
+		t.Errorf("status = %+v, want no setup and no code", got)
 	}
 }

@@ -573,8 +573,10 @@ func (s *Service) hash(password string) (string, error) {
 // running first-run setup has to be able to manage everything afterwards.
 // It fails once any account exists. The check is made again under the
 // lock the write takes, so two setups racing each other, or one racing
-// `ostiole reset-password`, leave one account rather than two. It looks at no
-// token; SetupAccount is the one to call where tokens are kept.
+// `ostiole reset-password`, leave one account rather than two. It asks for no
+// setup code and counts nothing against an address, so it is not for a request
+// from outside, and it looks at no token. SetupAccount is the one to call where
+// a client sends the code and where tokens are kept.
 func (s *Service) Setup(username, password string) error {
 	hash, err := s.setupHash(username, password)
 	if err != nil {

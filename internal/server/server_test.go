@@ -46,7 +46,11 @@ func setupBody(t *testing.T, dir string) setupRequest { return setupBodyAs(t, di
 
 func setupBodyAs(t *testing.T, dir, name string) setupRequest {
 	t.Helper()
-	code, err := auth.NewSetupCode(dir)
+	svc, err := auth.OpenAccounts(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := svc.IssueSetupCode()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +255,7 @@ func TestAuthFlow(t *testing.T) {
 	if cookie == nil || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != "/" {
 		t.Fatalf("session cookie = %+v", cookie)
 	}
-	if resp, _ := do(t, srv, http.MethodPost, "/api/v1/setup", setupBodyAs(t, dir, "x")); resp.StatusCode != http.StatusConflict {
+	if resp, _ := do(t, srv, http.MethodPost, "/api/v1/setup", setupRequest{Username: "x", Password: testPassword, Code: "AAAA-AAAA-AAAA"}); resp.StatusCode != http.StatusConflict {
 		t.Errorf("second setup: %d, want 409", resp.StatusCode)
 	}
 

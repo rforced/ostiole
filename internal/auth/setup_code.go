@@ -61,9 +61,22 @@ type setupCodeRecord struct {
 	Created time.Time `json:"created"`
 }
 
-// NewSetupCode makes a new setup code in dir, replacing the one there, and
-// returns it as XXXX-XXXX-XXXX. Only its hash is kept.
-func NewSetupCode(dir string) (string, error) { return newSetupCode(dir, time.Now()) }
+// IssueSetupCode makes a new setup code, replacing the one on file, and returns
+// it as XXXX-XXXX-XXXX. Only its hash is kept. It runs under the accounts' lock
+// with the accounts read fresh: a setup that is saving an account finishes
+// first, so a code is never made beside an account and never replaces the one a
+// setup is using. It is ErrSetupDone once an account exists.
+func (s *Service) IssueSetupCode() (string, error) {
+	var code string
+	err := s.exclusive(func() (err error) {
+		if len(s.users) > 0 {
+			return ErrSetupDone
+		}
+		code, err = newSetupCode(filepath.Dir(s.path), s.now())
+		return err
+	})
+	return code, err
+}
 
 func newSetupCode(dir string, now time.Time) (string, error) {
 	var raw [8]byte

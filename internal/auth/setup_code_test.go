@@ -30,10 +30,11 @@ func setupRig(t *testing.T) (s *Service, dir, code string, now *time.Time) {
 	return s, dir, code, now
 }
 
-func TestNewSetupCodeShapeAndFile(t *testing.T) {
+func TestIssueSetupCodeShapeAndFile(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	code, err := NewSetupCode(dir)
+	s, _ := newService(t)
+	dir := filepath.Dir(s.path)
+	code, err := s.IssueSetupCode()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +60,7 @@ func TestNewSetupCodeShapeAndFile(t *testing.T) {
 	if err := json.Unmarshal(raw, &rec); err != nil || len(rec.Hash) != 64 || rec.Created.IsZero() {
 		t.Errorf("file %s: %+v, %v", raw, rec, err)
 	}
-	if again, _ := NewSetupCode(dir); again == code {
+	if again, _ := s.IssueSetupCode(); again == code {
 		t.Error("two codes are the same")
 	}
 }
@@ -512,4 +513,71 @@ func (l *setupLimiter) failuresOf(remote string) int {
 		return el.Value.(*setupHits).failures
 	}
 	return 0
+}
+
+// A setup that holds the accounts' lock finishes before a new code is made, and
+// the code is then refused rather than written beside the account.
+func TestIssueSetupCodeWaitsForASetupAndLeavesNoCodeBeside(t *testing.T) {
+	t.Parallel()
+	s, dir, code, _ := setupRig(t)
+	// The command is another process, with a service of its own.
+	cli, err := OpenAccounts(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type issued struct {
+		code string
+		err  error
+	}
+	got := make(chan issued, 1)
+	var once sync.Once
+	s.beforeSave = func() {
+		once.Do(func() {
+			go func() {
+				c, err := cli.IssueSetupCode()
+				got <- issued{c, err}
+			}()
+			// Time to reach the lock; with no lock it would be done by now.
+			time.Sleep(100 * time.Millisecond)
+		})
+	}
+	if err := SetupAccount(s, nil, "admin", goodPassword, code, "192.0.2.1"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-got:
+		if !errors.Is(r.err, ErrSetupDone) || r.code != "" {
+			t.Errorf("a code made during setup: %q, %v; want ErrSetupDone", r.code, r.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("IssueSetupCode never returned")
+	}
+	if _, err := os.Stat(filepath.Join(dir, SetupCodeFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a setup code is on file beside the account: %v", err)
+	}
+	if s.SetupCodeReady() {
+		t.Error("a code is ready with an account")
+	}
+}
+
+// An account made by another process since this one read the file is seen
+// before a code is written.
+func TestIssueSetupCodeSeesAnAccountAnotherProcessMade(t *testing.T) {
+	t.Parallel()
+	s, now := newService(t)
+	dir := filepath.Dir(s.path)
+	other, err := NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.now = func() time.Time { return *now }
+	if err := other.Setup("admin", goodPassword); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := s.IssueSetupCode(); !errors.Is(err, ErrSetupDone) || code != "" {
+		t.Errorf("IssueSetupCode = %q, %v; want ErrSetupDone", code, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, SetupCodeFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a code was written beside an account: %v", err)
+	}
 }

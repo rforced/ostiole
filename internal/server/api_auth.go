@@ -164,7 +164,8 @@ func (a *api) setupStatus(w http.ResponseWriter, _ *http.Request) error {
 	if a.auth == nil {
 		return &unavailable{errors.New("authentication not available")}
 	}
-	writeJSON(w, http.StatusOK, setupStatusReply{Needed: a.auth.NeedsSetup(), Code: a.auth.SetupCodeReady()})
+	needed := a.auth.NeedsSetup()
+	writeJSON(w, http.StatusOK, setupStatusReply{Needed: needed, Code: needed && a.auth.SetupCodeReady()})
 	return nil
 }
 

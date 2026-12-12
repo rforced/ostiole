@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -49,12 +50,15 @@ func runSetupCode(cmd *cobra.Command, g *globals) error {
 		return err
 	}
 	urls := uiURLs(installedListen())
-	if !svc.NeedsSetup() {
+	code, err := "", auth.ErrSetupDone
+	if svc.NeedsSetup() {
+		code, err = svc.IssueSetupCode()
+	}
+	if errors.Is(err, auth.ErrSetupDone) {
 		fmt.Fprintln(out, "an account exists; nothing to set up")
 		printList(out, "web UI:", urls)
 		return nil
 	}
-	code, err := auth.NewSetupCode(g.configDir)
 	if err != nil {
 		return fmt.Errorf("make a setup code: %w", err)
 	}
@@ -77,14 +81,16 @@ func setupClosing(cmd *cobra.Command, g *globals) error {
 	fmt.Fprintln(out, "behind a provider's NAT, use the server's public address")
 	fmt.Fprintf(out, "\nnext:\n")
 	step := 1
-	if svc.NeedsSetup() {
-		code := ""
-		if outIsTerminal(out) {
-			if code, err = auth.NewSetupCode(g.configDir); err != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "warning: could not make a setup code: %v\n", err)
-				code = ""
-			}
+	needSetup, code := svc.NeedsSetup(), ""
+	if needSetup && outIsTerminal(out) {
+		switch code, err = svc.IssueSetupCode(); {
+		case errors.Is(err, auth.ErrSetupDone):
+			needSetup = false
+		case err != nil:
+			fmt.Fprintf(cmd.ErrOrStderr(), "warning: could not make a setup code: %v\n", err)
 		}
+	}
+	if needSetup {
 		if code == "" {
 			fmt.Fprintf(out, "  %d. run `ostiole setup-code` for the setup code, then open the link it prints to create the admin account\n", step)
 		} else {
