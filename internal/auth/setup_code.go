@@ -118,8 +118,9 @@ func removeSetupCode(dir string) {
 
 // normalizeSetupCode is the code as typed, read as Crockford writes it: upper
 // case, with spaces of any kind and hyphens dropped, O as 0, and I and L as 1.
-// The setup page counts a code's length the same way. U+FEFF is dropped as the
-// page's \s drops it.
+// The setup page counts a code's length the same way, with its \s, except for
+// U+0085: it is dropped here as a space and counted there. U+FEFF is dropped
+// here because the page's \s drops it.
 func normalizeSetupCode(code string) string {
 	var b strings.Builder
 	b.Grow(len(code))
