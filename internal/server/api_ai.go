@@ -25,9 +25,10 @@ import (
 // The deadlines of the calls to the endpoint. Each covers the body read, and
 // the probe's covers all its rungs together.
 const (
-	aiAskTimeout   = 180 * time.Second
-	aiProbeTimeout = 120 * time.Second
-	aiListTimeout  = 30 * time.Second
+	aiAskTimeout    = 180 * time.Second
+	aiReportTimeout = 90 * time.Second
+	aiProbeTimeout  = 120 * time.Second
+	aiListTimeout   = 30 * time.Second
 )
 
 // AIDeps are what the AI rule assistant needs. Without a store and a model
@@ -44,17 +45,29 @@ type AIDeps struct {
 	Log *slog.Logger
 
 	// The deadlines and the retry pause, which tests shrink.
-	askTimeout, probeTimeout, listTimeout, retryWait time.Duration
+	askTimeout, reportTimeout, probeTimeout, listTimeout, retryWait time.Duration
+}
+
+// deadline is how long a call of kind may take. A kind that is not named has
+// none, and timeout gives it no time at all, so a new kind fails a test
+// instead of running under another one's limit.
+func (d AIDeps) deadline(kind string) (time.Duration, bool) {
+	switch kind {
+	case "ask":
+		return durationOr(d.askTimeout, aiAskTimeout), true
+	case "report":
+		return durationOr(d.reportTimeout, aiReportTimeout), true
+	case "probe":
+		return durationOr(d.probeTimeout, aiProbeTimeout), true
+	case "list":
+		return durationOr(d.listTimeout, aiListTimeout), true
+	}
+	return 0, false
 }
 
 func (d AIDeps) timeout(kind string) time.Duration {
-	switch kind {
-	case "ask":
-		return durationOr(d.askTimeout, aiAskTimeout)
-	case "probe":
-		return durationOr(d.probeTimeout, aiProbeTimeout)
-	}
-	return durationOr(d.listTimeout, aiListTimeout)
+	t, _ := d.deadline(kind)
+	return t
 }
 
 func durationOr(d, def time.Duration) time.Duration {
@@ -85,6 +98,8 @@ func (a *api) needAI(h func(w http.ResponseWriter, r *http.Request) error) func(
 type aiRefusal struct {
 	status    int
 	code, msg string
+	// model is the model the call used, for a refusal after a call began.
+	model string
 }
 
 func (e *aiRefusal) Error() string { return e.msg }
@@ -104,7 +119,13 @@ func (a *api) aiClient(base string) *endpoint.Client {
 // aiContext bounds a call to the endpoint by kind and ends it when the
 // request does or the daemon shuts down.
 func (a *api) aiContext(r *http.Request, kind string) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithTimeout(r.Context(), a.assistant.timeout(kind))
+	return a.aiCallContext(r.Context(), kind)
+}
+
+// aiCallContext is aiContext for a caller with no request, such as the
+// daily report.
+func (a *api) aiCallContext(parent context.Context, kind string) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(parent, a.assistant.timeout(kind))
 	go func() {
 		select {
 		case <-a.stopping:

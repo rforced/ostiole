@@ -40,6 +40,7 @@ var aiLimits = map[string][]window{
 	"ask":          {{6, time.Minute}, {60, time.Hour}},
 	"preview":      {{30, time.Minute}},
 	"refresh":      {{30, time.Hour}},
+	"report":       {{6, time.Minute}, {30, time.Hour}},
 	"report-build": {{10, time.Minute}},
 	"test":         {{6, time.Minute}},
 }
@@ -75,9 +76,14 @@ func (l *limiter) clock() time.Time {
 	return time.Now()
 }
 
-// take counts a call by who against bucket, or says how long to wait.
+// take counts a call by who against bucket, or says how long to wait. A bucket
+// that is not in aiLimits is a bug, and answers a plain error, which is a 500:
+// a typo must not read as "too many requests" or go without a limit.
 func (l *limiter) take(bucket, who string) error {
-	ws := aiLimits[bucket]
+	ws, ok := aiLimits[bucket]
+	if !ok {
+		return fmt.Errorf("no limit is set for %q", bucket)
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.clock()

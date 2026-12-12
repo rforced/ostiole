@@ -173,48 +173,39 @@ func (a *api) aiAsk(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	s := a.assistant.Store.Get()
-	switch {
-	case !s.Enabled:
-		return &aiRefusal{status: http.StatusConflict, code: "ai_off", msg: "the AI assistant is off"}
-	case s.Endpoint == "" || s.Model == "" || s.Mode == "":
-		return &aiRefusal{status: http.StatusConflict, code: "not_set_up", msg: "the AI assistant has no endpoint, model or tested request format saved"}
-	}
-	who := a.limiterKey(r)
-	release, err := a.limits.hold(who)
-	if err != nil {
-		return err
-	}
-	defer release()
-	plan, err := a.planAI(cfg, question, s.Mode)
-	if err != nil {
-		return err
-	}
-	if req.PreviewHash != "" && req.PreviewHash != plan.preview.Hash {
-		writeJSON(w, http.StatusConflict, aiStaleReply{
-			Error:   "what would be sent has changed since the preview",
-			Code:    "stale_preview",
-			Preview: plan.preview,
-		})
+	var plan *aiPlan
+	reply, log, err := a.aiCall(r.Context(), aiJob{
+		kind: "ask",
+		who:  a.limiterKey(r),
+		user: a.actor(r).Name,
+		plan: func(mode endpoint.Mode) (string, string, string, error) {
+			p, err := a.planAI(cfg, question, mode)
+			if err != nil {
+				return "", "", "", err
+			}
+			plan = p
+			return p.system, p.user, p.preview.Hash, nil
+		},
+		schema:      propose.Schema(),
+		previewHash: req.PreviewHash,
+		stale: func() any {
+			return aiStaleReply{
+				Error:   "what would be sent has changed since the preview",
+				Code:    "stale_preview",
+				Preview: plan.preview,
+			}
+		},
+		audit: func() { a.record(r, audit.AIAsk, "", "") },
+	})
+	if stale, ok := errors.AsType[*aiStale](err); ok {
+		writeJSON(w, http.StatusConflict, stale.Body)
 		return nil
 	}
-	if err := a.limits.take("ask", who); err != nil {
+	if err != nil {
 		return err
 	}
-	a.record(r, audit.AIAsk, "", "")
-
-	log := askLog{user: a.actor(r).Name, host: s.Host(), model: s.Model, start: time.Now()}
-	defer func() { log.write(r.Context(), a.assistant.Log) }()
-	ctx, cancel := a.aiContext(r, "ask")
-	defer cancel()
-	reply, err := a.aiClient(s.Endpoint).Chat(ctx, s.Key, endpoint.ChatRequest{
-		Model: s.Model, System: plan.system, User: plan.user, Schema: propose.Schema(), Mode: s.Mode,
-	})
-	if err != nil {
-		return log.fail(err)
-	}
-	log.in, log.out = reply.Usage.In, reply.Usage.Out
-	out := aiAskReply{Model: s.Model, Truncated: plan.preview.Truncated, Masked: plan.preview.Masked, Usage: &aiUsage{In: reply.Usage.In, Out: reply.Usage.Out}}
+	defer log.write(r.Context(), a.assistant.Log)
+	out := aiAskReply{Model: log.model, Truncated: plan.preview.Truncated, Masked: plan.preview.Masked, Usage: &aiUsage{In: reply.Usage.In, Out: reply.Usage.Out}}
 	finish := func(status aiAskStatus, reason string) error {
 		out.Status, out.Reason = status, reason
 		log.outcome, log.reason = string(status), reason
@@ -264,13 +255,15 @@ func (a *api) aiAsk(w http.ResponseWriter, r *http.Request) error {
 // how many tokens it counted and how it ended. It never holds the question,
 // the outgoing text, the reply, the map or the endpoint's path.
 type askLog struct {
-	user, host, model string
-	start             time.Time
-	in, out           int64
-	outcome           string
-	reason            string
-	status            int
-	requestID         string
+	kind, user, host, model string
+	start                   time.Time
+	// deadline is how long the call had, which a timeout names.
+	deadline  time.Duration
+	in, out   int64
+	outcome   string
+	reason    string
+	status    int
+	requestID string
 }
 
 func (l *askLog) fail(err error) error {
@@ -278,17 +271,19 @@ func (l *askLog) fail(err error) error {
 	e, ok := errors.AsType[*endpoint.Error](err)
 	if !ok {
 		l.reason = string(endpoint.ReasonUpstream)
-		return &aiRefusal{status: http.StatusBadGateway, code: "upstream", msg: "the endpoint did not answer properly"}
+		return &aiRefusal{status: http.StatusBadGateway, code: "upstream", msg: "the endpoint did not answer properly", model: l.model}
 	}
 	l.reason, l.status, l.requestID = string(e.Reason), e.Status, e.RequestID
-	refuse := func(code, msg string) error { return &aiRefusal{status: http.StatusBadGateway, code: code, msg: msg} }
+	refuse := func(code, msg string) error {
+		return &aiRefusal{status: http.StatusBadGateway, code: code, msg: msg, model: l.model}
+	}
 	switch e.Reason {
 	case endpoint.ReasonAuth:
 		return refuse("auth", "the endpoint refused the API key")
 	case endpoint.ReasonQuota:
 		return refuse("quota", "the endpoint says the account is out of credit")
 	case endpoint.ReasonTimeout:
-		return refuse("timeout", "the endpoint did not answer within three minutes")
+		return refuse("timeout", "the endpoint did not answer within "+deadlineText(l.deadline))
 	case endpoint.ReasonModel:
 		return refuse("model_unavailable", "the endpoint does not know this model")
 	case endpoint.ReasonTooLarge:
@@ -316,7 +311,7 @@ func (l *askLog) write(ctx context.Context, lg *slog.Logger) {
 		l.outcome = "failed"
 	}
 	attrs := []any{
-		"user", l.user, "host", l.host, "model", l.model, "in", l.in, "out", l.out,
+		"kind", l.kind, "user", l.user, "host", l.host, "model", l.model, "in", l.in, "out", l.out,
 		"latency_ms", time.Since(l.start).Milliseconds(), "outcome", l.outcome,
 	}
 	if l.reason != "" {

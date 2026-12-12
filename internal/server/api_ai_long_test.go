@@ -58,7 +58,7 @@ func TestAIAskEndsAtItsDeadline(t *testing.T) {
 	h := shortAsk(t, time.Second)
 	holdAt(t, h.fake)
 	status, raw := h.ask(t, askQuestion, "")
-	if got := fields(t, raw); status != http.StatusBadGateway || got["code"] != "timeout" || !strings.Contains(string(raw), "three minutes") {
+	if got := fields(t, raw); status != http.StatusBadGateway || got["code"] != "timeout" || !strings.Contains(string(raw), "within 1 second") {
 		t.Errorf("ask = %d %s, want 502 timeout", status, raw)
 	}
 	endpointtest.Await(t, h.fake.Held(), 1)

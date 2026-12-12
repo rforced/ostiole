@@ -453,7 +453,7 @@ func TestAIAskSendsOnlyStandInsAndAnswersWithRealValues(t *testing.T) {
 		t.Fatalf("log = %q, want two lines", h.log.String())
 	}
 	host := strings.TrimSuffix(strings.TrimPrefix(h.fake.URL(), "http://"), "/v1")
-	for _, want := range []string{`msg="ai ask"`, "user=admin", "host=" + host, "model=" + aiModelA, "in=10", "out=5", "latency_ms=", "outcome=proposal"} {
+	for _, want := range []string{`msg="ai ask"`, "kind=ask", "user=admin", "host=" + host, "model=" + aiModelA, "in=10", "out=5", "latency_ms=", "outcome=proposal"} {
 		if !strings.Contains(lines[0], want) {
 			t.Errorf("log line %q lacks %q", lines[0], want)
 		}

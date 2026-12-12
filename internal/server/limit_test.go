@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 )
@@ -33,6 +34,7 @@ func TestLimitsMatchThePlan(t *testing.T) {
 		"ask":          {{6, time.Minute}, {60, time.Hour}},
 		"preview":      {{30, time.Minute}},
 		"refresh":      {{30, time.Hour}},
+		"report":       {{6, time.Minute}, {30, time.Hour}},
 		"report-build": {{10, time.Minute}},
 		"test":         {{6, time.Minute}},
 	}
@@ -105,7 +107,7 @@ func TestLimiterHourWindow(t *testing.T) {
 
 func TestLimiterBuckets(t *testing.T) {
 	t.Parallel()
-	for name, n := range map[string]int{"preview": 30, "refresh": 30, "test": 6, "report-build": 10} {
+	for name, n := range map[string]int{"preview": 30, "refresh": 30, "test": 6, "report": 6, "report-build": 10} {
 		l, _ := newClock()
 		for i := range n {
 			if err := l.take(name, "user:a"); err != nil {
@@ -113,6 +115,42 @@ func TestLimiterBuckets(t *testing.T) {
 			}
 		}
 		waitOf(t, l.take(name, "user:a"))
+	}
+}
+
+// A bucket nobody defined is a plain error, a 500, and never counts or limits.
+func TestLimiterUnknownBucket(t *testing.T) {
+	t.Parallel()
+	l, _ := newClock()
+	for range 100 {
+		err := l.take("reprot", "user:a")
+		if err == nil {
+			t.Fatal("an unknown bucket let a call through")
+		}
+		if _, ok := errors.AsType[*rateLimited](err); ok || statusFor(err) != http.StatusInternalServerError {
+			t.Fatalf("an unknown bucket = %v (%d), want a plain 500", err, statusFor(err))
+		}
+	}
+}
+
+// The report bucket also has an hourly window of 30, apart from the ask one.
+func TestLimiterReportHour(t *testing.T) {
+	t.Parallel()
+	l, c := newClock()
+	for i := range 30 {
+		if i > 0 && i%6 == 0 {
+			c.advance(time.Minute)
+		}
+		if err := l.take("report", "user:a"); err != nil {
+			t.Fatalf("call %d: %v", i+1, err)
+		}
+	}
+	c.advance(time.Minute)
+	if w := waitOf(t, l.take("report", "user:a")); w <= 0 || w > time.Hour {
+		t.Errorf("the 31st call in an hour waits %v", w)
+	}
+	if err := l.take("ask", "user:a"); err != nil {
+		t.Errorf("the ask bucket after 30 reports: %v", err)
 	}
 }
 
