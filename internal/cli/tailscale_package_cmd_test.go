@@ -272,7 +272,7 @@ func TestTailscalePackageLogoutWords(t *testing.T) {
 	}{
 		{"logged in", func(*tsFixture) {}, "ok", 1, true, ""},
 		{"never logged in", func(f *tsFixture) { f.states = []string{"NeedsLogin"} }, "skipped", 0, true, ""},
-		{"never started", func(f *tsFixture) { f.states = []string{"NoState"} }, "skipped", 0, true, ""},
+		{"a daemon that never reads its state", func(f *tsFixture) { f.states = []string{"NoState"} }, "failed: tailscaled did not read its state", 0, true, ""},
 		{"a daemon still reading its state", func(f *tsFixture) { f.states = []string{"NoState", "NoState", "Running"} }, "ok", 1, true, ""},
 		{"stopped but holding a key", func(f *tsFixture) { f.states = []string{"Stopped"} }, "ok", 1, true, ""},
 		{"one try fails", func(f *tsFixture) { f.logoutErrs = []error{boom} }, "ok", 2, true, ""},
@@ -347,6 +347,41 @@ func TestTailscalePackageSaysWhyTheTailnetWasNotTold(t *testing.T) {
 	}
 	if got := f.doc().LastRemoval; got.Logout != first.Logout || got.Reason != first.Reason {
 		t.Errorf("the retry replaced %+v with %+v", first, got)
+	}
+}
+
+// The page tells the three ways a node was left in the tailnet apart by the
+// word in package.json, so each is a word of its own.
+func TestTailscalePackageLastRemovalWordsTellTheCasesApart(t *testing.T) {
+	for name, tc := range map[string]struct {
+		setup func(*tsFixture)
+		word  string
+	}{
+		"skipped":       {func(f *tsFixture) { f.states = []string{"NeedsLogin"} }, "skipped"},
+		"failed":        {func(f *tsFixture) { f.states = []string{"NoState"} }, "failed: tailscaled did not read its state"},
+		"not attempted": {func(f *tsFixture) { f.shieldsDown = true }, "not attempted"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newTSFixture(t)
+			f.writeState()
+			tc.setup(f)
+			if err := f.p.remove(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(f.p.docPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var doc struct {
+				LastRemoval map[string]string `json:"lastRemoval"`
+			}
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				t.Fatal(err)
+			}
+			if doc.LastRemoval["logout"] != tc.word {
+				t.Errorf("lastRemoval = %v, want the word %q", doc.LastRemoval, tc.word)
+			}
+		})
 	}
 }
 

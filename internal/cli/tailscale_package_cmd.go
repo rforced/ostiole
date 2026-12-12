@@ -311,7 +311,12 @@ func (p *tsPackage) logout(ctx context.Context) (word, reason string) {
 	if statusErr != nil {
 		return logoutFailed + firstLine(statusErr.Error()), ""
 	}
-	if st.BackendState == tailscale.StateNoState || st.BackendState == tailscale.StateNeedsLogin {
+	switch st.BackendState {
+	case tailscale.StateNoState:
+		// It never read the state, so whether the node is signed in is
+		// not known, and the tailnet may still list it.
+		return logoutFailed + "tailscaled did not read its state", ""
+	case tailscale.StateNeedsLogin:
 		return logoutSkipped, ""
 	}
 	var out []byte
