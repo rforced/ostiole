@@ -439,7 +439,9 @@ func lineRoutes(t Target, family, link int, existing []netlink.Route) []*netlink
 			case 0:
 				continue
 			case 1:
+				// A hop's on-link mark sits on the hop, a single route's on the route.
 				r.LinkIndex, r.Gw, r.MultiPath = hops[0].LinkIndex, hops[0].Gw, nil
+				r.Flags = r.Flags&^unix.RTNH_F_ONLINK | hops[0].Flags&unix.RTNH_F_ONLINK
 			default:
 				r.MultiPath = hops
 			}

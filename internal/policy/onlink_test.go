@@ -84,6 +84,41 @@ func TestPolicyRoutesThroughAGatewayOutsideTheNetworkAreOnLink(t *testing.T) {
 	}
 }
 
+// A multipath route in the main table keeps each hop's on-link mark on the
+// hop. Cut to the one hop out of a line, the copy carries it on the route.
+func TestALineRouteCutToOneHopCarriesThatHopsOnLinkMark(t *testing.T) {
+	t.Parallel()
+	const far, near = 7, 8
+	main := netlink.Route{Table: unix.RT_TABLE_MAIN, Dst: defaultDst(unix.AF_INET), MultiPath: []netlink.Nexthop{
+		{LinkIndex: far, Gw: net.ParseIP("203.0.113.1"), Flags: unix.RTNH_F_ONLINK | unix.RTNH_F_LINKDOWN},
+		{LinkIndex: near, Gw: net.ParseIP("192.0.2.1")},
+	}}
+	for _, c := range []struct {
+		name   string
+		link   int
+		gw     string
+		onLink bool
+	}{
+		{"a hop outside its network", far, "203.0.113.1", true},
+		{"a hop inside its network", near, "192.0.2.1", false},
+	} {
+		routes := lineRoutes(Target{Table: 100, Line: "wan"}, unix.AF_INET, c.link, []netlink.Route{main})
+		if len(routes) != 1 {
+			t.Fatalf("%s: routes = %+v", c.name, routes)
+		}
+		r := routes[0]
+		if len(r.MultiPath) != 0 || r.LinkIndex != c.link || !r.Gw.Equal(net.ParseIP(c.gw)) {
+			t.Errorf("%s: route = %+v, want the one hop", c.name, r)
+		}
+		if got := r.Flags&unix.RTNH_F_ONLINK != 0; got != c.onLink {
+			t.Errorf("%s: on-link = %v, want %v (%+v)", c.name, got, c.onLink, r)
+		}
+		if r.Flags&^unix.RTNH_F_ONLINK != 0 {
+			t.Errorf("%s: the copy carries the kernel's own bits: %+v", c.name, r)
+		}
+	}
+}
+
 func TestOffNetwork(t *testing.T) {
 	t.Parallel()
 	_, wide, _ := net.ParseCIDR("192.0.2.2/24")
