@@ -943,12 +943,13 @@ tailscale_install_failed() {
 }
 
 # tailscale_from_own_repo says the installed package came from Tailscale's
-# repository, and not from the distribution's or another source. dnf records
-# the repository a package came from; apt is asked for the sources of the
-# installed version.
+# repository, and not from the distribution's or another source. dnf says
+# so itself, from what it recorded at the install and with no repository
+# loaded, so a lock or a mirror cannot read as a wrong answer. apt is asked
+# for the sources of the installed version.
 tailscale_from_own_repo() {
 	case "$MANAGER" in
-	dnf) pkg_dnf repoquery --installed --qf '%{from_repo}\n' tailscale 2>/dev/null | grep -qx ostiole-tailscale ;;
+	dnf) pkg_dnf --disablerepo='*' repoquery --installed --qf '%{from_repo}\n' tailscale 2>/dev/null | grep -qx ostiole-tailscale ;;
 	apt-get)
 		apt-cache policy tailscale 2>/dev/null | awk '
 			substr($0, 1, 5) == " *** " { on = 1; next }

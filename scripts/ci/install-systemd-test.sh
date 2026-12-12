@@ -201,7 +201,7 @@ assert_tailscale() {
 		grep -q '^baseurl=.*/\$basearch$' /etc/yum.repos.d/ostiole-tailscale.repo ||
 			fail "the repository file lost its \$basearch: $(cat /etc/yum.repos.d/ostiole-tailscale.repo)"
 		# Fedora packages tailscale too, and its build must not have been taken.
-		from=$(dnf_ci -q repoquery --installed --qf '%{from_repo}\n' tailscale 2>/dev/null)
+		from=$(dnf_ci --disablerepo='*' -q repoquery --installed --qf '%{from_repo}\n' tailscale 2>/dev/null)
 		[ "$from" = ostiole-tailscale ] || fail "tailscale was installed from ${from:-nowhere}, not ostiole-tailscale"
 		;;
 	esac
