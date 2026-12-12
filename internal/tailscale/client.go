@@ -8,9 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os/exec"
 	"strings"
 	"sync"
+
+	"ostiole/internal/procgroup"
 )
 
 // Binary is the command this package drives.
@@ -149,11 +150,11 @@ type result struct {
 type execRunner struct{}
 
 func (execRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+	return procgroup.Command(ctx, name, args...).CombinedOutput()
 }
 
 func (execRunner) Stream(ctx context.Context, name string, args ...string) (io.ReadCloser, func() error, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
+	cmd := procgroup.Command(ctx, name, args...)
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, nil, err

@@ -213,10 +213,14 @@ type ExecSystemctl struct{}
 // systemd router: a native unit exists for every one of them, and the
 // ones Ostiole touches are masked as well as disabled.
 func (ExecSystemctl) Run(ctx context.Context, args ...string) (string, error) {
+	out, err := systemctlCmd(ctx, args...).CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func systemctlCmd(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := procgroup.Command(ctx, "systemctl", args...)
 	cmd.Env = append(os.Environ(), "SYSTEMCTL_SKIP_SYSV=1")
-	out, err := cmd.CombinedOutput()
-	return strings.TrimSpace(string(out)), err
+	return cmd
 }
 
 // Options tunes the installation.
