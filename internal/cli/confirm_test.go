@@ -40,14 +40,33 @@ func (s *slowRunner) Apply(ctx context.Context, rs string) error {
 	return s.Fake.Apply(ctx, rs)
 }
 
+// slowRevert loads the first two rulesets at once, the confirmed one and the
+// unconfirmed one, and takes a second over each after, which is how the
+// window's undo goes on a router. It counts loads rather than being told
+// when to slow down, so that it cannot be too late.
+type slowRevert struct {
+	*slowRunner
+	loads atomic.Int32
+}
+
+func (s *slowRevert) Apply(ctx context.Context, rs string) error {
+	if s.loads.Add(1) > 2 {
+		time.Sleep(time.Second)
+	}
+	return s.slowRunner.Apply(ctx, rs)
+}
+
 // At the deadline `ostiole apply` waits for the engine to go back before it
 // returns, since the process exits right after. It used to return half a
 // second after the deadline, which left a slow revert half done and its
-// record behind. Not parallel: the wait ignores the signals that end a
-// session, for the whole process.
+// record behind. The wait also ignores the signals that end a session, so it
+// is not parallel, and the watch is taken first, since that is what clears
+// an earlier test's ignore.
 func TestTheConfirmDeadlineWaitsForTheRevert(t *testing.T) {
+	_, stop := signalContext(context.Background())
+	defer stop()
 	st := store.New(t.TempDir())
-	run := &slowRunner{Fake: &nfttest.Fake{}}
+	run := &slowRevert{slowRunner: &slowRunner{Fake: &nfttest.Fake{}}}
 	eng := engine.New(st, run, nil, slog.New(slog.DiscardHandler))
 	ctx := context.Background()
 	router := func(hostname string) *model.Config {
@@ -60,9 +79,6 @@ func TestTheConfirmDeadlineWaitsForTheRevert(t *testing.T) {
 	if err != nil || !res.Pending {
 		t.Fatalf("apply with a window: %+v, %v", res, err)
 	}
-	run.mu.Lock()
-	run.delay = time.Second
-	run.mu.Unlock()
 
 	nobody, typing := io.Pipe()
 	defer func() { _ = typing.Close() }()
@@ -73,6 +89,11 @@ func TestTheConfirmDeadlineWaitsForTheRevert(t *testing.T) {
 	}
 	if !strings.Contains(said.String(), "not confirmed in time; reverting...") {
 		t.Errorf("the wait said %q before the revert, which takes seconds", said.String())
+	}
+	for _, sig := range sessionSignals {
+		if !signal.Ignored(sig.(syscall.Signal)) {
+			t.Errorf("%v is not ignored while the revert runs", sig)
+		}
 	}
 	applied := run.Applied()
 	if len(applied) != 3 || applied[2] != applied[0] {

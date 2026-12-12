@@ -198,6 +198,8 @@ func TestApplyStopsAndKeepsTheRecordWhenItsCallerLeavesDuringTheSnapshot(t *test
 	if _, err := first.Apply(ctx, cfg("x"), ApplyOptions{ConfirmTimeout: time.Minute}); err != nil {
 		t.Fatal(err)
 	}
+	// Its minute-long timer must not outlive a test that stops early.
+	t.Cleanup(func() { _ = first.Revert(ctx, tester) })
 	left := func() string {
 		raw, err := st.ReadState(store.PendingFile)
 		if errors.Is(err, store.ErrNotFound) {
