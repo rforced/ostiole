@@ -172,6 +172,13 @@ func TestStarterSingleRefusals(t *testing.T) {
 		{"no name", Interface{IPv4: IPv4{Mode: AddrDHCP}}, "no name"},
 		{"no addressing in either family", Interface{Name: "eth0", IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone}}, "no addressing in either family"},
 		{"no mode at all", Interface{Name: "eth0"}, "no addressing in either family"},
+		// Nothing tells where its traffic goes, and the address-less gateway
+		// would be refused by validation.
+		{"a static IPv4 address and no gateway", Interface{Name: "eth0", IPv4: IPv4{Mode: AddrStatic, Address: "192.0.2.10/24"}, IPv6: IPv6{Mode: AddrNone}}, "static address and no gateway"},
+		{"a static IPv6 address and no gateway", Interface{Name: "eth0", IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrStatic, Address: "2001:db8:2::10/64"}}, "static address and no gateway"},
+		{"two static addresses and no gateway", Interface{
+			Name: "eth0", IPv4: IPv4{Mode: AddrStatic, Address: "192.0.2.10/24"}, IPv6: IPv6{Mode: AddrStatic, Address: "2001:db8:2::10/64"},
+		}, "static address and no gateway"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

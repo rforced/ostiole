@@ -135,6 +135,19 @@ func TestStarterSingleOnAnIPv6OnlyLink(t *testing.T) {
 	}
 }
 
+// A static address the seed found no gateway for has none to be reached by,
+// and the configuration that follows would not validate.
+func TestStarterSingleRefusesAStaticLinkWithNoGateway(t *testing.T) {
+	t.Parallel()
+	stub := staticLink()
+	stub.gws = nil
+	stub.in.IPv6 = model.IPv6{Mode: model.AddrNone}
+	resp, raw := do(t, starterServer(t, stub), http.MethodPost, "/api/v1/config/starter", starterRequest{WAN: "eth0", ManagementFromWAN: true})
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "eth0 has a static address and no gateway") {
+		t.Errorf("%d %s, want 400 naming the link and the missing gateway", resp.StatusCode, raw)
+	}
+}
+
 func TestStarterSingleTakesTheCallersListsAndServers(t *testing.T) {
 	t.Parallel()
 	cfg := starterConfig(t, starterServer(t, staticLink()), starterRequest{

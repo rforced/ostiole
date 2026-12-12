@@ -128,7 +128,8 @@ type SingleOptions struct {
 	// description and private-source block are set by StarterSingle.
 	Interface Interface
 	// Gateways are the link's default routes. With none, the address-less
-	// gateway of a link that learns its route is added.
+	// gateway of a link that learns its route is added; a link that does
+	// not is refused.
 	Gateways []Gateway
 	// WebPort is where the web UI listens; zero means DefaultWebPort.
 	WebPort uint16
@@ -172,6 +173,9 @@ func StarterSingle(o SingleOptions) (*Config, error) {
 	}
 	gateways := slices.Clone(o.Gateways)
 	if len(gateways) == 0 {
+		if !learnsGateway(in) {
+			return nil, fmt.Errorf("interface %s has a static address and no gateway; give the one it is reached through", in.Name)
+		}
 		gateways = []Gateway{{Name: GatewayNameFor(in.Name), Enabled: true, Interface: in.Name}}
 	}
 	limit := DefaultSynFlood
