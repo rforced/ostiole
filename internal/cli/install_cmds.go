@@ -849,7 +849,7 @@ func installHandover(cmd *cobra.Command, g *globals, remove []string) error {
 			}
 		}
 		if install.RevertInFlight(ctx, handoverSystemctl) {
-			handoverWaiting(out)
+			handoverWaiting(ctx, out)
 			return nil
 		}
 		if !install.HandoverHolds(ctx, handoverSystemctl, rec.Managers) {
@@ -953,8 +953,12 @@ func confirmHandover(cmd *cobra.Command, g *globals) error {
 }
 
 // handoverWaiting says why nothing was removed while a revert can still
-// run.
-func handoverWaiting(out io.Writer) {
+// run, or is running, when a confirm has nothing left to keep.
+func handoverWaiting(ctx context.Context, out io.Writer) {
+	if install.RevertRunning(ctx, handoverSystemctl) {
+		fmt.Fprintln(out, "a revert is under way: the previous network manager is coming back; nothing was removed")
+		return
+	}
 	fmt.Fprintln(out, "a handover is waiting to be confirmed; nothing was removed")
 	fmt.Fprintln(out, "`ostiole takeover --network --confirm` keeps it and finishes the install")
 }
@@ -968,7 +972,7 @@ func finishHandover(ctx context.Context, g *globals, out io.Writer) error {
 		return err
 	}
 	if install.RevertInFlight(ctx, handoverSystemctl) {
-		handoverWaiting(out)
+		handoverWaiting(ctx, out)
 		return nil
 	}
 	left := strings.Join(rec.Remove, " ")

@@ -52,6 +52,20 @@ describe('HandoverNotice', () => {
     expect(text).not.toContain('Addressing is still with')
   })
 
+  // The revert stops the timer first, so a running one is never also pending.
+  it('says the revert is under way, not that the old manager still has the addresses', () => {
+    const text = shown(report({ reverting: true })).text()
+    expect(text).toContain('A revert is under way')
+    expect(text).toContain('returned to NetworkManager')
+    expect(text).not.toContain('Addressing is still with')
+    expect(text).not.toContain('--confirm')
+  })
+
+  it('names the previous manager when the record does not', () => {
+    const text = shown(report({ reverting: true, managers: [] })).text()
+    expect(text).toContain('returned to the previous network manager')
+  })
+
   it.each([
     ['Ostiole has the addresses', report({ owned: true })],
     ['the daemon is not root', report({}, false)],

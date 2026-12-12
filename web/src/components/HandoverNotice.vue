@@ -17,6 +17,7 @@ const props = defineProps({
 const network = computed(() => props.report?.network)
 const managers = computed(() => network.value?.managers?.join(', ') ?? '')
 const pending = computed(() => network.value?.pending === true)
+const reverting = computed(() => network.value?.reverting === true)
 const stillWithManager = computed(
   () =>
     props.report?.root === true &&
@@ -27,7 +28,11 @@ const stillWithManager = computed(
 </script>
 
 <template>
-  <AppNotice v-if="pending">
+  <AppNotice v-if="reverting">
+    A revert is under way: the router's addresses are being returned to
+    {{ managers || 'the previous network manager' }}. Nothing is left to confirm.
+  </AppNotice>
+  <AppNotice v-else-if="pending">
     A handover is waiting. On the console:
     <code class="font-mono text-code">ostiole takeover --network --confirm</code> keeps it, or the
     previous manager comes back on its own.

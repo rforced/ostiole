@@ -82,22 +82,36 @@ func handoverCmd() (*cobra.Command, *bytes.Buffer) {
 }
 
 const (
-	revertTimer = install.RevertTimerUnit + ".timer"
-	waitingLine = "a handover is waiting to be confirmed; nothing was removed"
+	revertTimer  = install.RevertTimerUnit + ".timer"
+	waitingLine  = "a handover is waiting to be confirmed; nothing was removed"
+	underwayLine = "a revert is under way: the previous network manager is coming back; nothing was removed"
 )
 
 // The packages of a replaced manager stay while its revert is armed, since
 // the timer is about to put that manager back.
 func TestInstallHandoverLeavesPackagesWhileARevertIsArmed(t *testing.T) {
-	for _, unit := range []string{revertTimer, install.RevertTimerUnit + ".service", install.RevertNowUnit + ".service", install.TakeoverUnit + ".service"} {
-		t.Run(unit, func(t *testing.T) {
-			w := &handoverWorld{active: map[string]bool{install.NetworkdUnit: true, unit: true}}
+	for _, c := range []struct {
+		unit string
+		// underway is a revert that is running: nothing is left to confirm.
+		underway bool
+	}{
+		{revertTimer, false},
+		{install.RevertTimerUnit + ".service", true},
+		{install.RevertNowUnit + ".service", true},
+		{install.TakeoverUnit + ".service", false},
+	} {
+		t.Run(c.unit, func(t *testing.T) {
+			w := &handoverWorld{active: map[string]bool{install.NetworkdUnit: true, c.unit: true}}
 			g := handoverRouter(t, w)
 			cmd, out := handoverCmd()
 			if err := installHandover(cmd, g, nil); err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(out.String(), waitingLine) || !strings.Contains(out.String(), "ostiole takeover --network --confirm") {
+			says := strings.Contains(out.String(), waitingLine) && strings.Contains(out.String(), "ostiole takeover --network --confirm")
+			if c.underway {
+				says = strings.Contains(out.String(), underwayLine) && !strings.Contains(out.String(), "--confirm")
+			}
+			if !says {
 				t.Errorf("output = %q", out)
 			}
 			if len(w.started) != 0 || len(w.scripts) != 0 {
@@ -159,6 +173,24 @@ func TestFinishHandoverRefusesWhileARevertIsArmedAndPassesAfterAConfirm(t *testi
 	}
 	if len(w.started) != 1 || w.started[0] != install.FinishUnit || strings.Contains(out.String(), waitingLine) {
 		t.Errorf("confirmed: output %q, started %v", out, w.started)
+	}
+}
+
+// With the revert running, the install's removal says it is under way
+// instead of asking for a confirm.
+func TestFinishHandoverSaysARevertIsUnderWay(t *testing.T) {
+	for _, unit := range []string{install.RevertTimerUnit + ".service", install.RevertNowUnit + ".service"} {
+		t.Run(unit, func(t *testing.T) {
+			w := &handoverWorld{active: map[string]bool{install.NetworkdUnit: true, unit: true}}
+			g := handoverRouter(t, w)
+			cmd, out := handoverCmd()
+			if err := finishHandover(cmd.Context(), g, out); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), underwayLine) || strings.Contains(out.String(), "--confirm") || len(w.started) != 0 {
+				t.Errorf("output %q, started %v", out, w.started)
+			}
+		})
 	}
 }
 
