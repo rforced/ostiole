@@ -558,9 +558,11 @@ func (r *Runner) track(ctx context.Context, run *running) {
 	r.mu.Unlock()
 	r.wg.Go(func() {
 		out, err := run.job.Wait(ctx)
-		if ctx.Err() != nil {
-			// The daemon is stopping; the unit goes on and the next
-			// daemon attaches to it.
+		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			// The daemon is stopping and the job was not over; the unit
+			// goes on and the next daemon attaches to it. A job that Wait
+			// had collected and cleared before that is settled here, or
+			// nobody would ever find it ended.
 			return
 		}
 		r.finish(run, out, err)

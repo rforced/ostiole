@@ -141,11 +141,18 @@ type fakeJob struct {
 
 func newJob() *fakeJob { return &fakeJob{done: make(chan struct{})} }
 
+// Wait gives the result of a job that is over even when ctx has ended too, as
+// the real one does once it has collected the unit.
 func (j *fakeJob) Wait(ctx context.Context) (string, error) {
 	select {
 	case <-j.done:
 		return j.out, j.err
 	case <-ctx.Done():
+		select {
+		case <-j.done:
+			return j.out, j.err
+		default:
+		}
 		return "", ctx.Err()
 	}
 }
@@ -1255,3 +1262,55 @@ func TestTheStartingRestartWaitsForWhatHoldsThePackageManager(t *testing.T) {
 var _ interface {
 	Busy(ctx context.Context) bool
 } = manager{}
+
+// A daemon that stops leaves a job that is still going to the next daemon,
+// which attaches to its unit. A job that was over, and that Wait had cleared
+// from systemd before the stop was seen, is settled all the same: nobody
+// could find it ended later.
+func TestAJobThatEndedAsTheDaemonStoppedIsSettled(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name    string
+		end     func(j *fakeJob)
+		settled bool
+	}{
+		{"still going", func(*fakeJob) {}, false},
+		{"over, done", func(j *fakeJob) { j.end("", nil) }, true},
+		{"over, failed", func(j *fakeJob) { j.end("the package manager refused", errors.New("exit status 1")) }, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			g := newRig(t)
+			ctx, cancel := context.WithCancel(g.ctx)
+			g.write(services.TailscaleOrders{Remove: g.order("alice")})
+			g.r.init()
+			g.r.pass(ctx)
+			job := g.jobs.job(RemoveUnit)
+			c.end(job)
+			cancel()
+			g.r.wg.Wait()
+			o := g.orders()
+			if c.settled {
+				if n := len(g.events()); n != 1 {
+					t.Errorf("%d audit events, want the job's", n)
+				}
+				g.r.mu.Lock()
+				_, going := g.r.running[RemoveUnit]
+				g.r.mu.Unlock()
+				if going {
+					t.Error("the job is still held")
+				}
+				if (o.Remove == nil) != (job.err == nil) {
+					t.Errorf("order = %+v after a job that ended with %v", o.Remove, job.err)
+				}
+				return
+			}
+			if n := len(g.events()); n != 0 {
+				t.Errorf("%d audit events for a job that was not over", n)
+			}
+			if o.Remove == nil || o.Remove.Started == nil {
+				t.Errorf("order = %+v, want it kept with its stamp for the next daemon", o.Remove)
+			}
+		})
+	}
+}
