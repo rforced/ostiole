@@ -353,7 +353,8 @@ func (a *api) tailscaleLogout(w http.ResponseWriter, r *http.Request) error {
 // tailscalePackageRetry asks the package job to try again now, or, on a
 // router whose package went missing, to install it. It answers the status.
 func (a *api) tailscalePackageRetry(w http.ResponseWriter, r *http.Request) error {
-	if a.tsPackage.Status(r.Context()).State == tspkg.StateUnavailable {
+	was := a.tsPackage.Status(r.Context()).State
+	if was == tspkg.StateUnavailable {
 		return &badRequest{errTailscaleCannot}
 	}
 	var by string
@@ -366,7 +367,12 @@ func (a *api) tailscalePackageRetry(w http.ResponseWriter, r *http.Request) erro
 		}
 		return err
 	}
-	a.record(r, audit.TailscaleRetry, "", "")
+	var detail string
+	if was == tspkg.StateMissing {
+		// The retry orders the install of a package that went missing.
+		detail = "install"
+	}
+	a.record(r, audit.TailscaleRetry, "", detail)
 	writeJSON(w, http.StatusOK, a.readTailscale(r))
 	return nil
 }

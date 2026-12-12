@@ -362,6 +362,9 @@ func TestTailscalePackageRetry(t *testing.T) {
 				if e.By.Name != "alice" {
 					t.Errorf("retry by %+v, want alice", e.By)
 				}
+				if e.Detail != "" {
+					t.Errorf("retry detail = %q, want none for a job that was only tried again", e.Detail)
+				}
 			}
 		}
 		if !seen {
@@ -384,6 +387,19 @@ func TestTailscalePackageRetry(t *testing.T) {
 		orders, err := services.LoadTailscaleOrders(services.TailscaleDir(rig.dir))
 		if err != nil || orders.Install == nil || orders.Install.By != "alice" {
 			t.Errorf("orders = %+v, %v", orders, err)
+		}
+		events, _ := rig.log.Events()
+		var seen bool
+		for _, e := range events {
+			if e.Action == audit.TailscaleRetry {
+				seen = true
+				if e.Detail != "install" {
+					t.Errorf("retry detail = %q, want install", e.Detail)
+				}
+			}
+		}
+		if !seen {
+			t.Errorf("no %s event in %+v", audit.TailscaleRetry, events)
 		}
 	})
 	t.Run("a router that cannot install it answers 400", func(t *testing.T) {

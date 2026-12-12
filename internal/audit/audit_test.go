@@ -381,6 +381,7 @@ func TestTailscalePackageSentences(t *testing.T) {
 		{Event{Action: TailscaleRemove, Target: "alice", Detail: "failed: no route to host"}, "Removed Tailscale's package, ordered by alice, but could not sign the router out (no route to host): remove the machine in the tailnet's admin console"},
 		{Event{Action: TailscaleRemove, Target: "alice", Detail: "error: the package manager refused"}, "Could not remove Tailscale's package: the package manager refused"},
 		{Event{Action: TailscaleRetry, By: Actor{Name: "alice", Kind: Account}}, "Asked for Tailscale's package job to be tried again"},
+		{Event{Action: TailscaleRetry, By: Actor{Name: "alice", Kind: Account}, Detail: "install"}, "Asked for Tailscale's package to be installed"},
 	} {
 		if got := c.ev.Sentence(); got != c.want {
 			t.Errorf("%s %q: %q, want %q", c.ev.Action, c.ev.Detail, got, c.want)

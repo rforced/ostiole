@@ -103,7 +103,7 @@ const (
 	TailscaleLogout   = "tailscale-logout"
 	TailscaleInstall  = "tailscale-install"  // Actor: the router; Target: who made the apply that ordered it; Detail: "ok", or "error: " and why not
 	TailscaleRemove   = "tailscale-remove"   // Actor: the router; Target: as above; Detail: the logout's word ("ok", "skipped", "not attempted", "failed: " and why), or "error: " and why the removal failed
-	TailscaleRetry    = "tailscale-retry"    // Actor: the administrator who pressed the button
+	TailscaleRetry    = "tailscale-retry"    // Actor: the administrator who pressed the button; Detail: "install" when it ordered the install of a package that went missing
 	CronRun           = "cron-run"           // Target: the job
 	ServiceRestart    = "service-restart"    // Target: the service; Detail: "failed" when it did not come back
 	ServiceStart      = "service-start"      // Target: the service; Detail: "failed" when it did not start
@@ -321,6 +321,9 @@ func (e *Event) Sentence() string {
 		}
 		return "Removed Tailscale's package" + orderedBy(t) + logoutWord(d)
 	case TailscaleRetry:
+		if d == "install" {
+			return "Asked for Tailscale's package to be installed"
+		}
 		return "Asked for Tailscale's package job to be tried again"
 	case CronRun:
 		return "Ran the cron job " + t
