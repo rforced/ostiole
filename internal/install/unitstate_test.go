@@ -10,7 +10,7 @@ import (
 
 // The state is the last line of what systemctl printed, and what the
 // handover asks of it: networkd has the network and none of the managers it
-// replaced is running, starting or reloading.
+// replaced is in any state but inactive or failed.
 func TestHandoverHoldsReadsStatesPastWarnings(t *testing.T) {
 	t.Parallel()
 	managers := []string{"NetworkManager"}
@@ -28,6 +28,11 @@ func TestHandoverHoldsReadsStatesPastWarnings(t *testing.T) {
 		{"the manager starting", unitStates{NetworkdUnit: "active", nm: "activating"}, false},
 		{"the manager reloading", unitStates{NetworkdUnit: "active", nm: "reloading"}, false},
 		{"the manager failed", unitStates{NetworkdUnit: "active", nm: "failed"}, true},
+		{"the manager stopping", unitStates{NetworkdUnit: "active", nm: "deactivating"}, false},
+		{"the manager refreshing", unitStates{NetworkdUnit: "active", nm: "refreshing"}, false},
+		{"the manager in maintenance", unitStates{NetworkdUnit: "active", nm: "maintenance"}, false},
+		{"the manager in a state not heard of", unitStates{NetworkdUnit: "active", nm: "paused"}, false},
+		{"the manager not loaded", unitStates{NetworkdUnit: "active", nm: "unknown"}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
