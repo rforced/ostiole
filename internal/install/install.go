@@ -1308,6 +1308,12 @@ func RevertInFlight(ctx context.Context, sc Systemctl) bool {
 	return busy(ctx, sc, RevertTimerUnit+".service", RevertNowUnit+".service", TakeoverUnit+".service")
 }
 
+// RevertRunning reports whether a revert, the timer's or a manual one, has
+// started and not yet stopped: the previous manager is on its way back.
+func RevertRunning(ctx context.Context, sc Systemctl) bool {
+	return busy(ctx, sc, RevertTimerUnit+".service", RevertNowUnit+".service")
+}
+
 // CloudInitDropIn stops cloud-init from rendering network configuration
 // on later boots, which would otherwise compete with Ostiole's units.
 const CloudInitDropIn = "/etc/cloud/cloud.cfg.d/99-ostiole-network.cfg"

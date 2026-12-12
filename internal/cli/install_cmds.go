@@ -627,12 +627,7 @@ func networkTakeover(cmd *cobra.Command, g *globals, o networkTakeoverOptions) e
 	run := install.ExecRunner{}
 
 	if o.confirm {
-		if !install.CancelNetworkRevert(ctx, run) {
-			fmt.Fprintln(out, "no revert timer was armed; nothing to confirm")
-			return nil
-		}
-		fmt.Fprintln(out, "confirmed: systemd-networkd stays in charge; revert timer disarmed")
-		return finishHandover(ctx, g, out)
+		return confirmHandover(ctx, g, out)
 	}
 	if o.finish {
 		return finishInstall(cmd, g)
@@ -859,15 +854,49 @@ func installHandover(cmd *cobra.Command, g *globals, remove []string) error {
 		return nil
 	}
 	if kept, missing := addressesKept(before); kept {
-		install.CancelNetworkRevert(ctx, handoverRunner)
-		fmt.Fprintln(out, "addresses kept, systemd-networkd in charge")
-		return finishHandover(ctx, g, out)
+		return keepHandover(ctx, g, out)
 	} else if len(missing) > 0 {
 		fmt.Fprintf(out, "still missing: %s\n", strings.Join(missing, ", "))
 	}
 	fmt.Fprintf(out, "the previous network manager returns in %s unless `ostiole takeover --network --confirm` runs, which also finishes the install\n",
 		host.NetworkTakeoverWindow)
 	return nil
+}
+
+// settleRevert disarms the revert timer. It reports whether one was armed,
+// and whether its revert had already begun, which a stopped timer does not
+// undo: then the previous manager is coming back whatever is said next.
+func settleRevert(ctx context.Context) (armed, reverting bool) {
+	armed = install.CancelNetworkRevert(ctx, handoverRunner)
+	return armed, install.RevertRunning(ctx, handoverSystemctl)
+}
+
+// keepHandover is what follows a handover whose addresses all came back: it
+// disarms the revert and finishes the install, unless the timer got there
+// first.
+func keepHandover(ctx context.Context, g *globals, out io.Writer) error {
+	if armed, reverting := settleRevert(ctx); !armed || reverting {
+		fmt.Fprintln(out, "addresses kept, but the revert had already started: the previous network manager is coming back")
+		return nil
+	}
+	fmt.Fprintln(out, "addresses kept, systemd-networkd in charge")
+	return finishHandover(ctx, g, out)
+}
+
+// confirmHandover keeps a handover that is waiting, and finishes the
+// install with it.
+func confirmHandover(ctx context.Context, g *globals, out io.Writer) error {
+	armed, reverting := settleRevert(ctx)
+	switch {
+	case !armed:
+		fmt.Fprintln(out, "no revert timer was armed; nothing to confirm")
+		return nil
+	case reverting:
+		fmt.Fprintln(out, "the revert had already started: the previous network manager is coming back, and nothing was removed")
+		return nil
+	}
+	fmt.Fprintln(out, "confirmed: systemd-networkd stays in charge; revert timer disarmed")
+	return finishHandover(ctx, g, out)
 }
 
 // handoverWaiting says why nothing was removed while a revert can still
