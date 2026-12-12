@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +33,18 @@ type pkgHost struct{ unavailable, stale bool }
 func (h pkgHost) Available() bool { return !h.unavailable }
 func (pkgHost) Origin() string    { return "tailscale" }
 func (h pkgHost) RepoStale() bool { return h.stale }
+
+// countHost counts the questions the runner puts to the host, which every
+// status starts with.
+type countHost struct {
+	pkgHost
+	asked *atomic.Int32
+}
+
+func (h countHost) Available() bool {
+	h.asked.Add(1)
+	return h.pkgHost.Available()
+}
 
 // pkgJobs refuses every job with err, which is how a failed install shows.
 type pkgJobs struct{ err error }
@@ -570,6 +583,75 @@ func TestTailscalePackageWarnings(t *testing.T) {
 			t.Errorf("warnings = %q, want none from a router that cannot run the package", got)
 		}
 	})
+}
+
+// A router that never had Tailscale is not asked where the package stands on
+// every poll of the dashboard and every tick of the notifier.
+func TestTailscalePackageIsAskedOnlyWhereTailscaleIsInPlay(t *testing.T) {
+	t.Parallel()
+	off := model.Starter(model.StarterOptions{Hostname: "fw", LAN: "eth1", LANAddress: "10.0.0.1/24", WAN: "eth0"})
+	disabled := tailscaleConfig()
+	disabled.Interfaces[1].Enabled = false
+	units := install.ReadUnits(context.Background(), fakeUnits{state: map[string][2]string{
+		services.Unit: {"active", "enabled"},
+	}}, services.Unit, services.TailscaleUnit)
+	for _, tc := range []struct {
+		name  string
+		cfg   *model.Config
+		env   bool
+		order *services.TailscaleOrders
+		asked bool
+	}{
+		{"nothing of Tailscale", off, false, nil, false},
+		{"no configuration", nil, false, nil, false},
+		{"an interface that is off", disabled, false, nil, false},
+		{"Tailscale on in the configuration", tailscaleConfig(), false, nil, true},
+		{"the last apply left it on", off, true, nil, true},
+		{"a removal ordered", off, false, &services.TailscaleOrders{Remove: orderByAlice()}, true},
+		{"an install ordered", off, false, &services.TailscaleOrders{Install: orderByAlice()}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rig := newPkgRig(t, pkgOptions{cfg: tc.cfg})
+			asked := &atomic.Int32{}
+			rig.runner.Host = countHost{pkgHost: pkgHost{}, asked: asked}
+			if tc.env {
+				if err := writeTSEnv(rig.dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.order != nil {
+				rig.order(t, *tc.order)
+			}
+			a := &api{engine: rig.eng, tsPackage: rig.runner, audit: rig.log, tailscale: &services.Tailscale{Dir: services.TailscaleDir(rig.dir)}}
+			a.warnings(context.Background(), tc.cfg, engine.Status{}, nil, nil, units)
+			if got := asked.Load() > 0; got != tc.asked {
+				t.Errorf("the package was asked = %v, want %v", got, tc.asked)
+			}
+		})
+	}
+
+	// The tile is the dashboard's only when the configuration has the interface.
+	for _, tc := range []struct {
+		name  string
+		cfg   *model.Config
+		asked bool
+	}{
+		{"a tile for nothing", off, false},
+		{"a tile for an interface that is off", disabled, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rig := newPkgRig(t, pkgOptions{cfg: tc.cfg})
+			asked := &atomic.Int32{}
+			rig.runner.Host = countHost{pkgHost: pkgHost{}, asked: asked}
+			a := &api{engine: rig.eng, tsPackage: rig.runner, audit: rig.log, tailscale: &services.Tailscale{Dir: services.TailscaleDir(rig.dir)}}
+			a.serviceStates(context.Background(), tc.cfg, units)
+			if got := asked.Load() > 0; got != tc.asked {
+				t.Errorf("the package was asked = %v, want %v", got, tc.asked)
+			}
+		})
+	}
 }
 
 // Where the daemon's unit is not, the tile says what the package is doing in

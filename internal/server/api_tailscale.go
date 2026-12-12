@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"ostiole/internal/audit"
+	"ostiole/internal/model"
 	"ostiole/internal/services"
 	"ostiole/internal/tailscale"
 	"ostiole/internal/tspkg"
@@ -301,6 +302,17 @@ func (a *api) tailscaleOrders() services.TailscaleOrders {
 	}
 	orders, _ := services.LoadTailscaleOrders(a.tailscale.Dir)
 	return orders
+}
+
+// tailscaleInPlay says whether the package can have anything to warn of: the
+// configuration has Tailscale on, the last apply left it on, or a job is
+// ordered. A router that never had Tailscale is not asked, since the package
+// status costs a systemctl call and a store read on every poll.
+func (a *api) tailscaleInPlay(cfg *model.Config) bool {
+	if cfg != nil && cfg.TailscaleEnabled() {
+		return true
+	}
+	return a.tailscale != nil && (a.tailscale.Applied() || !a.tailscaleOrders().Empty())
 }
 
 // withReason puts a job's error after what it did not do.

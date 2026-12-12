@@ -28,6 +28,7 @@ import (
 	"ostiole/internal/services"
 	"ostiole/internal/store"
 	"ostiole/internal/traffic"
+	"ostiole/internal/tspkg"
 )
 
 // Overview is everything the dashboard shows, gathered in one request:
@@ -609,7 +610,7 @@ func (a *api) serviceStates(ctx context.Context, cfg *model.Config, units instal
 	}
 	if a.tailscale != nil {
 		fillTile(&ts, units, services.TailscaleUnit, "")
-		if ts.State == stateMissing {
+		if ts.State == stateMissing && tsConfigured {
 			ts.Detail = tailscalePackageNote(a.tsPackage.Status(ctx))
 		}
 	}
@@ -913,8 +914,11 @@ func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status,
 	if w, ok := a.clockWarning(ctx, units.Active(services.NTPUnit) == stateActive); ok {
 		out = append(out, w)
 	}
-	tsPackage := a.tsPackage.Status(ctx)
-	out = append(out, tailscalePackageWarnings(tsPackage)...)
+	var tsPackage tspkg.Status
+	if a.tailscaleInPlay(cfg) {
+		tsPackage = a.tsPackage.Status(ctx)
+		out = append(out, tailscalePackageWarnings(tsPackage)...)
+	}
 	for _, s := range svcs {
 		if s.Want && s.State != stateActive && s.State != stateUnknown {
 			if s.Unit == services.TailscaleUnit && !tailscaleDaemonExpected(tsPackage) {
