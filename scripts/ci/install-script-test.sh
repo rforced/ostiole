@@ -156,7 +156,7 @@ grep -qi "no signature" /tmp/err.txt ||
 	{ cat /tmp/err.txt; fail "the refusal does not name the signature"; }
 [ ! -e /usr/local/bin/ostiole ] || fail "a refused download still left a binary"
 
-step "repo-remove takes Tailscale's repository back out, says so once, and touches no package"
+step "repo-remove takes Tailscale's repository back out and says so once"
 # The mode the purge runs. repo writes what install would, without the
 # package, so there is something to take out; Arch has nothing to write.
 ts_files="/etc/yum.repos.d/ostiole-tailscale.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale
