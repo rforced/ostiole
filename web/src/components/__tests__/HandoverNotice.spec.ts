@@ -33,6 +33,17 @@ describe('HandoverNotice', () => {
     expect(text).toContain('within three minutes')
   })
 
+  // Nothing to name, and no networkd to take the units Ostiole writes either.
+  it('says so when no manager is listed and networkd is not running', () => {
+    const text = shown(report({ managers: [] })).text()
+    expect(text).toContain("Ostiole does not have this router's addresses")
+    expect(text).toContain('systemd-networkd is not running')
+    expect(text).toContain('interface settings will not take effect')
+    expect(text).toContain('ostiole takeover --network, then')
+    expect(text).toContain('within three minutes')
+    expect(text).not.toContain('Addressing is still with')
+  })
+
   it('names every manager that is still running', () => {
     const text = shown(report({ managers: ['NetworkManager', 'wicked'] })).text()
     expect(text).toContain('Addressing is still with NetworkManager, wicked')
@@ -70,7 +81,7 @@ describe('HandoverNotice', () => {
     ['Ostiole has the addresses', report({ owned: true })],
     ['the daemon is not root', report({}, false)],
     ['the daemon runs with no network backend', report({ backend: 'none' })],
-    ['no manager is listed', report({ managers: [] })],
+    ['no manager is listed and networkd is running', report({ managers: [], networkd: 'active' })],
     ['the report has not arrived', null],
   ])('says nothing when %s', (_, r) => {
     expect(shown(r).exists()).toBe(false)

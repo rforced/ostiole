@@ -18,12 +18,16 @@ const network = computed(() => props.report?.network)
 const managers = computed(() => network.value?.managers?.join(', ') ?? '')
 const pending = computed(() => network.value?.pending === true)
 const reverting = computed(() => network.value?.reverting === true)
-const stillWithManager = computed(
+const notOurs = computed(
   () =>
     props.report?.root === true &&
     network.value?.backend !== 'none' &&
-    network.value?.owned === false &&
-    managers.value !== '',
+    network.value?.owned === false,
+)
+const stillWithManager = computed(() => notOurs.value && managers.value !== '')
+// No manager to name, and networkd not running to take Ostiole's units either.
+const nobodyApplying = computed(
+  () => notOurs.value && managers.value === '' && network.value?.networkd !== 'active',
 )
 </script>
 
@@ -37,9 +41,15 @@ const stillWithManager = computed(
     <code class="font-mono text-code">ostiole takeover --network --confirm</code> keeps it, or the
     previous manager comes back on its own.
   </AppNotice>
-  <AppNotice v-else-if="stillWithManager">
-    Addressing is still with {{ managers }}, so interface settings will not take effect. On the
-    router: <code class="font-mono text-code">ostiole takeover --network</code>, then
+  <AppNotice v-else-if="stillWithManager || nobodyApplying">
+    <template v-if="stillWithManager">
+      Addressing is still with {{ managers }}, so interface settings will not take effect.
+    </template>
+    <template v-else>
+      Ostiole does not have this router's addresses and systemd-networkd is not running, so
+      interface settings will not take effect.
+    </template>
+    On the router: <code class="font-mono text-code">ostiole takeover --network</code>, then
     <code class="font-mono text-code">ostiole takeover --network --confirm</code> from a second
     session within three minutes.
   </AppNotice>
