@@ -452,6 +452,48 @@ code=$(LC_ALL=C grep -Ewo '[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){2}' /tm
 grep -qF "/setup#code=$code" /tmp/setup-code.log ||
 	fail "ostiole setup-code printed no /setup#code= link with that code"
 
+step "setup is refused without the code, and takes it once"
+# The header is what a browser sends; without it the 403 would be the
+# CSRF check's and not the code's.
+setup_url=https://127.0.0.1:9443/api/v1/setup
+setup_post() {
+	curl -sk -o /tmp/setup-reply.json -w '%{http_code}' \
+		-H 'Content-Type: application/json' -H 'X-Requested-With: ostiole' \
+		-d "{\"username\":\"admin\",\"password\":\"a long passphrase for the test router\",\"code\":\"$1\"}" \
+		"$setup_url"
+}
+needed() { curl -fsSk "$setup_url" | grep -Eq "\"needed\": ?$1"; }
+needed true || fail "the setup page does not say an account is needed"
+for attempt in "" AAAA-AAAA-AAAA; do
+	status=$(setup_post "$attempt")
+	[ "$status" = 403 ] || { cat /tmp/setup-reply.json; fail "setup with code '$attempt' answered $status, want 403"; }
+	! grep -qi 'x-requested-with' /tmp/setup-reply.json || fail "the 403 for '$attempt' is the CSRF check's, not the code's"
+done
+needed true || fail "a refused setup made an account"
+status=$(setup_post "$code")
+[ "$status" = 201 ] || { cat /tmp/setup-reply.json; fail "setup with the code answered $status, want 201"; }
+needed false || fail "an account was made and setup is still needed"
+
+step "a second run inside the revert window removes nothing"
+# A timer of the name the handover arms stands for the window, and ppp,
+# which the install put on and the repair below puts back, for a package
+# the handover left to remove.
+systemd-run --quiet --unit=ostiole-network-revert --on-active=900 --timer-property=AccuracySec=1s true ||
+	fail "could not arm a stand-in revert timer"
+[ -f /etc/ostiole/network-takeover.json ] || fail "the install left no handover record"
+ostiole takeover --network --for-install --remove-on-confirm ppp >/tmp/window.log 2>&1 ||
+	{ cat /tmp/window.log; fail "the install's handover step failed inside the window"; }
+cat /tmp/window.log
+grep -qF 'a handover is waiting to be confirmed; nothing was removed' /tmp/window.log ||
+	fail "the handover step did not say it was waiting"
+pkg_present ppp || fail "ppp was removed while a revert was armed"
+systemctl stop ostiole-network-revert.timer
+step "and finishes the removal once nothing is armed"
+ostiole takeover --network --for-install --remove-on-confirm ppp >/tmp/window2.log 2>&1 ||
+	{ cat /tmp/window2.log; fail "the handover step failed after the window"; }
+cat /tmp/window2.log
+! pkg_present ppp || fail "ppp is still installed after the window closed"
+
 step "ostiole repair puts it all back"
 ostiole repair --yes >/tmp/repair.log 2>&1 ||
 	{ cat /tmp/repair.log; fail "ostiole repair failed"; }
