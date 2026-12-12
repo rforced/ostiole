@@ -540,6 +540,14 @@ type networkTakeoverOptions struct {
 	removeOnConfirm []string
 }
 
+// How the handover asks systemd, runs units and runs the install script.
+// A test replaces them so nothing reaches the machine it runs on.
+var (
+	handoverSystemctl install.Systemctl = install.ExecSystemctl{}
+	handoverRunner    install.Runner    = install.ExecRunner{}
+	handoverScript                      = runScript
+)
+
 // Transient unit names for the detached switch.
 const (
 	takeoverUnit = install.TakeoverUnit
@@ -554,7 +562,7 @@ func detach(ctx context.Context, g *globals, unit string, args ...string) error 
 		return err
 	}
 	argv := append([]string{exe, "--config-dir", g.configDir, "--nft", g.nftBin, "--network-backend", g.netBackend, "takeover", "--network", "--in-unit"}, args...)
-	return install.Detached(ctx, install.ExecRunner{}, unit, argv...)
+	return install.Detached(ctx, handoverRunner, unit, argv...)
 }
 
 func confirmPrompt(cmd *cobra.Command, question string) error {
@@ -822,7 +830,11 @@ func installHandover(cmd *cobra.Command, g *globals, remove []string) error {
 				return err
 			}
 		}
-		if !install.HandoverHolds(ctx, install.ExecSystemctl{}, rec.Managers) {
+		if install.RevertInFlight(ctx, handoverRunner) {
+			handoverWaiting(out)
+			return nil
+		}
+		if !install.HandoverHolds(ctx, handoverSystemctl, rec.Managers) {
 			fmt.Fprintf(out, "%s has the network again, as a revert left it; `ostiole takeover --network` hands it over\n",
 				strings.Join(rec.Managers, ", "))
 			return nil
@@ -843,7 +855,7 @@ func installHandover(cmd *cobra.Command, g *globals, remove []string) error {
 		return nil
 	}
 	if kept, missing := addressesKept(before); kept {
-		install.CancelNetworkRevert(ctx, install.ExecRunner{})
+		install.CancelNetworkRevert(ctx, handoverRunner)
 		fmt.Fprintln(out, "addresses kept, systemd-networkd in charge")
 		return finishHandover(ctx, g, out)
 	} else if len(missing) > 0 {
@@ -854,6 +866,13 @@ func installHandover(cmd *cobra.Command, g *globals, remove []string) error {
 	return nil
 }
 
+// handoverWaiting says why nothing was removed while a revert can still
+// run.
+func handoverWaiting(out io.Writer) {
+	fmt.Fprintln(out, "a handover is waiting to be confirmed; nothing was removed")
+	fmt.Fprintln(out, "`ostiole takeover --network --confirm` keeps it and finishes the install")
+}
+
 // finishHandover removes what the install left for the handover, once it
 // holds, in a unit of its own: a package manager stopped halfway by a
 // dropped session is worse than one never started.
@@ -862,8 +881,12 @@ func finishHandover(ctx context.Context, g *globals, out io.Writer) error {
 	if err != nil || rec == nil || len(rec.Remove) == 0 {
 		return err
 	}
+	if install.RevertInFlight(ctx, handoverRunner) {
+		handoverWaiting(out)
+		return nil
+	}
 	left := strings.Join(rec.Remove, " ")
-	if !install.HandoverHolds(ctx, install.ExecSystemctl{}, rec.Managers) {
+	if !install.HandoverHolds(ctx, handoverSystemctl, rec.Managers) {
 		fmt.Fprintf(out, "systemd-networkd does not have the network, so %s stays\n", left)
 		return nil
 	}
@@ -883,7 +906,15 @@ func finishInstall(cmd *cobra.Command, g *globals) error {
 	if err != nil || rec == nil || len(rec.Remove) == 0 {
 		return err
 	}
-	if err := runScript(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(),
+	// The last gate: a confirm that lost a race with the timer reaches this
+	// unit while the revert runs.
+	if install.RevertInFlight(cmd.Context(), handoverRunner) {
+		return errors.New("a handover is waiting to be confirmed or is being undone; nothing was removed")
+	}
+	if !install.HandoverHolds(cmd.Context(), handoverSystemctl, rec.Managers) {
+		return errors.New("systemd-networkd does not have the network; nothing was removed")
+	}
+	if err := handoverScript(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(),
 		[]string{"OSTIOLE_REMOVE=" + strings.Join(rec.Remove, " ")}); err != nil {
 		return err
 	}
