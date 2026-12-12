@@ -119,19 +119,18 @@ func TestRestoreRefusesSourcesThatLeaveOutTheSSHClient(t *testing.T) {
 	}
 }
 
-func TestUnusedRemoveRefusesSourcesThatLeaveOutTheSSHClient(t *testing.T) {
-	const refused = "your SSH session comes from 203.0.113.9, which the management sources of zone wan do not admit"
+// Removing what nothing uses leaves the lists as they are, so it goes on from
+// any address, as an apply of the saved configuration does.
+func TestUnusedRemoveLeavesTheListsAlone(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		env     string
-		args    []string
-		refused bool
+		name string
+		env  string
+		args []string
 	}{
-		{"an address outside the list", sshSession, []string{"--remove", "-y"}, true},
-		{"an address inside the list", "203.0.113.7 50000 192.0.2.10 22", []string{"--remove", "-y"}, false},
-		{"the flag that goes on", sshSession, []string{"--remove", "-y", "--allow-lockout"}, false},
-		{"the console", "", []string{"--remove", "-y"}, false},
-		{"a list only", sshSession, nil, false},
+		{"an address outside the list", sshSession, []string{"--remove", "-y"}},
+		{"an address inside the list", "203.0.113.7 50000 192.0.2.10 22", []string{"--remove", "-y"}},
+		{"the console", "", []string{"--remove", "-y"}},
+		{"a list only", sshSession, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -144,35 +143,60 @@ func TestUnusedRemoveRefusesSourcesThatLeaveOutTheSSHClient(t *testing.T) {
 			t.Setenv("SSH_CONNECTION", tc.env)
 
 			out, err := runCmd(t, newUnusedCmd(g), tc.args...)
-
-			kept := func() int {
-				c, err := g.store().Load()
-				if err != nil {
-					t.Fatal(err)
-				}
-				return len(c.Aliases)
-			}
-			if tc.refused {
-				if err == nil || !strings.Contains(err.Error(), refused) ||
-					!strings.Contains(err.Error(), "add 203.0.113.9 to the zone's management sources, or pass --allow-lockout") {
-					t.Fatalf("err = %v\n%s", err, out)
-				}
-				if len(fake.Applied()) != 0 || kept() != 1 {
-					t.Errorf("a refused removal applied %d rulesets and left %d aliases", len(fake.Applied()), kept())
-				}
-				return
-			}
 			if err != nil {
 				t.Fatalf("unused: %v\n%s", err, out)
 			}
+			c, err := g.store().Load()
+			if err != nil {
+				t.Fatal(err)
+			}
 			if tc.args == nil {
-				if len(fake.Applied()) != 0 || kept() != 1 {
-					t.Errorf("a list changed something: %d rulesets, %d aliases", len(fake.Applied()), kept())
+				if len(fake.Applied()) != 0 || len(c.Aliases) != 1 {
+					t.Errorf("a list changed something: %d rulesets, %d aliases", len(fake.Applied()), len(c.Aliases))
 				}
 				return
 			}
-			if len(fake.Applied()) != 1 || kept() != 0 || !strings.HasSuffix(out, "removed and committed\n") {
-				t.Errorf("applied %d rulesets, %d aliases left\n%s", len(fake.Applied()), kept(), out)
+			if len(fake.Applied()) != 1 || len(c.Aliases) != 0 || !strings.HasSuffix(out, "removed and committed\n") {
+				t.Errorf("applied %d rulesets, %d aliases left\n%s", len(fake.Applied()), len(c.Aliases), out)
+			}
+		})
+	}
+}
+
+// A backup that holds the lists the router already runs is not refused from
+// an address those lists leave out, and one that changes them is.
+func TestRestoreIsJudgedAgainstWhatTheRouterRuns(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		saved   []string
+		backup  []string
+		refused bool
+	}{
+		{"the same lists", []string{"203.0.113.7"}, []string{"203.0.113.7"}, false},
+		{"a list that drops the address", []string{"203.0.113.9"}, []string{"203.0.113.7"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			saved := limitedConfig(t)
+			saved.Zones[0].AntiLockout.Sources = tc.saved
+			if _, err := store.New(dir).Save(saved, "", store.Author{}); err != nil {
+				t.Fatal(err)
+			}
+			g, fake := pathsRouter(t, dir)
+			next := limitedConfig(t)
+			next.Zones[0].AntiLockout.Sources = tc.backup
+			file := writeBackup(t, next, nil)
+			t.Setenv("SSH_CONNECTION", sshSession)
+
+			out, err := runCmd(t, newRestoreCmd(g), file, "--apply", "--yes")
+			if tc.refused {
+				if err == nil || !strings.Contains(err.Error(), "your SSH session comes from 203.0.113.9") || len(fake.Applied()) != 0 {
+					t.Fatalf("err = %v, %d rulesets\n%s", err, len(fake.Applied()), out)
+				}
+				return
+			}
+			if err != nil || len(fake.Applied()) != 1 {
+				t.Fatalf("restore: %v, %d rulesets\n%s", err, len(fake.Applied()), out)
 			}
 		})
 	}

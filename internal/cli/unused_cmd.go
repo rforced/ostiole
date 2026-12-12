@@ -89,7 +89,10 @@ anyway.`,
 				return err
 			}
 			printChanges(cmd, changes)
-			err = guardSSHSource(&next, allowLockout, func(c netip.Addr) string {
+			if err := next.Validate(); err != nil {
+				return err
+			}
+			err = guardSSHSource(cfg, &next, allowLockout, func(c netip.Addr) string {
 				return "add " + c.String() + " to the zone's management sources"
 			})
 			if err != nil {

@@ -197,7 +197,10 @@ the address you are connected from; --allow-lockout goes on anyway.`,
 				fmt.Fprintln(out, "\nnothing changed; pass --apply to load this backup")
 				return nil
 			}
-			err = guardSSHSource(archive.Config, allowLockout, func(c netip.Addr) string {
+			if err := archive.Config.Validate(); err != nil {
+				return err
+			}
+			err = guardSSHSource(current, archive.Config, allowLockout, func(c netip.Addr) string {
 				return "add " + c.String() + " to the zone's management sources in the backup"
 			})
 			if err != nil {

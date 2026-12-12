@@ -21,12 +21,12 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"ostiole/internal/arrival"
 	"ostiole/internal/audit"
 	"ostiole/internal/engine"
 	"ostiole/internal/gateway"
 	"ostiole/internal/install"
 	"ostiole/internal/model"
-	"ostiole/internal/network"
 	"ostiole/internal/nft"
 	"ostiole/internal/policy"
 	"ostiole/internal/server"
@@ -88,9 +88,9 @@ func readConfigFile(path string) (*model.Config, error) {
 // replace it.
 var singleSeed = server.SeedSingle
 
-// discoverLinks lists the router's links for the SSH source check. Tests
-// replace it.
-var discoverLinks = network.Discover
+// guardKernel is what the SSH source check reads of the router's links and
+// routes. Tests replace it.
+var guardKernel arrival.Kernel = arrival.System{}
 
 // sshAncestors bounds the walk up the parent processes.
 const sshAncestors = 32
@@ -161,7 +161,9 @@ func sshConnection() string {
 }
 
 // sshClient reads the client and server addresses of the SSH session this
-// process runs in from $SSH_CONNECTION. It is false at the console.
+// process runs in from $SSH_CONNECTION. A link-local address keeps the zone
+// sshd wrote, the interface the session came in on. It is false at the
+// console.
 func sshClient() (client, server netip.Addr, ok bool) {
 	f := strings.Fields(sshConnection())
 	if len(f) != 4 {
@@ -175,61 +177,62 @@ func sshClient() (client, server netip.Addr, ok bool) {
 	if err != nil {
 		return netip.Addr{}, netip.Addr{}, false
 	}
-	return c.Unmap().WithZone(""), s.Unmap().WithZone(""), true
+	return c.Unmap(), s.Unmap(), true
 }
 
 // guardSSHSource refuses a configuration whose management source list would
-// cut off the SSH session this command runs in, unless allow is set. The
-// session arrived on the link that carries the address it was sent to, which
-// is right for the usual one-address server and a good enough guess
-// otherwise; the ruleset judges it by that link's zone. fix says how to add
-// the address. At the console, or when the link cannot be found, it passes.
-func guardSSHSource(cfg *model.Config, allow bool, fix func(client netip.Addr) string) error {
+// cut off the SSH session this command runs in, unless allow is set. It asks
+// the web guard's questions with the same rules: the interface the session
+// came in on, from its two addresses and the kernel's routes, and the zones
+// that let it in under the running configuration and would not under next.
+// running is the saved configuration, nil when there is none. When the
+// interface cannot be named, every zone is a candidate, and the message says
+// so. fix says how to add the address. At the console it passes.
+func guardSSHSource(running, next *model.Config, allow bool, fix func(client netip.Addr) string) error {
 	if allow {
 		return nil
 	}
 	limited := false
-	for _, z := range cfg.Zones {
+	for _, z := range next.Zones {
 		limited = limited || (z.AntiLockout.Enabled && len(z.AntiLockout.Sources) > 0)
 	}
 	if !limited {
 		return nil
 	}
 	client, server, ok := sshClient()
-	if !ok || client.IsLoopback() {
+	if !ok {
 		return nil
 	}
-	links, err := discoverLinks()
+	conn := arrival.Conn{Client: client, Local: server}
+	refusals := arrival.Judge(running, next, arrival.Resolve(guardKernel, conn), client)
+	if len(refusals) == 0 {
+		return nil
+	}
+	client = client.WithZone("")
+	names := make([]string, len(refusals))
+	for i, f := range refusals {
+		names[i] = f.Zone
+	}
+	zones := "zone " + names[0]
+	if len(names) > 1 {
+		zones = "zones " + strings.Join(names, ", ")
+	}
+	unknown := ""
+	if !refusals[0].Known {
+		unknown = ", and this check could not tell which interface it came in on"
+	}
+	return fmt.Errorf("your SSH session comes from %s, which the management sources of %s do not admit%s, so this would lock you out of the web UI and SSH (%s, or pass --allow-lockout to go on)",
+		client, zones, unknown, fix(client))
+}
+
+// savedConfig is the configuration the router runs by the saved record, nil
+// when there is none or it cannot be read.
+func savedConfig(st *store.Store) *model.Config {
+	cfg, err := st.Load()
 	if err != nil {
 		return nil
 	}
-	arrival := ""
-	for _, l := range links {
-		for _, a := range l.Addresses {
-			p, err := netip.ParsePrefix(a)
-			if err != nil {
-				continue
-			}
-			if p.Addr() == client {
-				return nil
-			}
-			if p.Addr() == server && arrival == "" {
-				arrival = l.Name
-			}
-		}
-	}
-	for _, in := range cfg.Interfaces {
-		if !in.Enabled || in.Name != arrival {
-			continue
-		}
-		z, ok := cfg.Zone(in.Zone)
-		if !ok || !z.AntiLockout.Enabled || len(z.AntiLockout.Sources) == 0 || cfg.ManagementAdmitsOn(z.Name, client) {
-			return nil
-		}
-		return fmt.Errorf("your SSH session comes from %s, which the management sources of zone %s do not admit, so this would lock you out of the web UI and SSH (%s, or pass --allow-lockout to go on)",
-			client, z.Name, fix(client))
-	}
-	return nil
+	return cfg
 }
 
 func newInitCmd(g *globals) *cobra.Command {
@@ -276,7 +279,7 @@ address with --management-source, or pass --allow-lockout.`,
 			} else {
 				cfg = model.Starter(opts)
 			}
-			err = guardSSHSource(cfg, allowLockout, func(c netip.Addr) string { return "add --management-source " + c.String() })
+			err = guardSSHSource(savedConfig(st), cfg, allowLockout, func(c netip.Addr) string { return "add --management-source " + c.String() })
 			if err != nil {
 				return err
 			}
@@ -482,7 +485,12 @@ the address you are connected from; --allow-lockout goes on anyway.`,
 			if err != nil {
 				return err
 			}
-			err = guardSSHSource(cfg, allowLockout, func(c netip.Addr) string {
+			// A list the guard cannot read would be refused as one that leaves
+			// the session out, and hide what is wrong with it.
+			if err := cfg.Validate(); err != nil {
+				return err
+			}
+			err = guardSSHSource(savedConfig(g.store()), cfg, allowLockout, func(c netip.Addr) string {
 				return "add " + c.String() + " to the zone's management sources"
 			})
 			if err != nil {
