@@ -20,6 +20,7 @@ func TestStatusNamesWhoHasTheAddresses(t *testing.T) {
 		enabled      map[string]string
 		armed        bool
 		reverting    bool
+		switching    bool
 		wantOwned    bool
 		wantManagers []string
 	}{
@@ -86,6 +87,30 @@ func TestStatusNamesWhoHasTheAddresses(t *testing.T) {
 			reverting:    true,
 			wantManagers: []string{"NetworkManager"},
 		},
+		{
+			// Neither armed nor held to a confirm: the unit is still writing
+			// and masking, and nobody owns the addresses yet.
+			name:         "the switch is running before its timer is armed",
+			active:       map[string]string{install.NetworkdUnit: "active", install.TakeoverUnit + ".service": "active"},
+			enabled:      map[string]string{"NetworkManager.service": "masked"},
+			switching:    true,
+			wantManagers: []string{"NetworkManager"},
+		},
+		{
+			// A confirm has to wait for the unit, so nothing is pending.
+			name:         "the switch is running under an armed revert",
+			active:       map[string]string{install.NetworkdUnit: "active", timer: "active", install.TakeoverUnit + ".service": "active"},
+			enabled:      map[string]string{"NetworkManager.service": "masked"},
+			switching:    true,
+			wantManagers: []string{"NetworkManager"},
+		},
+		{
+			name:         "the switch is running and the manager is still up",
+			active:       map[string]string{"NetworkManager.service": "active", install.TakeoverUnit + ".service": "activating"},
+			enabled:      map[string]string{"NetworkManager.service": "enabled"},
+			switching:    true,
+			wantManagers: []string{"NetworkManager"},
+		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -104,8 +129,44 @@ func TestStatusNamesWhoHasTheAddresses(t *testing.T) {
 			if rep.Network.Reverting != c.reverting {
 				t.Errorf("reverting = %v, want %v", rep.Network.Reverting, c.reverting)
 			}
+			if rep.Network.Switching != c.switching {
+				t.Errorf("switching = %v, want %v", rep.Network.Switching, c.switching)
+			}
 			if rep.Network.Waiting() != (c.armed && !c.wantOwned) {
 				t.Errorf("waiting = %v with network %+v", rep.Network.Waiting(), rep.Network)
+			}
+		})
+	}
+}
+
+// The revert and the switch show without a record too: a record that cannot
+// be read does not turn a running revert into a handover waiting for a
+// confirm, and the managers still to retire stand in for its names.
+func TestStatusNamesARevertOrASwitchWithNoRecord(t *testing.T) {
+	t.Parallel()
+	const timer = install.RevertTimerUnit + ".timer"
+	for _, c := range []struct {
+		name                string
+		unit                string
+		reverting, switches bool
+	}{
+		{"the revert is running while its timer stops", install.RevertTimerUnit + ".service", true, false},
+		{"the switch is running", install.TakeoverUnit + ".service", false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			units := &fakeUnits{
+				enabled: map[string]string{"NetworkManager.service": "enabled"},
+				active:  map[string]string{timer: "active", c.unit: "active", "NetworkManager.service": "active"},
+				known:   map[string]bool{install.NetworkdUnit: true},
+			}
+			rep := Status(context.Background(), testDeps(t, units))
+			n := rep.Network
+			if n.Reverting != c.reverting || n.Switching != c.switches || n.Pending || n.Waiting() || n.Owned {
+				t.Errorf("network = %+v, want a running revert or switch and nothing pending", n)
+			}
+			if !slices.Equal(n.Managers, []string{"NetworkManager"}) {
+				t.Errorf("managers = %v, want the ones still running", n.Managers)
 			}
 		})
 	}

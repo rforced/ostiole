@@ -116,6 +116,21 @@ describe('HostPage', () => {
     expect(reverting.text()).not.toContain('owned by NetworkManager')
   })
 
+  it('says the addresses are changing hands while the switch runs', async () => {
+    const switching = await page({
+      network: {
+        backend: 'networkd',
+        networkd: 'active',
+        owned: false,
+        managers: ['NetworkManager'],
+        pending: false,
+        switching: true,
+      },
+    })
+    expect(switching.text()).toContain('being handed to the network service')
+    expect(switching.text()).not.toContain('owned by')
+  })
+
   // A waiting handover is a console matter: the page says which command
   // settles it rather than offering a button that may drop the session.
   it('points a pending handover at the console', async () => {

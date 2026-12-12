@@ -2117,6 +2117,7 @@ export interface NetworkState {
   managers?: string[]
   pending: boolean
   reverting?: boolean
+  switching?: boolean
 }
 
 export interface IptablesReport {

@@ -42,7 +42,8 @@ func TestAddressingPlan(t *testing.T) {
 		{"the revert is armed", true, activeUnits{install.NetworkdUnit: true, timer: true}, "waiting to be confirmed (ostiole takeover --network --confirm)"},
 		{"the revert is running", true, activeUnits{install.NetworkdUnit: true, install.RevertTimerUnit + ".service": true}, "while a revert gives it back to NetworkManager"},
 		{"a manual revert is running", true, activeUnits{install.NetworkdUnit: true, install.RevertNowUnit + ".service": true}, "while a revert gives it back to NetworkManager"},
-		{"the switch is running", true, activeUnits{install.NetworkdUnit: true, install.TakeoverUnit + ".service": true}, "waiting to be confirmed"},
+		{"the switch is running", true, activeUnits{install.NetworkdUnit: true, install.TakeoverUnit + ".service": true}, "while the switch to networkd is still running"},
+		{"the switch is running under an armed revert", true, activeUnits{install.NetworkdUnit: true, timer: true, install.TakeoverUnit + ".service": true}, "while the switch to networkd is still running"},
 		{"the revert and the manager are both back", true, activeUnits{"NetworkManager.service": true, timer: true}, "waiting to be confirmed"},
 	} {
 		t.Run(strings.ReplaceAll(c.name, " ", "_"), func(t *testing.T) {

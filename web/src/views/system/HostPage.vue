@@ -34,6 +34,7 @@ const network = computed(() => report.value?.network)
 const owner = computed(() => {
   const n = network.value
   if (n?.owned) return 'owned by Ostiole'
+  if (n?.switching) return 'being handed to the network service'
   if (n?.pending && n.networkd === 'active')
     return 'owned by systemd-networkd, waiting to be confirmed'
   if (n?.reverting)

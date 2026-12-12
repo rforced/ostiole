@@ -357,6 +357,8 @@ func addressingPlan(ctx context.Context, g *globals, sc install.Systemctl) strin
 		return "  hand to networkd:     this router's addresses, keeping the ones it has now, last"
 	case install.RevertRunning(ctx, sc):
 		return fmt.Sprintf("  leave alone:          addressing, while a revert gives it back to %s", previousManagers(rec))
+	case install.TakeoverRunning(ctx, sc):
+		return "  leave alone:          addressing, while the switch to networkd is still running (ostiole takeover --network --confirm once it ends)"
 	case install.RevertInFlight(ctx, sc):
 		return "  leave alone:          addressing, with a handover waiting to be confirmed (ostiole takeover --network --confirm)"
 	case !install.HandoverHolds(ctx, sc, rec.Managers):
@@ -926,6 +928,12 @@ func keepHandover(ctx context.Context, g *globals, out io.Writer) error {
 // handover, and never saw it.
 func confirmHandover(cmd *cobra.Command, g *globals) error {
 	ctx, out := cmd.Context(), cmd.OutOrStdout()
+	// Disarming the timer under a switch that has not ended would leave the
+	// removal waiting on it, and the revert unarmed.
+	if install.TakeoverRunning(ctx, handoverSystemctl) && !install.RevertRunning(ctx, handoverSystemctl) {
+		fmt.Fprintf(out, "the switch to networkd is still running; run `ostiole takeover --network --confirm` again once it ends (journalctl -u %s)\n", install.TakeoverUnit)
+		return nil
+	}
 	armed, reverting := settleRevert(ctx)
 	switch {
 	// The revert's first step stops its own timer, so a revert that is
@@ -953,10 +961,16 @@ func confirmHandover(cmd *cobra.Command, g *globals) error {
 }
 
 // handoverWaiting says why nothing was removed while a revert can still
-// run, or is running, when a confirm has nothing left to keep.
+// run, is running, or has not stopped moving the addresses, when a confirm
+// has nothing left to keep.
 func handoverWaiting(ctx context.Context, out io.Writer) {
 	if install.RevertRunning(ctx, handoverSystemctl) {
 		fmt.Fprintln(out, "a revert is under way: the previous network manager is coming back; nothing was removed")
+		return
+	}
+	if install.TakeoverRunning(ctx, handoverSystemctl) {
+		fmt.Fprintln(out, "the switch to networkd is still running; nothing was removed")
+		fmt.Fprintln(out, "`ostiole takeover --network --confirm` keeps it and finishes the install, once the switch ends")
 		return
 	}
 	fmt.Fprintln(out, "a handover is waiting to be confirmed; nothing was removed")

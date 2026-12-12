@@ -98,11 +98,16 @@ func printHost(cmd *cobra.Command, rep host.Report) {
 			verb = "replaced, restored unless confirmed"
 		case rep.Network.Reverting:
 			verb = "coming back"
+		case rep.Network.Switching:
+			verb = "being replaced"
 		}
 		fmt.Fprintf(out, "            %s: %s\n", verb, strings.Join(rep.Network.Managers, ", "))
 	}
 	if rep.Network.Pending {
 		fmt.Fprintln(out, "            a handover is waiting: ostiole takeover --network --confirm")
+	}
+	if rep.Network.Switching {
+		fmt.Fprintln(out, "            the switch is still running: ostiole takeover --network --confirm once it ends")
 	}
 	if len(rep.Legacy.Tables) > 0 {
 		fmt.Fprintln(out, "\nLEFTOVER RULESET       RULES  CHAINS")
@@ -127,6 +132,9 @@ func addressOwner(net host.NetworkState) string {
 	}
 	if net.Reverting {
 		return "being returned to " + or(strings.Join(net.Managers, ", "), "the previous network manager")
+	}
+	if net.Switching {
+		return "being handed to the network service"
 	}
 	if len(net.Managers) == 0 {
 		return "owned by something Ostiole does not drive"

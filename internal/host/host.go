@@ -109,6 +109,9 @@ type NetworkState struct {
 	// Reverting is whether a revert is running: the previous manager, in
 	// Managers, is coming back and nothing is left to confirm.
 	Reverting bool `json:"reverting,omitempty"`
+	// Switching is whether the switch to networkd is still running. The
+	// addresses are changing hands, and a confirm has to wait for it to end.
+	Switching bool `json:"switching,omitempty"`
 }
 
 // Report is what this router has to say about itself.
@@ -246,21 +249,31 @@ func networkState(ctx context.Context, d Deps) NetworkState {
 	rec, err := install.LoadTakeoverRecord(d.Dir)
 	recorded := err == nil && rec != nil && d.Units != nil
 	armed := d.Units != nil && install.RevertArmed(ctx, d.Units)
-	reverting := recorded && install.RevertRunning(ctx, d.Units)
+	reverting := d.Units != nil && install.RevertRunning(ctx, d.Units)
+	switching := d.Units != nil && !reverting && install.TakeoverRunning(ctx, d.Units)
 	held := recorded && install.HandoverHolds(ctx, d.Units, rec.Managers)
-	inFlight := held && (armed || install.TakeoverRunning(ctx, d.Units))
+	// The managers a revert or a switch is moving the addresses between:
+	// the record's, and when it names none, the ones still to retire.
+	moving := func() []string {
+		if recorded && len(rec.Managers) > 0 {
+			return rec.Managers
+		}
+		return install.NetworkTakeoverTargets(ctx, d.Units)
+	}
 	switch {
 	case reverting:
-		st.Managers, st.Reverting = rec.Managers, true
-	case held && !inFlight:
+		st.Managers, st.Reverting = moving(), true
+	case switching:
+		st.Managers, st.Switching = moving(), true
+	case held && !armed:
 		st.Owned, st.Managers = true, rec.Managers
-	case held && armed:
+	case held:
 		// The managers it replaced are masked until the handover is
 		// confirmed or reverted, so only the record names them.
 		st.Managers = rec.Managers
 	case d.Units != nil:
 		st.Managers = install.NetworkTakeoverTargets(ctx, d.Units)
 	}
-	st.Pending = armed && !reverting
+	st.Pending = armed && !reverting && !switching
 	return st
 }

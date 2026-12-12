@@ -82,9 +82,10 @@ func handoverCmd() (*cobra.Command, *bytes.Buffer) {
 }
 
 const (
-	revertTimer  = install.RevertTimerUnit + ".timer"
-	waitingLine  = "a handover is waiting to be confirmed; nothing was removed"
-	underwayLine = "a revert is under way: the previous network manager is coming back; nothing was removed"
+	revertTimer   = install.RevertTimerUnit + ".timer"
+	waitingLine   = "a handover is waiting to be confirmed; nothing was removed"
+	underwayLine  = "a revert is under way: the previous network manager is coming back; nothing was removed"
+	switchingLine = "the switch to networkd is still running; nothing was removed"
 )
 
 // The packages of a replaced manager stay while its revert is armed, since
@@ -92,13 +93,15 @@ const (
 func TestInstallHandoverLeavesPackagesWhileARevertIsArmed(t *testing.T) {
 	for _, c := range []struct {
 		unit string
-		// underway is a revert that is running: nothing is left to confirm.
-		underway bool
+		// line is what it says, and confirm whether it points at the confirm:
+		// a revert that is running leaves nothing to confirm.
+		line    string
+		confirm bool
 	}{
-		{revertTimer, false},
-		{install.RevertTimerUnit + ".service", true},
-		{install.RevertNowUnit + ".service", true},
-		{install.TakeoverUnit + ".service", false},
+		{revertTimer, waitingLine, true},
+		{install.RevertTimerUnit + ".service", underwayLine, false},
+		{install.RevertNowUnit + ".service", underwayLine, false},
+		{install.TakeoverUnit + ".service", switchingLine, true},
 	} {
 		t.Run(c.unit, func(t *testing.T) {
 			w := &handoverWorld{active: map[string]bool{install.NetworkdUnit: true, c.unit: true}}
@@ -107,11 +110,10 @@ func TestInstallHandoverLeavesPackagesWhileARevertIsArmed(t *testing.T) {
 			if err := installHandover(cmd, g, nil); err != nil {
 				t.Fatal(err)
 			}
-			says := strings.Contains(out.String(), waitingLine) && strings.Contains(out.String(), "ostiole takeover --network --confirm")
-			if c.underway {
-				says = strings.Contains(out.String(), underwayLine) && !strings.Contains(out.String(), "--confirm")
+			if !strings.Contains(out.String(), c.line) || strings.Contains(out.String(), "--confirm") != c.confirm {
+				t.Errorf("output = %q, want %q and a confirm pointer: %v", out, c.line, c.confirm)
 			}
-			if !says {
+			if c.line != waitingLine && strings.Contains(out.String(), waitingLine) {
 				t.Errorf("output = %q", out)
 			}
 			if len(w.started) != 0 || len(w.scripts) != 0 {

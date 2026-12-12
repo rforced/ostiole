@@ -158,3 +158,40 @@ func TestAConfirmClosesNothingWithAnAccountOrWithoutAConfirm(t *testing.T) {
 		})
 	}
 }
+
+// A confirm that finds the switch still running changes nothing: it does not
+// disarm the timer under it, say the handover is confirmed and then that it
+// is waiting, or start the removal.
+func TestAConfirmDuringTheSwitchWaitsForIt(t *testing.T) {
+	const takeover = install.TakeoverUnit + ".service"
+	for _, c := range []struct {
+		name   string
+		active map[string]bool
+	}{
+		{"before the timer is armed", map[string]bool{install.NetworkdUnit: true, takeover: true}},
+		{"with the timer armed", map[string]bool{install.NetworkdUnit: true, revertTimer: true, takeover: true}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := &handoverWorld{active: c.active}
+			g := handoverRouter(t, w)
+			armed := c.active[revertTimer]
+			cmd, out := handoverCmd()
+			if err := confirmHandover(cmd, g); err != nil {
+				t.Fatal(err)
+			}
+			text := out.String()
+			if !strings.Contains(text, "the switch to networkd is still running; run `ostiole takeover --network --confirm` again once it ends") {
+				t.Errorf("output = %q", text)
+			}
+			if strings.Contains(text, "confirmed:") || strings.Contains(text, "waiting to be confirmed") || strings.Contains(text, "web UI") {
+				t.Errorf("output = %q, said more than that the switch runs", text)
+			}
+			if w.active[revertTimer] != armed {
+				t.Error("the revert timer was disarmed under a running switch")
+			}
+			if len(w.started) != 0 {
+				t.Errorf("started %v", w.started)
+			}
+		})
+	}
+}
