@@ -115,6 +115,21 @@ func TestStarterSingle(t *testing.T) {
 			dns:  Quad9(), gateways: []Gateway{{Name: "gw_eth0_v6", Enabled: true, Interface: "eth0", Address: "fe80::1"}}, web: DefaultWebPort,
 		},
 		{
+			name: "IPv4 by DHCP with no router beside a routed IPv6 gets Quad9 over IPv6",
+			opts: SingleOptions{Interface: dynamic, Routed: &RoutedFamilies{IPv6: true}},
+			dns:  Quad9v6(), gateways: []Gateway{{Name: "gw_eth0", Enabled: true, Interface: "eth0"}}, web: DefaultWebPort,
+		},
+		{
+			name: "IPv4 by DHCP beside a static IPv6 gateway the seed found no IPv4 route for gets Quad9 over IPv6",
+			opts: SingleOptions{Interface: hetzner, Gateways: []Gateway{gw6}, Routed: &RoutedFamilies{IPv6: true}},
+			dns:  Quad9v6(), gateways: []Gateway{gw6}, web: DefaultWebPort,
+		},
+		{
+			name: "a routed IPv4 beside an IPv6 with no router gets Quad9 over IPv4",
+			opts: SingleOptions{Interface: dynamic, Routed: &RoutedFamilies{IPv4: true}},
+			dns:  Quad9(), gateways: []Gateway{{Name: "gw_eth0", Enabled: true, Interface: "eth0"}}, web: DefaultWebPort,
+		},
+		{
 			name: "sources, servers and a port as given",
 			opts: SingleOptions{
 				Interface: static4, Gateways: []Gateway{gw4}, WebPort: 8443, SSHPasswords: true,

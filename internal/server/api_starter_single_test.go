@@ -22,19 +22,20 @@ import (
 
 // seedStub answers for the link the starter asks about, and counts the asks.
 type seedStub struct {
-	in    model.Interface
-	gws   []model.Gateway
-	err   error
-	asked []string
+	in     model.Interface
+	gws    []model.Gateway
+	routed model.RoutedFamilies
+	err    error
+	asked  []string
 }
 
-func (s *seedStub) seed(name string) (*model.Interface, []model.Gateway, error) {
+func (s *seedStub) seed(name string) (SingleSeed, error) {
 	s.asked = append(s.asked, name)
 	if s.err != nil {
-		return nil, nil, s.err
+		return SingleSeed{}, s.err
 	}
 	in := s.in
-	return &in, s.gws, nil
+	return SingleSeed{Interface: &in, Gateways: s.gws, Routed: s.routed}, nil
 }
 
 // staticLink is a link as a cloud server has it: a static IPv4 address with
@@ -46,7 +47,8 @@ func staticLink() *seedStub {
 			IPv4: model.IPv4{Mode: model.AddrStatic, Address: "192.0.2.10/24"},
 			IPv6: model.IPv6{Mode: model.AddrSLAAC, Token: "eui64"},
 		},
-		gws: []model.Gateway{{Name: "gw_eth0_v4", Enabled: true, Interface: "eth0", Address: "192.0.2.1"}},
+		gws:    []model.Gateway{{Name: "gw_eth0_v4", Enabled: true, Interface: "eth0", Address: "192.0.2.1"}},
+		routed: model.RoutedFamilies{IPv4: true},
 	}
 }
 
@@ -127,7 +129,8 @@ func TestStarterSingleOnAnIPv6OnlyLink(t *testing.T) {
 			IPv4: model.IPv4{Mode: model.AddrNone},
 			IPv6: model.IPv6{Mode: model.AddrStatic, Address: "2001:db8:2::10/64"},
 		},
-		gws: []model.Gateway{{Name: "gw_eth0_v6", Enabled: true, Interface: "eth0", Address: "2001:db8:2::1"}},
+		gws:    []model.Gateway{{Name: "gw_eth0_v6", Enabled: true, Interface: "eth0", Address: "2001:db8:2::1"}},
+		routed: model.RoutedFamilies{IPv6: true},
 	}
 	cfg := starterConfig(t, starterServer(t, stub), starterRequest{WAN: "eth0", ManagementFromWAN: true})
 	if !slices.Equal(cfg.System.DNSServers, []string{"2620:fe::fe", "2620:fe::9"}) {
@@ -142,12 +145,31 @@ func TestStarterSingleSendsLookupsOutByTheRoutedFamily(t *testing.T) {
 	t.Parallel()
 	stub := staticLink()
 	stub.gws = nil
+	stub.routed = model.RoutedFamilies{IPv6: true}
 	cfg := starterConfig(t, starterServer(t, stub), starterRequest{WAN: "eth0", ManagementFromWAN: true})
 	if !slices.Equal(cfg.System.DNSServers, []string{"2620:fe::fe", "2620:fe::9"}) {
 		t.Errorf("dnsServers = %v, want Quad9 over IPv6", cfg.System.DNSServers)
 	}
 	if len(cfg.Gateways) != 1 || cfg.Gateways[0].Address != "" {
 		t.Errorf("gateways = %+v, want the one the router advertisement gives", cfg.Gateways)
+	}
+}
+
+// A DHCP lease can come without a router. The seed saw no IPv4 default route
+// then, whatever the mode learns, and the lookups go out by IPv6.
+func TestStarterSingleFollowsTheRoutesTheSeedSawOverTheMode(t *testing.T) {
+	t.Parallel()
+	stub := &seedStub{
+		in: model.Interface{
+			Name: "eth0", Enabled: true,
+			IPv4: model.IPv4{Mode: model.AddrDHCP},
+			IPv6: model.IPv6{Mode: model.AddrSLAAC},
+		},
+		routed: model.RoutedFamilies{IPv6: true},
+	}
+	cfg := starterConfig(t, starterServer(t, stub), starterRequest{WAN: "eth0", ManagementFromWAN: true})
+	if !slices.Equal(cfg.System.DNSServers, model.Quad9v6()) {
+		t.Errorf("dnsServers = %v, want Quad9 over IPv6", cfg.System.DNSServers)
 	}
 }
 
@@ -249,32 +271,38 @@ func TestSeedSingleNeedsADefaultRoute(t *testing.T) {
 		in     *model.Interface
 		routes func() (map[string]netip.Addr, map[string]netip.Addr, error)
 		ok     bool
+		routed model.RoutedFamilies
 		text   string
 	}{
-		{"an IPv4 default route", addressed(model.AddrDHCP, model.AddrSLAAC), routes(on4, nil), true, ""},
-		{"an IPv6 default route", addressed(model.AddrDHCP, model.AddrSLAAC), routes(nil, on6), true, ""},
-		{"a default route on another link", addressed(model.AddrDHCP, model.AddrSLAAC), routes(map[string]netip.Addr{"eth1": gw4}, nil), false, "has no default route"},
-		{"no default route", addressed(model.AddrDHCP, model.AddrSLAAC), routes(nil, nil), false, "has no default route"},
-		{"a route in the one family the link is addressed in", addressed(model.AddrStatic, model.AddrNone), routes(on4, nil), true, ""},
+		{"an IPv4 default route", addressed(model.AddrDHCP, model.AddrSLAAC), routes(on4, nil), true, model.RoutedFamilies{IPv4: true}, ""},
+		{"an IPv6 default route", addressed(model.AddrDHCP, model.AddrSLAAC), routes(nil, on6), true, model.RoutedFamilies{IPv6: true}, ""},
+		{"both", addressed(model.AddrDHCP, model.AddrSLAAC), routes(on4, on6), true, model.RoutedFamilies{IPv4: true, IPv6: true}, ""},
+		{"a default route on another link", addressed(model.AddrDHCP, model.AddrSLAAC), routes(map[string]netip.Addr{"eth1": gw4}, nil), false, model.RoutedFamilies{}, "has no default route"},
+		{"no default route", addressed(model.AddrDHCP, model.AddrSLAAC), routes(nil, nil), false, model.RoutedFamilies{}, "has no default route"},
+		{"a route in the one family the link is addressed in", addressed(model.AddrStatic, model.AddrNone), routes(on4, nil), true, model.RoutedFamilies{IPv4: true}, ""},
 		// A link-local router advertisement route beside a static IPv4 address
 		// that has none: the seed ignores link-local IPv6.
-		{"a route only in the family the link has no address in", addressed(model.AddrStatic, model.AddrNone), routes(nil, on6), false, "only in an address family it has no address in"},
-		{"the same the other way round", addressed(model.AddrNone, model.AddrSLAAC), routes(on4, nil), false, "only in an address family it has no address in"},
-		{"a route in one of two families the link is addressed in", addressed(model.AddrStatic, model.AddrSLAAC), routes(nil, on6), true, ""},
+		{"a route only in the family the link has no address in", addressed(model.AddrStatic, model.AddrNone), routes(nil, on6), false, model.RoutedFamilies{}, "only in an address family it has no address in"},
+		{"the same the other way round", addressed(model.AddrNone, model.AddrSLAAC), routes(on4, nil), false, model.RoutedFamilies{}, "only in an address family it has no address in"},
+		{"a route in one of two families the link is addressed in", addressed(model.AddrStatic, model.AddrSLAAC), routes(nil, on6), true, model.RoutedFamilies{IPv6: true}, ""},
+		{"a route in a family the link has no address in beside one it has", addressed(model.AddrStatic, model.AddrNone), routes(on4, on6), true, model.RoutedFamilies{IPv4: true}, ""},
 	} {
-		got, _, err := seedSingle("eth0", func(string) (*model.Interface, []model.Gateway, error) { return tc.in, nil, nil }, tc.routes)
-		if tc.ok != (err == nil) || (err != nil && (!strings.Contains(err.Error(), "eth0") || !strings.Contains(err.Error(), tc.text))) || (err == nil && got != tc.in) {
+		got, err := seedSingle("eth0", func(string) (*model.Interface, []model.Gateway, error) { return tc.in, nil, nil }, tc.routes)
+		if tc.ok != (err == nil) || (err != nil && (!strings.Contains(err.Error(), "eth0") || !strings.Contains(err.Error(), tc.text))) || (err == nil && got.Interface != tc.in) {
 			t.Errorf("%s: %v, want ok=%v and an error that names the link and says %q", tc.name, err, tc.ok, tc.text)
+		}
+		if got.Routed != tc.routed {
+			t.Errorf("%s: routed %+v, want %+v", tc.name, got.Routed, tc.routed)
 		}
 	}
 	in := addressed(model.AddrDHCP, model.AddrSLAAC)
 	seed := func(string) (*model.Interface, []model.Gateway, error) { return in, nil, nil }
 	want := errors.New("no interface named eth9")
-	if _, _, err := seedSingle("eth9", func(string) (*model.Interface, []model.Gateway, error) { return nil, nil, want }, routes(nil, nil)); !errors.Is(err, want) {
+	if _, err := seedSingle("eth9", func(string) (*model.Interface, []model.Gateway, error) { return nil, nil, want }, routes(nil, nil)); !errors.Is(err, want) {
 		t.Errorf("seed error = %v, want it passed on", err)
 	}
 	broken := errors.New("list routes")
-	if _, _, err := seedSingle("eth0", seed, func() (map[string]netip.Addr, map[string]netip.Addr, error) { return nil, nil, broken }); !errors.Is(err, broken) {
+	if _, err := seedSingle("eth0", seed, func() (map[string]netip.Addr, map[string]netip.Addr, error) { return nil, nil, broken }); !errors.Is(err, broken) {
 		t.Errorf("routes error = %v, want it passed on", err)
 	}
 }

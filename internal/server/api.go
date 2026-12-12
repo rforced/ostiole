@@ -125,7 +125,7 @@ type api struct {
 	certHosts func() []string
 	// seed reads the link a single-interface starter is built on; nil
 	// reads this router's.
-	seed func(name string) (*model.Interface, []model.Gateway, error)
+	seed func(name string) (SingleSeed, error)
 	// modems keeps the last status read from a cable modem for a minute.
 	modems *modem.Cache
 	// dial probes the DNS over TLS upstreams; dot remembers the answer
@@ -1237,17 +1237,18 @@ func (a *api) starterSingle(w http.ResponseWriter, r *http.Request, req starterR
 	}
 	seed := a.seed
 	if seed == nil {
-		seed = SeedSingle
+		seed = SeedSingleLink
 	}
-	in, gateways, err := seed(req.WAN)
+	link, err := seed(req.WAN)
 	if err != nil {
 		return &badRequest{err}
 	}
 	passwords, _ := sshd.System{}.State(r.Context())
 	cfg, err := model.StarterSingle(model.SingleOptions{
 		Hostname:          req.Hostname,
-		Interface:         *in,
-		Gateways:          gateways,
+		Interface:         *link.Interface,
+		Gateways:          link.Gateways,
+		Routed:            &link.Routed,
 		WebPort:           uiPort(r),
 		SSHPasswords:      passwords,
 		DNSServers:        req.DNSServers,
@@ -1263,38 +1264,61 @@ func (a *api) starterSingle(w http.ResponseWriter, r *http.Request, req starterR
 	return nil
 }
 
-// SeedSingle describes the link a single-interface configuration is built
-// on, as it is addressed now, with the gateways its default routes make. It
-// refuses a link with no global address and one with no default route in a
-// family it has an address in, which would leave the router unreachable or
-// without a way out.
-func SeedSingle(name string) (*model.Interface, []model.Gateway, error) {
+// SingleSeed is the link a single-interface configuration is built on, as
+// it is addressed now.
+type SingleSeed struct {
+	Interface *model.Interface
+	// Gateways are the ones its static default routes make.
+	Gateways []model.Gateway
+	// Routed says in which of the families the link has an address in it also
+	// has a default route. An address in another is one the router's own
+	// lookups cannot go out by.
+	Routed model.RoutedFamilies
+}
+
+// SeedSingleLink describes the link a single-interface configuration is built
+// on, as it is addressed now, with the gateways its default routes make and
+// the families they are in. It refuses a link with no global address and one
+// with no default route in a family it has an address in, which would leave
+// the router unreachable or without a way out.
+func SeedSingleLink(name string) (SingleSeed, error) {
 	return seedSingle(name, install.SeedInterface, network.DefaultRoutes)
+}
+
+// SeedSingle is SeedSingleLink without the families, for a caller that
+// leaves them to the link's addressing.
+func SeedSingle(name string) (*model.Interface, []model.Gateway, error) {
+	s, err := SeedSingleLink(name)
+	return s.Interface, s.Gateways, err
 }
 
 func seedSingle(
 	name string,
 	seed func(string) (*model.Interface, []model.Gateway, error),
 	routes func() (v4, v6 map[string]netip.Addr, err error),
-) (*model.Interface, []model.Gateway, error) {
+) (SingleSeed, error) {
 	in, gateways, err := seed(name)
 	if err != nil {
-		return nil, nil, err
+		return SingleSeed{}, err
 	}
 	v4, v6, err := routes()
 	if err != nil {
-		return nil, nil, err
+		return SingleSeed{}, err
 	}
 	addressed := func(m model.AddrMode) bool { return m != "" && m != model.AddrNone }
+	routed := model.RoutedFamilies{
+		IPv4: addressed(in.IPv4.Mode) && v4[name].IsValid(),
+		IPv6: addressed(in.IPv6.Mode) && v6[name].IsValid(),
+	}
 	switch {
-	case addressed(in.IPv4.Mode) && v4[name].IsValid(), addressed(in.IPv6.Mode) && v6[name].IsValid():
-		return in, gateways, nil
+	case routed.IPv4 || routed.IPv6:
+		return SingleSeed{Interface: in, Gateways: gateways, Routed: routed}, nil
 	case v4[name].IsValid() || v6[name].IsValid():
 		// The first configuration gives the link the addresses it has, so a
 		// route in the other family is one nothing sends traffic to.
-		return nil, nil, fmt.Errorf("%s has a default route only in an address family it has no address in", name)
+		return SingleSeed{}, fmt.Errorf("%s has a default route only in an address family it has no address in", name)
 	}
-	return nil, nil, fmt.Errorf("%s has no default route", name)
+	return SingleSeed{}, fmt.Errorf("%s has no default route", name)
 }
 
 // uiPort is the port this request reached the UI on, which is the one the

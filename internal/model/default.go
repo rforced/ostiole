@@ -121,6 +121,11 @@ func Starter(o StarterOptions) *Config {
 	return cfg
 }
 
+// RoutedFamilies says in which families a link has a default route.
+type RoutedFamilies struct {
+	IPv4, IPv6 bool
+}
+
 // SingleOptions parameterise StarterSingle.
 type SingleOptions struct {
 	Hostname string
@@ -135,6 +140,11 @@ type SingleOptions struct {
 	WebPort uint16
 	// SSHPasswords allows a password at the SSH prompt, as Starter's does.
 	SSHPasswords bool
+	// Routed says in which families the link has a default route, as the
+	// seed saw them. Nil leaves it to the addressing: a family the link
+	// learns a route for, or has a gateway in. That is a guess for a lease
+	// that came without a router, which only the seed's reading settles.
+	Routed *RoutedFamilies
 	// DNSServers are where the router's own lookups go. Empty means Quad9
 	// in a family the interface has a default route in.
 	DNSServers []string
@@ -171,6 +181,9 @@ func StarterSingle(o SingleOptions) (*Config, error) {
 		gateways = []Gateway{{Name: GatewayNameFor(in.Name), Enabled: true, Interface: in.Name}}
 	}
 	routed4, routed6 := routedFamilies(in, gateways)
+	if o.Routed != nil {
+		routed4, routed6 = o.Routed.IPv4, o.Routed.IPv6
+	}
 	servers := slices.Clone(o.DNSServers)
 	switch {
 	case len(servers) > 0:
