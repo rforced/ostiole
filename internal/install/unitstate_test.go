@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -72,6 +73,27 @@ func TestHandoverHoldsTakesNoAnswerAboutAManagerAsRunning(t *testing.T) {
 	}
 	if HandoverHolds(t.Context(), silentManager{states, nm}, []string{"NetworkManager"}) {
 		t.Error("a manager that gave no answer was taken for stopped")
+	}
+}
+
+// The managers a handover that does not hold went back to are the ones not
+// known to be stopped.
+func TestRunningManagersAreTheOnesNotKnownToBeStopped(t *testing.T) {
+	t.Parallel()
+	states := unitStates{
+		"NetworkManager.service": "active",
+		"dhcpcd.service":         "failed",
+		"connman.service":        "refreshing",
+	}
+	got := RunningManagers(t.Context(), states, []string{"NetworkManager", "dhcpcd", "connman", "ifupdown"})
+	if want := []string{"NetworkManager", "connman"}; !slices.Equal(got, want) {
+		t.Errorf("RunningManagers = %v, want %v", got, want)
+	}
+	if got := RunningManagers(t.Context(), silentManager{unitStates{}, "ifupdown.service"}, []string{"ifupdown"}); !slices.Equal(got, []string{"ifupdown"}) {
+		t.Errorf("a manager with no answer = %v, want it counted as running", got)
+	}
+	if got := RunningManagers(t.Context(), states, nil); len(got) != 0 {
+		t.Errorf("no managers = %v", got)
 	}
 }
 

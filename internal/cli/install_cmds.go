@@ -362,11 +362,13 @@ func addressingPlan(ctx context.Context, g *globals, sc install.Systemctl) strin
 	case install.RevertInFlight(ctx, sc):
 		return "  leave alone:          addressing, with a handover waiting to be confirmed (ostiole takeover --network --confirm)"
 	case !install.HandoverHolds(ctx, sc, rec.Managers):
-		if len(rec.Managers) == 0 {
-			return "  leave alone:          addressing, because systemd-networkd is no longer running (ostiole takeover --network hands it over)"
+		// A revert is what puts a manager back. Without one, networkd was
+		// stopped by hand.
+		if back := install.RunningManagers(ctx, sc, rec.Managers); len(back) > 0 {
+			return fmt.Sprintf("  leave alone:          addressing, which %s has again after a revert (ostiole takeover --network hands it over)",
+				strings.Join(back, ", "))
 		}
-		return fmt.Sprintf("  leave alone:          addressing, which %s has again after a revert (ostiole takeover --network hands it over)",
-			strings.Join(rec.Managers, ", "))
+		return "  leave alone:          addressing, with systemd-networkd stopped and no old manager back (ostiole takeover --network hands it over)"
 	}
 	return "  leave alone:          addressing, which systemd-networkd already has"
 }
@@ -855,12 +857,12 @@ func installHandover(cmd *cobra.Command, g *globals, remove []string) error {
 			return nil
 		}
 		if !install.HandoverHolds(ctx, handoverSystemctl, rec.Managers) {
-			if len(rec.Managers) == 0 {
-				fmt.Fprintln(out, "systemd-networkd is no longer running; `ostiole takeover --network` hands the addresses over")
+			if back := install.RunningManagers(ctx, handoverSystemctl, rec.Managers); len(back) > 0 {
+				fmt.Fprintf(out, "%s has the network again, as a revert left it; `ostiole takeover --network` hands it over\n",
+					strings.Join(back, ", "))
 				return nil
 			}
-			fmt.Fprintf(out, "%s has the network again, as a revert left it; `ostiole takeover --network` hands it over\n",
-				strings.Join(rec.Managers, ", "))
+			fmt.Fprintln(out, "systemd-networkd is stopped and no old manager is back; `ostiole takeover --network` hands the addresses over")
 			return nil
 		}
 		fmt.Fprintln(out, "systemd-networkd already has this router's addresses")

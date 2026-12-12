@@ -1175,12 +1175,19 @@ func HandoverHolds(ctx context.Context, sc Systemctl, managers []string) bool {
 	if state := ActiveState(ctx, sc, NetworkdUnit); state != "active" && state != "reloading" {
 		return false
 	}
+	return len(RunningManagers(ctx, sc, managers)) == 0
+}
+
+// RunningManagers are the named managers that systemctl did not say are
+// inactive or failed: the ones a handover that no longer holds went back to.
+func RunningManagers(ctx context.Context, sc Systemctl, managers []string) []string {
+	var out []string
 	for _, m := range managers {
 		if state := ActiveState(ctx, sc, UnitName(m)); state != "inactive" && state != "failed" {
-			return false
+			out = append(out, m)
 		}
 	}
-	return true
+	return out
 }
 
 // TakeoverRecordFile is the record's name inside the config directory.
