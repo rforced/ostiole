@@ -155,7 +155,7 @@ func TestSecondStepWarningIsShownToAdministratorsOnly(t *testing.T) {
 	}
 	overview := func(session string) *Warning {
 		t.Helper()
-		rec := g.sendAs(t, session, "192.0.2.1:4000", guardWAN, http.MethodGet, "/api/v1/overview", nil)
+		rec := g.sendAs(t, session, "192.0.2.1:4000", http.MethodGet, "/api/v1/overview", nil)
 		var ov Overview
 		if err := json.Unmarshal(rec.Body.Bytes(), &ov); rec.Code != http.StatusOK || err != nil {
 			t.Fatalf("overview: %d %s (%v)", rec.Code, rec.Body, err)

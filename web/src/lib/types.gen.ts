@@ -1831,6 +1831,7 @@ export interface SessionResponse {
   bypassUntil?: string
   bypassBy?: string
   address: string
+  addressLocal?: boolean
 }
 
 export type Role = 'admin' | 'operator' | 'viewer'

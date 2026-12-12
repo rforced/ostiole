@@ -1449,12 +1449,8 @@ func (a *api) keepsClientIn(r *http.Request, running, next *model.Config) error 
 	if !ok {
 		return nil
 	}
-	var k arrival.Kernel = arrival.System{}
-	if a.kernel != nil {
-		k = a.kernel
-	}
 	client := conn.Client.Unmap().WithZone("")
-	refusals := arrival.Judge(running, next, arrival.Resolve(k, conn), client)
+	refusals := arrival.Judge(running, next, arrival.Resolve(a.arrivalKernel(), conn), client)
 	if len(refusals) == 0 {
 		return nil
 	}
@@ -1467,6 +1463,15 @@ func (a *api) keepsClientIn(r *http.Request, running, next *model.Config) error 
 		issues[i] = model.Issue{Path: fmt.Sprintf("zones[%d].antiLockout.sources", f.Index), Message: message}
 	}
 	return &model.ValidationError{Issues: issues}
+}
+
+// arrivalKernel is what the guard and the session reply read the links and
+// routes from.
+func (a *api) arrivalKernel() arrival.Kernel {
+	if a.kernel != nil {
+		return a.kernel
+	}
+	return arrival.System{}
 }
 
 // running is the configuration the kernel runs now: the pending one while an

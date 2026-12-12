@@ -15,6 +15,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"ostiole/internal/arrival"
 	"ostiole/internal/audit"
 	"ostiole/internal/auth"
 	"ostiole/internal/logging"
@@ -129,6 +130,10 @@ type sessionResponse struct {
 	// Address is where this request came from, which is not always where
 	// the session was made.
 	Address string `json:"address"`
+	// AddressLocal says the guard cannot judge this client: it is the
+	// router's loopback or one of its addresses, as through an SSH tunnel or
+	// the bundled proxy, so Address says nothing of the admin behind it.
+	AddressLocal bool `json:"addressLocal,omitempty"`
 }
 
 func (a *api) describe(r *http.Request, sess *auth.Session) sessionResponse {
@@ -139,6 +144,9 @@ func (a *api) describe(r *http.Request, sess *auth.Session) sessionResponse {
 	}
 	if addr, ok := clientAddr(r); ok {
 		res.Address = addr.String()
+	}
+	if conn, ok := connOf(r); ok {
+		res.AddressLocal = arrival.IsSelf(a.arrivalKernel(), conn)
 	}
 	if b, ok := a.auth.Bypass(); ok {
 		res.BypassUntil, res.BypassBy = b.Until, b.By

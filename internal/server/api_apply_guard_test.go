@@ -506,9 +506,9 @@ func newGuardServer(t *testing.T) *guardServer {
 	return &guardServer{h: h, session: sess.ID, store: st, fake: fake, auth: as}
 }
 
-func (g *guardServer) send(t *testing.T, remote, local, method, path string, body any) *httptest.ResponseRecorder {
+func (g *guardServer) send(t *testing.T, remote, method, path string, body any) *httptest.ResponseRecorder {
 	t.Helper()
-	return g.sendAs(t, g.session, remote, local, method, path, body)
+	return g.sendAs(t, g.session, remote, method, path, body)
 }
 
 // sessionOf signs an account in, making it first when it does not exist.
@@ -526,7 +526,7 @@ func (g *guardServer) sessionOf(t *testing.T, name string, role auth.Role) strin
 	return sess.ID
 }
 
-func (g *guardServer) sendAs(t *testing.T, session, remote, local, method, path string, body any) *httptest.ResponseRecorder {
+func (g *guardServer) sendAs(t *testing.T, session, remote, method, path string, body any) *httptest.ResponseRecorder {
 	t.Helper()
 	var rdr io.Reader
 	if body != nil {
@@ -536,7 +536,7 @@ func (g *guardServer) sendAs(t *testing.T, session, remote, local, method, path 
 		}
 		rdr = bytes.NewReader(raw)
 	}
-	req := guardRequest(method, path, rdr, remote, local)
+	req := guardRequest(method, path, rdr, remote, guardWAN)
 	req.Header.Set(RequestHeader, RequestHeaderValue)
 	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: session})
 	rec := httptest.NewRecorder()
@@ -546,12 +546,12 @@ func (g *guardServer) sendAs(t *testing.T, session, remote, local, method, path 
 
 func (g *guardServer) apply(t *testing.T, remote string, cfg *model.Config) *httptest.ResponseRecorder {
 	t.Helper()
-	rec := g.send(t, remote, guardWAN, http.MethodGet, "/api/v1/config", nil)
+	rec := g.send(t, remote, http.MethodGet, "/api/v1/config", nil)
 	base, err := strconv.Unquote(rec.Header().Get("ETag"))
 	if err != nil {
 		t.Fatalf("ETag %q: %v", rec.Header().Get("ETag"), err)
 	}
-	return g.send(t, remote, guardWAN, http.MethodPost, "/api/v1/apply",
+	return g.send(t, remote, http.MethodPost, "/api/v1/apply",
 		applyRequest{BaseRevision: base, Config: (*draftConfig)(cfg)})
 }
 
@@ -664,7 +664,7 @@ func TestSessionReplyNamesTheCallersAddress(t *testing.T) {
 		"[2001:db8::7]:4000":        "2001:db8::7",
 		"[fe80::1%eth0]:4000":       "fe80::1",
 	} {
-		rec := g.send(t, remote, guardWAN, http.MethodGet, "/api/v1/auth/me", nil)
+		rec := g.send(t, remote, http.MethodGet, "/api/v1/auth/me", nil)
 		var got sessionResponse
 		if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != http.StatusOK || err != nil {
 			t.Fatalf("me from %s: %d %s (%v)", remote, rec.Code, rec.Body, err)
@@ -672,5 +672,43 @@ func TestSessionReplyNamesTheCallersAddress(t *testing.T) {
 		if got.Address != want {
 			t.Errorf("me from %s: address = %q, want %q", remote, got.Address, want)
 		}
+	}
+}
+
+// The guard cannot judge a client that is the router: its loopback, or one
+// of its addresses, which is how an SSH tunnel to the router's own address or
+// the bundled proxy reaches the UI. The reply says so, so the wizard does not
+// offer such an address as the admin's.
+func TestSessionReplySaysWhenTheGuardCannotJudgeTheClient(t *testing.T) {
+	t.Parallel()
+	g := newGuardServer(t)
+	for remote, want := range map[string]bool{
+		"203.0.113.9:4000":           false,
+		"[2001:db8::7]:4000":         false,
+		"127.0.0.1:4000":             true,
+		"[::1]:4000":                 true,
+		"[::ffff:127.0.0.1]:4000":    true,
+		guardWAN + ":4000":           true,
+		"[2001:db8:2::10]:4000":      true,
+		"[::ffff:192.0.2.1]:4000":    true,
+		"[fe80::1%eth0]:4000":        true,
+		"[fe80::1%eth1]:4000":        false,
+		"[fe80::1]:4000":             false,
+		"[::ffff:198.51.100.77]:4":   false,
+		"198.51.100.77:4000":         false,
+		"[2001:db8:2::77%eth0]:4000": false,
+	} {
+		rec := g.send(t, remote, http.MethodGet, "/api/v1/auth/me", nil)
+		var got sessionResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != http.StatusOK || err != nil {
+			t.Fatalf("me from %s: %d %s (%v)", remote, rec.Code, rec.Body, err)
+		}
+		if got.AddressLocal != want {
+			t.Errorf("me from %s: addressLocal = %v, want %v", remote, got.AddressLocal, want)
+		}
+	}
+	rec := g.send(t, "203.0.113.9:4000", http.MethodGet, "/api/v1/auth/me", nil)
+	if strings.Contains(rec.Body.String(), "addressLocal") {
+		t.Errorf("a client the guard judges still carries the field: %s", rec.Body)
 	}
 }

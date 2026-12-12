@@ -88,7 +88,7 @@ const heldByManager = fixture<HostReport>({
   },
 })
 
-async function page(links: LiveLink[], address = '203.0.113.9') {
+async function page(links: LiveLink[], address = '203.0.113.9', addressLocal = false) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
@@ -99,7 +99,7 @@ async function page(links: LiveLink[], address = '203.0.113.9') {
   await router.push('/wizard')
   await router.isReady()
   vi.mocked(api.interfaces.live).mockResolvedValue(links)
-  useAuthStore().user = sessionOf({ username: 'admin', role: 'admin', address })
+  useAuthStore().user = sessionOf({ username: 'admin', role: 'admin', address, addressLocal })
   const wrapper = mount(WizardView, { global: { plugins: [router] } })
   await flushPromises()
   return wrapper
@@ -235,11 +235,18 @@ describe('WizardView single interface', () => {
     expect(w.text()).toContain("Empty means Quad9. The router's own lookups go there, unencrypted.")
   })
 
-  // A tunnel or the bundled proxy arrives from the router itself, and no source can match that.
-  it.each(['127.0.0.1', '127.0.0.53', '::1', '::ffff:127.0.0.1', ''])(
+  // A tunnel or the bundled proxy arrives from the router itself, which the router says: no source can match that.
+  it.each([
+    ['127.0.0.1', true],
+    ['::1', true],
+    ['::ffff:127.0.0.1', true],
+    // A tunnel to the router's own address arrives from it.
+    ['192.0.2.10', true],
+    ['', false],
+  ])(
     'does not offer %j as the address of the admin, and says the router cannot see it',
-    async (address) => {
-      const w = await page([eth0], address)
+    async (address, local) => {
+      const w = await page([eth0], address, local)
       expect(w.text()).toContain(
         'Empty means any address. The router cannot see your address on this connection, so it cannot check that a list keeps you in.',
       )
