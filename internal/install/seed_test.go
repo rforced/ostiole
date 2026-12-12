@@ -186,6 +186,48 @@ func TestSeedInterfaceRefusesALinkItCannotSeed(t *testing.T) {
 	}
 }
 
+// A link SeedNetwork leaves out is refused by name, with the reason, not
+// seeded as a plain interface whose unit would fight whatever owns it.
+func TestSeedInterfaceRefusesTheLinksSeedNetworkSkips(t *testing.T) {
+	t.Parallel()
+	gw4 := map[string]netip.Addr{
+		"eth0": netip.MustParseAddr("203.0.113.1"), "wg0": netip.MustParseAddr("203.0.113.1"),
+		"ppp0": netip.MustParseAddr("203.0.113.1"), "eth1": netip.MustParseAddr("203.0.113.1"),
+	}
+	addr := []string{"203.0.113.10/24"}
+	links := []network.Link{
+		{Name: "lo", Kind: "loopback", Addresses: []string{"127.0.0.1/8", "2001:db8::1/128"}},
+		{Name: "wg0", Kind: "wireguard", Addresses: addr},
+		{Name: "ppp0", Kind: "ppp", Addresses: addr},
+		{Name: "eth1", Kind: "ethernet", Master: "br0", Addresses: addr},
+		{Name: "eth0", Kind: "ethernet", MTU: 1500, Addresses: addr},
+	}
+	for _, c := range []struct{ name, want string }{
+		{"lo", "lo is a loopback link, which keeps its own addresses"},
+		{"wg0", "wg0 is a wireguard link, which keeps its own addresses"},
+		{"ppp0", "ppp0 is a ppp link, which keeps its own addresses"},
+		{"eth1", "eth1 is a port of br0, which carries the addresses"},
+	} {
+		in, gws, err := seedLink(links, gw4, nil, c.name)
+		if err == nil || err.Error() != c.want || in != nil || gws != nil {
+			t.Errorf("%s: seeded %+v %+v, err = %v, want %q", c.name, in, gws, err, c.want)
+		}
+	}
+	in, gws, err := seedLink(links, gw4, nil, "eth0")
+	if err != nil || in == nil || in.Name != "eth0" || len(gws) != 1 {
+		t.Errorf("eth0: %+v %+v %v, want it seeded with its gateway", in, gws, err)
+	}
+	// What SeedNetwork skips and SeedInterface refuses is one rule.
+	for _, l := range links[:4] {
+		if seedSkipped(l) == "" {
+			t.Errorf("%s is not skipped", l.Name)
+		}
+	}
+	if _, _, err := seedLink(links, gw4, nil, "eth9"); err == nil || err.Error() != "no interface named eth9" {
+		t.Errorf("a link that does not exist: %v", err)
+	}
+}
+
 // A provider that numbers a server with a /32 and a gateway beside it is
 // seeded as it is, and the unit marks the route on-link or the kernel
 // refuses it.

@@ -40,7 +40,7 @@ func SeedNetwork() (*model.Config, error) {
 	}
 	cfg := model.Starter(model.StarterOptions{})
 	for _, l := range links {
-		if seedSkip[l.Kind] || l.Master != "" {
+		if seedSkipped(l) != "" {
 			continue
 		}
 		in, gws := seedInterface(l, v4gw[l.Name], v6gw[l.Name])
@@ -56,10 +56,22 @@ func SeedNetwork() (*model.Config, error) {
 	return cfg, nil
 }
 
+// seedSkipped says why a link is left out of a seed, or is "" when it is
+// seeded.
+func seedSkipped(l network.Link) string {
+	switch {
+	case l.Master != "":
+		return "a port of " + l.Master + ", which carries the addresses"
+	case seedSkip[l.Kind]:
+		return "a " + l.Kind + " link, which keeps its own addresses"
+	}
+	return ""
+}
+
 // SeedInterface describes one link by its live addresses, in the form
 // SeedNetwork gives each interface, with the gateways its default routes
-// make. It is an error when the link does not exist or carries no global
-// address.
+// make. It is an error when the link does not exist, is one SeedNetwork
+// skips, or carries no global address.
 func SeedInterface(name string) (*model.Interface, []model.Gateway, error) {
 	links, err := network.Discover()
 	if err != nil {
@@ -69,9 +81,16 @@ func SeedInterface(name string) (*model.Interface, []model.Gateway, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	return seedLink(links, v4gw, v6gw, name)
+}
+
+func seedLink(links []network.Link, v4gw, v6gw map[string]netip.Addr, name string) (*model.Interface, []model.Gateway, error) {
 	for _, l := range links {
 		if l.Name != name {
 			continue
+		}
+		if why := seedSkipped(l); why != "" {
+			return nil, nil, fmt.Errorf("%s is %s", name, why)
 		}
 		in, gws := seedInterface(l, v4gw[name], v6gw[name])
 		if in == nil {
