@@ -372,21 +372,29 @@ var (
 	purgeFindTailscaled                 = services.FindTailscaleBinary
 )
 
+// How long a purge waits for a package job that is running: what the daemon
+// gives the install and the removal, and how often it looks.
+var purgeWaits = struct{ install, remove, poll time.Duration }{15 * time.Minute, 5 * time.Minute, 2 * time.Second}
+
 // purgeTailscaleRepo takes Ostiole's Tailscale repository and key off the
 // router, by running the script's own removal. It touches no network. A
 // failure is a warning and the purge goes on. The package stays, so when a
 // repository was removed and tailscaled is still here the router is told it
 // gets no more updates from Tailscale.
 //
-// The daemon stops first, so it starts no job, and then the three job units,
-// which outlive it: one still running, or one the daemon started a moment
-// before, would write the repository back. Errors are ignored: a unit that is
-// not loaded is not running.
+// The daemon stops first, so it starts no job. The jobs outlive it: one
+// still running, or one the daemon started a moment before, would write the
+// repository back. An install or a removal is given time to end, since
+// cutting a package manager off mid-transaction leaves the package database
+// to be repaired by hand; the repository job runs no package manager and is
+// stopped at once. Errors from systemctl are ignored: a unit that is not
+// loaded is not running.
 func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) {
-	for _, unit := range []string{install.DaemonUnit,
-		services.TailscaleInstallUnit, services.TailscaleRemoveUnit, services.TailscaleRepoUnit} {
-		_, _ = purgeRun.Run(ctx, "systemctl", "stop", unit)
-	}
+	_, _ = purgeRun.Run(ctx, "systemctl", "stop", install.DaemonUnit)
+	purgeEndJob(ctx, out, errOut, services.TailscaleInstallUnit, purgeWaits.install)
+	purgeEndJob(ctx, out, errOut, services.TailscaleRemoveUnit, purgeWaits.remove)
+	_, _ = purgeRun.Run(ctx, "systemctl", "stop", services.TailscaleRepoUnit)
+
 	var printed bytes.Buffer
 	env := []string{"OSTIOLE_TAILSCALE=repo-remove", "OSTIOLE_IGNORE_KERNEL=1"}
 	if err := purgeScript(ctx, &printed, errOut, env); err != nil {
@@ -395,6 +403,27 @@ func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) {
 	}
 	if scriptValue(printed.String(), "repo") == "removed" && purgeFindTailscaled("tailscaled") != "" {
 		fmt.Fprintln(out, "Tailscale's package stays. Its repository and key are gone, so it gets no more updates from Tailscale.")
+	}
+}
+
+// purgeEndJob waits up to limit for the job unit to end, and stops it, with a
+// warning, only when that runs out.
+func purgeEndJob(ctx context.Context, out, errOut io.Writer, unit string, limit time.Duration) {
+	if !services.JobUnitRunning(ctx, purgeRun, unit) {
+		return
+	}
+	fmt.Fprintf(out, "waiting for %s to end, up to %s\n", unit, limit)
+	deadline := time.Now().Add(limit)
+	for services.JobUnitRunning(ctx, purgeRun, unit) {
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			fmt.Fprintf(errOut, "warning: %s did not end within %s and was stopped; a package manager cut off mid-transaction may need repairing by hand\n", unit, limit)
+			_, _ = purgeRun.Run(ctx, "systemctl", "stop", unit)
+			return
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(purgeWaits.poll):
+		}
 	}
 }
 

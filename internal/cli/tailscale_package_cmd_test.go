@@ -708,6 +708,8 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 		printed string
 		err     error
 		daemon  string
+		// busy is how many times a job unit reads as running; -1 is for good.
+		busy map[string]int
 	}
 	type result struct {
 		out, errOut string
@@ -716,12 +718,13 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 	}
 	do := func(t *testing.T, r run) result {
 		t.Helper()
-		prevRun, prevScript, prevFind := purgeRun, purgeScript, purgeFindTailscaled
-		t.Cleanup(func() { purgeRun, purgeScript, purgeFindTailscaled = prevRun, prevScript, prevFind })
-		var res result
-		purgeRun = purgeRunner(func(name string, args ...string) {
-			res.events = append(res.events, name+" "+strings.Join(args, " "))
+		prevRun, prevScript, prevFind, prevWaits := purgeRun, purgeScript, purgeFindTailscaled, purgeWaits
+		t.Cleanup(func() {
+			purgeRun, purgeScript, purgeFindTailscaled, purgeWaits = prevRun, prevScript, prevFind, prevWaits
 		})
+		purgeWaits.install, purgeWaits.remove, purgeWaits.poll = 5*time.Second, 30*time.Millisecond, time.Millisecond
+		var res result
+		purgeRun = &purgeSystemctl{busy: r.busy, log: func(e string) { res.events = append(res.events, e) }}
 		purgeScript = func(_ context.Context, stdout, _ io.Writer, e []string, args ...string) error {
 			res.events = append(res.events, "script")
 			res.env = e
@@ -743,6 +746,14 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 		return res
 	}
 	const sentence = "Tailscale's package stays. Its repository and key are gone, so it gets no more updates from Tailscale.\n"
+	count := func(events []string, want string) (n int) {
+		for _, e := range events {
+			if e == want {
+				n++
+			}
+		}
+		return n
+	}
 
 	t.Run("a repository removed while the package stays", func(t *testing.T) {
 		res := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled})
@@ -755,17 +766,53 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 			}
 		}
 	})
-	t.Run("the daemon and the job units stop before the script runs, whether or not they stop cleanly", func(t *testing.T) {
+	t.Run("the daemon stops first, and with no job running nothing else is cut off", func(t *testing.T) {
 		res := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled})
 		want := []string{
-			"systemctl stop ostiole.service",
-			"systemctl stop ostiole-tailscale-install",
-			"systemctl stop ostiole-tailscale-remove",
-			"systemctl stop ostiole-tailscale-repo",
+			"stop ostiole.service",
+			"show ostiole-tailscale-install",
+			"show ostiole-tailscale-remove",
+			"stop ostiole-tailscale-repo",
 			"script",
 		}
 		if !slices.Equal(res.events, want) {
 			t.Errorf("steps:\n%s\nwant:\n%s", strings.Join(res.events, "\n"), strings.Join(want, "\n"))
+		}
+	})
+	t.Run("a job that is running is waited for, not stopped", func(t *testing.T) {
+		res := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled,
+			busy: map[string]int{"ostiole-tailscale-install": 3}})
+		if res.events[0] != "stop ostiole.service" || res.events[len(res.events)-1] != "script" {
+			t.Errorf("steps = %v", res.events)
+		}
+		if n := count(res.events, "show ostiole-tailscale-install"); n != 4 {
+			t.Errorf("the unit was read %d times, want 4 (3 running, then one that sees it ended)", n)
+		}
+		if slices.Contains(res.events, "stop ostiole-tailscale-install") {
+			t.Errorf("a running install was stopped: %v", res.events)
+		}
+		if !strings.Contains(res.out, "waiting for ostiole-tailscale-install to end") || res.errOut != "" {
+			t.Errorf("out = %q, err = %q", res.out, res.errOut)
+		}
+	})
+	t.Run("a job that does not end is stopped, with a warning, and the repository still goes", func(t *testing.T) {
+		res := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled,
+			busy: map[string]int{"ostiole-tailscale-remove": -1}})
+		stop := slices.Index(res.events, "stop ostiole-tailscale-remove")
+		if stop < 0 || stop > slices.Index(res.events, "script") || res.events[len(res.events)-1] != "script" {
+			t.Errorf("steps = %v", res.events)
+		}
+		if !strings.HasPrefix(res.errOut, "warning: ostiole-tailscale-remove did not end within 30ms") {
+			t.Errorf("err = %q", res.errOut)
+		}
+		if res.out == "" || !strings.HasSuffix(res.out, sentence) {
+			t.Errorf("out = %q", res.out)
+		}
+	})
+	t.Run("the repository job runs no package manager and is stopped at once", func(t *testing.T) {
+		res := do(t, run{daemon: fakeTailscaled, busy: map[string]int{"ostiole-tailscale-repo": -1}})
+		if count(res.events, "stop ostiole-tailscale-repo") != 1 || slices.Contains(res.events, "show ostiole-tailscale-repo") {
+			t.Errorf("steps = %v", res.events)
 		}
 	})
 	t.Run("a repository removed and no daemon", func(t *testing.T) {
@@ -790,11 +837,27 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 	})
 }
 
-// purgeRunner is a systemctl whose every stop fails, as one for a unit that
-// is not loaded does.
-type purgeRunner func(name string, args ...string)
+// purgeSystemctl answers a purge's systemctl. Every stop fails, as one for a
+// unit that is not loaded does, and a job unit reads as running for as many
+// questions as busy says.
+type purgeSystemctl struct {
+	busy map[string]int
+	log  func(string)
+}
 
-func (r purgeRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
-	r(name, args...)
+func (r *purgeSystemctl) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	if name != "systemctl" || len(args) < 2 {
+		return nil, errors.New("not systemctl")
+	}
+	r.log(args[0] + " " + args[1])
+	if args[0] == "show" {
+		if n := r.busy[args[1]]; n != 0 {
+			if n > 0 {
+				r.busy[args[1]] = n - 1
+			}
+			return []byte("ActiveState=activating\nSubState=start\n"), nil
+		}
+		return []byte("ActiveState=active\nSubState=exited\n"), nil
+	}
 	return []byte("Unit not loaded.\n"), errors.New("exit status 5")
 }

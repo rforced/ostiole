@@ -134,12 +134,18 @@ func (t *Tailscale) JobActive(ctx context.Context) bool {
 	return false
 }
 
-// unitRunning reads the unit's state the way the package jobs do: they are
-// oneshot units that stay after they exit, so "active" alone says nothing.
+// unitRunning asks systemd whether one of the job units is mid-run.
 func (t *Tailscale) unitRunning(ctx context.Context, unit string) bool {
+	return JobUnitRunning(ctx, t.cmd(), unit)
+}
+
+// JobUnitRunning reads a job unit's state the way the package jobs do: they
+// are oneshot units that stay after they exit, so "active" alone says
+// nothing.
+func JobUnitRunning(ctx context.Context, run Runner, unit string) bool {
 	ctx, cancel := context.WithTimeout(ctx, unitAskTimeout)
 	defer cancel()
-	out, err := t.cmd().Run(ctx, "systemctl", "show", unit, "-p", "ActiveState", "-p", "SubState")
+	out, err := run.Run(ctx, "systemctl", "show", unit, "-p", "ActiveState", "-p", "SubState")
 	if err != nil && len(out) == 0 {
 		return false
 	}
