@@ -9,7 +9,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"ostiole/internal/audit"
-	"ostiole/internal/auth"
 	"ostiole/internal/cron"
 	"ostiole/internal/dnsblock"
 	"ostiole/internal/feeds"
@@ -74,7 +73,7 @@ it works whether or not the daemon is up.`,
 			if !ok {
 				return fmt.Errorf("no cron called %q", args[0])
 			}
-			as, err := auth.NewService(g.configDir)
+			as, err := g.accounts()
 			if err != nil {
 				return err
 			}

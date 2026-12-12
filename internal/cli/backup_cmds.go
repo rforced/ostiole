@@ -12,7 +12,6 @@ import (
 	"golang.org/x/term"
 
 	"ostiole/internal/audit"
-	"ostiole/internal/auth"
 	"ostiole/internal/backup"
 	"ostiole/internal/diff"
 	"ostiole/internal/engine"
@@ -50,7 +49,7 @@ any.`,
 			}
 			opts := backup.Options{Ostiole: version.Version, Note: note, Passphrase: pass, Redact: redact, AI: g.aiStore().Archive()}
 			if withUsers {
-				as, err := auth.NewService(g.configDir)
+				as, err := g.accounts()
 				if err != nil {
 					return err
 				}
@@ -203,7 +202,7 @@ endpoint and API key replace this router's; no call is made to the endpoint.`,
 				return errors.New("confirmation needs an interactive terminal; use --yes to commit immediately")
 			}
 			if withUsers {
-				as, err := auth.NewService(g.configDir)
+				as, err := g.accounts()
 				if err != nil {
 					return err
 				}

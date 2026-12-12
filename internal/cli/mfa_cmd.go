@@ -18,7 +18,7 @@ const (
 
 func newMFACmd(g *globals) *cobra.Command {
 	status := func(cmd *cobra.Command, _ []string) error {
-		svc, err := auth.NewService(g.configDir)
+		svc, err := g.accounts()
 		if err != nil {
 			return err
 		}
@@ -115,7 +115,7 @@ with its password alone until it sets them up again. An account without MFA
 is refused.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := auth.NewService(g.configDir)
+			svc, err := g.accounts()
 			if err != nil {
 				return err
 			}

@@ -98,6 +98,10 @@ type sessionStore struct {
 	// persisted is the LastSeen written for each session, so a refresh
 	// only reaches the disk once it has drifted by persistIdle.
 	persisted map[string]time.Time
+	// offline marks the store of a process that is not the daemon. It loads
+	// nothing and never writes the store out: deleteUser and rename edit the
+	// file as it is, so they cannot undo what the daemon wrote meanwhile.
+	offline bool
 }
 
 func newSessionStore(dir string, now func() time.Time) *sessionStore {
@@ -321,6 +325,14 @@ func (s *sessionStore) deleteOthers(username, keepID string) {
 func (s *sessionStore) deleteUser(username string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.offline {
+		s.edit(func(stored []storedSession) ([]storedSession, bool) {
+			n := len(stored)
+			stored = slices.DeleteFunc(stored, func(st storedSession) bool { return st.Username == username })
+			return stored, len(stored) != n
+		})
+		return
+	}
 	for key, sess := range s.sessions {
 		if sess.Username == username {
 			delete(s.sessions, key)
@@ -335,6 +347,19 @@ func (s *sessionStore) deleteUser(username string) {
 func (s *sessionStore) rename(username, next string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.offline {
+		s.edit(func(stored []storedSession) ([]storedSession, bool) {
+			changed := false
+			for i := range stored {
+				if stored[i].Username == username {
+					stored[i].Username = next
+					changed = true
+				}
+			}
+			return stored, changed
+		})
+		return
+	}
 	changed := false
 	for _, sess := range s.sessions {
 		if sess.Username == username {
@@ -344,6 +369,15 @@ func (s *sessionStore) rename(username, next string) {
 	}
 	if changed {
 		s.persist()
+	}
+}
+
+// endAfterReload ends a name's sessions because users.json changed under the
+// process. An offline store leaves them: whoever changed the file ended the
+// sessions it meant to, and the daemon's are not this process's to write.
+func (s *sessionStore) endAfterReload(username string) {
+	if !s.offline {
+		s.deleteUser(username)
 	}
 }
 
@@ -417,7 +451,7 @@ func (s *sessionStore) load() error {
 // effort: a login must not fail because the disk is full or read-only, and
 // the only consequence is that the session does not outlive a restart.
 func (s *sessionStore) persist() {
-	if s.path == "" {
+	if s.path == "" || s.offline {
 		return
 	}
 	f := sessionsFile{Sessions: make([]storedSession, 0, len(s.sessions))}
@@ -437,4 +471,29 @@ func (s *sessionStore) persist() {
 		return
 	}
 	_ = atomicfile.Write(s.path, raw, 0o600)
+}
+
+// edit reads sessions.json as it is now, lets change alter its entries and
+// writes it back only when change says it altered any. The result is not kept
+// in memory. A file that cannot be read or parsed counts as empty, as it does
+// when the daemon starts, so nothing is written for it. Called with s.mu held.
+func (s *sessionStore) edit(change func([]storedSession) ([]storedSession, bool)) {
+	if s.path == "" {
+		return
+	}
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		return
+	}
+	var f sessionsFile
+	if json.Unmarshal(raw, &f) != nil {
+		return
+	}
+	var changed bool
+	if f.Sessions, changed = change(f.Sessions); !changed {
+		return
+	}
+	if out, err := json.Marshal(f); err == nil {
+		_ = atomicfile.Write(s.path, out, 0o600)
+	}
 }

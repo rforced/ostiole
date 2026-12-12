@@ -144,14 +144,23 @@ type Service struct {
 	afterNewHash func()
 }
 
-// NewService loads (or lazily creates) the users file in dir.
-func NewService(dir string) (*Service, error) {
+// NewService loads (or lazily creates) the users file in dir, for the daemon.
+func NewService(dir string) (*Service, error) { return openService(dir, false) }
+
+// OpenAccounts opens the accounts in dir for a process that is not the daemon.
+// Its session store is offline: nothing is loaded, a reload ends no sessions,
+// and the changes it makes to them edit sessions.json as it is at that moment,
+// so a command that waited cannot write back a session the daemon ended.
+func OpenAccounts(dir string) (*Service, error) { return openService(dir, true) }
+
+func openService(dir string, offline bool) (*Service, error) {
 	s := &Service{
 		path: filepath.Join(dir, UsersFile), now: time.Now, users: map[string]User{},
 		hashing: make(chan struct{}, hashSlots), hashWait: hashWait,
 		mfa: newMFA(),
 	}
 	s.sessions = newSessionStore(dir, func() time.Time { return s.now() })
+	s.sessions.offline = offline
 	s.limiter = newLimiter(dir, func() time.Time { return s.now() })
 	s.mu.Lock()
 	err := s.reloadLocked(true)
@@ -159,6 +168,16 @@ func NewService(dir string) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !offline {
+		s.restoreSessions()
+	}
+	// Made now, so the first unknown-user sign-in is not the slow one.
+	dummyHash()
+	return s, nil
+}
+
+// restoreSessions brings the sessions back after a restart.
+func (s *Service) restoreSessions() {
 	// Sessions outlive a restart so an update does not log everybody out.
 	// A file that will not load is not fatal: the worst it costs is a
 	// round of logins, which is better than a daemon that will not start.
@@ -174,21 +193,18 @@ func NewService(dir string) (*Service, error) {
 	}
 	s.mu.RUnlock()
 	s.sessions.keepOnly(known)
-	// Made now, so the first unknown-user sign-in is not the slow one.
-	dummyHash()
-	return s, nil
 }
 
 // reloadLocked reads the users file and applies it, with s.mu held, so a save
 // cannot land between the read and the apply and be undone by it. Unless
 // force is set it does nothing when the file is the one last read. When users
 // changed on disk (e.g. `ostiole reset-password` while the daemon runs) their
-// sessions are dropped.
+// sessions are dropped, unless the store is offline (see OpenAccounts).
 func (s *Service) reloadLocked(force bool) error {
 	f, err := os.Open(s.path)
 	if errors.Is(err, os.ErrNotExist) {
 		for name := range s.users {
-			s.sessions.deleteUser(name)
+			s.sessions.endAfterReload(name)
 			s.mfa.dropFor(name)
 		}
 		s.users = map[string]User{}
@@ -228,7 +244,7 @@ func (s *Service) reloadLocked(force bool) error {
 	for name, old := range s.users {
 		nu, ok := next[name]
 		if !ok || nu.Hash != old.Hash {
-			s.sessions.deleteUser(name)
+			s.sessions.endAfterReload(name)
 		}
 		if !ok || nu.Hash != old.Hash || nu.RoleOf() != old.RoleOf() {
 			s.mfa.dropFor(name)

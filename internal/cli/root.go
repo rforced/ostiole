@@ -13,6 +13,7 @@ import (
 
 	"ostiole/internal/ai"
 	"ostiole/internal/audit"
+	"ostiole/internal/auth"
 	"ostiole/internal/backup"
 	"ostiole/internal/certs"
 	"ostiole/internal/dnsblock"
@@ -125,6 +126,12 @@ func (g *globals) audit() *audit.Log {
 		g.auditLog = audit.Open(g.configDir)
 	}
 	return g.auditLog
+}
+
+// accounts opens the accounts beside the configuration for a command, which
+// must not write back sessions the daemon ended while it ran.
+func (g *globals) accounts() (*auth.Service, error) {
+	return auth.OpenAccounts(g.configDir)
 }
 
 func (g *globals) network() (network.Backend, error) {

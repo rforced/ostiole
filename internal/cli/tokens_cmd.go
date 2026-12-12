@@ -82,7 +82,7 @@ A token limited to certificates fetches those and can do nothing else.`,
 				tok, secret, err = tk.Create(args[0], auth.Role(role), ttl, "cli", "", limits)
 			} else {
 				var svc *auth.Service
-				if svc, err = auth.NewService(g.configDir); err != nil {
+				if svc, err = g.accounts(); err != nil {
 					return err
 				}
 				tok, secret, err = createOwnedToken(svc, tk, args[0], auth.Role(role), ttl, "cli", owner, limits)

@@ -27,7 +27,7 @@ and ends its sessions. The password is read from the terminal, or from
 stdin with --password-stdin.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			svc, err := auth.NewService(g.configDir)
+			svc, err := g.accounts()
 			if err != nil {
 				return err
 			}
@@ -95,7 +95,7 @@ func newUsersCmd(g *globals) *cobra.Command {
 		Short: "Manage local accounts",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			svc, err := auth.NewService(g.configDir)
+			svc, err := g.accounts()
 			if err != nil {
 				return err
 			}
@@ -117,7 +117,7 @@ with --password-stdin. A name that is already taken is an error; use
 reset-password to change an existing account's password.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := auth.NewService(g.configDir)
+			svc, err := g.accounts()
 			if err != nil {
 				return err
 			}
@@ -141,7 +141,7 @@ reset-password to change an existing account's password.`,
 		Short: "Rename an account, keeping its role, password, sessions, and tokens",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := auth.NewService(g.configDir)
+			svc, err := g.accounts()
 			if err != nil {
 				return err
 			}
@@ -169,7 +169,7 @@ reset-password to change an existing account's password.`,
 		Short: "Delete an account, ending its sessions and deleting its tokens",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := auth.NewService(g.configDir)
+			svc, err := g.accounts()
 			if err != nil {
 				return err
 			}
@@ -194,7 +194,7 @@ reset-password to change an existing account's password.`,
 		Short: "Change what an account may do",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := auth.NewService(g.configDir)
+			svc, err := g.accounts()
 			if err != nil {
 				return err
 			}
