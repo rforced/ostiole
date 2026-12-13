@@ -138,6 +138,14 @@ func TestLoadSetsLoadsNothingItShouldNot(t *testing.T) {
 			t.Errorf("err %v, loads %d", err, fr.count()-loads)
 		}
 	})
+	t.Run("nothing saved yet", func(t *testing.T) {
+		t.Parallel()
+		e, fr, _ := newEngine(t)
+		fr.table = true
+		if err := e.LoadSets(ctx, fragmentOf); !errors.Is(err, nft.ErrNoTable) || fr.count() != 0 {
+			t.Errorf("err %v, loads %d", err, fr.count())
+		}
+	})
 	t.Run("an empty fragment", func(t *testing.T) {
 		t.Parallel()
 		e, fr, st := newEngine(t)

@@ -2,10 +2,12 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"ostiole/internal/model"
 	"ostiole/internal/nft"
+	"ostiole/internal/store"
 )
 
 // LoadSets loads what build returns for the configuration in force, with
@@ -28,17 +30,19 @@ func (e *Engine) LoadSets(ctx context.Context, build func(cfg *model.Config) str
 		if e.readFallback() != nil {
 			return nft.ErrNoTable
 		}
+		// A record is an apply in flight, or one a process left that the
+		// next start undoes: the table may hold its ruleset, not the saved
+		// one. Retime holds off for the same reason.
 		r, err := e.readRecord()
 		if err != nil {
 			return err
 		}
-		// A record is an apply in flight, or one a process left that the
-		// next start undoes: the table may hold its ruleset, not the saved
-		// one. Retime holds off for the same reason.
 		if r != nil {
 			return fmt.Errorf("%w (ostiole process %d holds an apply)", ErrPending, r.PID)
 		}
-		if cfg, err = e.store.Load(); err != nil {
+		if cfg, err = e.store.Load(); errors.Is(err, store.ErrNotFound) {
+			return nft.ErrNoTable
+		} else if err != nil {
 			return err
 		}
 	}
