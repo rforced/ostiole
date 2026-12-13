@@ -27,6 +27,9 @@ type transient struct {
 	// systemd has stopped answering, and patience how long that goes on:
 	// zero is slowPoll and UpgradeTimeout.
 	slow, patience time.Duration
+	// ask bounds each command a job's Wait runs once the run has ended: zero
+	// is guardTimeout.
+	ask time.Duration
 }
 
 // result is how a transient run ended.

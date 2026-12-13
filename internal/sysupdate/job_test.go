@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -315,6 +316,101 @@ func TestAJobWhoseUnitCouldNotBeClearedIsCollectedOnce(t *testing.T) {
 	}
 	if _, again := m.AttachJob(t.Context(), installUnit); again {
 		t.Error("a cleared unit was attached")
+	}
+}
+
+// hangingRunner holds the commands hang picks until their context ends, as a
+// systemctl or a journalctl does on a bus that does not answer. release lets
+// them go when the test is over.
+type hangingRunner struct {
+	inner   Runner
+	hang    func(line string) bool
+	release chan struct{}
+}
+
+func (h *hangingRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if !h.hang(strings.TrimSpace(name + " " + strings.Join(args, " "))) {
+		return h.inner.Run(ctx, name, args...)
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-h.release:
+		return nil, errors.New("signal: killed")
+	}
+}
+
+// A journalctl or a systemctl that hangs once the run has ended is cut off, so
+// it cannot hold the claim, or the daemon's stop, forever. A clear cut off
+// keeps the claim, as a failed one does, and the next Wait clears the unit.
+func TestAWaitDoesNotHangOnACommandAfterTheRun(t *testing.T) {
+	for _, tc := range []struct {
+		name, hung string
+	}{
+		{"journal", journalOf},
+		{"clear", "systemctl stop " + installUnit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, run := jobManager(t)
+			m.unit.ask = 20 * time.Millisecond
+			run.say(showOf(installUnit), unitExited)
+			run.say(journalOf, "installed")
+			var stuck atomic.Bool
+			stuck.Store(true)
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			m.unit.run = &hangingRunner{inner: run, release: release, hang: func(line string) bool {
+				return stuck.Load() && line == tc.hung
+			}}
+			job, ok := m.AttachJob(t.Context(), installUnit)
+			if !ok {
+				t.Fatal("not attached")
+			}
+			wait := func() (string, error) {
+				t.Helper()
+				type answer struct {
+					out string
+					err error
+				}
+				done := make(chan answer, 1)
+				go func() {
+					out, err := job.Wait(t.Context())
+					done <- answer{out, err}
+				}()
+				select {
+				case a := <-done:
+					return a.out, a.err
+				case <-time.After(5 * time.Second):
+					t.Fatalf("Wait hung on %q", tc.hung)
+				}
+				return "", nil
+			}
+
+			out, err := wait()
+			if tc.hung == journalOf {
+				// What the run printed is lost; how it ended is not.
+				if out != "" || err != nil {
+					t.Errorf("Wait with the journal hung = %q, %v", out, err)
+				}
+				if m.Busy(t.Context()) {
+					t.Error("still held after the unit was cleared")
+				}
+				return
+			}
+			if out != "" || !errors.Is(err, ErrUnitUnreadable) {
+				t.Errorf("Wait with the stop hung = %q, %v, want ErrUnitUnreadable", out, err)
+			}
+			if !m.Busy(t.Context()) {
+				t.Error("the claim was let go while the unit is still there")
+			}
+			stuck.Store(false)
+			if out, err := wait(); out != "installed" || err != nil {
+				t.Errorf("Wait once the stop answers = %q, %v", out, err)
+			}
+			if m.Busy(t.Context()) {
+				t.Error("still held after the unit was cleared")
+			}
+		})
 	}
 }
 

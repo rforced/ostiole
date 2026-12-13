@@ -11,7 +11,8 @@ import (
 	"unicode"
 )
 
-// guardTimeout bounds the questions put to systemd about the guarded units.
+// guardTimeout bounds the questions put to systemd about the guarded units, and
+// each command a job's Wait runs once the run has ended.
 const guardTimeout = 10 * time.Second
 
 // Job is a command running in a transient unit of its own that holds the
@@ -35,7 +36,7 @@ type Job struct {
 // jobUnit is the unit a job of this name runs in. It shares the systemd
 // plumbing of the update unit.
 func (m *Manager) jobUnit(unit string) transient {
-	return transient{unit: unit, run: m.unit.run, poll: m.unit.poll}
+	return transient{unit: unit, run: m.unit.run, poll: m.unit.poll, ask: m.unit.ask}
 }
 
 // guardActive reports whether a guarded unit is running. A unit systemd does
@@ -199,7 +200,9 @@ func (j *Job) Wait(ctx context.Context) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		j.out = j.t.output(context.WithoutCancel(ctx), res.Invocation)
+		octx, cancel := j.afterRun(ctx)
+		j.out = j.t.output(octx, res.Invocation)
+		cancel()
 		j.err = res.err()
 		if !res.Known {
 			// Somebody stopped the unit, or cleared it, before it was done.
@@ -208,7 +211,10 @@ func (j *Job) Wait(ctx context.Context) (string, error) {
 		j.ended, j.res = true, res
 	}
 	if j.res.Known {
-		if err := j.t.clearRun(context.WithoutCancel(ctx), j.res.Invocation); err != nil {
+		cctx, cancel := j.afterRun(ctx)
+		err := j.t.clearRun(cctx, j.res.Invocation)
+		cancel()
+		if err != nil {
 			if !j.warned {
 				j.warned = true
 				j.m.Log.Warn("a package job ended, but its unit could not be cleared; it stays held until it is", "unit", j.unit, "err", err)
@@ -219,6 +225,18 @@ func (j *Job) Wait(ctx context.Context) (string, error) {
 	j.done = true
 	j.m.releaseJob(j.unit)
 	return j.out, j.err
+}
+
+// afterRun is the context of a command Wait runs once the run has ended. The
+// daemon stopping does not cut it short, but a bound does: a systemctl or a
+// journalctl that hangs would otherwise hold the claim, and the daemon's stop,
+// forever.
+func (j *Job) afterRun(ctx context.Context) (context.Context, context.CancelFunc) {
+	d := j.t.ask
+	if d <= 0 {
+		d = guardTimeout
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), d)
 }
 
 // JobActive reports whether a job unit is still running, whoever started it.
