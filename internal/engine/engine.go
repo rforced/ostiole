@@ -88,6 +88,9 @@ type Engine struct {
 
 	mu      sync.Mutex
 	pending *pendingApply
+	// pendingRef mirrors pending for Glance, which reads it without mu.
+	// setPending is the only writer.
+	pendingRef atomic.Pointer[pendingApply]
 	// expiry is how the last window to run out ended: nil once undone.
 	expiry error
 	// recovered is set when Recover undid an apply, until the next commit.
@@ -115,6 +118,14 @@ type Engine struct {
 	// applying counts the calls that make, confirm or undo an apply, each of
 	// which holds mu for as long as it takes. It is only set while mu is held.
 	applying atomic.Int32
+}
+
+// setPending sets the apply awaiting its confirm, with mu held. Glance reads
+// its configuration without mu, which is never replaced once the apply is
+// made.
+func (e *Engine) setPending(p *pendingApply) {
+	e.pending = p
+	e.pendingRef.Store(p)
 }
 
 type pendingApply struct {
@@ -666,7 +677,8 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 	}
 	id := p.id
 	p.timer = time.AfterFunc(opts.ConfirmTimeout, func() { e.expire(id) })
-	e.pending, e.expiry = p, nil
+	e.setPending(p)
+	e.expiry = nil
 	e.audit.Add(audit.Event{Action: audit.Apply, By: opts.By, Detail: audit.Seconds(opts.ConfirmTimeout)})
 	return &ApplyResult{Plan: *plan, Pending: true, Deadline: p.deadline}, nil
 }
@@ -738,7 +750,7 @@ func (e *Engine) Confirm(_ context.Context, by audit.Actor) (*store.Revision, er
 		return nil, ErrNothingPending
 	}
 	p.timer.Stop()
-	e.pending = nil
+	e.setPending(nil)
 	author := store.Author{By: p.by}
 	if !by.Same(p.by) {
 		author.ConfirmedBy = &by
@@ -764,7 +776,7 @@ func (e *Engine) Revert(ctx context.Context, by audit.Actor) error {
 		return ErrNothingPending
 	}
 	p.timer.Stop()
-	e.pending = nil
+	e.setPending(nil)
 	if err := e.undo(ctx, p); err != nil {
 		return fmt.Errorf("revert: %w", err)
 	}
@@ -883,7 +895,7 @@ func (e *Engine) undoExpired(id string) (notify.Event, bool) {
 	if p == nil || p.id != id {
 		return notify.Event{}, false
 	}
-	e.pending = nil
+	e.setPending(nil)
 	window := p.deadline.Sub(p.since)
 	err := e.undo(context.Background(), p)
 	e.expiry = err

@@ -1160,7 +1160,8 @@ func TestGlanceDoesNotWaitOnTheStoresLock(t *testing.T) {
 }
 
 // A holder that is not an apply is waited for, and a glance that has waited
-// long enough reads the files rather than say an apply is under way.
+// long enough reads the files rather than say an apply is under way. It still
+// knows the apply this daemon has awaiting its confirm.
 func TestGlanceWaitsOutAShortHolderAndGivesUpOnALongOne(t *testing.T) {
 	t.Parallel()
 	e, _, _ := committingEngine(t)
@@ -1185,8 +1186,13 @@ func TestGlanceWaitsOutAShortHolderAndGivesUpOnALongOne(t *testing.T) {
 	defer e.mu.Unlock()
 	start := time.Now()
 	g := glanceWithin(t, e)
-	if g.Busy || g.Saved == nil || g.Saved.System.Hostname != "saved" || g.Config != g.Saved {
+	if g.Busy || g.Saved == nil || g.Saved.System.Hostname != "saved" {
 		t.Errorf("glance behind a long holder = %+v, want the saved configuration and not busy", g)
+	}
+	// This daemon's own apply is still awaiting its confirm, whoever holds
+	// the lock: it is not one left unfinished.
+	if g.Idle != IdlePending || g.Config == nil || g.Config.System.Hostname != "pending" {
+		t.Errorf("glance behind a long holder = %+v, want the pending apply", g)
 	}
 	if took := time.Since(start); took < glanceWait {
 		t.Errorf("glance gave up after %v, before the wait of %v", took, glanceWait)

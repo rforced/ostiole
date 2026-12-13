@@ -436,7 +436,8 @@ type Glance struct {
 // never takes the store's lock, so one that runs for minutes does not hold it
 // up. Anything else holds the engine's lock for a moment, which a glance
 // waits out. When one holds it for longer, the answer is read from the files
-// alone and knows nothing of an apply awaiting its confirm.
+// and from the apply awaiting its confirm, which is kept apart from the lock
+// for this.
 func (e *Engine) Glance() Glance {
 	timeout := time.NewTimer(glanceWait)
 	defer timeout.Stop()
@@ -446,7 +447,7 @@ func (e *Engine) Glance() Glance {
 		}
 		select {
 		case <-timeout.C:
-			return e.look(nil)
+			return e.look(e.pendingRef.Load())
 		case <-time.After(glancePoll):
 		}
 	}
