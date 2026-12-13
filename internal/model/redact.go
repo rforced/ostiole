@@ -39,16 +39,21 @@ func (c *Config) Redacted() *Config {
 		if in.PPPoE != nil {
 			in.PPPoE.Password = ""
 		}
+		if in.Tailscale != nil {
+			in.Tailscale.LoginServer = RedactURL(in.Tailscale.LoginServer)
+		}
 	}
 	for i := range out.Crons {
 		out.Crons[i].Passphrase = ""
 	}
+	out.Backup.Remote.Endpoint = RedactURL(out.Backup.Remote.Endpoint)
 	out.Backup.Remote.Secret = ""
 	out.Backup.Remote.Passphrase = ""
 	// The key id names the account the bucket belongs to, which a shared
 	// backup has no business carrying either.
 	out.Backup.Remote.KeyID = ""
 	for i := range out.ACME.Accounts {
+		out.ACME.Accounts[i].Directory = RedactURL(out.ACME.Accounts[i].Directory)
 		out.ACME.Accounts[i].PrivateKey = ""
 		out.ACME.Accounts[i].EABKeyID = ""
 		out.ACME.Accounts[i].EABHMAC = ""

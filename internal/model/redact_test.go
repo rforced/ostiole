@@ -19,6 +19,15 @@ var redactExempt = []string{
 	"Interfaces[].IPv6.Token",
 }
 
+// urlFields are URL fields whose names do not end in "URL". A URL field
+// whose name does not end in "URL" has to be listed here so
+// TestRedactedHidesCredentialsInURLs covers it.
+var urlFields = []string{
+	"Backup.Remote.Endpoint",
+	"ACME.Accounts[].Directory",
+	"Interfaces[].Tailscale.LoginServer",
+}
+
 func TestRedactedBlanksEverySecret(t *testing.T) {
 	cfg := &Config{}
 	filled := fillSecrets(t, reflect.ValueOf(cfg).Elem(), "", nil)
@@ -64,22 +73,38 @@ func TestRedactedBlanksProviderSecrets(t *testing.T) {
 }
 
 // A list's URL may carry the key to a private feed. Every field named
-// like a URL is walked, so one added later is checked too.
+// like a URL and every path in urlFields is walked, so one added later
+// is checked too.
 func TestRedactedHidesCredentialsInURLs(t *testing.T) {
 	t.Parallel()
 	const credentialed = "https://alice:hunter2@lists.example.com/{country}.txt?licence_key=abc123&api-token=def456&edition=lite"
 	cfg := &Config{Aliases: []Alias{{Name: "feed", Type: AliasHosts, Entries: []string{"192.0.2.1", credentialed}}}}
 	filled := walkURLs(reflect.ValueOf(cfg).Elem(), "", nil, credentialed)
-	if len(filled) < 8 {
+	if len(filled) < 11 {
 		t.Fatalf("filled %v; the walk is broken", filled)
+	}
+	for _, path := range urlFields {
+		if !slices.Contains(filled, path) {
+			t.Fatalf("urlFields entry %s was not filled; filled %v", path, filled)
+		}
 	}
 	redacted := cfg.Redacted()
 	for _, path := range walkURLs(reflect.ValueOf(redacted).Elem(), "", nil, "") {
 		t.Errorf("Redacted() left a credential in %s", path)
 	}
-	want := []string{"192.0.2.1", "https://lists.example.com/{country}.txt?licence_key=&api-token=&edition=lite"}
+	const wantURL = "https://lists.example.com/{country}.txt?licence_key=&api-token=&edition=lite"
+	want := []string{"192.0.2.1", wantURL}
 	if got := redacted.Aliases[0].Entries; !slices.Equal(got, want) {
 		t.Errorf("alias entries = %q, want %q", got, want)
+	}
+	for name, got := range map[string]string{
+		"Backup.Remote.Endpoint":              redacted.Backup.Remote.Endpoint,
+		"ACME.Accounts[0].Directory":          redacted.ACME.Accounts[0].Directory,
+		"Interfaces[0].Tailscale.LoginServer": redacted.Interfaces[0].Tailscale.LoginServer,
+	} {
+		if got != wantURL {
+			t.Errorf("%s = %q, want %q", name, got, wantURL)
+		}
 	}
 	if cfg.Aliases[0].Entries[1] != credentialed {
 		t.Error("redacting changed the configuration it copied")
@@ -104,8 +129,9 @@ func TestRedactURLLeavesAPlainURLAsWritten(t *testing.T) {
 	}
 }
 
-// walkURLs sets every string field named like a URL to set, or with set
-// empty returns the paths of those still holding a credential.
+// walkURLs sets every URL string field to set, or with set empty returns
+// the paths of those still holding a credential. A URL field whose name
+// does not end in "URL" has to be listed in urlFields.
 func walkURLs(v reflect.Value, path string, seen []reflect.Type, set string) []string {
 	var out []string
 	switch v.Kind() {
@@ -130,13 +156,15 @@ func walkURLs(v reflect.Value, path string, seen []reflect.Type, set string) []s
 			if !f.IsExported() {
 				continue
 			}
-			p := path + "." + f.Name
-			if f.Type.Kind() == reflect.String && strings.HasSuffix(f.Name, "URL") {
+			p := join(path, f.Name)
+			if f.Type.Kind() == reflect.String && (strings.HasSuffix(f.Name, "URL") || slices.Contains(urlFields, p)) {
 				switch {
 				case set != "":
 					v.Field(i).SetString(set)
 					out = append(out, p)
-				case strings.ContainsAny(v.Field(i).String(), "@") || strings.Contains(v.Field(i).String(), "abc123") ||
+				case strings.ContainsAny(v.Field(i).String(), "@") ||
+					strings.Contains(v.Field(i).String(), "hunter2") ||
+					strings.Contains(v.Field(i).String(), "abc123") ||
 					strings.Contains(v.Field(i).String(), "def456"):
 					out = append(out, p)
 				}
