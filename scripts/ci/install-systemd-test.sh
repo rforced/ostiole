@@ -890,7 +890,31 @@ EOF
 		check-update </dev/null >/tmp/ts-check2.log 2>&1 || rc=$?
 	case "$rc" in 0 | 100) ;; *) cat /tmp/ts-check2.log; fail "dnf check-update could not read the repository after the kill (exit $rc)" ;; esac
 	! grep -q 'Is this ok' /tmp/ts-check2.log || { cat /tmp/ts-check2.log; fail "a check asked about a key after the recovery"; }
-	rm -rf "$rot"
+
+	step "a key that only ends like Tailscale's is left in the rpm keyring when the earlier key is forgotten"
+	# rpm 6 names a key by its whole fingerprint, so another key with the same
+	# last 8 hex is not Tailscale's. A stand-in for rpm lists one more key of
+	# that kind, and writes down any request to remove it.
+	fake=$(mktemp -d)
+	cat >"$fake/rpm" <<EOF
+#!/bin/sh
+case "\$*" in
+*'%{RELEASE}'*)
+	$(command -v rpm) "\$@"
+	printf 'gpg-pubkey-1111111111111111111111111111111111957f5868-aaaaaaaa\t1111111111111111111111111111111111957f5868\tAnother key <another@example.com> public key\n'
+	;;
+'-e gpg-pubkey-1111'*) echo "\$2" >>$fake/asked ;;
+*) exec $(command -v rpm) "\$@" ;;
+esac
+EOF
+	chmod +x "$fake/rpm"
+	swap_in_old_key
+	PATH="$fake:$PATH" OSTIOLE_TAILSCALE=repo OSTIOLE_NO_DOWNLOAD=1 OSTIOLE_IGNORE_KERNEL=1 \
+		sh /tmp/install.sh </dev/null >/tmp/ts-fake.log 2>&1 ||
+		{ cat /tmp/ts-fake.log; fail "the repo job failed beside a key that only ends like Tailscale's"; }
+	[ ! -s "$fake/asked" ] || fail "the repo job removed $(cat "$fake/asked"), which is not Tailscale's key: it only ends in the same 8 hex"
+	! rpm_summaries | grep -qF 'rotation-test@example.com' || fail "the earlier key is still in the rpm keyring"
+	rm -rf "$fake" "$rot"
 	;;
 apt-get)
 	step "a rotated key is replaced, and apt reads the repository again"

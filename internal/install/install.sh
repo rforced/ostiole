@@ -745,13 +745,17 @@ tailscale_suite() {
 
 # tailscale_rpm_forget removes Tailscale's keys from the rpm keyring: any
 # that carry its name, which finds an earlier key, and the pinned one by its
-# key id (the fingerprint's last 8 hex, which rpm 4 gives as the version and
-# rpm 6 ends it with), which finds it whatever user id it has.
+# key id (the fingerprint's last 8 hex, which rpm 4 gives as the version),
+# which finds it whatever user id it has. rpm 6 gives the whole fingerprint
+# as the version, and all of it is compared: a key with the same last 8 hex
+# is somebody else's.
 tailscale_rpm_forget() {
-	ts_keyid="$(printf '%s' "$TAILSCALE_KEY_FPR" | tail -c 8 | tr 'A-F' 'a-f')"
+	ts_fpr="$(printf '%s' "$TAILSCALE_KEY_FPR" | tr 'A-F' 'a-f')"
+	ts_keyid="$(printf '%s' "$ts_fpr" | tail -c 8)"
 	for ts_key in $(rpm -qa 'gpg-pubkey*' --qf '%{NAME}-%{VERSION}-%{RELEASE}\t%{VERSION}\t%{SUMMARY}\n' 2>/dev/null |
-		awk -F'\t' -v id="$ts_keyid" -v name="$TS_KEY_NAME" '
-			index($3, name) || (length($2) >= 8 && tolower(substr($2, length($2) - 7)) == id) { print $1 }'); do
+		awk -F'\t' -v id="$ts_keyid" -v fpr="$ts_fpr" -v name="$TS_KEY_NAME" '
+			index($3, name) ||
+			(length($2) >= length(fpr) ? tolower($2) == fpr : length($2) >= 8 && tolower(substr($2, length($2) - 7)) == id) { print $1 }'); do
 		rpm -e "$ts_key" >/dev/null 2>&1 || return 1
 	done
 }
