@@ -189,6 +189,30 @@ func TestSaveRejectsInvalid(t *testing.T) {
 	}
 }
 
+// Only a failure to prune comes after the new state is written, so only it
+// is marked: a save that failed on anything earlier, even with the same files
+// already in place, is not one that took effect.
+func TestOnlyAPruneFailureIsMarkedAsOneAfterTheSaveTookEffect(t *testing.T) {
+	t.Parallel()
+	s := New(t.TempDir())
+	if _, err := s.Save(starter("one"), "rs", Author{By: alice}); err != nil {
+		t.Fatal(err)
+	}
+	// A directory where the records go fails the write of them, as it does
+	// for root.
+	path := filepath.Join(s.Dir, AppliedFile)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.Save(starter("one"), "rs", Author{By: alice})
+	if err == nil || errors.Is(err, ErrPruneFailed) {
+		t.Errorf("Save = %v, want an error that is not ErrPruneFailed", err)
+	}
+}
+
 func TestPruneKeepsNewest(t *testing.T) {
 	t.Parallel()
 	s := New(t.TempDir())

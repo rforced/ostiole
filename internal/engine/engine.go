@@ -958,7 +958,7 @@ func (e *Engine) save(id string, cfg *model.Config, plan *Plan, before network.F
 	archived, err := e.store.Save(cfg, plan.Ruleset, author)
 	pruned := ""
 	if err != nil {
-		if !e.landed(cfg, plan) {
+		if !errors.Is(err, store.ErrPruneFailed) {
 			e.unmarkConfirmed(id)
 			return archived, "", err
 		}
@@ -967,7 +967,7 @@ func (e *Engine) save(id string, cfg *model.Config, plan *Plan, before network.F
 		// the history could not be pruned. Answering that nothing was saved
 		// would be wrong, and a removal ordered by the commit would follow.
 		e.log.Warn("the configuration is saved, but its history could not be pruned", "err", err)
-		pruned = "the saved history could not be pruned: " + err.Error()
+		pruned = err.Error()
 	}
 	e.saveRendered(plan)
 	// The kernel runs a confirmed ruleset again, so neither note applies.
@@ -982,17 +982,6 @@ func (e *Engine) save(id string, cfg *model.Config, plan *Plan, before network.F
 	// still there.
 	e.clearRecord()
 	return archived, joinNotes(pruned, told), nil
-}
-
-// landed reports whether a Save that failed had written the configuration
-// and its ruleset all the same, which is what a commit is.
-func (e *Engine) landed(cfg *model.Config, plan *Plan) bool {
-	saved, err := e.store.Load()
-	if err != nil || digest(saved) != digest(cfg) {
-		return false
-	}
-	ruleset, err := e.store.LoadRuleset()
-	return err == nil && ruleset == plan.Ruleset
 }
 
 // joinNotes joins what an audit event says, leaving out what is empty.

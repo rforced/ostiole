@@ -59,6 +59,11 @@ var ErrNotFound = errors.New("no configuration found")
 // configuration: a crash came between the two renames of a Save.
 var ErrStaleRuleset = errors.New("the saved ruleset belongs to another configuration")
 
+// ErrPruneFailed wraps what Save returns when the configuration and its
+// ruleset were written and only the old revisions could not be pruned. The
+// save took effect.
+var ErrPruneFailed = errors.New("the saved history could not be pruned")
+
 // rulesetNote heads a saved ruleset with the SHA-256 of the config.json
 // saved with it. nft reads it as a comment.
 const rulesetNote = "# config.json sha256 "
@@ -240,7 +245,8 @@ type appliedFile struct {
 // Save archives the current configuration as a revision, then atomically
 // writes cfg and ruleset as the new current state, recorded as applied by
 // author. The returned revision is the archived previous config, or nil on
-// first save.
+// first save. A failure to prune the old revisions comes after the new state
+// is written and is ErrPruneFailed; any other error means it was not.
 func (s *Store) Save(cfg *model.Config, ruleset string, author Author) (*Revision, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -298,7 +304,7 @@ func (s *Store) Save(cfg *model.Config, ruleset string, author Author) (*Revisio
 		archived.Applied = records.Revisions[archived.ID]
 	}
 	if err := s.prune(cfg.System.RevisionsKept()); err != nil {
-		return archived, err
+		return archived, fmt.Errorf("%w: %w", ErrPruneFailed, err)
 	}
 	return archived, nil
 }

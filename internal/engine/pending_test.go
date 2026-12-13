@@ -1409,6 +1409,53 @@ func TestACommitWhoseHistoryCannotBePrunedStillCommits(t *testing.T) {
 	}
 }
 
+// Applying the files that are already saved again is not a commit when the
+// save fails on something other than the history: nothing was written for
+// this apply, and the record must not read as a confirmed one.
+func TestASaveThatFailsBeforeItWritesIsNotACommitEvenOverTheSameFiles(t *testing.T) {
+	t.Parallel()
+	e, svc, st := committingEngine(t)
+	ctx := context.Background()
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// A directory where the records of who applied what go fails their
+	// write, as it does for root.
+	path := filepath.Join(st.Dir, store.AppliedFile)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, apply := range map[string]func() error{
+		"an apply without a window": func() error {
+			_, err := e.Apply(ctx, cfg("saved"), ApplyOptions{})
+			return err
+		},
+		"a confirm": func() error {
+			if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+				return err
+			}
+			_, err := e.Confirm(ctx, alice)
+			return err
+		},
+	} {
+		if err := apply(); err == nil || strings.Contains(err.Error(), "pruned") {
+			t.Errorf("%s: %v, want the save's own error", name, err)
+		}
+		if r := readRecordOf(t, st); r.Confirmed {
+			t.Errorf("%s: the record stayed marked as confirmed", name)
+		}
+		if got := len(svc.calls()); got != 1 {
+			t.Errorf("%s: the services were told %d times, want only the first apply's", name, got)
+		}
+		if err := st.RemoveState(store.PendingFile); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // The record goes under the store's lock, once the services are told and
 // before anyone is woken: what OnCommit's function and the next look at the
 // store find is a router with nothing left to settle, and a process that
