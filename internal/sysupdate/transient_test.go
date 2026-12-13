@@ -458,6 +458,72 @@ func TestHostRunnerPassesOKStatusesToSystemd(t *testing.T) {
 	}
 }
 
+// ctxRunner is a Runner that tells the test what each command was asked with.
+type ctxRunner func(ctx context.Context, line string) ([]byte, error)
+
+func (f ctxRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return f(ctx, strings.TrimSpace(name+" "+strings.Join(args, " ")))
+}
+
+// A check that runs out of time kills systemd-run, and the command goes on in
+// its unit: the unit is stopped before the lock goes, on a context that the
+// end of the check's does not reach.
+func TestHostRunnerStopsItsUnitWhenTheContextEnds(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var calls []string
+	var stopLive, stopLimited bool
+	inner := ctxRunner(func(c context.Context, line string) ([]byte, error) {
+		calls = append(calls, line)
+		switch {
+		case strings.HasPrefix(line, "systemd-run"):
+			cancel()
+			return nil, context.Canceled
+		case strings.HasPrefix(line, "systemctl stop"):
+			_, stopLimited = c.Deadline()
+			stopLive = c.Err() == nil
+		}
+		return nil, nil
+	})
+	h := hostRunner{inner: inner, seq: &cmdSeq}
+	if _, err := h.Run(ctx, "dnf", "check-update"); err == nil {
+		t.Error("a command that was cut short reported no error")
+	}
+	var stopped string
+	for _, c := range calls {
+		if strings.HasPrefix(c, "systemctl stop ") {
+			stopped = strings.TrimPrefix(c, "systemctl stop ")
+		}
+	}
+	unit := ""
+	for _, a := range strings.Fields(calls[0]) {
+		if v, ok := strings.CutPrefix(a, "--unit="); ok {
+			unit = v
+		}
+	}
+	if unit == "" || stopped != unit+".service" {
+		t.Errorf("stopped %q, want the unit %q systemd-run was given:\n%s", stopped, unit, strings.Join(calls, "\n"))
+	}
+	if !stopLive || !stopLimited {
+		t.Errorf("the stop ran on a context that is done (%v) or has no time limit (%v)", !stopLive, !stopLimited)
+	}
+
+	// A command that ended with its context alive is not stopped.
+	calls = nil
+	if _, err := (hostRunner{inner: ctxRunner(func(_ context.Context, line string) ([]byte, error) {
+		calls = append(calls, line)
+		return nil, nil
+	}), seq: &cmdSeq}).Run(t.Context(), "dnf", "check-update"); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range calls {
+		if strings.HasPrefix(c, "systemctl stop") {
+			t.Errorf("a command that finished was stopped: %s", c)
+		}
+	}
+}
+
 type argvRecorder struct{ calls []string }
 
 func (a *argvRecorder) Run(_ context.Context, name string, args ...string) ([]byte, error) {

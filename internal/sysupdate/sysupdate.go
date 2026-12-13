@@ -145,6 +145,9 @@ type hostRunner struct {
 // commandTag marks the journal entries that are a command's own output.
 const commandTag = "ostiole-cmd"
 
+// cmdStopTimeout bounds the stop of a command whose context ended.
+const cmdStopTimeout = 10 * time.Second
+
 // Run implements Runner.
 func (h hostRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	return h.RunOK(ctx, nil, name, args...)
@@ -169,6 +172,14 @@ func (h hostRunner) RunOK(ctx context.Context, ok []int, name string, args ...st
 		"--setenv=LC_ALL=C", "--setenv=LANG=C", "--setenv=DEBIAN_FRONTEND=noninteractive",
 		"--", name)
 	said, runErr := h.inner.Run(ctx, "systemd-run", append(argv, args...)...)
+	if ctx.Err() != nil {
+		// systemd-run was killed with its context, and the command runs on in
+		// its unit. A check holds the package manager lock until it returns,
+		// so the command must not outlast it.
+		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cmdStopTimeout)
+		_, _ = h.inner.Run(stopCtx, "systemctl", "stop", unit+".service")
+		cancel()
+	}
 
 	// journald writes when it gets round to it, and the command has
 	// already exited, so ask it to catch up before reading.
