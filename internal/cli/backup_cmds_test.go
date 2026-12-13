@@ -252,3 +252,98 @@ func epochOf(t *testing.T, dir string) string {
 	}
 	return f.Epoch
 }
+
+func TestRestorePreviewStripsControlCharacters(t *testing.T) {
+	g := aiRouter(t)
+	cfg := model.Starter(model.StarterOptions{Hostname: "gateway", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	cfg.Aliases = []model.Alias{{
+		Name:    "bad\x1b[31m\u202ealias",
+		Type:    model.AliasHosts,
+		Entries: []string{"192.0.2.10"},
+	}}
+	a, err := backup.Create(cfg, backup.Options{
+		Hostname: "gw\x1b[2J\u202e",
+		Ostiole:  "v1\x1b[31m",
+		Note:     "hi\x1b[1m\u202enote",
+		Redact:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := a.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "escape.json")
+	if err := os.WriteFile(file, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := runCmd(t, newRestoreCmd(g), file)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if strings.ContainsAny(out, "\x1b\u202e") {
+		t.Errorf("output kept control or format runes: %q", out)
+	}
+	for _, want := range []string{
+		"backup of gw[2J taken ",
+		" by ostiole v1[31m",
+		"note: hi[1mnote",
+		"aliases[bad[31malias]",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestRestoreErrorStripsControlCharacters(t *testing.T) {
+	g := aiRouter(t)
+	cfg := model.Starter(model.StarterOptions{Hostname: "gateway", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	cfg.DNSProviders = []model.DNSProvider{{ID: "p", Kind: "cloudflare", Settings: map[string]string{"\x1b[31mBOOM": "x"}}}
+	a, err := backup.Create(cfg, backup.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := a.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "invalid.json")
+	if err := os.WriteFile(file, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = runCmd(t, newRestoreCmd(g), file)
+	if err == nil {
+		t.Fatal("restore accepted an invalid backup")
+	}
+	if !strings.Contains(err.Error(), "BOOM") || strings.ContainsRune(err.Error(), 0x1b) {
+		t.Errorf("error = %q, want the key without its escape", err)
+	}
+}
+
+func TestRestoreApplyErrorStripsControlCharacters(t *testing.T) {
+	g := aiRouter(t)
+	cfg := model.Starter(model.StarterOptions{Hostname: "gateway", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	cfg.DNSProviders = []model.DNSProvider{{ID: "p", Kind: "cloudflare", Settings: map[string]string{"token": "x", "\x1b[31mBOOM": "x"}}}
+	a, err := backup.Create(cfg, backup.Options{Redact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := a.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "redacted-invalid.json")
+	if err := os.WriteFile(file, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = runCmd(t, newRestoreCmd(g), file, "--apply", "--yes")
+	if err == nil {
+		t.Fatal("restore applied an invalid backup")
+	}
+	if !strings.Contains(err.Error(), "BOOM") || strings.ContainsRune(err.Error(), 0x1b) {
+		t.Errorf("error = %q, want the key without its escape", err)
+	}
+}

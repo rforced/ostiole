@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -171,9 +172,9 @@ on anyway.`,
 			out := cmd.OutOrStdout()
 			s := archive.Summary()
 			fmt.Fprintf(out, "backup of %s taken %s by ostiole %s\n",
-				orDash(s.Hostname), s.CreatedAt.Format(time.RFC3339), orDash(s.Ostiole))
-			if s.Note != "" {
-				fmt.Fprintf(out, "note: %s\n", s.Note)
+				orDash(safePrint(s.Hostname)), s.CreatedAt.Format(time.RFC3339), orDash(safePrint(s.Ostiole)))
+			if note := safePrint(s.Note); note != "" {
+				fmt.Fprintf(out, "note: %s\n", note)
 			}
 			fmt.Fprintf(out, "%d zones, %d interfaces, %d rules, %d aliases, %d gateways, %d accounts\n",
 				s.Zones, s.Interfaces, s.Rules, s.Aliases, s.Gateways, s.Users)
@@ -259,6 +260,13 @@ on anyway.`,
 	cmd.Flags().DurationVar(&timeout, "confirm-timeout", 60*time.Second, "how long to wait for confirmation before reverting")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "commit immediately without a confirmation window")
 	cmd.Flags().BoolVar(&allowLockout, "allow-lockout", false, allowLockoutHelp)
+	run := cmd.RunE
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		if err := run(cmd, args); err != nil {
+			return printableError{err}
+		}
+		return nil
+	}
 	return cmd
 }
 
@@ -459,9 +467,33 @@ func printChanges(cmd *cobra.Command, changes []diff.Change) {
 	}
 	fmt.Fprintf(out, "\n%d difference(s):\n", len(changes))
 	for _, c := range changes {
-		fmt.Fprintln(out, "  "+c.String())
+		fmt.Fprintln(out, "  "+safePrint(c.String()))
 	}
 }
+
+func safePrint(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return -1
+	}, s)
+}
+
+// printableError keeps what a backup file wrote into an error, such as a
+// settings key in a validation path, from reaching the terminal as escapes.
+type printableError struct{ err error }
+
+func (e printableError) Error() string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || unicode.IsPrint(r) {
+			return r
+		}
+		return -1
+	}, e.err.Error())
+}
+
+func (e printableError) Unwrap() error { return e.err }
 
 func orDash(s string) string {
 	if s == "" {
