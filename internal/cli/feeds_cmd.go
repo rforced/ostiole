@@ -89,13 +89,9 @@ func fetchedOf(s feeds.Status) string {
 	return s.FetchedAt.Local().Format(time.RFC3339)
 }
 
-// noteOf leads with what the firewall holds, which outweighs a late fetch.
+// noteOf leaves out what a push did: only the daemon, which pushes, knows.
 func noteOf(s feeds.Status) string {
 	switch {
-	case s.LoadError != "":
-		return "not updated in the firewall: " + s.LoadError
-	case s.NotLoaded:
-		return "not in the firewall"
 	case s.LastError != "":
 		return s.LastError
 	case s.Stale:

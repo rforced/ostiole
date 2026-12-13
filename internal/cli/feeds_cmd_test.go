@@ -6,7 +6,7 @@ import (
 	"ostiole/internal/feeds"
 )
 
-func TestTheAliasesTableSaysWhatTheFirewallHolds(t *testing.T) {
+func TestTheAliasesTableSaysWhatIsFetched(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
 		s             feeds.Status
@@ -14,8 +14,7 @@ func TestTheAliasesTableSaysWhatTheFirewallHolds(t *testing.T) {
 	}{
 		{feeds.Status{Entries: 3}, "not fetched", ""},
 		{feeds.Status{Known: true, Entries: 3, Stale: true}, "3", "stale"},
-		{feeds.Status{Known: true, LastError: "timed out", NotLoaded: true}, "0", "not in the firewall"},
-		{feeds.Status{Known: true, LoadError: "Error: refused", NotLoaded: true, LastError: "timed out"}, "0", "not updated in the firewall: Error: refused"},
+		{feeds.Status{Known: true, LastError: "timed out"}, "0", "timed out"},
 	} {
 		if got := entriesOf(c.s); got != c.entries {
 			t.Errorf("%+v: entries %q, want %q", c.s, got, c.entries)
