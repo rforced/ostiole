@@ -1474,6 +1474,83 @@ func (s *stuckUnit) Run(_ context.Context, name string, args ...string) ([]byte,
 	return nil, nil
 }
 
+// blinkUnit is systemd for the real package manager: the install unit has
+// ended and waits to be collected, and the first question about it fails.
+type blinkUnit struct {
+	mu    sync.Mutex
+	reads int
+	there bool
+	calls []string
+}
+
+func (b *blinkUnit) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.calls = append(b.calls, name+" "+strings.Join(args, " "))
+	switch {
+	case name == "journalctl":
+		return []byte("installed tailscale\n"), nil
+	case name != "systemctl":
+	case args[0] == "show" && args[1] == InstallUnit:
+		if b.reads++; b.reads == 1 {
+			return nil, errors.New("exit status 1")
+		}
+		if b.there {
+			return []byte("LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=abc123\nJob=\n"), nil
+		}
+		return []byte("LoadState=not-found\nActiveState=inactive\nSubState=dead\nJob=\n"), nil
+	case args[0] == "show":
+		return []byte("LoadState=not-found\nActiveState=inactive\nSubState=dead\nJob=\n"), nil
+	case args[0] == "stop" && args[1] == InstallUnit:
+		b.there = false
+	}
+	return nil, nil
+}
+
+// A job unit that ended while no daemon collected it, which attach could not
+// read and a start then can, is left for the next attach: its run is collected
+// and audited once, and nothing is started over it.
+func TestAnEndedUnitAStartFindsIsLeftForTheNextAttach(t *testing.T) {
+	// Not parallel: the package manager looks for systemd on PATH.
+	bin := t.TempDir()
+	for _, name := range []string{"systemd-run", "systemctl"} {
+		if err := os.WriteFile(filepath.Join(bin, name), nil, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	g := newRig(t)
+	unit := &blinkUnit{there: true}
+	g.r.Jobs = FromManager(sysupdate.New(sysupdate.Options{
+		PackageManager: "dnf", StateDir: t.TempDir(), Run: unit, Root: true, Direct: true,
+		Log: slog.New(slog.DiscardHandler),
+	}))
+	o := g.order("alice")
+	started := o.At.Add(time.Second)
+	o.Started = &started
+	g.write(services.TailscaleOrders{Install: o})
+
+	g.pass()
+	if g.r.tracking() {
+		t.Fatal("a unit that could not be read was attached")
+	}
+	g.advance(busyRetry)
+	g.pass()
+	g.ended(InstallUnit)
+	unit.mu.Lock()
+	calls := slices.Clone(unit.calls)
+	unit.mu.Unlock()
+	if slices.ContainsFunc(calls, func(c string) bool { return strings.HasPrefix(c, "systemd-run") }) {
+		t.Errorf("a job was started over the ended unit:\n%s", strings.Join(calls, "\n"))
+	}
+	if ev := g.events(); len(ev) != 1 || ev[0].Action != audit.TailscaleInstall || ev[0].Target != "alice" || ev[0].Detail != "ok" {
+		t.Errorf("events = %+v, want the ended run's result", ev)
+	}
+	if o := g.orders(); !o.Empty() {
+		t.Errorf("orders = %+v, want the finished one dropped", o)
+	}
+}
+
 // waited waits for the runner's wait on a unit to return, with the job
 // finished or left for the next pass.
 func (g *rig) waited(unit string) {

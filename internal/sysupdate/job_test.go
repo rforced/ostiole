@@ -777,6 +777,37 @@ func TestAJobWhoseUnitCannotBeReadAtStartIsRefusedAsBusy(t *testing.T) {
 	}
 }
 
+// A job unit that has ended and that nobody collected holds a run's result. A
+// start leaves it for AttachJob, which reads and clears it, rather than
+// clearing it and losing that run.
+func TestAStartLeavesAnEndedJobUnitToBeCollected(t *testing.T) {
+	for name, ended := range map[string]string{"exited": unitExited, "failed": unitFailed} {
+		t.Run(name, func(t *testing.T) {
+			m, run := jobManager(t)
+			run.say(showOf(installUnit), ended)
+			if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); !errors.Is(err, ErrManagerBusy) {
+				t.Errorf("StartJob over the ended unit = %v, want ErrManagerBusy", err)
+			}
+			if run.ranMatching("systemctl stop") || run.ranMatching("systemd-run") {
+				t.Errorf("the ended unit was cleared or started over:\n%s", run.transcript())
+			}
+			if m.Busy(t.Context()) {
+				t.Error("the claim was kept after the refusal")
+			}
+			job, ok := m.AttachJob(t.Context(), installUnit)
+			if !ok {
+				t.Fatal("the ended unit was not attached")
+			}
+			if _, err := job.Wait(t.Context()); errors.Is(err, ErrUnitUnreadable) {
+				t.Fatalf("Wait = %v", err)
+			}
+			if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); err != nil {
+				t.Errorf("StartJob once the unit was collected: %v", err)
+			}
+		})
+	}
+}
+
 // systemd-run can fail after it queued the unit. When the unit cannot be read
 // after it, the start may have been queued, and the refusal says so.
 func TestAJobWhoseStartMayHaveBeenQueuedSaysSo(t *testing.T) {

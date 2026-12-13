@@ -34,9 +34,10 @@ type Job struct {
 }
 
 // jobUnit is the unit a job of this name runs in. It shares the systemd
-// plumbing of the update unit.
+// plumbing of the update unit, except that a run that has ended is left for
+// AttachJob to collect rather than cleared by the next start.
 func (m *Manager) jobUnit(unit string) transient {
-	return transient{unit: unit, run: m.unit.run, poll: m.unit.poll, ask: m.unit.ask}
+	return transient{unit: unit, run: m.unit.run, poll: m.unit.poll, ask: m.unit.ask, keep: true}
 }
 
 // guardActive reports whether a guarded unit is running. A unit systemd does
@@ -120,8 +121,9 @@ func checkJobUnit(unit string) error {
 
 // StartJob runs argv in the named transient unit and claims the package
 // manager. ErrBusy while an update runs, ErrManagerBusy while a job, a guarded
-// unit or another process's claim holds it, and the error itself where the
-// lock for it cannot be had. Waiting for the result is Job.Wait's.
+// unit or another process's claim holds it, or the unit holds a run that has
+// ended and is not collected yet, and the error itself where the lock for it
+// cannot be had. Waiting for the result is Job.Wait's.
 func (m *Manager) StartJob(ctx context.Context, unit string, argv []string, timeout time.Duration) (*Job, error) {
 	switch {
 	case !m.root:

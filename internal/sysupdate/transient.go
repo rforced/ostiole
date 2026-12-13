@@ -30,6 +30,9 @@ type transient struct {
 	// ask bounds each command a job's Wait runs once the run has ended: zero
 	// is guardTimeout.
 	ask time.Duration
+	// keep leaves a unit that has ended to whoever collects it: start refuses
+	// it rather than clearing it, which would lose its result.
+	keep bool
 }
 
 // result is how a transient run ended.
@@ -69,7 +72,8 @@ func (t transient) start(ctx context.Context, argv []string, timeout time.Durati
 	// nobody collected — the daemon was restarted by the upgrade it was
 	// running, or the console ran one — is still registered, and
 	// systemd-run refuses to start a second unit by that name. A finished
-	// one is cleared; one still running is somebody else's transaction.
+	// one is cleared, unless keep leaves it to be collected; one still
+	// running is somebody else's transaction.
 	// A failed read is not "no such unit": systemd-run would refuse a name
 	// still in use, and the read after that refusal would take the old unit
 	// for the new command. For the same reason the clear is read back before
@@ -79,8 +83,11 @@ func (t transient) start(ctx context.Context, argv []string, timeout time.Durati
 		return fmt.Errorf("%w: %s: %w", ErrUnitUnreadable, t.unit, err)
 	}
 	if st.Known {
-		if st.Active {
+		switch {
+		case st.Active:
 			return fmt.Errorf("%w: %s is still running", ErrBusy, t.unit)
+		case t.keep:
+			return fmt.Errorf("%w: %s has ended and is not collected yet", ErrBusy, t.unit)
 		}
 		t.clear(ctx)
 		st, err = t.read(ctx)
