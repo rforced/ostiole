@@ -912,8 +912,9 @@ dnf)
 
 	step "a repo job killed while dnf fetches the repository leaves a key file that is not the release's, so the next one runs"
 	# A reboot or the job's timeout kills it with no cleanup. A stand-in for
-	# dnf kills the script when it is asked for the makecache.
-	cut=$(mktemp -d)
+	# dnf kills the script when it is asked for the makecache. /tmp is
+	# mounted noexec, so a stand-in there would never run.
+	cut=$(mktemp -d -p /var/tmp)
 	cat >"$cut/dnf" <<EOF
 #!/bin/sh
 case " \$* " in *" makecache "*) kill -KILL \$PPID; exit 1 ;; esac
@@ -941,9 +942,10 @@ EOF
 	# rpm 6 names a key by its whole fingerprint, so another key with the same
 	# last 8 hex is not Tailscale's. A stand-in for rpm lists one more key of
 	# that kind, and writes down any request to remove it.
-	fake=$(mktemp -d)
+	fake=$(mktemp -d -p /var/tmp)
 	cat >"$fake/rpm" <<EOF
 #!/bin/sh
+echo ran >>$fake/ran
 case "\$*" in
 *'%{RELEASE}'*)
 	$(command -v rpm) "\$@"
@@ -958,6 +960,7 @@ EOF
 	PATH="$fake:$PATH" OSTIOLE_TAILSCALE=repo OSTIOLE_NO_DOWNLOAD=1 OSTIOLE_IGNORE_KERNEL=1 \
 		sh /tmp/install.sh </dev/null >/tmp/ts-fake.log 2>&1 ||
 		{ cat /tmp/ts-fake.log; fail "the repo job failed beside a key that only ends like Tailscale's"; }
+	[ -s "$fake/ran" ] || fail "the stand-in for rpm never ran"
 	[ ! -s "$fake/asked" ] || fail "the repo job removed $(cat "$fake/asked"), which is not Tailscale's key: it only ends in the same 8 hex"
 	! rpm_summaries | grep -qF 'rotation-test@example.com' || fail "the earlier key is still in the rpm keyring"
 	rm -rf "$fake" "$rot"
