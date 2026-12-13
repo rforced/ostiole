@@ -380,6 +380,8 @@ func TestTailscalePackageSentences(t *testing.T) {
 		{Event{Action: TailscaleRemove, Detail: "not attempted"}, "Removed Tailscale's package, without telling the tailnet: remove the machine in its admin console"},
 		{Event{Action: TailscaleRemove, Target: "alice", Detail: "failed: no route to host"}, "Removed Tailscale's package, ordered by alice, but could not sign the router out (no route to host): remove the machine in the tailnet's admin console"},
 		{Event{Action: TailscaleRemove, Target: "alice", Detail: "error: the package manager refused"}, "Could not remove Tailscale's package: the package manager refused"},
+		{Event{Action: TailscaleLogin}, "Signed the router in to Tailscale"},
+		{Event{Action: TailscaleLogin, Detail: "error: invalid key: not found"}, "Could not sign the router in to Tailscale: invalid key: not found"},
 		{Event{Action: TailscaleRetry, By: Actor{Name: "alice", Kind: Account}}, "Asked for Tailscale's package job to be tried again"},
 		{Event{Action: TailscaleRetry, By: Actor{Name: "alice", Kind: Account}, Detail: "install"}, "Asked for Tailscale's package to be installed"},
 	} {

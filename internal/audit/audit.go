@@ -307,6 +307,9 @@ func (e *Event) Sentence() string {
 	case Capture:
 		return "Captured packets on " + t
 	case TailscaleLogin:
+		if why, failed := strings.CutPrefix(d, "error: "); failed {
+			return "Could not sign the router in to Tailscale: " + why
+		}
 		return "Signed the router in to Tailscale"
 	case TailscaleLogout:
 		return "Signed the router out of Tailscale"
