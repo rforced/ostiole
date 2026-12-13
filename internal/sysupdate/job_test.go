@@ -665,8 +665,8 @@ func TestAJobWhoseUnitCannotBeReadAtStartIsRefusedAsBusy(t *testing.T) {
 	broken := true
 	m.unit.run = &failingRunner{inner: run, fail: func(line string) bool { return broken && line == showOf(installUnit) }}
 
-	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); !errors.Is(err, ErrManagerBusy) || !errors.Is(err, ErrUnitUnreadable) {
-		t.Errorf("StartJob = %v, want ErrManagerBusy from ErrUnitUnreadable", err)
+	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); !errors.Is(err, ErrManagerBusy) || !errors.Is(err, ErrUnitUnreadable) || errors.Is(err, ErrMaybeQueued) {
+		t.Errorf("StartJob = %v, want ErrManagerBusy from ErrUnitUnreadable, with nothing queued", err)
 	}
 	if run.ranMatching("systemd-run") {
 		t.Errorf("a unit that could not be read was started over:\n%s", run.transcript())
@@ -678,6 +678,27 @@ func TestAJobWhoseUnitCannotBeReadAtStartIsRefusedAsBusy(t *testing.T) {
 	broken = false
 	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); err != nil {
 		t.Errorf("StartJob once systemd answers: %v", err)
+	}
+}
+
+// systemd-run can fail after it queued the unit. When the unit cannot be read
+// after it, the start may have been queued, and the refusal says so.
+func TestAJobWhoseStartMayHaveBeenQueuedSaysSo(t *testing.T) {
+	m, run := jobManager(t)
+	ran := false
+	m.unit.run = &failingRunner{inner: run, fail: func(line string) bool {
+		if strings.HasPrefix(line, "systemd-run --unit="+installUnit+" ") {
+			ran = true
+			return true
+		}
+		return ran && line == showOf(installUnit)
+	}}
+	_, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute)
+	if !errors.Is(err, ErrManagerBusy) || !errors.Is(err, ErrUnitUnreadable) || !errors.Is(err, ErrMaybeQueued) {
+		t.Errorf("StartJob = %v, want ErrManagerBusy from ErrUnitUnreadable, maybe queued", err)
+	}
+	if m.Busy(t.Context()) {
+		t.Error("the claim was kept after the refusal")
 	}
 }
 

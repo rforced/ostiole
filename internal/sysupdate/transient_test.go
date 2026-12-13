@@ -131,8 +131,8 @@ func TestStartFailsClosedWhenTheUnitCannotBeRead(t *testing.T) {
 
 	run := &fakeRunner{}
 	tr := transient{unit: TransientUnit, run: &failingRunner{inner: run, fail: func(line string) bool { return line == show }}}
-	if err := tr.start(t.Context(), argv, time.Minute); !errors.Is(err, ErrUnitUnreadable) {
-		t.Errorf("start with no answer = %v, want ErrUnitUnreadable", err)
+	if err := tr.start(t.Context(), argv, time.Minute); !errors.Is(err, ErrUnitUnreadable) || errors.Is(err, ErrMaybeQueued) {
+		t.Errorf("start with no answer = %v, want ErrUnitUnreadable with nothing queued", err)
 	}
 	if run.count() != 0 {
 		t.Errorf("a unit that could not be read was touched:\n%s", run.transcript())
@@ -148,8 +148,8 @@ func TestStartFailsClosedWhenTheUnitCannotBeRead(t *testing.T) {
 		}
 		return strings.HasPrefix(line, "systemd-run")
 	}}}
-	if err := tr.start(t.Context(), argv, time.Minute); !errors.Is(err, ErrUnitUnreadable) || errors.Is(err, errUnitStart) {
-		t.Errorf("start whose unit cannot be read after systemd-run failed = %v, want ErrUnitUnreadable", err)
+	if err := tr.start(t.Context(), argv, time.Minute); !errors.Is(err, ErrUnitUnreadable) || !errors.Is(err, ErrMaybeQueued) || errors.Is(err, errUnitStart) {
+		t.Errorf("start whose unit cannot be read after systemd-run failed = %v, want ErrUnitUnreadable, maybe queued", err)
 	}
 }
 
@@ -184,8 +184,8 @@ func TestStartDoesNotTakeAnOldUnitForTheNewCommandWhenTheClearFailed(t *testing.
 			}
 		}}, fail: func(line string) bool { return line == "systemctl stop "+TransientUnit }}}
 		err := tr.start(t.Context(), argv, time.Minute)
-		if !errors.Is(err, ErrUnitUnreadable) || errors.Is(err, errUnitStart) {
-			t.Errorf("start over the old unit (%s) = %v, want ErrUnitUnreadable", name, err)
+		if !errors.Is(err, ErrUnitUnreadable) || errors.Is(err, ErrMaybeQueued) || errors.Is(err, errUnitStart) {
+			t.Errorf("start over the old unit (%s) = %v, want ErrUnitUnreadable with nothing queued", name, err)
 		}
 		if run.ranMatching("systemd-run") {
 			t.Errorf("systemd-run ran over the old unit (%s):\n%s", name, run.transcript())
@@ -202,8 +202,8 @@ func TestStartDoesNotTakeAnOldUnitForTheNewCommandWhenTheClearFailed(t *testing.
 		reads++
 		return reads == 2
 	}}}
-	if err := tr.start(t.Context(), argv, time.Minute); !errors.Is(err, ErrUnitUnreadable) || errors.Is(err, errUnitStart) {
-		t.Errorf("start whose unit cannot be read after its clear = %v, want ErrUnitUnreadable", err)
+	if err := tr.start(t.Context(), argv, time.Minute); !errors.Is(err, ErrUnitUnreadable) || errors.Is(err, ErrMaybeQueued) || errors.Is(err, errUnitStart) {
+		t.Errorf("start whose unit cannot be read after its clear = %v, want ErrUnitUnreadable with nothing queued", err)
 	}
 	if run.ranMatching("systemd-run") {
 		t.Errorf("systemd-run ran over a unit that could not be read:\n%s", run.transcript())

@@ -187,8 +187,8 @@ type hold struct {
 	next      time.Time
 	err       string
 	order     orderKey
-	// queued is the order of a start refused because its unit could not be
-	// read: systemd may have queued the unit for it.
+	// queued is the order of a start whose systemd-run failed and whose unit
+	// could not be read after it: systemd may have queued the unit for it.
 	queued orderKey
 }
 
@@ -619,7 +619,7 @@ func (r *Runner) start(ctx context.Context, k kind, orders *services.TailscaleOr
 		r.mu.Lock()
 		h := r.holdOf(k)
 		h.busyUntil = now.Add(busyRetry)
-		if errors.Is(err, sysupdate.ErrUnitUnreadable) {
+		if errors.Is(err, sysupdate.ErrMaybeQueued) {
 			h.queued = keyOf(order)
 		}
 		r.mu.Unlock()

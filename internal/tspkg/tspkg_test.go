@@ -1197,6 +1197,10 @@ func (s *setCalls) Stream(context.Context, string, ...string) (io.ReadCloser, fu
 // A job unit that was nobody's at the daemon's start is taken on a later pass,
 // before anything is started beside it: its result is collected and audited
 // once, and the order is not carried out again over it.
+// errMaybeQueued is the refusal of a start whose systemd-run failed and whose
+// unit could not be read after it.
+var errMaybeQueued = fmt.Errorf("%w: %w: %w", sysupdate.ErrManagerBusy, sysupdate.ErrMaybeQueued, sysupdate.ErrUnitUnreadable)
+
 func TestAUnitNobodyHeldIsAttachedOnALaterPass(t *testing.T) {
 	t.Parallel()
 	t.Run("one whose read failed at the start", func(t *testing.T) {
@@ -1238,7 +1242,7 @@ func TestAUnitNobodyHeldIsAttachedOnALaterPass(t *testing.T) {
 		t.Parallel()
 		g := newRig(t)
 		g.write(services.TailscaleOrders{Remove: g.order("alice")})
-		g.jobs.startErr[RemoveUnit] = fmt.Errorf("%w: %w", sysupdate.ErrManagerBusy, sysupdate.ErrUnitUnreadable)
+		g.jobs.startErr[RemoveUnit] = errMaybeQueued
 		g.pass()
 		if got := g.jobs.units(); !slices.Equal(got, []string{RemoveUnit}) {
 			t.Fatalf("units started = %v, want the one that was refused", got)
@@ -1264,12 +1268,36 @@ func TestAUnitNobodyHeldIsAttachedOnALaterPass(t *testing.T) {
 			t.Errorf("units started = %v, want no second removal", got)
 		}
 	})
+	t.Run("an older one does not settle an order whose start queued nothing", func(t *testing.T) {
+		t.Parallel()
+		g := newRig(t)
+		g.write(services.TailscaleOrders{Remove: g.order("alice")})
+		// The unit could not be read before systemd-run, or was still there
+		// after its clear: no systemd-run ran for this order.
+		g.jobs.startErr[RemoveUnit] = fmt.Errorf("%w: %w", sysupdate.ErrManagerBusy, sysupdate.ErrUnitUnreadable)
+		g.pass()
+		older := newJob()
+		g.jobs.attach[RemoveUnit] = older
+		g.advance(busyRetry)
+		delete(g.jobs.startErr, RemoveUnit)
+		g.pass()
+		g.tracked(RemoveUnit)
+		older.end("", nil)
+		g.ended(RemoveUnit)
+		if o := g.orders(); o.Remove == nil || o.Remove.By != "alice" || o.Remove.Started != nil {
+			t.Fatalf("orders = %+v, want the removal kept for a run of its own", o)
+		}
+		g.pass()
+		if got := g.jobs.units(); !slices.Equal(got, []string{RemoveUnit, RemoveUnit}) {
+			t.Errorf("units started = %v, want the removal started once the older unit was collected", got)
+		}
+	})
 	t.Run("one whose order a commit wrote over does not settle the newer order", func(t *testing.T) {
 		t.Parallel()
 		for _, taken := range []bool{false, true} {
 			g := newRig(t)
 			g.write(services.TailscaleOrders{Remove: g.order("alice")})
-			g.jobs.startErr[RemoveUnit] = fmt.Errorf("%w: %w", sysupdate.ErrManagerBusy, sysupdate.ErrUnitUnreadable)
+			g.jobs.startErr[RemoveUnit] = errMaybeQueued
 			g.pass()
 			job := newJob()
 			g.jobs.attach[RemoveUnit] = job

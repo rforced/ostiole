@@ -119,7 +119,7 @@ func (t transient) start(ctx context.Context, argv []string, timeout time.Durati
 		after, readErr := t.read(ctx)
 		switch {
 		case readErr != nil:
-			return fmt.Errorf("%w: %s: %w", ErrUnitUnreadable, t.unit, readErr)
+			return fmt.Errorf("%w: %w: %s: %w", ErrMaybeQueued, ErrUnitUnreadable, t.unit, readErr)
 		case after.Known:
 			return nil
 		}
@@ -131,6 +131,12 @@ func (t transient) start(ctx context.Context, argv []string, timeout time.Durati
 // ErrUnitUnreadable means systemd could not be asked about a unit, which says
 // nothing about whether it is still running.
 var ErrUnitUnreadable = errors.New("systemd did not answer about the unit")
+
+// ErrMaybeQueued comes wrapped with ErrUnitUnreadable from a start whose
+// systemd-run failed and whose unit systemd did not answer about after it: the
+// unit may have been queued all the same. No other failed start can have
+// queued one.
+var ErrMaybeQueued = errors.New("systemd may have queued the unit")
 
 // readRetries is how many reads in a row may fail before a wait gives up. A
 // package's scriptlet can reload systemd's bus for a moment.
