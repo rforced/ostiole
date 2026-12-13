@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
 
 import { api } from '@/lib/api'
-import type { AiSettingsReply } from '@/lib/types.gen'
+import type { AiSettingsReply, FeedsStatus } from '@/lib/types.gen'
 import { useAiStore } from '@/stores/ai'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
@@ -122,5 +122,72 @@ describe('AliasesPage Explain', () => {
       'data-target': 'printers',
       'data-open': 'true',
     })
+  })
+})
+
+describe('AliasesPage fetched lists', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  async function mountWith(statuses: FeedsStatus[]) {
+    setActivePinia(createPinia())
+    useAuthStore().user = sessionOf({ username: 'u', role: 'operator' })
+    vi.mocked(api.ai.settings).mockResolvedValue(assistant({ enabled: false, ready: false }))
+    vi.mocked(api.aliases.feeds).mockResolvedValue(statuses)
+    const config = useConfigStore()
+    const cfg = {
+      ...emptyConfig(),
+      aliases: ['moved', 'older', 'missing'].map((name) => ({
+        name,
+        type: 'hosts' as const,
+        entries: [`https://lists.example.test/${name}.txt`],
+      })),
+    }
+    config.saved = cfg
+    config.replaceDraft(cfg)
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/', component: AliasesPage }],
+    })
+    await router.push('/')
+    const wrapper = mount(AliasesPage, {
+      global: { plugins: [router], stubs },
+    })
+    await flushPromises()
+    return (name: string) =>
+      must(wrapper.findAll('tr').find((tr) => tr.text().includes(name))).text()
+  }
+
+  const status = (alias: string, over: Partial<FeedsStatus> = {}): FeedsStatus => ({
+    alias,
+    sources: [],
+    entries: 0,
+    known: true,
+    stale: false,
+    ...over,
+  })
+
+  it('reads a list it does not know for its sources as not fetched, whatever its old count', async () => {
+    const row = await mountWith([
+      status('moved', { known: false, fetchedAt: '2026-12-01T00:00:00Z' }),
+    ])
+    expect(row('moved')).toContain('not fetched yet')
+    expect(row('moved')).not.toContain('fetched for')
+  })
+
+  it('says beside the count when the firewall did not take the list', async () => {
+    const row = await mountWith([
+      status('older', {
+        entries: 1200,
+        loadError: 'Error: Could not process rule',
+      }),
+      status('missing', { entries: 12, notLoaded: true }),
+    ])
+    expect(row('older')).toContain('1,200 fetched')
+    expect(row('older')).toContain('Not updated in the firewall: Error: Could not process rule')
+    expect(row('missing')).toContain('12 fetched')
+    expect(row('missing')).toContain('Not in the firewall')
+    expect(row('missing')).not.toContain('Not in the firewall:')
   })
 })

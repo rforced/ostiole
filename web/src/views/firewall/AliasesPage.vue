@@ -155,7 +155,11 @@ function show(a: Alias) {
 }
 async function readEntries(q: string, offset: number, limit: number) {
   if (!showing.value) return { items: [] }
-  const page = await api.aliases.entries(showing.value.name, { q, offset, limit })
+  const page = await api.aliases.entries(showing.value.name, {
+    q,
+    offset,
+    limit,
+  })
   return { ...page, items: page.entries ?? [] }
 }
 </script>
@@ -221,7 +225,7 @@ async function readEntries(q: string, offset: number, limit: number) {
               <div v-if="fetched[a.name]?.lastError" class="mt-1 font-sans text-sm text-bad">
                 {{ fetched[a.name]?.lastError }}
               </div>
-              <div v-else-if="fetched[a.name]" class="mt-1 text-ink-muted">
+              <div v-else-if="fetched[a.name]?.known" class="mt-1 text-ink-muted">
                 <button
                   v-if="fetched[a.name]?.entries"
                   type="button"
@@ -229,13 +233,26 @@ async function readEntries(q: string, offset: number, limit: number) {
                   :aria-label="`${formatCount(fetched[a.name]?.entries ?? 0)} fetched for ${a.name}`"
                   @click="show(a)"
                 >
-                  {{ formatCount(fetched[a.name]?.entries ?? 0) }} fetched</button
+                  {{ formatCount(fetched[a.name]?.entries ?? 0) }}
+                  fetched</button
                 ><template v-else>0 fetched</template
                 ><span v-if="fetched[a.name]?.stale">
                   · <span class="badge badge-warn">stale</span></span
                 >
               </div>
               <div v-else-if="fetches(a)" class="mt-1 text-ink-muted">not fetched yet</div>
+              <div
+                v-if="fetched[a.name]?.notLoaded || fetched[a.name]?.loadError"
+                class="mt-1 font-sans text-sm text-warn"
+              >
+                {{
+                  fetched[a.name]?.notLoaded
+                    ? 'Not in the firewall'
+                    : 'Not updated in the firewall'
+                }}<template v-if="fetched[a.name]?.loadError"
+                  >: {{ fetched[a.name]?.loadError }}</template
+                >
+              </div>
             </td>
             <td data-label="Description" :class="{ 'max-sm:hidden': !a.description }">
               {{ a.description }}

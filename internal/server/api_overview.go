@@ -1006,29 +1006,20 @@ func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status,
 			})
 		}
 	}
-	// An alias with nothing in it turns the rules that use it inside out:
-	// "drop unless home country" drops everything until the first fetch,
-	// and "drop these networks" drops nothing.
+	// An alias with nothing in it changes what the rules that use it do.
+	// One never fetched holds them all back: "drop unless home country"
+	// drops nothing until the list is in. One known to be empty turns them
+	// inside out: "drop these networks" drops nothing, and "drop unless"
+	// drops everything.
 	if cfg != nil {
 		var statuses []feeds.Status
 		if a.feedCache != nil {
 			statuses = a.feedCache.Statuses(cfg)
 		}
 		for _, e := range emptyRuleAliases(cfg, statuses) {
-			what, every := "addresses", "every address"
-			if e.ports {
-				what, every = "ports", "every port"
-			}
-			title, until := "Alias "+e.alias+" has no entries yet", "Until it is fetched, a"
-			if e.written {
-				title, until = "Alias "+e.alias+" has no entries", "A"
-			}
-			out = append(out, Warning{
-				Kind: "alias-empty", Level: "warn", Key: e.alias, Title: title,
-				Detail: e.users() + ". " + until + " rule that matches " + what + " in it matches none, and one that matches " +
-					what + " not in it matches " + every + ". Details under Firewall › Aliases.",
-			})
+			out = append(out, Warning{Kind: "alias-empty", Level: "warn", Key: e.alias, Title: e.title(), Detail: e.detail()})
 		}
+		out = append(out, notLoadedWarnings(statuses)...)
 	}
 	for _, g := range a.gatewayStatuses() {
 		if g.Unknown || g.Online || g.NeverAnswered {
@@ -1258,8 +1249,11 @@ type emptyAlias struct {
 	alias string
 	// written is an alias with no URL to fetch from, so nothing will fill it.
 	written bool
-	ports   bool
-	rules   []string
+	// unknown is a fetched alias whose list for its sources now was never
+	// fetched; beside is set when it has addresses written beside its URLs.
+	unknown, beside bool
+	ports           bool
+	rules           []string
 	// access is the lines of the proxy's access list that use it.
 	access []string
 }
@@ -1288,14 +1282,94 @@ func (e emptyAlias) users() string {
 	return s + " uses it"
 }
 
+// title and detail are the alias-empty warning's text.
+func (e emptyAlias) title() string {
+	if e.written || !e.unknown {
+		return "Alias " + e.alias + " has no entries"
+	}
+	return "Alias " + e.alias + " has no entries yet"
+}
+
+func (e emptyAlias) detail() string {
+	what, every := "addresses", "every address"
+	if e.ports {
+		what, every = "ports", "every port"
+	}
+	var s string
+	switch {
+	case e.unknown && e.beside:
+		s = "Until it is fetched, a rule that names it matches only the " + what + " written beside the URL, and one that inverts it matches nothing."
+	case e.unknown:
+		s = "Until it is fetched, a rule that names it matches nothing, inverted or not."
+	default:
+		s = "A rule that matches " + what + " in it matches none, and one that matches " + what + " not in it matches " + every + "."
+	}
+	if e.unknown && !e.ports {
+		s += " A rule that routes addresses not in it through a gateway routes every address."
+	}
+	return e.users() + ". " + s + " Details under Firewall › Aliases."
+}
+
+// notLoadedWarnings names each list a push could not load into the
+// firewall, or that the firewall was found without.
+func notLoadedWarnings(statuses []feeds.Status) []Warning {
+	var out []Warning
+	for _, f := range statuses {
+		if f.LoadError == "" && !f.NotLoaded {
+			continue
+		}
+		why := ""
+		if f.LoadError != "" {
+			why = ": " + f.LoadError
+		}
+		count := formatThousands(f.Entries) + " entries"
+		w := Warning{Kind: "alias-not-loaded", Level: "warn", Key: f.Alias}
+		switch {
+		case f.Alias == feeds.BogonAlias:
+			w.Title = "The bogon list could not be updated in the firewall"
+			w.Detail = "The firewall could not load the newer list (" + count + ")" + why + ". It keeps the list it had."
+		case f.NotLoaded:
+			w.Title = "Alias " + f.Alias + " is not in the firewall"
+			w.Detail = count + " are fetched, but the firewall could not load them" + why +
+				". Until it does, a rule that names it matches nothing, and a rule that routes addresses not in it through a gateway routes every address."
+		default:
+			w.Title = "Alias " + f.Alias + " could not be updated in the firewall"
+			w.Detail = "The firewall could not load the newer list (" + count + ")" + why + ". It keeps the list it had."
+		}
+		w.Detail += " Details under Firewall › Aliases."
+		out = append(out, w)
+	}
+	return out
+}
+
+// formatThousands writes n with commas, as the UI does.
+func formatThousands(n int) string {
+	s := strconv.Itoa(n)
+	for i := len(s) - 3; i > 0; i -= 3 {
+		s = s[:i] + "," + s[i:]
+	}
+	return s
+}
+
 // emptyRuleAliases lists the aliases that hold no entries, fetched or
-// written, with the enabled rules and access rules that use them.
+// written, with the enabled rules and access rules that use them. A
+// fetched alias not known for the sources it names now counts whatever
+// is written beside its URLs.
 func emptyRuleAliases(cfg *model.Config, statuses []feeds.Status) []emptyAlias {
 	empty := map[string]bool{}
+	unknown := map[string]bool{}
 	for _, f := range statuses {
+		a, ok := cfg.Alias(f.Alias)
+		if !ok {
+			continue
+		}
+		if !f.Known {
+			empty[f.Alias], unknown[f.Alias] = true, true
+			continue
+		}
 		// A fetch that came back empty leaves the entries written beside
 		// its URLs in the set.
-		if a, ok := cfg.Alias(f.Alias); ok && !a.Keyed() && len(a.Written()) > 0 {
+		if !a.Keyed() && len(a.Written()) > 0 {
 			continue
 		}
 		if f.Entries == 0 {
@@ -1312,7 +1386,8 @@ func emptyRuleAliases(cfg *model.Config, statuses []feeds.Status) []emptyAlias {
 	use := func(alias string) *emptyAlias {
 		if users[alias] == nil {
 			a, _ := cfg.Alias(alias)
-			users[alias] = &emptyAlias{alias: alias, written: written[alias], ports: a != nil && a.Type == model.AliasPorts}
+			users[alias] = &emptyAlias{alias: alias, written: written[alias], unknown: unknown[alias],
+				beside: unknown[alias] && a != nil && !a.Keyed() && len(a.Written()) > 0, ports: a != nil && a.Type == model.AliasPorts}
 		}
 		return users[alias]
 	}

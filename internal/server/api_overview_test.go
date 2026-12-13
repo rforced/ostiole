@@ -928,7 +928,11 @@ func TestEmptyRuleAliases(t *testing.T) {
 		{ID: "off", Enabled: false, Source: model.Endpoint{Alias: "spare"}},
 		{ID: "also-home", Enabled: true, Destination: model.Endpoint{Alias: "home"}},
 	}
-	statuses := []feeds.Status{{Alias: "home"}, {Alias: "bad", Entries: 12}, {Alias: "spare"}}
+	cfg.Aliases = append(cfg.Aliases,
+		model.Alias{Name: "home", Type: model.AliasGeoIP, Entries: []string{"us"}},
+		model.Alias{Name: "bad", Type: model.AliasHosts, Entries: []string{"https://lists.example.test/bad.txt"}},
+		model.Alias{Name: "spare", Type: model.AliasGeoIP, Entries: []string{"de"}})
+	statuses := []feeds.Status{{Alias: "home"}, {Alias: "bad", Entries: 12, Known: true}, {Alias: "spare"}}
 	got := emptyRuleAliases(cfg, statuses)
 	if len(got) != 1 || got[0].alias != "home" || strings.Join(got[0].rules, ",") != "home-only,also-home" {
 		t.Errorf("empty aliases = %+v", got)
@@ -973,7 +977,7 @@ func TestEmptyWrittenAliases(t *testing.T) {
 		{ID: "from-gone", Enabled: true, Source: model.Endpoint{Alias: "gone", PortAlias: "none"}},
 		{ID: "from-mixed", Enabled: true, Source: model.Endpoint{Alias: "mixed"}},
 	}
-	got := emptyRuleAliases(cfg, []feeds.Status{{Alias: "mixed"}})
+	got := emptyRuleAliases(cfg, []feeds.Status{{Alias: "mixed", Known: true}})
 	if len(got) != 2 || got[0].alias != "gone" || got[1].alias != "none" {
 		t.Fatalf("empty aliases = %+v", got)
 	}
@@ -982,6 +986,72 @@ func TestEmptyWrittenAliases(t *testing.T) {
 	}
 	if !got[1].written || !got[1].ports || strings.Join(got[1].rules, ",") != "open-none,from-gone" {
 		t.Errorf("none = %+v", got[1])
+	}
+}
+
+// A fetched alias is empty by what it holds for the sources it names now:
+// one whose sources all moved since its fetch has nothing yet, whatever its
+// old record counted, and one with addresses written beside an unfetched
+// URL is named too, since its inverted rules match nothing.
+func TestAnUnknownAliasIsEmpty(t *testing.T) {
+	t.Parallel()
+	cfg := starter()
+	cfg.Aliases = []model.Alias{
+		{Name: "moved", Type: model.AliasGeoIP, Entries: []string{"de"}},
+		{Name: "office", Type: model.AliasHosts, Entries: []string{"https://lists.example.test/office.txt", "192.0.2.1"}},
+		{Name: "quiet", Type: model.AliasASN, Entries: []string{"AS64512"}},
+	}
+	cfg.Rules = []model.Rule{
+		{ID: "not-moved", Enabled: true, Source: model.Endpoint{Alias: "moved", NotAddresses: true}},
+		{ID: "not-office", Enabled: true, Source: model.Endpoint{Alias: "office", NotAddresses: true}},
+		{ID: "quiet", Enabled: true, Source: model.Endpoint{Alias: "quiet"}},
+	}
+	got := emptyRuleAliases(cfg, []feeds.Status{
+		{Alias: "moved", Entries: 0, FetchedAt: time.Now()},
+		{Alias: "office"},
+		{Alias: "quiet", Known: true},
+	})
+	by := map[string]emptyAlias{}
+	for _, e := range got {
+		by[e.alias] = e
+	}
+	if e := by["moved"]; !e.unknown || e.title() != "Alias moved has no entries yet" ||
+		!strings.Contains(e.detail(), "matches nothing, inverted or not") || !strings.Contains(e.detail(), "through a gateway routes every address") {
+		t.Errorf("moved: %+v %q", e, e.detail())
+	}
+	if e := by["office"]; !e.beside || !strings.Contains(e.detail(), "matches only the addresses written beside the URL, and one that inverts it matches nothing") {
+		t.Errorf("office: %+v %q", e, e.detail())
+	}
+	if e := by["quiet"]; e.unknown || e.title() != "Alias quiet has no entries" || !strings.Contains(e.detail(), "not in it matches every address") {
+		t.Errorf("a known and empty AS alias: %+v %q", e, e.detail())
+	}
+}
+
+func TestNotLoadedWarnings(t *testing.T) {
+	t.Parallel()
+	got := notLoadedWarnings([]feeds.Status{
+		{Alias: "fine", Entries: 3, Known: true},
+		{Alias: "older", Entries: 249318, Known: true, LoadError: "Error: Could not process rule"},
+		{Alias: "missing", Entries: 12, Known: true, NotLoaded: true},
+		{Alias: feeds.BogonAlias, Entries: 40, Known: true, LoadError: "Error: x"},
+	})
+	if len(got) != 3 {
+		t.Fatalf("warnings = %+v", got)
+	}
+	for _, w := range got {
+		if w.Kind != "alias-not-loaded" || !strings.HasSuffix(w.Detail, " Details under Firewall › Aliases.") {
+			t.Errorf("%+v", w)
+		}
+	}
+	if w := got[0]; w.Title != "Alias older could not be updated in the firewall" ||
+		w.Detail != "The firewall could not load the newer list (249,318 entries): Error: Could not process rule. It keeps the list it had. Details under Firewall › Aliases." {
+		t.Errorf("older: %+v", w)
+	}
+	if w := got[1]; w.Title != "Alias missing is not in the firewall" || !strings.HasPrefix(w.Detail, "12 entries are fetched, but the firewall could not load them. Until") {
+		t.Errorf("missing: %+v", w)
+	}
+	if w := got[2]; w.Title != "The bogon list could not be updated in the firewall" || strings.Contains(w.Title, feeds.BogonAlias) {
+		t.Errorf("bogons: %+v", w)
 	}
 }
 
