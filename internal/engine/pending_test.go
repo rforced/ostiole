@@ -1353,6 +1353,29 @@ func TestAReaderSeesAnApplyAnotherProcessMakesAndNothingLeftBehind(t *testing.T)
 	}
 }
 
+// A record the reader cannot read says nothing about whether its owner is
+// gone, so it keeps holding whoever asks, where a dead owner's does not.
+func TestAReaderHoldsOnARecordItCannotRead(t *testing.T) {
+	t.Parallel()
+	e, _, st := committingEngine(t)
+	if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	rd := NewReader(st)
+	if err := os.Mkdir(filepath.Join(st.Dir, store.PendingFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if g := rd.Glance(); g.Busy || g.Idle != IdleUnfinished || g.Config == nil {
+		t.Errorf("with an unreadable record: %+v, want unfinished", g)
+	}
+	if err := os.Remove(filepath.Join(st.Dir, store.PendingFile)); err != nil {
+		t.Fatal(err)
+	}
+	if g := rd.Glance(); g.Idle != IdleRan {
+		t.Errorf("with the record gone: %+v", g)
+	}
+}
+
 // A look is not a settle: a committed record left behind reads as idle and is
 // still there, and a damaged one is not dropped either.
 func TestGlanceWritesNothing(t *testing.T) {

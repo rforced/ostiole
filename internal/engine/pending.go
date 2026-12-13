@@ -460,7 +460,8 @@ func (e *Engine) Glance() Glance {
 // on disk, so an apply another Ostiole process is making or holds pending
 // reads as IdlePending. A record whose process is gone reads as idle: nothing
 // is applying, and the daemon's start or the next apply settles it, which
-// must not hold up whoever asks.
+// must not hold up whoever asks. A record that cannot be read says nothing
+// about its owner, and stays unfinished.
 type Reader struct{ e *Engine }
 
 // NewReader returns a Reader over st.
@@ -468,8 +469,8 @@ func NewReader(st *store.Store) *Reader { return &Reader{New(st, nil, nil, nil)}
 
 // Glance reads the files alone and writes nothing.
 func (r *Reader) Glance() Glance {
-	g := r.e.look(nil)
-	if g.Idle == IdleUnfinished {
+	g, unreadable := r.e.lookRecord(nil)
+	if g.Idle == IdleUnfinished && !unreadable {
 		g.Idle = IdleRan
 	}
 	return g
@@ -486,17 +487,23 @@ func (e *Engine) saved() *model.Config {
 // look reads the files for a glance, with p as the apply awaiting its
 // confirm, if any.
 func (e *Engine) look(p *pendingApply) Glance {
-	g := Glance{Saved: e.saved()}
+	g, _ := e.lookRecord(p)
+	return g
+}
+
+// lookRecord is look, and says whether the record on disk could not be read.
+func (e *Engine) lookRecord(p *pendingApply) (g Glance, unreadable bool) {
+	g = Glance{Saved: e.saved()}
 	if p != nil {
 		g.Idle, g.Config = IdlePending, p.cfg
-		return g
+		return g, false
 	}
 	g.Config = g.Saved
 	raw, err := e.store.ReadState(store.PendingFile)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 	case err != nil:
-		g.Idle = IdleUnfinished
+		g.Idle, unreadable = IdleUnfinished, true
 	default:
 		var r record
 		if json.Unmarshal(raw, &r) != nil {
@@ -510,7 +517,7 @@ func (e *Engine) look(p *pendingApply) Glance {
 			g.Idle = IdleUnfinished
 		}
 	}
-	return g
+	return g, unreadable
 }
 
 // undo puts back what p recorded, on a context of its own: the one the
