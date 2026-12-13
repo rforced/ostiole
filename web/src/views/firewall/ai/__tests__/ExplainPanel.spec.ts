@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 
 import { ApiError, api } from '@/lib/api'
-import type { AiExplainReply, AiPreviewReply, AiSettingsReply } from '@/lib/types.gen'
+import type { AiExplainReply, AiPreviewReply, AiSettingsReply, Config } from '@/lib/types.gen'
 import { useAiStore } from '@/stores/ai'
 import { useAiExplainStore, type ExplainKind } from '@/stores/aiExplain'
 import { useAuthStore } from '@/stores/auth'
@@ -555,6 +555,55 @@ describe('ExplainPanel', () => {
     config.upsertRule({ ...rule({ id: 'r1', zone: 'lan' }), description: 'edited' })
     await flushPromises()
     expect(wrapper.find('[role=alert]').exists()).toBe(false)
+  })
+
+  it('keeps a refused read-out and the stale notice when only what is saved moves', async () => {
+    const refused = vi
+      .spyOn(api.ai, 'explainPreview')
+      .mockRejectedValue(new ApiError(409, 'off', [], 'ai_off'))
+    const err = new ApiError(409, 'changed', [], 'stale_preview')
+    err.body = { error: 'changed', code: 'stale_preview', preview: preview({ hash: 'h2' }) }
+    vi.spyOn(api.ai, 'explain').mockRejectedValue(err)
+    const { wrapper, config } = mountPanel()
+    await button(wrapper, 'Show what will be sent').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role=alert]').exists()).toBe(true)
+    config.saved = { ...emptyConfig(), rules: [] }
+    await flushPromises()
+    expect(wrapper.get('[role=alert]').text()).toBe('The AI assistant is turned off.')
+
+    refused.mockResolvedValue(preview())
+    await button(wrapper, 'Show what will be sent').trigger('click')
+    await flushPromises()
+    await explain(wrapper)
+    expect(wrapper.text()).toContain('What would be sent changed since you read it.')
+    config.saved = { ...emptyConfig(), rules: [], zones: [{ name: 'dmz' }] }
+    await flushPromises()
+    expect(wrapper.text()).toContain('What would be sent changed since you read it.')
+
+    config.upsertRule({ ...rule({ id: 'r1', zone: 'lan' }), description: 'edited' })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('What would be sent changed since you read it.')
+  })
+
+  it('keeps a refused read-out when the draft is rebuilt with its keys in another order', async () => {
+    vi.spyOn(api.ai, 'explainPreview').mockRejectedValue(new ApiError(409, 'off', [], 'ai_off'))
+    const { wrapper, config } = mountPanel()
+    await button(wrapper, 'Show what will be sent').trigger('click')
+    await flushPromises()
+    const backwards = (v: unknown): unknown =>
+      Array.isArray(v)
+        ? v.map(backwards)
+        : v && typeof v === 'object'
+          ? Object.fromEntries(
+              Object.entries(v)
+                .reverse()
+                .map(([k, x]) => [k, backwards(x)]),
+            )
+          : v
+    config.replaceDraft(backwards(config.draft) as Config)
+    await flushPromises()
+    expect(wrapper.get('[role=alert]').text()).toBe('The AI assistant is turned off.')
   })
 
   it('stops what it waits for when it is for another item, when it is closed, and when it goes', async () => {

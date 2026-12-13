@@ -83,7 +83,7 @@ function take(r: AiExplainReply): ExplainOutcome {
 }
 
 /** The draft as one string with object keys in one order, so a dialog that rebuilds an item is no change. */
-function fingerprint(v: unknown) {
+export function fingerprint(v: unknown) {
   return JSON.stringify(v, (_, x: unknown) =>
     x && typeof x === 'object' && !Array.isArray(x)
       ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))

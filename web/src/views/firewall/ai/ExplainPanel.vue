@@ -9,7 +9,7 @@ import { errorMessage } from '@/lib/async'
 import { formatCount } from '@/lib/format'
 import { KIND_LABEL, useRefLink } from '@/lib/refLink'
 import { OFF_TEXT, useAiStore } from '@/stores/ai'
-import { useAiExplainStore, type ExplainKind } from '@/stores/aiExplain'
+import { fingerprint, useAiExplainStore, type ExplainKind } from '@/stores/aiExplain'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 
@@ -105,10 +105,13 @@ function forget() {
 }
 // What the draft's explanation compares against can move on its own; no other kind depends on that.
 watch(() => (props.kind === 'draft' ? explain.draftGeneration : explain.generation), forget)
-// A sentence about a read-out or a stale text is about the draft as it was.
+// A sentence about a read-out or a stale text is about the draft as it was. A move of what is saved alone leaves it true.
+let noted = ''
+const note = () => (noted = fingerprint(config.draft))
 watch(
   () => config.edits,
   () => {
+    if ((!previewError.value && !stale.value) || fingerprint(config.draft) === noted) return
     previewError.value = ''
     stale.value = false
   },
@@ -136,7 +139,10 @@ async function showPreview() {
   try {
     await explain.preview(props.kind, props.target, mine.signal)
   } catch (e) {
-    if (!mine.signal.aborted) previewError.value = errorMessage(e)
+    if (!mine.signal.aborted) {
+      previewError.value = errorMessage(e)
+      note()
+    }
   } finally {
     if (previewing === mine) {
       previewing = null
@@ -159,7 +165,10 @@ async function run() {
     if (controller === mine) {
       // A Stop that came after the answer did not stop anything.
       if (outcome.value) stopped.value = false
-      if (fresh) stale.value = true
+      if (fresh) {
+        stale.value = true
+        note()
+      }
     }
   } finally {
     if (controller === mine) {
