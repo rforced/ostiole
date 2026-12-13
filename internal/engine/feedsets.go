@@ -56,3 +56,11 @@ func (e *Engine) LoadSets(ctx context.Context, build func(cfg *model.Config) str
 	defer cancel()
 	return e.nft.Apply(run, fragment)
 }
+
+// OnRestore sets a function called after an undo has loaded the previous
+// ruleset, whose fetched lists are as old as the last confirmed apply. It
+// runs with the engine's lock held, so it must only signal.
+func (e *Engine) OnRestore(fn func()) *Engine {
+	e.onRestore = fn
+	return e
+}

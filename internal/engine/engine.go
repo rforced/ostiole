@@ -115,6 +115,8 @@ type Engine struct {
 	refused map[string]network.Files
 	// onCommit is told after each commit and each settled record.
 	onCommit func()
+	// onRestore is told after an undo has loaded the previous ruleset.
+	onRestore func()
 	// applying counts the calls that make, confirm or undo an apply, each of
 	// which holds mu for as long as it takes. It is only set while mu is held.
 	applying atomic.Int32
@@ -815,6 +817,8 @@ func (e *Engine) restore(ctx context.Context, p *pendingApply) error {
 	var errs []error
 	if err := e.load(ctx, p.previous); err != nil {
 		errs = append(errs, fmt.Errorf("firewall: %w", err))
+	} else if e.onRestore != nil {
+		e.onRestore()
 	}
 	if e.net != nil && p.previousNet != nil {
 		if err := e.net.Apply(ctx, p.previousNet); err != nil {

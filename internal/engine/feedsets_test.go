@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -161,5 +162,95 @@ func TestLoadSetsLeavesTheLoadNoteAlone(t *testing.T) {
 	}
 	if after, _ := e.readLoad(); after != before {
 		t.Errorf("load note %+v, want %+v", after, before)
+	}
+}
+
+func TestOnRestoreHearsOfEveryUndo(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	counted := func(e *Engine) *atomic.Int32 {
+		var n atomic.Int32
+		e.OnRestore(func() { n.Add(1) })
+		return &n
+	}
+
+	t.Run("a revert", func(t *testing.T) {
+		t.Parallel()
+		e, _, _ := newEngine(t)
+		n := counted(e)
+		if _, err := e.Apply(ctx, cfg("a"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Revert(ctx, tester); err != nil {
+			t.Fatal(err)
+		}
+		if n.Load() != 1 {
+			t.Errorf("told %d times", n.Load())
+		}
+	})
+	t.Run("an expiry", func(t *testing.T) {
+		t.Parallel()
+		e, _, _ := newEngine(t)
+		n := counted(e)
+		if _, err := e.Apply(ctx, cfg("a"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Lapse(); err != nil {
+			t.Fatal(err)
+		}
+		if n.Load() != 1 {
+			t.Errorf("told %d times", n.Load())
+		}
+	})
+	t.Run("an apply's own rollback", func(t *testing.T) {
+		t.Parallel()
+		e, _, fn := newEngineWithNet(t)
+		n := counted(e)
+		fn.applyOnceErr = errors.New("networkd would not take it")
+		if _, err := e.Apply(ctx, cfg("a"), ApplyOptions{}); err == nil {
+			t.Fatal("the apply went through")
+		}
+		if n.Load() != 1 {
+			t.Errorf("told %d times", n.Load())
+		}
+	})
+	t.Run("an undo whose firewall load fails", func(t *testing.T) {
+		t.Parallel()
+		e, fr, _ := newEngine(t)
+		n := counted(e)
+		if _, err := e.Apply(ctx, cfg("a"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+		fr.applyErr = errors.New("nft killed")
+		_ = e.Revert(ctx, tester)
+		if n.Load() != 0 {
+			t.Errorf("told %d times of a restore that loaded nothing", n.Load())
+		}
+	})
+}
+
+// Recover runs at start, before the daemon sets the hook; the refresher's
+// first push covers what it loads. Set, the hook hears of it too.
+func TestOnRestoreHearsOfARecovery(t *testing.T) {
+	t.Parallel()
+	st := store.New(t.TempDir())
+	fr := &fakeRunner{}
+	first := New(st, fr, nil, slog.New(slog.DiscardHandler))
+	ctx := context.Background()
+	if _, err := first.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Apply(ctx, cfg("unconfirmed"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	first.pending.timer.Stop()
+	next := New(st, fr, nil, slog.New(slog.DiscardHandler))
+	var n atomic.Int32
+	next.OnRestore(func() { n.Add(1) })
+	if undone, err := next.Recover(ctx); err != nil || !undone {
+		t.Fatalf("Recover = %v, %v", undone, err)
+	}
+	if n.Load() != 1 {
+		t.Errorf("told %d times", n.Load())
 	}
 }
