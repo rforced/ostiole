@@ -27,13 +27,14 @@ type Refusal struct {
 // operator makes, who cannot change a list.
 //
 // The zone is the one the arrival interface is in under each configuration,
-// through a bridge, a bond or a dialled session. When the interface is not
-// known, each enabled interface of the next configuration is a candidate,
-// judged by the zone it is in under each, so a zone renamed or interfaces
-// moved into another one are judged as if the name had stayed. A nil running
-// configuration is a router that has none, whose bootstrap ruleset lets
-// everybody in, or one whose running configuration is not known. Nothing is
-// refused for the router itself.
+// through a bridge, a bond or a dialled session. One the next configuration
+// tears down is judged by the zones of the ports it had. When the interface
+// is not known, each enabled interface of the next configuration is a
+// candidate, judged by the zone it is in under each, so a zone renamed or
+// interfaces moved into another one are judged as if the name had stayed. A
+// nil running configuration is a router that has none, whose bootstrap
+// ruleset lets everybody in, or one whose running configuration is not known.
+// Nothing is refused for the router itself.
 func Judge(running, next *model.Config, res Result, client netip.Addr) []Refusal {
 	if res.Self {
 		return nil
@@ -51,7 +52,9 @@ func Judge(running, next *model.Config, res Result, client netip.Addr) []Refusal
 	}
 	if res.Link != "" {
 		if admitted(res.Link) {
-			refuse(Zone(next, res.Link), true)
+			for _, zone := range zonesAfter(running, next, res.Link) {
+				refuse(zone, true)
+			}
 		}
 		return out
 	}
@@ -61,6 +64,37 @@ func Judge(running, next *model.Config, res Result, client netip.Addr) []Refusal
 		}
 	}
 	slices.SortFunc(out, func(a, b Refusal) int { return a.Index - b.Index })
+	return out
+}
+
+// zonesAfter are the zones the traffic of a link is judged by under next: the
+// link's own, or for a bridge, a bond or a dialled session that next has
+// removed or disabled, those of the ports that carried it under running,
+// which carry it then. A link next keeps with no zone has none.
+func zonesAfter(running, next *model.Config, link string) []string {
+	var out []string
+	queue, seen := []string{link}, map[string]bool{}
+	for len(queue) > 0 {
+		link, queue = queue[0], queue[1:]
+		if seen[link] {
+			continue
+		}
+		seen[link] = true
+		if zone := Zone(next, link); zone != "" {
+			out = append(out, zone)
+			continue
+		}
+		if running == nil || slices.ContainsFunc(next.Interfaces, func(i model.Interface) bool { return i.Enabled && i.Name == link }) {
+			continue
+		}
+		if i := slices.IndexFunc(running.Interfaces, func(i model.Interface) bool { return i.Name == link }); i >= 0 {
+			in := running.Interfaces[i]
+			queue = append(queue, in.Members()...)
+			if in.PPPoE != nil && in.PPPoE.Parent != "" {
+				queue = append(queue, in.PPPoE.Parent)
+			}
+		}
+	}
 	return out
 }
 

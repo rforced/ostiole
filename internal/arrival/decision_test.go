@@ -57,6 +57,27 @@ func withZone(c *model.Config, name string, al model.AntiLockout, move bool) *mo
 	return c
 }
 
+// carried is the configuration with eth1 a port of br0 in lan, and eth0 the
+// link ppp0 is dialled over in wan. With bond set, a bond0 sits between eth1
+// and the bridge.
+func carried(c *model.Config, bond bool) *model.Config {
+	bridge := &model.Bridge{Members: []string{"eth1"}}
+	if bond {
+		bridge.Members = []string{"bond0"}
+		c.Interfaces = append(c.Interfaces, model.Interface{Name: "bond0", Enabled: true, Bond: &model.Bond{Members: []string{"eth1"}}})
+	}
+	for i := range c.Interfaces {
+		if c.Interfaces[i].Name == "eth0" || c.Interfaces[i].Name == "eth1" {
+			c.Interfaces[i].Zone = ""
+		}
+	}
+	c.Interfaces = append(c.Interfaces,
+		model.Interface{Name: "br0", Enabled: true, Zone: "lan", Bridge: bridge},
+		model.Interface{Name: "ppp0", Enabled: true, Zone: "wan", PPPoE: &model.PPPoE{Parent: "eth0"}},
+	)
+	return c
+}
+
 func zones(rs []arrival.Refusal) []string {
 	var out []string
 	for _, r := range rs {
@@ -98,6 +119,20 @@ func TestJudge(t *testing.T) {
 		}(), arrival.Result{Link: "eth0"}, []string{"lan"}, true},
 
 		{"a zone renamed, with a list", lanWAN(open, open), renamed(lanWAN(lockout("203.0.113.0/28"), open), "internet"), arrival.Result{Link: "eth0"}, []string{"internet"}, true},
+		{"a bridge torn down, its port in a zone with a list", carried(lanWAN(open, open), false), lanWAN(open, lockout("192.0.2.0/30")), arrival.Result{Link: "br0"}, []string{"lan"}, true},
+		{"a bridge and the bond under it torn down", carried(lanWAN(open, open), true), lanWAN(open, lockout("192.0.2.0/30")), arrival.Result{Link: "br0"}, []string{"lan"}, true},
+		{"a session torn down, the link it was dialled over in a zone with a list", carried(lanWAN(open, open), false), lanWAN(lockout("203.0.113.0/28"), open), arrival.Result{Link: "ppp0"}, []string{"wan"}, true},
+		{"a bridge disabled, its port in a zone with a list", carried(lanWAN(open, open), false), func() *model.Config {
+			c := lanWAN(open, lockout("192.0.2.0/30"))
+			c.Interfaces = append(c.Interfaces, model.Interface{Name: "br0", Zone: "lan", Bridge: &model.Bridge{}})
+			return c
+		}(), arrival.Result{Link: "br0"}, []string{"lan"}, true},
+		{"a bridge kept with no zone is not managed", carried(lanWAN(open, open), false), func() *model.Config {
+			c := lanWAN(open, lockout("192.0.2.0/30"))
+			c.Interfaces = append(c.Interfaces, model.Interface{Name: "br0", Enabled: true})
+			return c
+		}(), arrival.Result{Link: "br0"}, nil, true},
+		{"a bridge torn down whose zone kept the client out before", carried(lanWAN(open, lockout("192.0.2.0/30")), false), lanWAN(open, lockout("192.0.2.0/30")), arrival.Result{Link: "br0"}, nil, true},
 
 		{"unknown: a zone renamed, with a list", lanWAN(open, open), renamed(lanWAN(lockout("203.0.113.0/28"), open), "internet"), arrival.Result{}, []string{"internet"}, false},
 		{"unknown: interfaces moved into a new zone with a list", lanWAN(open, open), withZone(lanWAN(open, open), "edge", lockout("203.0.113.0/28"), true), arrival.Result{}, []string{"edge"}, false},
