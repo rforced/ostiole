@@ -26,8 +26,8 @@ import (
 	"ostiole/internal/waflog"
 )
 
-// proxyUnit answers `systemctl cat`, `is-active` and the release command
-// for the sidecar.
+// proxyUnit answers `systemctl cat`, `is-active`, `show` of the main pid
+// and the release command for the sidecar.
 type proxyUnit struct {
 	installed bool
 	active    bool
@@ -48,6 +48,11 @@ func (u proxyUnit) Run(_ context.Context, name string, args ...string) ([]byte, 
 			return []byte("active\n"), nil
 		}
 		return []byte("inactive\n"), errors.New("exit 3")
+	case len(args) >= 1 && args[0] == "show":
+		if u.active {
+			return []byte("4242\n"), nil
+		}
+		return []byte("0\n"), nil
 	}
 	return nil, nil
 }

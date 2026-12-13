@@ -36,16 +36,18 @@ const (
 var kexOffer = []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521}
 
 // kexKey is what can change the answer: the binary and the render, as the
-// time of one and the time and size of the other, and what is asked.
+// time of one and the time and size of the other, the process serving, and
+// what is asked.
 type kexKey struct {
 	bin, conf time.Time
 	confSize  int64
+	pid       string
 	port      uint16
 	sni       string
 }
 
 func (k kexKey) same(o kexKey) bool {
-	return k.bin.Equal(o.bin) && k.conf.Equal(o.conf) && k.confSize == o.confSize && k.port == o.port && k.sni == o.sni
+	return k.bin.Equal(o.bin) && k.conf.Equal(o.conf) && k.confSize == o.confSize && k.pid == o.pid && k.port == o.port && k.sni == o.sni
 }
 
 // kexSlot is the last answer, the time its run started and how long it
@@ -71,7 +73,7 @@ func (p *Proxy) KeyExchange(ctx context.Context, pr model.Proxy) ProxyKeyExchang
 
 	p.kexMu.Lock()
 	defer p.kexMu.Unlock()
-	key := p.kexKey(port, sni)
+	key := p.kexKey(ctx, port, sni)
 	if p.kex.held && p.kex.key.same(key) && time.Since(p.kex.started) < p.kex.life {
 		return p.kex.out
 	}
@@ -100,9 +102,13 @@ func kexName(pr model.Proxy) string {
 	return ""
 }
 
-// kexKey reads the two files. A missing one is the zero time.
-func (p *Proxy) kexKey(port uint16, sni string) kexKey {
+// kexKey reads the two files and the unit's process. A missing file is the
+// zero time and a process that cannot be read is empty.
+func (p *Proxy) kexKey(ctx context.Context, port uint16, sni string) kexKey {
 	key := kexKey{port: port, sni: sni}
+	if out, err := p.cmd().Run(ctx, "systemctl", "show", "--property=MainPID", "--value", ProxyUnit); err == nil {
+		key.pid = strings.TrimSpace(string(out))
+	}
 	if p.Binary == "" {
 		key.bin = binaryModTime(ProxyBinaryName)
 	} else if info, err := os.Stat(p.Binary); err == nil {

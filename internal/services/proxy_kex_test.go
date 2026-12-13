@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -54,6 +55,24 @@ func (d *kexDial) dial(ctx context.Context, network, address string) (net.Conn, 
 		address = d.to
 	}
 	return (&net.Dialer{}).DialContext(ctx, network, address)
+}
+
+// kexUnit answers the proxy unit's MainPID with the pid it holds, and
+// nothing else. A test that moves pid has the proxy restarted; one that sets
+// gone has systemctl fail.
+type kexUnit struct {
+	pid  atomic.Int32
+	gone bool
+}
+
+func (u *kexUnit) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	if u.gone {
+		return nil, errors.New("systemctl failed")
+	}
+	if name == "systemctl" && slices.Equal(args, []string{"show", "--property=MainPID", "--value", ProxyUnit}) {
+		return []byte(strconv.Itoa(int(u.pid.Load())) + "\n"), nil
+	}
+	return nil, errors.New("unexpected command " + name)
 }
 
 // kexServer is a TLS server on a loopback port that offers the groups it
@@ -157,10 +176,11 @@ func kexSettings(port uint16) model.Proxy {
 
 // kexProxy is a proxy with a directory and a binary of its own, so no test
 // stats or runs anything of the host's, and with both files timed age ago.
+// Its Cmd is a *kexUnit.
 func kexProxy(t *testing.T, d *kexDial, age time.Duration) *Proxy {
 	t.Helper()
 	dir := t.TempDir()
-	p := &Proxy{Dir: dir, Binary: filepath.Join(dir, "ostiole-proxy"), Dial: d.dial}
+	p := &Proxy{Dir: dir, Binary: filepath.Join(dir, "ostiole-proxy"), Dial: d.dial, Cmd: &kexUnit{}}
 	for _, f := range []string{p.Binary, p.ConfPath()} {
 		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
@@ -308,6 +328,17 @@ func TestKeyExchangeIsKeptUntilSomethingChanges(t *testing.T) {
 		}
 	})
 
+	t.Run("a process that cannot be read is one process", func(t *testing.T) {
+		d := &kexDial{}
+		p := kexProxy(t, d, 20*time.Second)
+		p.Cmd.(*kexUnit).gone = true
+		read(t, p, kexSettings(srv.port))
+		read(t, p, kexSettings(srv.port))
+		if n := d.n.Load(); n != 1 {
+			t.Errorf("dialled %d times", n)
+		}
+	})
+
 	for _, tc := range []struct {
 		name   string
 		change func(t *testing.T, p *Proxy, pr *model.Proxy)
@@ -328,6 +359,7 @@ func TestKeyExchangeIsKeptUntilSomethingChanges(t *testing.T) {
 		{"the binary's time", func(t *testing.T, p *Proxy, _ *model.Proxy) { setAge(t, p.Binary, 30*time.Second) }},
 		{"the port", func(_ *testing.T, _ *Proxy, pr *model.Proxy) { pr.HTTPSPort++ }},
 		{"the first site", func(_ *testing.T, _ *Proxy, pr *model.Proxy) { pr.Sites = pr.Sites[1:] }},
+		{"the proxy's process", func(_ *testing.T, p *Proxy, _ *model.Proxy) { p.Cmd.(*kexUnit).pid.Add(1) }},
 	} {
 		t.Run(tc.name+" asks again", func(t *testing.T) {
 			d := &kexDial{to: srv.addr}
@@ -473,7 +505,7 @@ func counted(t *testing.T, run kexRun, pr model.Proxy) (ProxyKeyExchange, int32)
 		t.Fatal(err)
 	}
 	d := &kexDial{}
-	p := &Proxy{Dir: dir, Binary: bin, Dial: d.dial}
+	p := &Proxy{Dir: dir, Binary: bin, Dial: d.dial, Cmd: &kexUnit{}}
 	return p.KeyExchange(t.Context(), pr), d.n.Load()
 }
 
