@@ -362,6 +362,8 @@ func TestTidy(t *testing.T) {
 		{"bad\xffbytes", "badbytes"},
 		{"tab\there", "tab here"},
 		{"nul\x00l", "null"},
+		{"allow\rall", "allow all"},
+		{"one\r\ntwo", "one two"},
 	} {
 		if got := tidy(c.in, false); got != c.want {
 			t.Errorf("tidy(%q) = %q, want %q", c.in, got, c.want)
@@ -369,5 +371,8 @@ func TestTidy(t *testing.T) {
 	}
 	if got := tidy("a\nb", true); got != "a\nb" {
 		t.Errorf("multiline = %q", got)
+	}
+	if got := tidy("one\r\ntwo\rthree", true); got != "one\ntwo three" {
+		t.Errorf("multiline with carriage returns = %q", got)
 	}
 }

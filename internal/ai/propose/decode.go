@@ -448,19 +448,20 @@ func (d *decoder) free(s string, multiline bool) string {
 
 // tidy removes control characters, format characters, the line and paragraph
 // separators and invalid UTF-8, since a device's own name can come back in
-// the model's text, then caps the length.
+// the model's text, then caps the length. A carriage return is a space, and a
+// carriage return and line feed are one break.
 func tidy(s string, multiline bool) string {
 	s = strings.Map(func(r rune) rune {
 		switch {
 		case r == '\n' && multiline:
 			return r
-		case r == '\n' || r == '\t':
+		case r == '\n' || r == '\t' || r == '\r':
 			return ' '
 		case unicode.IsControl(r), unicode.Is(unicode.Cf, r), r == '\u2028', r == '\u2029':
 			return -1
 		}
 		return r
-	}, strings.ToValidUTF8(s, ""))
+	}, strings.ToValidUTF8(strings.ReplaceAll(s, "\r\n", "\n"), ""))
 	s = strings.TrimSpace(s)
 	if utf8.RuneCountInString(s) > maxText {
 		s = string([]rune(s)[:maxText])
