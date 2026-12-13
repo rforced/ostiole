@@ -2,12 +2,14 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/spf13/cobra"
 
@@ -110,6 +112,11 @@ type globals struct {
 	// auditLog is shared so the daemon's streams hear what its engine
 	// records.
 	auditLog *audit.Log
+	// pushFeeds replaces the fetched-list push in tests.
+	pushFeeds func(context.Context)
+	// restored is set when an undo in this shell process loaded an earlier
+	// ruleset, whose fetched lists are as old as the last confirmed apply.
+	restored atomic.Bool
 }
 
 func (g *globals) certStore() *certs.Store {
@@ -264,6 +271,9 @@ func (g *globals) engineWith(ownLevel bool) (*engine.Engine, error) {
 		return nil, err
 	}
 	eng := engine.New(g.store(), &nft.Exec{Bin: g.nftBin}, net, slog.Default())
+	if !ownLevel {
+		g.noteRestores(eng)
+	}
 	eng.MemTotal = sysstat.New(g.configDir).MemTotal
 	eng.WithAudit(g.audit())
 	eng.WithFeeds(g.feeds())

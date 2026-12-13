@@ -241,6 +241,7 @@ on anyway.`,
 			if err != nil {
 				return err
 			}
+			defer g.pushIfRestored(cmd.Context())
 			by := audit.ShellActor()
 			ctx, stop := signalContext(cmd.Context())
 			defer stop()

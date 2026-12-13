@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"time"
 
 	"ostiole/internal/engine"
 	"ostiole/internal/feeds"
@@ -52,3 +53,56 @@ func (g *globals) loaderSets() feeds.SetLoader {
 // configuration that names one, and one being made or left unfinished may
 // not go in.
 func canPrune(g engine.Glance) bool { return !g.Busy && g.Idle == engine.IdleRan }
+
+// feedPushTimeout bounds a shell process's push of cached fetched lists.
+const feedPushTimeout = 30 * time.Second
+
+// pushFeedSets loads cached fetched lists into the firewall sets on a context
+// that outlives a cancelled caller. Without root or a loader it does nothing.
+func (g *globals) pushFeedSets(ctx context.Context) {
+	if g.pushFeeds != nil {
+		g.pushFeeds(ctx)
+		return
+	}
+	g.pushFeedSetsWith(ctx, g.loaderSets())
+}
+
+// pushFeedSetsWith runs Refresher.Push through sets on a context that outlives
+// a cancelled caller. A nil loader does nothing.
+func (g *globals) pushFeedSetsWith(ctx context.Context, sets feeds.SetLoader) {
+	if sets == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	run, cancel := context.WithTimeout(context.WithoutCancel(ctx), feedPushTimeout)
+	defer cancel()
+	r := &feeds.Refresher{
+		Cache: g.feeds(),
+		Source: func() *model.Config {
+			cfg, err := g.store().Load()
+			if err != nil {
+				return nil
+			}
+			return cfg
+		},
+		Sets:     sets,
+		CanPrune: neverPrune,
+	}
+	r.Push(run)
+}
+
+// noteRestores records an undo in this shell process. The daemon sets its
+// own hook instead. The hook runs under the engine's lock, so it only notes.
+func (g *globals) noteRestores(eng *engine.Engine) {
+	eng.OnRestore(func() { g.restored.Store(true) })
+}
+
+// pushIfRestored pushes the fetched lists when an undo in this process
+// loaded an earlier ruleset.
+func (g *globals) pushIfRestored(ctx context.Context) {
+	if g.restored.Swap(false) {
+		g.pushFeedSets(ctx)
+	}
+}

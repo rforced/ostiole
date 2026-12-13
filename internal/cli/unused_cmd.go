@@ -97,6 +97,7 @@ rules and NAT written against it. What is switched off is kept.`,
 			if err != nil {
 				return err
 			}
+			defer g.pushIfRestored(cmd.Context())
 			by := audit.ShellActor()
 			ctx, stop := signalContext(cmd.Context())
 			defer stop()

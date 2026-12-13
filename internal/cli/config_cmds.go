@@ -679,6 +679,7 @@ on anyway.`,
 			if err != nil {
 				return err
 			}
+			defer g.pushIfRestored(cmd.Context())
 			out := cmd.OutOrStdout()
 			by := audit.ShellActor()
 			ctx, stop := signalContext(cmd.Context())
@@ -849,6 +850,7 @@ nothing, and the command fails so the unit shows it.`,
 			default:
 				return fmt.Errorf("loaded the fallback ruleset, which accepts only the management ports and forwards nothing: the saved ruleset did not load (%w)", res.Reason)
 			}
+			g.pushFeedSets(cmd.Context())
 			return nil
 		},
 	}
