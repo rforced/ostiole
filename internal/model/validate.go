@@ -960,7 +960,7 @@ func (v *validator) services(c *Config, ifaces, zones map[string]bool) {
 		}
 	}
 	for i, u := range dns.Upstreams {
-		if _, err := ParseIP(u); err != nil {
+		if _, err := ParseDialIP(u); err != nil {
 			v.add(fmt.Sprintf("services.dns.upstreams[%d]", i), "%v", err)
 		}
 	}
@@ -3056,10 +3056,13 @@ func (v *validator) acmeCertificate(path string, cert Certificate, c *Config, if
 	for j, name := range cert.Names {
 		np := fmt.Sprintf("%s.names[%d]", path, j)
 		n := strings.TrimSpace(name)
+		addr, err := netip.ParseAddr(n)
 		switch {
 		case strings.HasPrefix(n, "*."):
 			wildcard = true
 			v.domainName(np, strings.TrimPrefix(n, "*."))
+		case err == nil && addr.Zone() != "":
+			v.add(np, "%q names an interface; a certificate cannot hold one, so write the address without it", name)
 		case isIPName(n):
 			address = true
 		default:
@@ -3170,8 +3173,8 @@ func forwardsPort80(c *Config) (string, bool) {
 }
 
 func isIPName(s string) bool {
-	_, err := netip.ParseAddr(s)
-	return err == nil
+	a, err := netip.ParseAddr(s)
+	return err == nil && a.Zone() == ""
 }
 
 func joinProviderKinds() string {
@@ -3371,7 +3374,7 @@ func (v *validator) system(s *System) {
 			n, sysctl.MinTCPEstablished, sysctl.MaxTCPEstablished, sysctl.DefaultTCPEstablished)
 	}
 	for i, d := range s.DNSServers {
-		if _, err := ParseIP(d); err != nil {
+		if _, err := ParseDialIP(d); err != nil {
 			v.add(fmt.Sprintf("system.dnsServers[%d]", i), "%v", err)
 		}
 	}

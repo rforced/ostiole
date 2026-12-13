@@ -326,7 +326,7 @@ func TestNoMarkerLeavesInAnyOutgoingText(t *testing.T) {
 // and a tunnel peer's network maps. The keys that have to parse are added by
 // secretsConfig.
 const secretsJSON = `{
- "version": 17,
+ "version": 18,
  "system": {"hostname":"edge","management":{"webPort":8443,"sshPort":22},
    "maxmindLicenceKey":"zqmark_licence_key_zqmark",
    "geoIPv4Url":"https://zqmarkuser:zqmarkgeopass@geo.example.net/zqmarkgeopath/{country}?licence_key=zqmarkgeo#zqmarkgeofrag",

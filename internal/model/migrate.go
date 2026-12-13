@@ -3,7 +3,10 @@ package model
 import (
 	"bytes"
 	"encoding/json"
+	"net/netip"
 	"strconv"
+	"strings"
+	"unicode"
 )
 
 // A configuration is read by every Ostiole that comes after the one that
@@ -259,6 +262,11 @@ var migrations = map[int]func(doc map[string]any){
 			}
 		}
 	},
+	// 18 dropped the zone from stored IP addresses, keeping valid interface
+	// zones on dialled fields and leaving secrets and passthrough fields
+	// alone. Stripping can make a previously rejected setting, such as a
+	// zoned IPv6 gateway, take effect at boot.
+	17: migrateDropIPZones,
 }
 
 // Migrate brings a configuration written at an older version up to
@@ -332,4 +340,148 @@ func makeObject(doc map[string]any, keys ...string) map[string]any {
 		}
 	}
 	return doc
+}
+
+type ipZoneKind int
+
+const (
+	ipZoneStrip ipZoneKind = iota
+	ipZoneKeepRaw
+	ipZoneDialIP
+	ipZoneDNSServer
+)
+
+func migrateDropIPZones(doc map[string]any) {
+	walkIPZones(doc, "", "", false)
+	dedupeNTPServers(doc)
+}
+
+func classifyIPZoneKey(key, parent string, parentInArray bool) ipZoneKind {
+	switch key {
+	case "server", "nameserver", "args":
+		return ipZoneKeepRaw
+	case "upstreams", "dnsServers":
+		return ipZoneDialIP
+	case "servers":
+		return ipZoneDNSServer
+	case "host":
+		if parent == "remotes" && parentInArray {
+			return ipZoneDialIP
+		}
+		return ipZoneStrip
+	}
+	lower := strings.ToLower(key)
+	if strings.Contains(lower, "password") ||
+		strings.Contains(lower, "passphrase") ||
+		strings.Contains(lower, "secret") ||
+		strings.Contains(lower, "token") ||
+		strings.Contains(lower, "hmac") ||
+		strings.HasSuffix(lower, "key") ||
+		strings.HasSuffix(lower, "keypem") ||
+		strings.HasSuffix(lower, "keyid") {
+		return ipZoneKeepRaw
+	}
+	return ipZoneStrip
+}
+
+func walkIPZones(v any, key, parent string, inArray bool) {
+	switch x := v.(type) {
+	case map[string]any:
+		if key == "settings" {
+			return
+		}
+		for k, child := range x {
+			if s, ok := child.(string); ok {
+				x[k] = rewriteIPZone(s, classifyIPZoneKey(k, key, inArray))
+			} else {
+				walkIPZones(child, k, key, false)
+			}
+		}
+	case []any:
+		for i, child := range x {
+			if s, ok := child.(string); ok {
+				x[i] = rewriteIPZone(s, classifyIPZoneKey(key, parent, false))
+			} else {
+				walkIPZones(child, key, parent, true)
+			}
+		}
+	}
+}
+
+func parseZonedAddr(s string) (netip.Addr, error) {
+	if addr, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil {
+		return addr, nil
+	}
+	// Retry without trimming the right so a whitespace-only zone still parses and strips.
+	return netip.ParseAddr(strings.TrimLeftFunc(s, unicode.IsSpace))
+}
+
+func rewriteIPZone(s string, kind ipZoneKind) string {
+	switch kind {
+	case ipZoneKeepRaw:
+		return s
+	case ipZoneDNSServer:
+		host, port, found := strings.Cut(s, "#")
+		addr, err := parseZonedAddr(host)
+		if err != nil || addr.Zone() == "" {
+			return s
+		}
+		if _, err := ParseDNSServer(s); err == nil {
+			return strings.TrimSpace(s)
+		}
+		stripped := addr.WithZone("").String()
+		if found {
+			if p, err := parsePort(port); err == nil {
+				return stripped + "#" + strconv.Itoa(int(p))
+			}
+		}
+		return stripped
+	default:
+		addr, err := parseZonedAddr(s)
+		if err != nil || addr.Zone() == "" {
+			return s
+		}
+		if kind == ipZoneDialIP {
+			if _, err := ParseDialIP(s); err == nil {
+				return strings.TrimSpace(s)
+			}
+		}
+		return addr.WithZone("").String()
+	}
+}
+
+func dedupeNTPServers(doc map[string]any) {
+	ntp := object(doc, "services", "ntp")
+	if ntp == nil {
+		return
+	}
+	servers, ok := ntp["servers"].([]any)
+	if !ok {
+		return
+	}
+	seen := map[string]bool{}
+	kept := make([]any, 0, len(servers))
+	for _, item := range servers {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			kept = append(kept, item)
+			continue
+		}
+		host, ok := entry["host"].(string)
+		if !ok {
+			kept = append(kept, item)
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(host))
+		if key != "" && seen[key] {
+			continue
+		}
+		if key != "" {
+			seen[key] = true
+		}
+		kept = append(kept, item)
+	}
+	if len(kept) != len(servers) {
+		ntp["servers"] = kept
+	}
 }

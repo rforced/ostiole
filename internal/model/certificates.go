@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"net/netip"
 	"regexp"
 	"slices"
 	"strings"
@@ -178,7 +177,7 @@ func (c Certificate) HasIP() bool {
 		return true
 	}
 	for _, n := range c.Names {
-		if _, err := netip.ParseAddr(strings.TrimSpace(n)); err == nil {
+		if isIPName(strings.TrimSpace(n)) {
 			return true
 		}
 	}

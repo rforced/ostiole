@@ -1,5 +1,5 @@
 {
-  "version": 17,
+  "version": 18,
   "system": { "hostname": "edge", "dnsServers": ["9.9.9.9", "149.112.112.112"], "management": { "webPort": 9443, "sshPort": 22 } },
   "zones": [
     { "name": "wan", "description": "Internet", "external": true, "antiLockout": { "enabled": true } }

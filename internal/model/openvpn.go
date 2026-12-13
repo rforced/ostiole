@@ -145,8 +145,12 @@ func (v *validator) openvpn(path string, in Interface) {
 		rpath := fmt.Sprintf("%s.remotes[%d]", opath, j)
 		addr, err := netip.ParseAddr(r.Host)
 		switch {
+		case strings.TrimSpace(r.Host) != r.Host:
+			v.add(rpath+".host", "%q has spaces around it", r.Host)
 		case err == nil:
-			if p := slices.IndexFunc(routed, func(p netip.Prefix) bool { return p.Contains(addr.Unmap()) }); p >= 0 {
+			if addr, err = ParseDialIP(r.Host); err != nil {
+				v.add(rpath+".host", "%v", err)
+			} else if p := slices.IndexFunc(routed, func(p netip.Prefix) bool { return p.Contains(addr.Unmap()) }); p >= 0 {
 				v.add(rpath+".host", "%s is routed into this tunnel; the tunnel's own packets would be routed into it", r.Host)
 			}
 		case !hostnameRe.MatchString(r.Host):

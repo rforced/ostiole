@@ -65,7 +65,7 @@ trap 'exit 130' INT TERM
 FIXTURE="$(
   jq -c . <<'JSON'
 {
-  "version": 17,
+  "version": 18,
   "system": {
     "hostname": "router",
     "management": {"webPort": 8443, "sshPort": 22, "sshPasswords": false}

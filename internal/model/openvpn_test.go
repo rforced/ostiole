@@ -118,6 +118,9 @@ func TestValidateCatchesOpenVPNMistakes(t *testing.T) {
 		{"a small MTU", func(c *Config) { tunnel(c).MTU = 500 }, at + ".mtu", "576-65535"},
 		{"no remotes", func(c *Config) { o(c).Remotes = nil }, ov + ".remotes", "at least one server"},
 		{"a remote that is not a host", func(c *Config) { o(c).Remotes[0].Host = "vpn example" }, ov + ".remotes[0].host", "host name or an IP"},
+		{"a remote with a newline zone", func(c *Config) { o(c).Remotes[0].Host = "fe80::1%eth0\nallow" }, ov + ".remotes[0].host", "the zone after % must name an interface"},
+		{"a remote IP with a trailing newline", func(c *Config) { o(c).Remotes[0].Host = "2001:db8::1\n" }, ov + ".remotes[0].host", "has spaces around it"},
+		{"a remote hostname with a leading space", func(c *Config) { o(c).Remotes[0].Host = " vpn.example.com" }, ov + ".remotes[0].host", "has spaces around it"},
 		{"a remote inside a route", func(c *Config) { o(c).Remotes[1].Host = "10.8.0.9" }, ov + ".remotes[1].host", "routed into this tunnel"},
 		{"a port of 0", func(c *Config) { o(c).Remotes[0].Port = 0 }, ov + ".remotes[0].port", "1-65535"},
 		{"a port too high", func(c *Config) { o(c).Remotes[0].Port = 70000 }, ov + ".remotes[0].port", "1-65535"},
@@ -182,6 +185,15 @@ func TestValidateCatchesOpenVPNMistakes(t *testing.T) {
 				t.Errorf("message = %q, want it to hold %q", msg, tc.msg)
 			}
 		})
+	}
+}
+
+func TestOpenVPNRemoteAcceptsInterfaceZone(t *testing.T) {
+	t.Parallel()
+	cfg := ovpnConfig(t)
+	tunnel(cfg).OpenVPN.Remotes = []OpenVPNRemote{{Host: "fe80::1%eth0", Port: 1194, Proto: "udp"}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("zoned remote rejected: %v", err)
 	}
 }
 

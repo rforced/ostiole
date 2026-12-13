@@ -103,6 +103,100 @@ func TestParseAddress(t *testing.T) {
 	}
 }
 
+func TestParseDialIP(t *testing.T) {
+	t.Parallel()
+	good := []struct {
+		in   string
+		want string
+	}{
+		{"fe80::1%eth0", "fe80::1%eth0"},
+		{" fe80::1%eth0 ", "fe80::1%eth0"},
+		{"2001:db8::1", "2001:db8::1"},
+		{"192.0.2.1", "192.0.2.1"},
+	}
+	for _, tc := range good {
+		got, err := ParseDialIP(tc.in)
+		if err != nil || got.String() != tc.want {
+			t.Errorf("ParseDialIP(%q) = %v, %v; want %s", tc.in, got, err, tc.want)
+		}
+	}
+	longZone := "fe80::1%" + strings.Repeat("a", 16)
+	bad := []struct {
+		in   string
+		want string
+	}{
+		{"fe80::1%eth0\nallow all", `invalid IP address "fe80::1%eth0\nallow all": the zone after % must name an interface`},
+		{"fe80::1%a b", `invalid IP address "fe80::1%a b": the zone after % must name an interface`},
+		{"fe80::1%eth0#5353", `invalid IP address "fe80::1%eth0#5353": the zone after % must name an interface`},
+		{longZone, fmt.Sprintf("invalid IP address %q: the zone after %% must name an interface", longZone)},
+		{"example.com", `invalid IP address "example.com"`},
+	}
+	for _, tc := range bad {
+		if _, err := ParseDialIP(tc.in); err == nil || err.Error() != tc.want {
+			t.Errorf("ParseDialIP(%q) err = %v; want %q", tc.in, err, tc.want)
+		}
+	}
+}
+
+func TestParseDNSServer(t *testing.T) {
+	t.Parallel()
+	good := []struct {
+		in   string
+		addr string
+		port uint16
+	}{
+		{"fe80::1%eth0", "fe80::1%eth0", 53},
+		{"fe80::1%eth0#5353", "fe80::1%eth0", 5353},
+		{"fe80::1%eth0 # 5353", "fe80::1%eth0", 5353},
+	}
+	for _, tc := range good {
+		got, err := ParseDNSServer(tc.in)
+		if err != nil || got.Addr().String() != tc.addr || got.Port() != tc.port {
+			t.Errorf("ParseDNSServer(%q) = %v, %v; want %s port %d", tc.in, got, err, tc.addr, tc.port)
+		}
+	}
+	if _, err := ParseDNSServer("fe80::1%x\ny#53"); err == nil {
+		t.Error("ParseDNSServer accepted a zone with a newline, want error")
+	}
+}
+
+func TestValidateDialZones(t *testing.T) {
+	t.Parallel()
+	cfg := Starter(StarterOptions{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	cfg.System.DNSServers = []string{"fe80::1%eth0\nallow"}
+	cfg.Services.DNS = DNSServer{
+		Enabled:   true,
+		Upstreams: []string{"fe80::1%eth0\nallow"},
+		DomainOverrides: []DomainOverride{
+			{Domain: "corp.example.com", Servers: []string{"fe80::1%x\ny#53"}},
+		},
+	}
+	var ve *ValidationError
+	if !errors.As(cfg.Validate(), &ve) {
+		t.Fatal("want validation issues")
+	}
+	got := map[string]bool{}
+	for _, i := range ve.Issues {
+		got[i.Path] = true
+	}
+	for _, p := range []string{
+		"system.dnsServers[0]",
+		"services.dns.upstreams[0]",
+		"services.dns.domainOverrides[0].servers[0]",
+	} {
+		if !got[p] {
+			t.Errorf("missing issue at %s (have %v)", p, ve.Issues)
+		}
+	}
+
+	cfg.System.DNSServers = []string{"fe80::1%eth0"}
+	cfg.Services.DNS.Upstreams = []string{"fe80::1%eth0"}
+	cfg.Services.DNS.DomainOverrides[0].Servers = []string{"fe80::1%eth0"}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("valid interface zone refused: %v", err)
+	}
+}
+
 func TestValidateCatchesEverything(t *testing.T) {
 	t.Parallel()
 	cfg := &Config{

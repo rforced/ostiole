@@ -92,7 +92,7 @@ func (v *validator) ntp(c *Config, ifaces map[string]bool) {
 	for i, s := range n.Servers {
 		path := fmt.Sprintf("services.ntp.servers[%d]", i)
 		host := strings.TrimSpace(s.Host)
-		_, err := netip.ParseAddr(host)
+		ip, err := netip.ParseAddr(host)
 		addr := err == nil
 		switch {
 		case host == "":
@@ -100,6 +100,8 @@ func (v *validator) ntp(c *Config, ifaces map[string]bool) {
 			continue
 		case host != s.Host:
 			v.add(path+".host", "%q has spaces around it", s.Host)
+		case addr && ip.Zone() != "":
+			v.add(path+".host", "%q names an interface; chrony cannot use one, so write the address without it", s.Host)
 		case !addr && !hostnameRe.MatchString(host):
 			v.add(path+".host", "%q is neither an address nor a hostname", s.Host)
 		}

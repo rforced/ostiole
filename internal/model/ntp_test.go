@@ -124,6 +124,21 @@ func TestValidateNTP(t *testing.T) {
 	}
 }
 
+func TestValidateNTPRefusesZonedHost(t *testing.T) {
+	t.Parallel()
+	cfg := Starter(StarterOptions{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	cfg.Services.NTP.Servers = []NTPServer{{Host: "fe80::1%eth0"}}
+	err := cfg.Validate()
+	var ve *ValidationError
+	if !errors.As(err, &ve) || len(ve.Issues) != 1 || ve.Issues[0].Path != "services.ntp.servers[0].host" {
+		t.Fatalf("err = %v, want one issue at services.ntp.servers[0].host", err)
+	}
+	want := `"fe80::1%eth0" names an interface; chrony cannot use one, so write the address without it`
+	if ve.Issues[0].Message != want {
+		t.Errorf("message = %q, want %q", ve.Issues[0].Message, want)
+	}
+}
+
 // A new router answers its LAN's time requests; one set up without the
 // LAN services does not.
 func TestStarterServesTime(t *testing.T) {

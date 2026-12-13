@@ -111,6 +111,19 @@ func ParseIP(s string) (netip.Addr, error) {
 	return a, nil
 }
 
+// ParseDialIP accepts a bare IP address, optionally with an interface zone.
+func ParseDialIP(s string) (netip.Addr, error) {
+	s = strings.TrimSpace(s)
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("invalid IP address %q", s)
+	}
+	if z := a.Zone(); z != "" && !ifaceRe.MatchString(z) {
+		return netip.Addr{}, fmt.Errorf("invalid IP address %q: the zone after %% must name an interface", s)
+	}
+	return a, nil
+}
+
 // NormalizeDomain lowercases a domain and drops the space around it and the
 // trailing dot, so the same name written three ways compares equal.
 func NormalizeDomain(s string) string {
@@ -123,7 +136,7 @@ func NormalizeDomain(s string) string {
 func ParseDNSServer(s string) (netip.AddrPort, error) {
 	s = strings.TrimSpace(s)
 	host, port, found := strings.Cut(s, "#")
-	a, err := netip.ParseAddr(strings.TrimSpace(host))
+	a, err := ParseDialIP(host)
 	if err != nil {
 		return netip.AddrPort{}, fmt.Errorf("invalid DNS server %q: want an IP, optionally with #port", s)
 	}

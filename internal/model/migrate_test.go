@@ -4,14 +4,16 @@ import (
 	"bytes"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 )
 
 // older writes cfg as the oldest version Migrate reads would have: the
-// reverse of every step, which a new step adds to. Step 15 has none: the
-// zone it dropped has nothing to come back to.
+// reverse of every step, which a new step adds to. Steps 15 and 17 have
+// none: the dropped destination zone and stripped IPv6 zones have nothing
+// to come back to.
 func older(t *testing.T, cfg *Config) []byte {
 	t.Helper()
 	raw, err := json.Marshal(cfg)
@@ -552,7 +554,10 @@ func TestMigrateIsIdempotent(t *testing.T) {
 			{"name":"guest","antiLockout":false},
 			{"name":"wan","external":true}]}`,
 		"a version 16 file that already holds a block": `{"version":16,"zones":[{"name":"wan","antiLockout":{"enabled":true,"sources":["198.51.100.0/24"]}}]}`,
-		"a version 17 file": `{"version":17,"zones":[
+		"a version 17 file with zones": `{"version":17,"system":{"dnsServers":["fe80::1%eth0"]},` +
+			`"rules":[{"id":"r1","source":{"addresses":["2001:db8::1%x"]}}],` +
+			`"services":{"ntp":{"servers":[{"host":"fe80::1%a"},{"host":"fe80::1%b"}]}}}`,
+		"a current version file": `{"version":` + strconv.Itoa(SchemaVersion) + `,"zones":[
 			{"name":"lan","antiLockout":{"enabled":true}},
 			{"name":"wan","external":true,"antiLockout":{"enabled":true,"sources":["198.51.100.0/24","2001:db8::1"]}}]}`,
 	} {
@@ -567,12 +572,18 @@ func TestMigrateIsIdempotent(t *testing.T) {
 		}
 		b, err := ParseConfig(twice)
 		if err != nil || !reflect.DeepEqual(a, b) {
-			t.Errorf("%s: read as %+v and then %+v (%v)", name, a.Zones, b.Zones, err)
+			t.Errorf("%s: read as %+v and then %+v (%v)", name, a, b, err)
 		}
 		if a.Version != SchemaVersion {
 			t.Errorf("%s: version = %d, want %d", name, a.Version, SchemaVersion)
 		}
-		if strings.HasPrefix(name, "a version 17") && !bytes.Equal(once, []byte(raw)) {
+		var head struct {
+			Version int `json:"version"`
+		}
+		if err := json.Unmarshal([]byte(raw), &head); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if head.Version == SchemaVersion && !bytes.Equal(once, []byte(raw)) {
 			t.Errorf("%s: Migrate rewrote a file that needs no step:\n%s", name, once)
 		}
 	}
@@ -598,5 +609,226 @@ func TestMigrateReadsANullAntiLockoutAsOff(t *testing.T) {
 	raw := `{"version":16,"zones":[{"name":"lan","antiLockout":null}]}`
 	if got := string(Migrate([]byte(raw))); !strings.Contains(got, `"antiLockout":null`) {
 		t.Errorf("Migrate = %s, want the null left alone", got)
+	}
+}
+
+func TestMigrateDropsIPZonesAndValidates(t *testing.T) {
+	t.Parallel()
+	src := Starter(StarterOptions{Hostname: "fw", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0", Services: true})
+	src.Version = 17
+	src.System.DNSServers = []string{"fe80::1%eth0"}
+	wan, _ := src.Interface("eth0")
+	wan.IPv6 = IPv6{Mode: AddrStatic, Address: "2001:db8::2/64", Gateway: "fe80::1%eth0"}
+	lan, _ := src.Interface("eth1")
+	lan.IPv6 = IPv6{Mode: AddrStatic, Address: "2001:db8:1::1/64"}
+	src.Interfaces = append(src.Interfaces, Interface{
+		Name: "ovpn0", Zone: "wan", Enabled: true,
+		IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+		OpenVPN: &OpenVPN{
+			Remotes: []OpenVPNRemote{
+				{Host: "fe80::1%eth0\n", Port: 1194, Proto: "udp"},
+				{Host: "fe80::1% ", Port: 1194, Proto: "udp"},
+				{Host: "2001:db8::7%\n", Port: 1194, Proto: "udp"},
+			},
+			CAPEM: testPEM("CERTIFICATE"),
+		},
+	})
+	src.Aliases = append(src.Aliases, Alias{Name: "zoned_hosts", Type: AliasHosts, Entries: []string{" 2001:db8::1%x"}})
+	src.Rules = append(src.Rules, Rule{
+		ID: "zoned-src", Enabled: true, Zone: "lan", Action: ActionAccept, Protocol: ProtocolAny,
+		Source: Endpoint{Addresses: []string{"2001:db8::1%x", "fe80::1%x/64"}},
+	})
+	src.NAT.PortForwards = []PortForward{{
+		ID: "pf6", Enabled: true, Zone: "wan", Protocol: ProtocolTCP,
+		Ports: []string{"8443"}, Target: "2001:db8:1::10%x",
+	}}
+	src.Services.DHCP.V6 = []DHCPv6Server{{
+		Interface: "eth1", Enabled: true, Mode: RAStateless,
+		DNS: []string{"2001:db8:1::53%x"},
+	}}
+	src.Services.DHCP.StaticLeases = []StaticLease{{
+		MAC: "02:00:00:00:00:01", IPv6: "2001:db8:1::20%x",
+	}}
+	src.Services.DNS.Upstreams = []string{" fe80::1%eth0 ", "fe80::1%x\ny"}
+	src.Services.DNS.TLSUpstreams = []TLSUpstream{{Address: "2001:db8::853%x", Hostname: "dns.example.com"}}
+	src.Services.DNS.DomainOverrides = []DomainOverride{{
+		Domain:  "corp.example.com",
+		Servers: []string{"fe80::1%eth0#5353", "fe80::1%eth0 # 5353", "fe80::1%a b#5353"},
+	}}
+	src.Services.NTP.Servers = []NTPServer{{Host: "fe80::1%a"}, {Host: "fe80::1%b"}}
+	src.ACME.Accounts = []ACMEAccount{{ID: "le", Directory: ACMEDirectoryLetsEncryptStaging, PrivateKey: accountKey()}}
+	src.Certificates = []Certificate{{
+		ID: "addr", Enabled: true, Source: SourceACME,
+		Names: []string{"2001:db8::443%x"}, Account: "le",
+		Challenge: ChallengeHTTP, Profile: ProfileShortlived,
+	}}
+
+	raw, err := json.Marshal(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseConfig(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := got.Validate(); err != nil {
+		t.Fatalf("migrated config failed Validate: %v", err)
+	}
+
+	rule := got.Rules[len(got.Rules)-1]
+	if !slices.Equal(rule.Source.Addresses, []string{"2001:db8::1", "fe80::1"}) {
+		t.Errorf("rule source = %v", rule.Source.Addresses)
+	}
+	alias, _ := got.Alias("zoned_hosts")
+	if !slices.Equal(alias.Entries, []string{"2001:db8::1"}) {
+		t.Errorf("alias entries = %v", alias.Entries)
+	}
+	if got.NAT.PortForwards[0].Target != "2001:db8:1::10" {
+		t.Errorf("port forward target = %q", got.NAT.PortForwards[0].Target)
+	}
+	gotWAN, _ := got.Interface("eth0")
+	if gotWAN.IPv6.Gateway != "fe80::1" {
+		t.Errorf("ipv6 gateway = %q", gotWAN.IPv6.Gateway)
+	}
+	if !slices.Equal(got.Services.DHCP.V6[0].DNS, []string{"2001:db8:1::53"}) {
+		t.Errorf("dhcp v6 dns = %v", got.Services.DHCP.V6[0].DNS)
+	}
+	if got.Services.DHCP.StaticLeases[0].IPv6 != "2001:db8:1::20" {
+		t.Errorf("static lease ipv6 = %q", got.Services.DHCP.StaticLeases[0].IPv6)
+	}
+	if got.Services.DNS.TLSUpstreams[0].Address != "2001:db8::853" {
+		t.Errorf("tls upstream = %q", got.Services.DNS.TLSUpstreams[0].Address)
+	}
+	if !slices.Equal(got.Certificates[0].Names, []string{"2001:db8::443"}) {
+		t.Errorf("cert names = %v", got.Certificates[0].Names)
+	}
+	if !slices.Equal(got.Services.NTP.Servers, []NTPServer{{Host: "fe80::1"}}) {
+		t.Errorf("ntp servers = %+v", got.Services.NTP.Servers)
+	}
+	if !slices.Equal(got.Services.DNS.Upstreams, []string{"fe80::1%eth0", "fe80::1"}) {
+		t.Errorf("dns upstreams = %v", got.Services.DNS.Upstreams)
+	}
+	if !slices.Equal(got.System.DNSServers, []string{"fe80::1%eth0"}) {
+		t.Errorf("system dnsServers = %v", got.System.DNSServers)
+	}
+	if !slices.Equal(got.Services.DNS.DomainOverrides[0].Servers, []string{"fe80::1%eth0#5353", "fe80::1%eth0 # 5353", "fe80::1#5353"}) {
+		t.Errorf("domain override servers = %v", got.Services.DNS.DomainOverrides[0].Servers)
+	}
+	gotOVPN, _ := got.Interface("ovpn0")
+	wantRemotes := []string{"fe80::1%eth0", "fe80::1", "2001:db8::7"}
+	gotRemotes := make([]string, len(gotOVPN.OpenVPN.Remotes))
+	for i, r := range gotOVPN.OpenVPN.Remotes {
+		gotRemotes[i] = r.Host
+	}
+	if !slices.Equal(gotRemotes, wantRemotes) {
+		t.Errorf("openvpn remote hosts = %v, want %v", gotRemotes, wantRemotes)
+	}
+}
+
+func TestMigrateDropIPZonesIsIdempotent(t *testing.T) {
+	t.Parallel()
+	raw := `{"version":17,` +
+		`"system":{"dnsServers":[" fe80::1%eth0 "],"keepRevisions":20},` +
+		`"rules":[{"id":"r1","source":{"addresses":["2001:db8::1%x","fe80::1%x/64"]}}],` +
+		`"services":{"dns":{"upstreams":[" fe80::1%eth0 ","fe80::1%x\ny"],` +
+		`"domainOverrides":[{"domain":"corp.example.com","servers":["fe80::1%eth0#5353","fe80::1%eth0 # 5353","fe80::1%a b#5353"]}]},` +
+		`"ntp":{"servers":[{"host":"fe80::1%a"},{"host":"fe80::1%b"}]}},` +
+		`"interfaces":[{"name":"ovpn0","openvpn":{"remotes":[{"host":"fe80::1%eth0\n"},{"host":"fe80::1% "}]}}]}`
+	decode := func() map[string]any {
+		t.Helper()
+		var doc map[string]any
+		dec := json.NewDecoder(bytes.NewReader([]byte(raw)))
+		dec.UseNumber()
+		if err := dec.Decode(&doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	once := decode()
+	migrateDropIPZones(once)
+	twice := decode()
+	migrateDropIPZones(twice)
+	migrateDropIPZones(twice)
+	if !reflect.DeepEqual(once, twice) {
+		t.Errorf("a second run of migrateDropIPZones changed the doc:\nonce:  %#v\ntwice: %#v", once, twice)
+	}
+}
+
+func TestMigrateLeavesPassthroughSecretsAndNonAddressesAlone(t *testing.T) {
+	t.Parallel()
+	const (
+		secretVal = "cafe::babe%2026!"
+		wifiPass  = "fe80::1%123456"
+	)
+	raw := `{"version":17,` +
+		`"services":{"dhcp":{"servers":[{"interface":"eth1","gateway":"2001:db8::1%x"}]},` +
+		`"proxy":{"pools":[{"id":"web","upstreams":[{"address":"[fe80::1%x]:80"}]}]}},` +
+		`"notifications":{"email":{"server":"fe80::1%x","password":"` + secretVal + `"},` +
+		`"webhook":{"token":"` + secretVal + `"}},` +
+		`"backup":{"remote":{"secret":"` + secretVal + `","keyId":"` + secretVal + `","passphrase":"` + secretVal + `"}},` +
+		`"acme":{"accounts":[{"id":"le","eabKeyId":"` + secretVal + `","eabHmac":"` + secretVal + `"}]},` +
+		`"interfaces":[` +
+		`{"name":"ap0","wireless":{"passphrase":"` + wifiPass + `"}},` +
+		`{"name":"wg0","wireguard":{"privateKey":"` + secretVal + `"}},` +
+		`{"name":"ovpn0","openvpn":{"keyPem":"` + secretVal + `"}}],` +
+		`"dnsProviders":[{"id":"p1","kind":"rfc2136","settings":{"nameserver":"fe80::1%x","custom":"2001:db8::1%x"}}],` +
+		`"crons":[{"id":"c1","args":["fe80::1%x"]}],` +
+		`"aliases":[{"name":"office","entries":["2001:db8::1"]}],` +
+		`"system":{"keepRevisions":42}}`
+	var doc map[string]any
+	dec := json.NewDecoder(bytes.NewReader(Migrate([]byte(raw))))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	dhcpServers := object(doc, "services", "dhcp")["servers"].([]any)
+	if got := dhcpServers[0].(map[string]any)["gateway"]; got != "2001:db8::1" {
+		t.Errorf("dhcp server gateway = %v, want 2001:db8::1", got)
+	}
+	email := object(doc, "notifications", "email")
+	if email["server"] != "fe80::1%x" {
+		t.Errorf("email server = %v, want fe80::1%%x", email["server"])
+	}
+	remote := object(doc, "backup", "remote")
+	account := object(doc, "acme")["accounts"].([]any)[0].(map[string]any)
+	ifaces := doc["interfaces"].([]any)
+	for _, tc := range []struct {
+		name string
+		got  any
+		want string
+	}{
+		{"email password", email["password"], secretVal},
+		{"webhook token", object(doc, "notifications", "webhook")["token"], secretVal},
+		{"backup secret", remote["secret"], secretVal},
+		{"backup keyId", remote["keyId"], secretVal},
+		{"backup passphrase", remote["passphrase"], secretVal},
+		{"acme eabKeyId", account["eabKeyId"], secretVal},
+		{"acme eabHmac", account["eabHmac"], secretVal},
+		{"wireless passphrase", ifaces[0].(map[string]any)["wireless"].(map[string]any)["passphrase"], wifiPass},
+		{"wireguard privateKey", ifaces[1].(map[string]any)["wireguard"].(map[string]any)["privateKey"], secretVal},
+		{"openvpn keyPem", ifaces[2].(map[string]any)["openvpn"].(map[string]any)["keyPem"], secretVal},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s = %v, want %q", tc.name, tc.got, tc.want)
+		}
+	}
+	settings := doc["dnsProviders"].([]any)[0].(map[string]any)["settings"].(map[string]any)
+	if settings["nameserver"] != "fe80::1%x" || settings["custom"] != "2001:db8::1%x" {
+		t.Errorf("provider settings = %v", settings)
+	}
+	cronArgs := doc["crons"].([]any)[0].(map[string]any)["args"].([]any)
+	if cronArgs[0] != "fe80::1%x" {
+		t.Errorf("cron args[0] = %v, want fe80::1%%x", cronArgs[0])
+	}
+	proxyPools := object(doc, "services", "proxy")["pools"].([]any)
+	proxyUpstreams := proxyPools[0].(map[string]any)["upstreams"].([]any)
+	if got := proxyUpstreams[0].(map[string]any)["address"]; got != "[fe80::1%x]:80" {
+		t.Errorf("proxy upstream address = %v, want [fe80::1%%x]:80", got)
+	}
+	if got := doc["aliases"].([]any)[0].(map[string]any)["name"]; got != "office" {
+		t.Errorf("alias name = %v, want office", got)
+	}
+	if got := object(doc, "system")["keepRevisions"]; got != json.Number("42") {
+		t.Errorf("keepRevisions = %#v, want json.Number(42)", got)
 	}
 }

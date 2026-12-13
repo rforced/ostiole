@@ -1194,3 +1194,45 @@ func TestTailscaleRenderExitNodePrefs(t *testing.T) {
 		}
 	}
 }
+
+func TestDnsmasqWritesTrimmedDialResolvers(t *testing.T) {
+	t.Parallel()
+	cfg := model.Starter(model.StarterOptions{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0", Services: true})
+	cfg.Services.DNS.Resolver = model.ResolverForward
+	cfg.Services.DNS.Upstreams = []string{" fe80::1%eth0 "}
+	cfg.System.DNSServers = []string{" 192.0.2.53 "}
+	d := &Dnsmasq{Dir: DefaultDir, Leases: LeaseFile, Resolv: ResolvConf}
+	files, err := d.Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(files[confName], "\nserver=fe80::1%eth0\n") {
+		t.Errorf("dnsmasq conf lacks trimmed server=:\n%s", files[confName])
+	}
+	cfg.Services.DNS.Enabled = false
+	files, err = d.Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(files[resolvName], "\nnameserver 192.0.2.53\n") {
+		t.Errorf("resolv.conf lacks trimmed nameserver:\n%s", files[resolvName])
+	}
+}
+
+func TestPlainNTPResolversKeepsZonedUpstream(t *testing.T) {
+	t.Parallel()
+	cfg := model.Starter(model.StarterOptions{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0", Services: true})
+	cfg.Services.DNS.Resolver = model.ResolverRecursive
+	cfg.Services.DNS.Upstreams = []string{"fe80::1%eth0"}
+	cfg.System.DNSServers = nil
+	if got := plainNTPResolvers(cfg); !slices.Equal(got, []string{"fe80::1%eth0"}) {
+		t.Errorf("plainNTPResolvers = %v, want [fe80::1%%eth0]", got)
+	}
+	files, err := (&Dnsmasq{Dir: DefaultDir, Leases: LeaseFile}).Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(files[confName], "\nserver=/2.pool.ntp.org/fe80::1%eth0\n") {
+		t.Errorf("recursive render dropped zoned NTP resolver:\n%s", files[confName])
+	}
+}

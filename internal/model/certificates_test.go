@@ -258,3 +258,24 @@ func TestCertificateProviderFollowsTheDomains(t *testing.T) {
 		t.Errorf("a certificate under a held domain was refused: %v", err)
 	}
 }
+
+func TestValidateRefusesZonedCertificateName(t *testing.T) {
+	t.Parallel()
+	cfg := certConfig()
+	cfg.Certificates = []Certificate{{
+		ID: "addr", Enabled: true, Source: SourceACME,
+		Names: []string{"fe80::1%eth0"}, Account: "le",
+		Challenge: ChallengeHTTP, Profile: ProfileShortlived,
+	}}
+	got := issuesByPath(t, cfg)
+	want := `"fe80::1%eth0" names an interface; a certificate cannot hold one, so write the address without it`
+	if got["certificates[0].names[0]"] != want {
+		t.Errorf("certificates[0].names[0] = %q, want %q (all %v)", got["certificates[0].names[0]"], want, got)
+	}
+	if isIPName("fe80::1%eth0") {
+		t.Error("isIPName accepted a zoned address")
+	}
+	if cfg.Certificates[0].HasIP() {
+		t.Error("HasIP accepted a zoned address")
+	}
+}
