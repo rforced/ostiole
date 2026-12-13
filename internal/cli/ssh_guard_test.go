@@ -445,32 +445,47 @@ func TestApplyOfAnUnrelatedEditGoesOnWhenTheInterfaceIsNotKnown(t *testing.T) {
 
 const sshSession = "203.0.113.9 50000 192.0.2.10 22"
 
-func TestSSHConnectionComesFromTheNearestAncestorThatHasIt(t *testing.T) {
+func TestSSHClientComesFromTheNearestAncestorThatHasOne(t *testing.T) {
 	self := os.Getpid()
 	chain := map[int]int{self: 500, 500: 400, 400: 300, 300: 1}
 	cycle := map[int]int{self: 500, 500: 400, 400: 500}
+	const (
+		own      = "203.0.113.9 192.0.2.10"
+		other    = "198.51.100.1 192.0.2.10"
+		otherEnv = "198.51.100.1 1 192.0.2.10 22"
+	)
 	for _, tc := range []struct {
 		name     string
 		env      string
 		parent   map[int]int
 		conn     map[int]string
-		want     string
+		want     string // client and server, or empty for none
 		wantRead []int
 	}{
-		{"its own environment", sshSession, chain, map[int]string{500: "ancestor"}, sshSession, nil},
-		{"a shell above sudo", "", chain, map[int]string{400: sshSession}, sshSession, []int{500, 400}},
-		{"the nearest of two", "", chain, map[int]string{500: "198.51.100.1 1 192.0.2.10 22", 300: sshSession}, "198.51.100.1 1 192.0.2.10 22", []int{500}},
+		{"its own environment", sshSession, chain, map[int]string{500: otherEnv}, own, nil},
+		{"a shell above sudo", "", chain, map[int]string{400: sshSession}, own, []int{500, 400}},
+		{"the nearest of two", "", chain, map[int]string{500: otherEnv, 300: sshSession}, other, []int{500}},
 		{"none, and PID 1 is never read", "", chain, map[int]string{1: sshSession}, "", []int{500, 400, 300}},
-		{"an ancestor that cannot be read", "", map[int]int{self: 500, 500: 400, 400: 300}, map[int]string{300: sshSession}, sshSession, []int{500, 400, 300}},
+		{"an ancestor that cannot be read", "", map[int]int{self: 500, 500: 400, 400: 300}, map[int]string{300: sshSession}, own, []int{500, 400, 300}},
 		{"a parent that cannot be read", "", map[int]int{self: 500, 500: 400}, map[int]string{300: sshSession}, "", []int{500, 400}},
 		{"a parent that is itself", "", map[int]int{self: 500, 500: 500}, nil, "", slices.Repeat([]int{500}, sshAncestors)},
 		{"a cycle", "", cycle, nil, "", nil},
+		// A value that does not read is skipped, whoever holds it.
+		{"its own value is no connection", "not a session", chain, map[int]string{500: sshSession}, own, []int{500}},
+		{"its own value has too few fields", "203.0.113.9 50000", chain, map[int]string{500: sshSession}, own, []int{500}},
+		{"its own value has an address that is none", "203.0.113.9 50000 nowhere 22", chain, map[int]string{500: sshSession}, own, []int{500}},
+		{"an ancestor's value is no connection", "", chain, map[int]string{500: "garbage", 400: "1 2 3", 300: sshSession}, own, []int{500, 400, 300}},
+		{"every value is no connection", "x", chain, map[int]string{500: "garbage", 400: "1 2 3 4"}, "", []int{500, 400, 300}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("SSH_CONNECTION", tc.env)
 			read := procWith(t, tc.parent, tc.conn)
-			if got := sshConnection(); got != tc.want {
-				t.Errorf("sshConnection() = %q, want %q", got, tc.want)
+			got := ""
+			if c, s, ok := sshClient(); ok {
+				got = c.String() + " " + s.String()
+			}
+			if got != tc.want {
+				t.Errorf("sshClient() = %q, want %q", got, tc.want)
 			}
 			if tc.name == "a cycle" {
 				if len(*read) != sshAncestors {

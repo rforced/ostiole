@@ -147,33 +147,12 @@ func environValue(raw []byte, name string, truncated bool) string {
 	return ""
 }
 
-// sshConnection is $SSH_CONNECTION of this process or, when it has none, of
-// its nearest ancestor that does: sudo resets the environment, and the login
-// shell and sudo above it still hold the variable. The walk ends below
-// PID 1 or after sshAncestors steps.
-func sshConnection() string {
-	if v := os.Getenv("SSH_CONNECTION"); v != "" {
-		return v
-	}
-	pid := procParent(os.Getpid())
-	for range sshAncestors {
-		if pid <= 1 {
-			break
-		}
-		if v := procVar(pid, "SSH_CONNECTION"); v != "" {
-			return v
-		}
-		pid = procParent(pid)
-	}
-	return ""
-}
-
-// sshClient reads the client and server addresses of the SSH session this
-// process runs in from $SSH_CONNECTION. A link-local address keeps the zone
-// sshd wrote, the interface the session came in on. It is false at the
-// console.
-func sshClient() (client, server netip.Addr, ok bool) {
-	f := strings.Fields(sshConnection())
+// parseSSHConnection reads the client and server addresses from the four
+// fields of $SSH_CONNECTION: the client's address and port, the server's
+// address and port. A link-local address keeps the zone sshd wrote, the
+// interface the session came in on.
+func parseSSHConnection(v string) (client, server netip.Addr, ok bool) {
+	f := strings.Fields(v)
 	if len(f) != 4 {
 		return netip.Addr{}, netip.Addr{}, false
 	}
@@ -186,6 +165,29 @@ func sshClient() (client, server netip.Addr, ok bool) {
 		return netip.Addr{}, netip.Addr{}, false
 	}
 	return c.Unmap(), s.Unmap(), true
+}
+
+// sshClient reads the client and server addresses of the SSH session this
+// process runs in from its own $SSH_CONNECTION or, when that is missing or
+// does not read, from the nearest ancestor whose does: sudo resets the
+// environment, and the login shell and sudo above it still hold the variable.
+// The walk ends below PID 1 or after sshAncestors steps. It is false at the
+// console.
+func sshClient() (client, server netip.Addr, ok bool) {
+	if c, s, ok := parseSSHConnection(os.Getenv("SSH_CONNECTION")); ok {
+		return c, s, true
+	}
+	pid := procParent(os.Getpid())
+	for range sshAncestors {
+		if pid <= 1 {
+			break
+		}
+		if c, s, ok := parseSSHConnection(procVar(pid, "SSH_CONNECTION")); ok {
+			return c, s, true
+		}
+		pid = procParent(pid)
+	}
+	return netip.Addr{}, netip.Addr{}, false
 }
 
 // guardSSHSource refuses a configuration whose management source list would
