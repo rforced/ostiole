@@ -1,0 +1,192 @@
+package rulecheck
+
+import (
+	"net/netip"
+	"slices"
+
+	"ostiole/internal/model"
+)
+
+// Aliases finds an alias by name and answers nil when there is none. A caller
+// that holds more than the configuration, such as a proposal, passes its own.
+type Aliases func(name string) *model.Alias
+
+// InConfig looks aliases up in cfg alone.
+func InConfig(cfg *model.Config) Aliases {
+	return func(name string) *model.Alias {
+		a, _ := cfg.Alias(name)
+		return a
+	}
+}
+
+func (l Aliases) find(name string) *model.Alias {
+	if l == nil || name == "" {
+		return nil
+	}
+	return l(name)
+}
+
+// AnyEndpoint is an endpoint with no address constraint, which includes a /0
+// prefix, listed directly or in its alias, and addresses not in a
+// hand-written alias with no entries, which the ruleset matches as any.
+func AnyEndpoint(alias Aliases, e model.Endpoint) bool {
+	if e.Self || e.Peer != "" {
+		return false
+	}
+	if len(e.Addresses) == 0 && e.Alias == "" {
+		return true
+	}
+	if e.NotAddresses {
+		a := alias.find(e.Alias)
+		return a != nil && a.Type == model.AliasHosts && !a.Fetched() && len(a.Entries) == 0
+	}
+	return slices.ContainsFunc(destEntries(alias, e), zeroPrefix)
+}
+
+func zeroPrefix(s string) bool {
+	p, err := netip.ParsePrefix(s)
+	return err == nil && p.Bits() == 0
+}
+
+func routerAddrs(cfg *model.Config) []netip.Addr {
+	var out []netip.Addr
+	for _, in := range cfg.Interfaces {
+		for _, s := range []string{in.IPv4.Address, in.IPv6.Address} {
+			if p, err := netip.ParsePrefix(s); err == nil {
+				out = append(out, p.Addr())
+			}
+		}
+	}
+	return out
+}
+
+func destEntries(alias Aliases, d model.Endpoint) []string {
+	out := slices.Clone(d.Addresses)
+	if a := alias.find(d.Alias); a != nil {
+		out = append(out, a.Written()...)
+	}
+	return out
+}
+
+// NamesRouter reports whether a destination is the router or lists one of its
+// interface addresses, alone or inside a prefix. A /0 prefix is any. A zone
+// is dropped, as the ruleset drops it, so a draft entry written with one
+// still names the router.
+func NamesRouter(cfg *model.Config, alias Aliases, d model.Endpoint) bool {
+	if d.Self {
+		return !d.NotAddresses
+	}
+	if d.NotAddresses {
+		return false
+	}
+	routers := routerAddrs(cfg)
+	return slices.ContainsFunc(destEntries(alias, d), func(s string) bool {
+		if zeroPrefix(s) {
+			return false
+		}
+		if pf, err := netip.ParsePrefix(s); err == nil {
+			return slices.ContainsFunc(routers, pf.Contains)
+		}
+		a, err := netip.ParseAddr(s)
+		return err == nil && slices.Contains(routers, a.WithZone(""))
+	})
+}
+
+// CoversRouter reports whether a destination can include the router: the
+// router itself, any address, everything but some addresses, an address the
+// router holds, or an alias filled from a URL, a country or an AS number,
+// which nothing here can read.
+func CoversRouter(cfg *model.Config, alias Aliases, d model.Endpoint) bool {
+	switch {
+	case d.Self:
+		return !d.NotAddresses
+	case d.NotAddresses, AnyEndpoint(alias, d):
+		return true
+	}
+	if a := alias.find(d.Alias); a != nil && a.Fetched() {
+		return true
+	}
+	return NamesRouter(cfg, alias, d)
+}
+
+// CoversManagement reports whether a rule can catch the web or SSH port on
+// the router: its destination covers the router, its protocol carries TCP,
+// and its ports hold a management port. It does not look at the action.
+func CoversManagement(cfg *model.Config, alias Aliases, r *model.Rule) bool {
+	if !reachesRouterTCP(cfg, alias, r) {
+		return false
+	}
+	d := r.Destination
+	ranges, all := portRanges(alias, d)
+	return all || HoldsManagement(cfg, ranges, d.NotPorts)
+}
+
+// reachesRouterTCP is the destination and protocol half of CoversManagement.
+func reachesRouterTCP(cfg *model.Config, alias Aliases, r *model.Rule) bool {
+	if r.DestZone != "" || !CoversRouter(cfg, alias, r.Destination) {
+		return false
+	}
+	switch r.Protocol {
+	case model.ProtocolAny, model.ProtocolTCP, model.ProtocolTCPUDP:
+		return true
+	}
+	return false
+}
+
+// portRanges are the destination ports an endpoint lists. All says it lists
+// none, or names an alias nothing here can read, so any port may match.
+func portRanges(alias Aliases, d model.Endpoint) (ranges []string, all bool) {
+	switch {
+	case d.PortAlias != "":
+		ranges = aliasPorts(alias, d.PortAlias)
+		return ranges, ranges == nil
+	case len(d.Ports) > 0:
+		return d.Ports, false
+	}
+	return nil, true
+}
+
+// defaultSSHPort is where sshd answers when the configuration names no port.
+// A zero in Management only means there is no anti-lockout entry for the
+// port, so the web UI and sshd still listen on their usual ones.
+const defaultSSHPort = 22
+
+// managementPorts are the web and SSH ports, with the defaults a zero means.
+func managementPorts(cfg *model.Config) (web, ssh uint16) {
+	mgmt := cfg.System.Management
+	web, ssh = mgmt.WebPort, mgmt.SSHPort
+	if web == 0 {
+		web = model.DefaultWebPort
+	}
+	if ssh == 0 {
+		ssh = defaultSSHPort
+	}
+	return web, ssh
+}
+
+// HoldsManagement reports whether the ports hold the web or SSH port, or,
+// inverted, leave one of them out.
+func HoldsManagement(cfg *model.Config, ranges []string, not bool) bool {
+	web, ssh := managementPorts(cfg)
+	return holdsPort(ranges, not, web) || holdsPort(ranges, not, ssh)
+}
+
+// holdsPort reports whether the ranges hold the port, or, inverted, leave it
+// out.
+func holdsPort(ranges []string, not bool, port uint16) bool {
+	in := slices.ContainsFunc(ranges, func(s string) bool {
+		pr, err := model.ParsePortRange(s)
+		return err == nil && pr.Lo <= port && port <= pr.Hi
+	})
+	return in != not
+}
+
+// aliasPorts finds a ports alias. It is nil when there is none or the alias
+// is fetched from a URL, which the caller reads as "might cover".
+func aliasPorts(alias Aliases, name string) []string {
+	a := alias.find(name)
+	if a == nil || a.Type != model.AliasPorts || slices.ContainsFunc(a.Entries, model.IsURLEntry) {
+		return nil
+	}
+	return a.Entries
+}
