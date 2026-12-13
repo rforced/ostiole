@@ -1240,6 +1240,38 @@ func TestAUnitNobodyHeldIsAttachedOnALaterPass(t *testing.T) {
 		if ev := g.events(); len(ev) != 1 || ev[0].Action != audit.TailscaleRemove || ev[0].Target != "alice" {
 			t.Errorf("events = %+v, want the queued job's result", ev)
 		}
+		if o := g.orders(); !o.Empty() {
+			t.Errorf("orders = %+v, want the removal it carried out dropped", o)
+		}
+		g.pass()
+		if got := g.jobs.units(); !slices.Equal(got, []string{RemoveUnit}) {
+			t.Errorf("units started = %v, want no second removal", got)
+		}
+	})
+	t.Run("one whose order a commit wrote over does not settle the newer order", func(t *testing.T) {
+		t.Parallel()
+		for _, taken := range []bool{false, true} {
+			g := newRig(t)
+			g.write(services.TailscaleOrders{Remove: g.order("alice")})
+			g.jobs.startErr[RemoveUnit] = fmt.Errorf("%w: %w", sysupdate.ErrManagerBusy, sysupdate.ErrUnitUnreadable)
+			g.pass()
+			job := newJob()
+			g.jobs.attach[RemoveUnit] = job
+			g.advance(busyRetry)
+			if !taken {
+				g.write(services.TailscaleOrders{Remove: g.order("bob")})
+			}
+			g.pass()
+			g.tracked(RemoveUnit)
+			if taken {
+				g.write(services.TailscaleOrders{Remove: g.order("bob")})
+			}
+			job.end("", nil)
+			g.ended(RemoveUnit)
+			if o := g.orders(); o.Remove == nil || o.Remove.By != "bob" || o.Remove.Started != nil {
+				t.Errorf("written after the unit was taken over %v: orders = %+v, want the newer removal kept as it was", taken, o)
+			}
+		}
 	})
 }
 

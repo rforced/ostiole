@@ -187,6 +187,9 @@ type hold struct {
 	next      time.Time
 	err       string
 	order     orderKey
+	// queued is the order of a start refused because its unit could not be
+	// read: systemd may have queued the unit for it.
+	queued orderKey
 }
 
 // running is a job this daemon waits for.
@@ -194,11 +197,14 @@ type running struct {
 	kind kind
 	job  Job
 	// stamp is the order's started value as this job wrote it, or nil when
-	// the job cannot tell its order from a later one.
+	// it wrote none.
 	stamp *time.Time
 	// order and by are the order the job carries out, and the name on it.
 	order orderKey
 	by    string
+	// started says order is the one the job was started for, not only the
+	// one on disk when it was taken over, which may have come after the unit.
+	started bool
 	// watching says a goroutine is in Wait for the job. The Runner's mu
 	// guards it.
 	watching bool
@@ -358,6 +364,10 @@ func (r *Runner) attach(ctx context.Context) {
 		run := &running{kind: k, job: job}
 		if k != kindRepo {
 			r.read(run)
+			r.mu.Lock()
+			h := r.holds[k.name]
+			run.started = h != nil && run.order != (orderKey{}) && h.queued == run.order
+			r.mu.Unlock()
 		}
 		r.track(ctx, run)
 	}
@@ -605,14 +615,18 @@ func (r *Runner) start(ctx context.Context, k kind, orders *services.TailscaleOr
 	switch {
 	case errors.Is(err, sysupdate.ErrBusy), errors.Is(err, sysupdate.ErrManagerBusy):
 		r.mu.Lock()
-		r.holdOf(k).busyUntil = now.Add(busyRetry)
+		h := r.holdOf(k)
+		h.busyUntil = now.Add(busyRetry)
+		if errors.Is(err, sysupdate.ErrUnitUnreadable) {
+			h.queued = keyOf(order)
+		}
 		r.mu.Unlock()
 		return false
 	case err != nil:
 		r.failed(k, keyOf(order), err.Error())
 		return false
 	}
-	run := &running{kind: k, job: job, order: keyOf(order)}
+	run := &running{kind: k, job: job, order: keyOf(order), started: true}
 	if order != nil {
 		run.by = order.By
 		stamp := now.UTC().Round(0)
@@ -790,8 +804,11 @@ func (r *Runner) currentKey(k kind) orderKey {
 
 // settle drops the order of a job that succeeded, or clears its stamp when
 // it failed, but only for the order the job carried out: one a commit wrote
-// meanwhile has no stamp, or another, and is carried out next. A job with no
-// stamp changes nothing, and its order runs once more and finds nothing to do.
+// meanwhile has no stamp, or another, and is carried out next. A job that
+// wrote no stamp but was started for its order, still there unstamped, drops
+// it when it succeeded, or a removal would run a second time. A unit taken
+// over with no such start may be older than the order there now, which then
+// runs once more and finds nothing to do.
 func (r *Runner) settle(run *running, ok bool) {
 	orders, err := services.LoadTailscaleOrders(r.dir())
 	if err != nil {
@@ -799,7 +816,13 @@ func (r *Runner) settle(run *running, ok bool) {
 		return
 	}
 	s := slot(&orders, run.kind)
-	if s == nil || *s == nil || run.stamp == nil || (*s).Started == nil || !(*s).Started.Equal(*run.stamp) {
+	if s == nil || *s == nil {
+		return
+	}
+	o := *s
+	stamped := run.stamp != nil && o.Started != nil && o.Started.Equal(*run.stamp)
+	unstamped := ok && run.started && run.stamp == nil && o.Started == nil && keyOf(o) == run.order
+	if !stamped && !unstamped {
 		return
 	}
 	if ok {
