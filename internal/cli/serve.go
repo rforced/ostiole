@@ -174,8 +174,12 @@ at your own.`,
 				Source:  eng.Effective,
 				Log:     slog.Default(),
 				// A pending apply may be reverted to a configuration that
-				// names an alias it took out.
-				CanPrune: func() bool { return eng.Glance().Idle != engine.IdlePending },
+				// names an alias it took out, and one being made may not
+				// go in.
+				CanPrune: func() bool {
+					g := eng.Glance()
+					return !g.Busy && g.Idle == engine.IdleRan
+				},
 			}
 			if os.Geteuid() == 0 {
 				// Without root nft answers neither a load nor a look, and

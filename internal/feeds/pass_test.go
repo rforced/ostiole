@@ -352,6 +352,28 @@ func TestTheProbeRepairsAMissingList(t *testing.T) {
 	})
 }
 
+// A pass removes the lists of aliases the configuration dropped only when
+// it may: an apply awaiting its confirm may be undone to one that names
+// them.
+func TestAPassPrunesOnlyWhenItMay(t *testing.T) {
+	t.Parallel()
+	gone := urlAlias("gone", "http://example.invalid/gone")
+	cfg := config()
+	r, _ := passRefresher(t, cfg)
+	saveLists(t, r.Cache, gone, map[string][]string{gone.Entries[0]: {"192.0.2.0/24"}})
+	may := false
+	r.CanPrune = func() bool { return may }
+	r.Tick(context.Background(), false)
+	if _, ok := r.Cache.last("gone"); !ok {
+		t.Fatal("pruned while it may not")
+	}
+	may = true
+	r.Tick(context.Background(), false)
+	if _, ok := r.Cache.last("gone"); ok {
+		t.Error("not pruned once it may")
+	}
+}
+
 // A list another process saved, as `ostiole aliases refresh` does, is
 // pushed at the next pass though this cache fetched nothing.
 func TestAListAnotherProcessSavedIsPushed(t *testing.T) {
