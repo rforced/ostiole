@@ -796,6 +796,9 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 		hang, immortal map[string]bool
 		// cancelOn is the step after which the purge is cancelled, "" for never.
 		cancelOn string
+		// daemonUp is whether ostiole.service runs when the purge begins, and
+		// startFails whether starting it again fails.
+		daemonUp, startFails bool
 	}
 	type result struct {
 		out, errOut string
@@ -804,6 +807,8 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 		err         error
 		// scriptCancelled is whether the script's context was cancelled while it ran.
 		scriptCancelled bool
+		// startCancelled is whether the daemon was started on a cancelled context.
+		startCancelled bool
 	}
 	do := func(t *testing.T, r run) result {
 		t.Helper()
@@ -822,7 +827,9 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 				cancel()
 			}
 		}
-		purgeRun = &purgeSystemctl{busy: r.busy, unread: r.unread, hang: r.hang, immortal: r.immortal, log: note}
+		sys := &purgeSystemctl{busy: r.busy, unread: r.unread, hang: r.hang, immortal: r.immortal, log: note,
+			daemonUp: r.daemonUp, startFails: r.startFails}
+		purgeRun = sys
 		purgeScript = func(sctx context.Context, stdout, _ io.Writer, e []string, args ...string) error {
 			note("script")
 			res.scriptCancelled = sctx.Err() != nil
@@ -842,6 +849,7 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 		var o, e bytes.Buffer
 		res.err = purgeTailscaleRepo(ctx, &o, &e)
 		res.out, res.errOut = o.String(), e.String()
+		res.startCancelled = sys.startCancelled
 		if res.err != nil && r.cancelOn == "" {
 			t.Errorf("an uncancelled purge returned %v", res.err)
 		}
@@ -1048,6 +1056,39 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 			}
 		}
 	})
+	// The daemon was stopped so it starts no job, and a purge that ends there
+	// leaves it stopped for nobody to notice, unless it is started again.
+	t.Run("a cancelled purge starts the daemon again, on a live context, and says so", func(t *testing.T) {
+		for _, on := range []string{"stop ostiole.service", "show ostiole-tailscale-remove", "stop ostiole-tailscale-repo", "script"} {
+			res := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled, daemonUp: true, cancelOn: on})
+			stop, start := slices.Index(res.events, "stop ostiole.service"), slices.Index(res.events, "start ostiole.service")
+			if stop < 0 || start < stop || res.startCancelled {
+				t.Errorf("cancelled on %q: steps %v, started on a cancelled context: %v", on, res.events, res.startCancelled)
+			}
+			if !strings.HasSuffix(res.out, "ostiole.service started again\n") || res.errOut != "" {
+				t.Errorf("cancelled on %q: out = %q, err = %q", on, res.out, res.errOut)
+			}
+		}
+	})
+	t.Run("a daemon that did not run is not started", func(t *testing.T) {
+		res := do(t, run{daemon: fakeTailscaled, cancelOn: "stop ostiole.service"})
+		if res.err == nil || slices.Contains(res.events, "start ostiole.service") || strings.Contains(res.out, "started again") {
+			t.Errorf("err = %v, steps %v, out %q", res.err, res.events, res.out)
+		}
+	})
+	t.Run("a daemon that does not start is a warning with the command, and the cancel still returns", func(t *testing.T) {
+		res := do(t, run{daemon: fakeTailscaled, daemonUp: true, startFails: true, cancelOn: "stop ostiole.service"})
+		if !errors.Is(res.err, context.Canceled) || strings.Contains(res.out, "started again") ||
+			!strings.Contains(res.errOut, "warning: could not start ostiole.service again: Job for ostiole.service failed.; run: systemctl start ostiole.service\n") {
+			t.Errorf("err = %v, out %q, stderr %q", res.err, res.out, res.errOut)
+		}
+	})
+	t.Run("a purge that is not cancelled leaves the daemon stopped", func(t *testing.T) {
+		res := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled, daemonUp: true})
+		if slices.Contains(res.events, "start ostiole.service") || strings.Contains(res.out, "started again") {
+			t.Errorf("steps %v, out %q", res.events, res.out)
+		}
+	})
 	t.Run("a repository removed and no daemon", func(t *testing.T) {
 		if res := do(t, run{printed: "repo=removed\n"}); res.out != "" {
 			t.Errorf("out = %q", res.out)
@@ -1082,7 +1123,11 @@ type purgeSystemctl struct {
 	// until it is cut off, and only a kill ends it, except for an immortal
 	// unit, which nothing ends.
 	hang, immortal map[string]bool
-	log            func(string)
+	// daemonUp is whether ostiole.service runs: a stop ends it and a start
+	// brings it back, unless startFails.
+	daemonUp, startFails bool
+	startCancelled       bool
+	log                  func(string)
 }
 
 func (r *purgeSystemctl) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -1106,8 +1151,24 @@ func (r *purgeSystemctl) Run(ctx context.Context, name string, args ...string) (
 			return []byte("ActiveState=activating\nSubState=start\n"), nil
 		}
 		return []byte("ActiveState=active\nSubState=exited\n"), nil
+	case "is-active":
+		if r.daemonUp {
+			return []byte("active\n"), nil
+		}
+		return []byte("inactive\n"), errors.New("exit status 3")
+	case "start":
+		r.log(args[0] + " " + args[1])
+		r.startCancelled = ctx.Err() != nil
+		if r.startFails {
+			return []byte("Job for ostiole.service failed.\n"), errors.New("exit status 1")
+		}
+		r.daemonUp = true
+		return nil, nil
 	case "stop":
 		r.log(args[0] + " " + args[1])
+		if unit == "ostiole.service" {
+			r.daemonUp = false
+		}
 		if r.hang[unit] {
 			<-ctx.Done()
 			return nil, ctx.Err()

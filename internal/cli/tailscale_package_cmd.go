@@ -393,8 +393,9 @@ var (
 // stop is given stop for systemctl to return, which is longer than the 90
 // seconds systemd waits for it to answer SIGTERM before it kills it, and then
 // gone to be seen ended, after the stop and again after a kill of its own.
-var purgeWaits = struct{ install, remove, stop, gone, poll time.Duration }{
-	15 * time.Minute, 5 * time.Minute, 2 * time.Minute, 15 * time.Second, 2 * time.Second}
+// The daemon is given start to come back after a cancel.
+var purgeWaits = struct{ install, remove, stop, start, gone, poll time.Duration }{
+	15 * time.Minute, 5 * time.Minute, 2 * time.Minute, 30 * time.Second, 15 * time.Second, 2 * time.Second}
 
 // purgeTailscaleRepo takes Ostiole's Tailscale repository and key off the
 // router, by running the script's own removal. It touches no network. A
@@ -403,7 +404,8 @@ var purgeWaits = struct{ install, remove, stop, gone, poll time.Duration }{
 // gets no more updates from Tailscale. A purge that is cancelled returns an
 // error that wraps the context's, and leaves a job that runs to finish. The
 // removal is not cut off once it has started, since half of it would leave the
-// key behind; the error says which side of it the cancel fell on.
+// key behind; the error says which side of it the cancel fell on. The daemon
+// is started again if it ran, so the router is not left unmanaged.
 //
 // The daemon stops first, so it starts no job. The jobs outlive it: one
 // still running, or one the daemon started a moment before, would write the
@@ -415,15 +417,20 @@ var purgeWaits = struct{ install, remove, stop, gone, poll time.Duration }{
 // written. Errors from systemctl are ignored: a unit that is not loaded is
 // not running.
 func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) error {
+	daemonRan := purgeDaemonActive(ctx)
+	cancelled := func(when string) error {
+		purgeResumeDaemon(ctx, out, errOut, daemonRan)
+		return fmt.Errorf("purge cancelled %s: %w", when, ctx.Err())
+	}
 	_, _ = purgeRun.Run(ctx, "systemctl", "stop", install.DaemonUnit)
 	purgeEndJob(ctx, out, errOut, services.TailscaleInstallUnit, purgeWaits.install)
 	purgeEndJob(ctx, out, errOut, services.TailscaleRemoveUnit, purgeWaits.remove)
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("purge cancelled before it removed anything: %w", err)
+	if ctx.Err() != nil {
+		return cancelled("before it removed anything")
 	}
 	purgeStopJob(ctx, errOut, services.TailscaleRepoUnit)
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("purge cancelled before it removed anything: %w", err)
+	if ctx.Err() != nil {
+		return cancelled("before it removed anything")
 	}
 
 	var printed bytes.Buffer
@@ -433,10 +440,31 @@ func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) error {
 	} else if scriptValue(printed.String(), "repo") == "removed" && purgeFindTailscaled("tailscaled") != "" {
 		fmt.Fprintln(out, "Tailscale's package stays. Its repository and key are gone, so it gets no more updates from Tailscale.")
 	}
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("purge cancelled once the Tailscale repository removal had run; nothing else was removed: %w", err)
+	if ctx.Err() != nil {
+		return cancelled("once the Tailscale repository removal had run; nothing else was removed")
 	}
 	return nil
+}
+
+// purgeDaemonActive reports whether the daemon runs.
+func purgeDaemonActive(ctx context.Context) bool {
+	out, err := purgeRun.Run(ctx, "systemctl", "is-active", install.DaemonUnit)
+	return err == nil && strings.TrimSpace(string(out)) == "active"
+}
+
+// purgeResumeDaemon starts the daemon again after a purge that stopped it was
+// cancelled, and says so. It is not cut off by the cancel it answers.
+func purgeResumeDaemon(ctx context.Context, out, errOut io.Writer, ran bool) {
+	if !ran {
+		return
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), purgeWaits.start)
+	defer cancel()
+	if o, err := purgeRun.Run(sctx, "systemctl", "start", install.DaemonUnit); err != nil {
+		fmt.Fprintf(errOut, "warning: could not start %s again: %s; run: systemctl start %s\n", install.DaemonUnit, failureText(err, o), install.DaemonUnit)
+		return
+	}
+	fmt.Fprintf(out, "%s started again\n", install.DaemonUnit)
 }
 
 // purgeEndJob waits up to limit for the job unit to end, and stops it, with a
