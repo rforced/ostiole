@@ -19,6 +19,17 @@ func discard() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 const showUnit = "systemctl show ostiole-sysupdate -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID -p Job"
 
+// ranAs is run with the update unit as systemd keeps it: a stop that works
+// takes it away, and systemd-run leaves it reading st.
+func ranAs(run *fakeRunner, st string) Runner {
+	run.clears = true
+	return &sequencedRunner{inner: run, before: func(line string) {
+		if strings.HasPrefix(line, "systemd-run --unit="+TransientUnit+" ") {
+			run.say(showUnit, st)
+		}
+	}}
+}
+
 // dnfRunner answers the commands a dnf check makes, so a manager test can
 // concentrate on what the manager does with the answers.
 func dnfRunner(t *testing.T) *fakeRunner {
@@ -87,10 +98,10 @@ func TestManagerCheckIsRemembered(t *testing.T) {
 func TestManagerApplyRunsInATransientUnit(t *testing.T) {
 	withSystemd(t, true)
 	run := dnfRunner(t)
-	run.out[showUnit] = "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=abc123\n"
+	run.out[showUnit] = unitExited
 	run.out["journalctl --no-pager -o cat _SYSTEMD_INVOCATION_ID=abc123"] = "Upgraded:\n  openssl-libs-1:3.2.2-12.el10.x86_64"
 
-	m := New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true})
+	m := New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: ranAs(run, unitExited), Root: true})
 	out, err := m.Apply(t.Context(), true, []string{"kernel"})
 	if err != nil {
 		t.Fatal(err)
@@ -173,10 +184,11 @@ func TestAnUpdateWhoseUnitVanishedIsAnError(t *testing.T) {
 func TestManagerApplyReportsAFailedTransaction(t *testing.T) {
 	withSystemd(t, true)
 	run := dnfRunner(t)
-	run.out[showUnit] = "LoadState=loaded\nActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainStatus=1\nInvocationID=def456\n"
+	const failed = "LoadState=loaded\nActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainStatus=1\nInvocationID=def456\n"
+	run.out[showUnit] = failed
 	run.out["journalctl --no-pager -o cat _SYSTEMD_INVOCATION_ID=def456"] = "Error: Transaction test error"
 
-	m := New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true})
+	m := New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: ranAs(run, failed), Root: true})
 	_, err := m.Apply(t.Context(), false, nil)
 	if err == nil {
 		t.Fatal("a failed transaction was reported as success")
@@ -330,9 +342,9 @@ func TestRunScheduledObeysTheMode(t *testing.T) {
 	withSystemd(t, true)
 
 	newManager := func(run *fakeRunner) *Manager {
-		run.say(showUnit, "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=abc123\n")
+		run.say(showUnit, unitExited)
 		run.say("journalctl --no-pager -o cat _SYSTEMD_INVOCATION_ID=abc123", "Complete!")
-		return New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true})
+		return New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: ranAs(run, unitExited), Root: true})
 	}
 
 	// Manual still checks, so the page can say what is waiting, but the

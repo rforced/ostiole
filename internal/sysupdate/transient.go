@@ -69,7 +69,8 @@ func (t transient) start(ctx context.Context, argv []string, timeout time.Durati
 	// one is cleared; one still running is somebody else's transaction.
 	// A failed read is not "no such unit": systemd-run would refuse a name
 	// still in use, and the read after that refusal would take the old unit
-	// for the new command.
+	// for the new command. For the same reason the clear is read back before
+	// systemd-run, so that a unit there after it is the new command.
 	st, err := t.read(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: %s: %w", ErrUnitUnreadable, t.unit, err)
@@ -79,6 +80,13 @@ func (t transient) start(ctx context.Context, argv []string, timeout time.Durati
 			return fmt.Errorf("%w: %s is still running", ErrBusy, t.unit)
 		}
 		t.clear(ctx)
+		st, err = t.read(ctx)
+		switch {
+		case err != nil:
+			return fmt.Errorf("%w: %s: %w", ErrUnitUnreadable, t.unit, err)
+		case st.Known:
+			return fmt.Errorf("%w: %s is still there after its clear", ErrUnitUnreadable, t.unit)
+		}
 	}
 	// A unit left failed from a previous run would refuse to start.
 	_, _ = t.systemctl(ctx, "reset-failed", t.unit)
@@ -106,18 +114,14 @@ func (t transient) start(ctx context.Context, argv []string, timeout time.Durati
 	out, err := t.run.Run(ctx, "systemd-run", args...)
 	if err != nil {
 		// systemd-run can fail after the job was queued, if the bus
-		// dropped under it. A unit that was not there before, or has a run of
-		// its own, is the new command, and one systemd cannot be asked about
-		// may be. The old unit, still there or still stopping because its stop
-		// failed, is neither.
+		// dropped under it. The unit was not there before, so one there now
+		// is the new command, and one systemd cannot be asked about may be.
 		after, readErr := t.read(ctx)
 		switch {
 		case readErr != nil:
 			return fmt.Errorf("%w: %s: %w", ErrUnitUnreadable, t.unit, readErr)
-		case after.Known && (!st.Known || after.Invocation != st.Invocation):
-			return nil
 		case after.Known:
-			return fmt.Errorf("%w: %s was not cleared and systemd-run did not start a new run: %w", ErrUnitUnreadable, t.unit, err)
+			return nil
 		}
 		return fmt.Errorf("%w: systemd-run: %w: %s", errUnitStart, err, tail(out))
 	}

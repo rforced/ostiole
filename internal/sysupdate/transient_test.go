@@ -18,7 +18,7 @@ func TestStartClearsAFinishedUnitAndRefusesARunningOne(t *testing.T) {
 	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID -p Job"
 	run := &fakeRunner{out: map[string]string{
 		show: "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=abc",
-	}}
+	}, clears: true}
 	tr := transient{unit: TransientUnit, run: run}
 	if err := tr.start(context.Background(), []string{"apt-get", "-s", "remove", "ufw"}, time.Minute); err != nil {
 		t.Fatal(err)
@@ -153,9 +153,10 @@ func TestStartFailsClosedWhenTheUnitCannotBeRead(t *testing.T) {
 	}
 }
 
-// A stop that failed leaves the old, finished unit loaded. systemd-run refuses
-// its name, and the read after that refusal finds a unit systemd knows: that is
-// not the new command, and its result must not be filed under it.
+// A stop that failed leaves the old, finished unit loaded. systemd-run would
+// refuse its name, and the read after that refusal would find a unit systemd
+// knows, which is not the new command. So the clear is read back first, and
+// systemd-run does not run over a unit still there or one that cannot be read.
 func TestStartDoesNotTakeAnOldUnitForTheNewCommandWhenTheClearFailed(t *testing.T) {
 	t.Parallel()
 	show := showOf(TransientUnit)
@@ -166,49 +167,59 @@ func TestStartDoesNotTakeAnOldUnitForTheNewCommandWhenTheClearFailed(t *testing.
 	)
 	argv := []string{"apt-get", "-s", "remove", "ufw"}
 
-	run := &fakeRunner{out: map[string]string{show: old}}
-	tr := transient{unit: TransientUnit, run: &failingRunner{inner: run, fail: func(line string) bool {
-		return line == "systemctl stop "+TransientUnit || strings.HasPrefix(line, "systemd-run")
-	}}}
-	err := tr.start(t.Context(), argv, time.Minute)
-	if !errors.Is(err, ErrUnitUnreadable) || errors.Is(err, errUnitStart) {
-		t.Errorf("start over an old unit that could not be stopped = %v, want ErrUnitUnreadable", err)
-	}
-
-	// Nor is the old unit still stopping, or with its stop job queued, after
-	// a stop that lost the bus.
+	// The old unit as it was, still stopping, or with its stop job queued,
+	// after a stop that lost the bus.
 	for name, after := range map[string]string{
+		"still there": old,
 		"stopping":    "LoadState=loaded\nActiveState=deactivating\nSubState=stop\nResult=success\nExecMainStatus=0\nInvocationID=old1\n",
 		"stop queued": "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=old1\nJob=4712\n",
 	} {
-		run = &fakeRunner{out: map[string]string{show: old}}
+		run := &fakeRunner{out: map[string]string{show: old}}
 		reads := 0
-		tr = transient{unit: TransientUnit, run: &failingRunner{inner: &sequencedRunner{inner: run, before: func(line string) {
+		tr := transient{unit: TransientUnit, run: &failingRunner{inner: &sequencedRunner{inner: run, before: func(line string) {
 			if line == show {
 				if reads++; reads == 2 {
 					run.say(show, after)
 				}
 			}
-		}}, fail: func(line string) bool {
-			return line == "systemctl stop "+TransientUnit || strings.HasPrefix(line, "systemd-run")
-		}}}
-		if err := tr.start(t.Context(), argv, time.Minute); !errors.Is(err, ErrUnitUnreadable) || errors.Is(err, errUnitStart) {
-			t.Errorf("start over the old unit (%s) after systemd-run failed = %v, want ErrUnitUnreadable", name, err)
+		}}, fail: func(line string) bool { return line == "systemctl stop "+TransientUnit }}}
+		err := tr.start(t.Context(), argv, time.Minute)
+		if !errors.Is(err, ErrUnitUnreadable) || errors.Is(err, errUnitStart) {
+			t.Errorf("start over the old unit (%s) = %v, want ErrUnitUnreadable", name, err)
+		}
+		if run.ranMatching("systemd-run") {
+			t.Errorf("systemd-run ran over the old unit (%s):\n%s", name, run.transcript())
 		}
 	}
 
-	// A unit with a run of its own after the failed systemd-run, finished or
-	// still queued, is the new command.
+	// Nor over a unit that cannot be read after its clear.
+	run := &fakeRunner{out: map[string]string{show: old}, clears: true}
+	reads := 0
+	tr := transient{unit: TransientUnit, run: &failingRunner{inner: run, fail: func(line string) bool {
+		if line != show {
+			return false
+		}
+		reads++
+		return reads == 2
+	}}}
+	if err := tr.start(t.Context(), argv, time.Minute); !errors.Is(err, ErrUnitUnreadable) || errors.Is(err, errUnitStart) {
+		t.Errorf("start whose unit cannot be read after its clear = %v, want ErrUnitUnreadable", err)
+	}
+	if run.ranMatching("systemd-run") {
+		t.Errorf("systemd-run ran over a unit that could not be read:\n%s", run.transcript())
+	}
+
+	// A unit there after the failed systemd-run, finished or still queued, is
+	// the new command.
 	for name, after := range map[string]string{"finished": fresh, "queued": queued} {
-		run = &fakeRunner{out: map[string]string{show: old}}
-		reads := 0
-		tr = transient{unit: TransientUnit, run: &failingRunner{inner: &sequencedRunner{inner: run, before: func(line string) {
-			if line == show {
-				if reads++; reads == 2 {
-					run.say(show, after)
-				}
+		run := &fakeRunner{out: map[string]string{show: old}, clears: true}
+		tr := transient{unit: TransientUnit, run: &failingRunner{inner: run, fail: func(line string) bool {
+			if !strings.HasPrefix(line, "systemd-run") {
+				return false
 			}
-		}}, fail: func(line string) bool { return strings.HasPrefix(line, "systemd-run") }}}
+			run.say(show, after)
+			return true
+		}}}
 		if err := tr.start(t.Context(), argv, time.Minute); err != nil {
 			t.Errorf("start whose unit was queued before systemd-run failed (%s) = %v", name, err)
 		}
