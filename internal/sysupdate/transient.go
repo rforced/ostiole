@@ -166,14 +166,15 @@ func (t transient) read(ctx context.Context) (result, error) {
 	}, nil
 }
 
-// queuedJob reports whether a Job property names a job: an id above zero, with
-// whatever systemd prints after it. An empty value and 0 are no job.
+// queuedJob reports whether a Job property names a job: a positive id that
+// fits systemd's 32 bits, with whatever systemd prints after it. An empty
+// value and 0 are no job.
 func queuedJob(v string) bool {
 	f := strings.Fields(v)
 	if len(f) == 0 {
 		return false
 	}
-	id, err := strconv.Atoi(f[0])
+	id, err := strconv.ParseUint(f[0], 10, 32)
 	return err == nil && id > 0
 }
 

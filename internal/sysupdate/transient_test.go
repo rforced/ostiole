@@ -267,6 +267,8 @@ func TestOnlyAPositiveJobIdIsAQueuedJob(t *testing.T) {
 		{"Job=0 /", false},
 		{"Job=junk", false},
 		{"Job=-3", false},
+		{"Job=4294967296", false},
+		{"Job=4294967295", true},
 		{"Job=4711", true},
 		{"Job=4711 /org/freedesktop/systemd1/job/4711", true},
 	} {
