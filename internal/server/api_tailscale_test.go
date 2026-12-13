@@ -400,6 +400,38 @@ func TestTailscaleLoginIsAdminOnly(t *testing.T) {
 	}
 }
 
+// The link signs the node in as whoever opens it, so a viewer or an operator
+// who polls the status while an administrator logs in must not be given it.
+func TestTailscaleStatusGivesTheLoginLinkOnlyToAnAdministrator(t *testing.T) {
+	t.Parallel()
+	const link = "https://login.tailscale.com/a/abc"
+	cli := &tsCLI{status: `{"BackendState":"NeedsLogin","AuthURL":"` + link + `"}`}
+	srv, as := newTailscaleServer(t, tsUnit{installed: true, active: true}, cli, nil)
+	for _, name := range []string{"hand", "look"} {
+		role := auth.RoleOperator
+		if name == "look" {
+			role = auth.RoleViewer
+		}
+		if err := as.CreateUser(name, testPassword, role); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The administrator who set the router up is signed in first.
+	if got := getTailscaleStatus(t, srv); got.AuthURL != link || got.State != "NeedsLogin" {
+		t.Errorf("administrator: state %q, authUrl %q, want the link", got.State, got.AuthURL)
+	}
+	for _, name := range []string{"hand", "look"} {
+		if resp, raw := do(t, srv, http.MethodPost, "/api/v1/auth/login",
+			credentials{Username: name, Password: testPassword}); resp.StatusCode != http.StatusOK {
+			t.Fatalf("sign in as %s: %d %s", name, resp.StatusCode, raw)
+		}
+		if got := getTailscaleStatus(t, srv); got.AuthURL != "" || got.State != "NeedsLogin" {
+			t.Errorf("%s: state %q, authUrl %q, want the state and no link", name, got.State, got.AuthURL)
+		}
+	}
+}
+
 // Nothing to log in until the interface is in the saved configuration.
 func TestTailscaleLoginNeedsAnAppliedInterface(t *testing.T) {
 	t.Parallel()

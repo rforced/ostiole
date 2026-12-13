@@ -47,7 +47,8 @@ type tailscaleStatus struct {
 	SetUp   bool   `json:"setUp"`
 	Running bool   `json:"running"`
 	State   string `json:"state,omitempty"`
-	// AuthURL is the link to open to log this router in.
+	// AuthURL is the link to open to log this router in. It signs the node in
+	// as whoever opens it, so only an administrator is given it.
 	AuthURL        string          `json:"authUrl,omitempty"`
 	IPs            []string        `json:"ips"`
 	HostName       string          `json:"hostName,omitempty"`
@@ -123,7 +124,9 @@ func (a *api) readTailscale(r *http.Request) tailscaleStatus {
 	}
 	out.Running = true
 	out.State = st.BackendState
-	out.AuthURL = st.AuthURL
+	if a.isAdmin(r) {
+		out.AuthURL = st.AuthURL
+	}
 	out.Version = st.Version
 	if name, ok := st.ActiveExitNode(); ok {
 		out.ExitNode = name
