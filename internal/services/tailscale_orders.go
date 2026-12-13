@@ -1,6 +1,7 @@
 package services
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,10 @@ const (
 	tailscaleOrdersName = "orders.json"
 	// unitAskTimeout bounds one question put to systemd about a job unit.
 	unitAskTimeout = 10 * time.Second
+	// A question about a job unit that fails is put again, this many times
+	// in all, this long apart.
+	unitReadTries = 3
+	unitReadPause = time.Second
 )
 
 var tailscaleJobUnits = []string{TailscaleInstallUnit, TailscaleRemoveUnit, TailscaleRepoUnit}
@@ -134,24 +139,47 @@ func (t *Tailscale) Applied() bool {
 // JobActive reports whether one of the three job units is running, asked of
 // systemd so a console command sees a job the daemon started. A question
 // systemd does not answer counts as a job: the moment a package transaction
-// makes systemd drop its bus is the moment a job runs.
+// makes systemd drop its bus is the moment a job runs. The runner asks again
+// on its next pass.
 func (t *Tailscale) JobActive(ctx context.Context) bool {
-	return t.unitsActive(ctx, tailscaleJobUnits)
+	running, err := t.unitsRunning(ctx, tailscaleJobUnits)
+	return running || err != nil
 }
 
 // pkgJobActive reports whether an install or a removal is running: the jobs
-// an apply must not meet half way. An unanswered question counts as one.
+// an apply must not meet half way. A question systemd does not answer is put
+// again, then counts as one. Only a turn-on gets its start back after a skip,
+// from the install order its commit writes; a change to a daemon that already
+// runs gets none, so a blip should not cost it.
 func (t *Tailscale) pkgJobActive(ctx context.Context) bool {
-	return t.unitsActive(ctx, tailscalePackageUnits)
-}
-
-func (t *Tailscale) unitsActive(ctx context.Context, units []string) bool {
-	for _, unit := range units {
-		if running, err := JobUnitRunning(ctx, t.cmd(), unit); running || err != nil {
+	pause := cmp.Or(t.readPause, unitReadPause)
+	for try := 1; ; try++ {
+		running, err := t.unitsRunning(ctx, tailscalePackageUnits)
+		if err == nil || try == unitReadTries {
+			return running || err != nil
+		}
+		select {
+		case <-ctx.Done():
 			return true
+		case <-time.After(pause):
 		}
 	}
-	return false
+}
+
+// unitsRunning is true when any of the units runs, and otherwise reports a
+// unit that could not be read.
+func (t *Tailscale) unitsRunning(ctx context.Context, units []string) (bool, error) {
+	var failed error
+	for _, unit := range units {
+		running, err := JobUnitRunning(ctx, t.cmd(), unit)
+		if running {
+			return true, nil
+		}
+		if err != nil && failed == nil {
+			failed = err
+		}
+	}
+	return false, failed
 }
 
 // JobUnitRunning reads a job unit's state the way the package jobs do: they

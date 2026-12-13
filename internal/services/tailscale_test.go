@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"ostiole/internal/model"
 	"ostiole/internal/network"
@@ -329,6 +330,7 @@ func TestTailscaleApplyDuringAJobStartsNothing(t *testing.T) {
 func TestTailscaleApplyWithAnUnreadJobStartsNothing(t *testing.T) {
 	t.Parallel()
 	ts, jc, run := tailscaleBackendWithJobs(t)
+	ts.readPause = time.Nanosecond
 	jc.unread[TailscaleRemoveUnit] = -1
 	files := mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))
 	if err := ts.Apply(t.Context(), files); err != nil {
@@ -342,9 +344,26 @@ func TestTailscaleApplyWithAnUnreadJobStartsNothing(t *testing.T) {
 	}
 }
 
+// A blip on the second look does not cost the apply its start: the question is
+// put again, and the job it finds is not there.
+func TestTailscaleApplyAsksAgainAfterAFailedLook(t *testing.T) {
+	t.Parallel()
+	ts, jc, run := tailscaleBackendWithJobs(t)
+	ts.readPause = time.Nanosecond
+	jc.unread[TailscaleInstallUnit] = 2
+	files := mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))
+	if err := ts.Apply(t.Context(), files); err != nil {
+		t.Fatal(err)
+	}
+	if !jc.has("systemctl", "enable", "--now", TailscaleUnit) || len(run.calls) != 1 {
+		t.Errorf("the daemon was not brought up: %v %v", jc.calls, run.calls)
+	}
+}
+
 func TestTailscalePreflightRefusesAChangeItCannotLookAt(t *testing.T) {
 	t.Parallel()
 	ts, jc, _ := tailscaleBackendWithJobs(t)
+	ts.readPause = time.Nanosecond
 	cfg := loadConfig(t, "testdata/tailscale.json")
 	if err := ts.Apply(t.Context(), mustRender(t, ts, cfg)); err != nil {
 		t.Fatal(err)

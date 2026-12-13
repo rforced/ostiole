@@ -52,6 +52,10 @@ type Tailscale struct {
 	Client *tailscale.Client
 	// LookPath finds tailscaled; nil searches PATH and the sbin directories.
 	LookPath func(name string) string
+
+	// readPause is the wait between a failed question about a job unit and
+	// the next; zero is the default.
+	readPause time.Duration
 }
 
 var (

@@ -324,6 +324,7 @@ func TestTailscalePkgJobActive(t *testing.T) {
 			for _, unit := range tc.unread {
 				jc.unread[unit] = -1
 			}
+			ts.readPause = time.Nanosecond
 			if got := ts.pkgJobActive(t.Context()); got != tc.want {
 				t.Errorf("pkgJobActive = %v, want %v", got, tc.want)
 			}
@@ -346,4 +347,62 @@ func TestJobUnitRunningReportsAFailedRead(t *testing.T) {
 	if running, err := JobUnitRunning(t.Context(), ts.Cmd, TailscaleRemoveUnit); running || err != nil {
 		t.Errorf("a finished unit read as %v, %v", running, err)
 	}
+}
+
+// A blip is asked about again; one that lasts counts as a job after the third
+// try, and an apply that is cancelled does not sit out the pause.
+func TestTailscalePkgJobActiveAsksAgain(t *testing.T) {
+	t.Parallel()
+	shows := func(jc *jobCmd, unit string) (n int) {
+		for _, c := range jc.calls {
+			if len(c) > 2 && c[1] == "show" && c[2] == unit {
+				n++
+			}
+		}
+		return n
+	}
+	t.Run("a blip that clears", func(t *testing.T) {
+		t.Parallel()
+		ts, jc, _ := tailscaleBackendWithJobs(t)
+		ts.readPause = time.Nanosecond
+		jc.unread[TailscaleRemoveUnit] = 2
+		if ts.pkgJobActive(t.Context()) {
+			t.Error("a unit that read as idle on the third try counted as a job")
+		}
+		if n := shows(jc, TailscaleRemoveUnit); n != 3 {
+			t.Errorf("the removal unit was asked about %d times, want 3", n)
+		}
+	})
+	t.Run("a blip that clears on a running job", func(t *testing.T) {
+		t.Parallel()
+		ts, jc, _ := tailscaleBackendWithJobs(t, TailscaleRemoveUnit)
+		ts.readPause = time.Nanosecond
+		jc.unread[TailscaleRemoveUnit] = 1
+		if !ts.pkgJobActive(t.Context()) {
+			t.Error("a running removal was missed")
+		}
+	})
+	t.Run("one that lasts", func(t *testing.T) {
+		t.Parallel()
+		ts, jc, _ := tailscaleBackendWithJobs(t)
+		ts.readPause = time.Nanosecond
+		jc.unread[TailscaleRemoveUnit] = -1
+		if !ts.pkgJobActive(t.Context()) {
+			t.Error("a unit that never read counted as no job")
+		}
+		if n := shows(jc, TailscaleRemoveUnit); n != 3 {
+			t.Errorf("the removal unit was asked about %d times, want 3", n)
+		}
+	})
+	t.Run("a cancelled context does not wait", func(t *testing.T) {
+		t.Parallel()
+		ts, _, _ := tailscaleBackend(t)
+		ts.Cmd = failingCmd{}
+		ts.readPause = time.Hour
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if !ts.pkgJobActive(ctx) {
+			t.Error("a question that failed counted as no job")
+		}
+	})
 }
