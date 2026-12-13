@@ -47,6 +47,7 @@ func (c *Cache) Browse(alias, q string, offset, limit int) Page {
 func (c *Cache) ordered(alias string) ([]string, time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.sync()
 	f, ok := c.loaded[alias]
 	if !ok {
 		return nil, time.Time{}

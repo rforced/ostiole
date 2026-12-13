@@ -141,6 +141,11 @@ type Cache struct {
 	// zipLock is the fetcher's lock on MaxMind's zip, which Prune takes
 	// before it deletes the file.
 	zipLock atomic.Pointer[sync.Mutex]
+	// files is what each cache file held when last read or written, so a
+	// file another process replaced is read again.
+	files map[string]tracked
+	// outside is set when a file another process wrote was picked up.
+	outside bool
 }
 
 type narrowing struct {
@@ -161,66 +166,19 @@ type feedError struct {
 // NewCache returns a cache over dir, reading whatever is already there.
 func NewCache(dir string) *Cache {
 	c := &Cache{Dir: dir, loaded: map[string]cached{}, errs: map[string]feedError{}, order: map[string][]string{},
-		narrowed: map[string]narrowing{}}
-	c.loadAll()
-	return c
-}
-
-func (c *Cache) loadAll() {
-	entries, err := os.ReadDir(c.Dir)
-	if err != nil {
-		return
-	}
+		narrowed: map[string]narrowing{}, files: map[string]tracked{}}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		path := filepath.Join(c.Dir, e.Name())
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		var st stored
-		err = json.Unmarshal(raw, &st)
-		f := st.cached
-		switch {
-		case err != nil || f.Alias == "":
-		case f.Lists != nil:
-			lists := make([][]string, 0, len(f.Parts))
-			for _, p := range f.Parts {
-				lists = append(lists, f.Lists[p.Source])
-			}
-			f.Entries = merge(lists)
-		case len(st.Entries) > 0:
-			// Written before lists were merged, perhaps.
-			if err = json.Unmarshal(st.Entries, &f.Entries); err == nil {
-				f.Entries = merge([][]string{f.Entries})
-			}
-		}
-		if err != nil || f.Alias == "" {
-			// Prune knows only the files that load, so nothing else would
-			// remove this one.
-			if os.Remove(path) == nil {
-				slog.Info("removed a cached feed that does not parse", "file", path)
-			}
-			continue
-		}
-		// A file written before default routes were refused may hold one.
-		f.Entries = slices.DeleteFunc(f.Entries, defaultRoute)
-		for source, list := range f.Lists {
-			f.Lists[source] = slices.DeleteFunc(list, defaultRoute)
-		}
-		c.loaded[f.Alias] = f
-	}
+	c.syncFiles(true)
+	c.mu.Unlock()
+	return c
 }
 
 // Entries returns the cached entries for every feed alias, which is what
 // the renderer puts in the nftables sets.
 func (c *Cache) Entries() map[string][]string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sync()
 	out := make(map[string][]string, len(c.loaded))
 	for name, f := range c.loaded {
 		out[name] = append([]string(nil), f.Entries...)
@@ -239,6 +197,7 @@ func (c *Cache) For(cfg *model.Config) map[string][]string {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.sync()
 	out := make(map[string][]string, len(c.loaded))
 	for name, f := range c.loaded {
 		out[name] = slices.Clone(c.kept(f, wanted[name], cfg))
@@ -303,15 +262,35 @@ func (c *Cache) save(a model.Alias, parts []Part, entries []string, lists map[st
 	if err := os.MkdirAll(c.Dir, 0o700); err != nil {
 		return err
 	}
-	if err := atomicfile.Write(c.path(a.Name), raw, 0o600); err != nil {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	path := c.path(a.Name)
+	tmp, err := atomicfile.Create(path, 0o600)
+	if err != nil {
 		return err
 	}
-	c.mu.Lock()
+	defer tmp.Close()
+	if _, err := tmp.Write(raw); err != nil {
+		return err
+	}
+	// The stamp is the temporary file's, which the rename keeps, so the
+	// cache never reads its own save back.
+	info, err := tmp.Stat()
+	if err != nil {
+		return err
+	}
+	if err := tmp.Commit(); err != nil {
+		return err
+	}
+	name := filepath.Base(path)
+	if prev := c.files[name].alias; prev != "" && prev != a.Name {
+		c.drop(prev)
+	}
+	c.files[name] = tracked{stamp: stampOf(info), alias: a.Name}
 	c.loaded[a.Name] = f
 	delete(c.errs, a.Name)
 	delete(c.order, a.Name)
 	delete(c.narrowed, a.Name)
-	c.mu.Unlock()
 	return nil
 }
 
@@ -319,12 +298,16 @@ func (c *Cache) save(a model.Alias, parts []Part, entries []string, lists map[st
 // around holding a list nobody asked for.
 func (c *Cache) Forget(alias string) {
 	c.mu.Lock()
-	delete(c.loaded, alias)
-	delete(c.errs, alias)
-	delete(c.order, alias)
-	delete(c.narrowed, alias)
-	c.mu.Unlock()
-	_ = os.Remove(c.path(alias))
+	defer c.mu.Unlock()
+	c.forget(alias)
+}
+
+// forget is Forget, holding c.mu.
+func (c *Cache) forget(alias string) {
+	c.drop(alias)
+	path := c.path(alias)
+	delete(c.files, filepath.Base(path))
+	_ = os.Remove(path)
 }
 
 // Prune removes cached feeds for aliases the configuration no longer has.
@@ -333,17 +316,14 @@ func (c *Cache) Prune(cfg *model.Config) {
 	for _, a := range Wanted(cfg) {
 		keep[a.Name] = true
 	}
-	c.mu.RLock()
-	var gone []string
+	c.mu.Lock()
+	c.sync()
 	for name := range c.loaded {
 		if !keep[name] {
-			gone = append(gone, name)
+			c.forget(name)
 		}
 	}
-	c.mu.RUnlock()
-	for _, name := range gone {
-		c.Forget(name)
-	}
+	c.mu.Unlock()
 	needed := aliasesUseMaxMind(cfg) || (cfg.System.MaxMindLicenceKey != "" && cfg.Traffic.CountriesOn())
 	if !needed {
 		// A download or a read of the zip holds this lock.
@@ -389,16 +369,18 @@ func (c *Cache) backingOff(cfg *model.Config, a model.Alias, now time.Time, limi
 
 // last is what the cache holds for an alias.
 func (c *Cache) last(alias string) (cached, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sync()
 	f, ok := c.loaded[alias]
 	return f, ok
 }
 
 // FetchedAt reports when an alias was last refreshed successfully.
 func (c *Cache) FetchedAt(alias string) (time.Time, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sync()
 	f, ok := c.loaded[alias]
 	return f.FetchedAt, ok
 }
@@ -406,8 +388,9 @@ func (c *Cache) FetchedAt(alias string) (time.Time, bool) {
 // Current reports whether the cache holds the list the alias asks for now,
 // rather than one fetched before it changed.
 func (c *Cache) Current(cfg *model.Config, a model.Alias) bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sync()
 	f, ok := c.loaded[a.Name]
 	return ok && f.fetchedFor(cfg, a)
 }
@@ -415,8 +398,9 @@ func (c *Cache) Current(cfg *model.Config, a model.Alias) bool {
 // Statuses describes every feed in the configuration.
 func (c *Cache) Statuses(cfg *model.Config) []Status {
 	out := []Status{}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sync()
 	now := time.Now()
 	for _, a := range Wanted(cfg) {
 		st := Status{Alias: a.Name, Sources: Sources(cfg, a)}
