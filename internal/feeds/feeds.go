@@ -185,9 +185,9 @@ func NewCache(dir string) *Cache {
 	return c
 }
 
-// Entries returns the cached entries for every feed alias, which is what
-// the renderer puts in the nftables sets.
-func (c *Cache) Entries() map[string][]string {
+// entries returns what the cache holds for every alias, whatever the
+// configuration asks for. A render reads For instead.
+func (c *Cache) entries() map[string][]string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sync()

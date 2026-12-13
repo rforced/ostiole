@@ -105,7 +105,7 @@ func TestAnOldCacheIsMergedOnLoad(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "old.json"), []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := NewCache(dir).Entries()["old"]; strings.Join(got, ",") != "192.0.2.0/24" {
+	if got := NewCache(dir).entries()["old"]; strings.Join(got, ",") != "192.0.2.0/24" {
 		t.Errorf("entries = %v", got)
 	}
 }

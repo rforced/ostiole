@@ -84,7 +84,7 @@ func TestDefaultRoutesAreDropped(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "drop.json"), []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := NewCache(dir).Entries()["drop"]; strings.Join(got, ",") != "192.0.2.0/24" {
+	if got := NewCache(dir).entries()["drop"]; strings.Join(got, ",") != "192.0.2.0/24" {
 		t.Errorf("cached entries = %v", got)
 	}
 }
@@ -134,7 +134,7 @@ func TestFetchAndCache(t *testing.T) {
 	// A new cache over the same directory has it, which is what makes a
 	// router that boots without a working line still block what it blocked.
 	reopened := NewCache(cache.Dir)
-	if got := reopened.Entries()["drop"]; len(got) != 2 {
+	if got := reopened.entries()["drop"]; len(got) != 2 {
 		t.Errorf("reopened cache = %v", got)
 	}
 	if hits != 1 {
@@ -337,7 +337,7 @@ func TestChangedAliasRefetches(t *testing.T) {
 	if count("/two.json") != 2 || count("/three.json") != 1 {
 		t.Fatalf("hits = %v, want an added URL fetched at once with the rest", hits)
 	}
-	if got := r.Cache.Entries()["list"]; strings.Join(got, ",") != "192.0.2.0/24,198.51.100.0/24" {
+	if got := r.Cache.entries()["list"]; strings.Join(got, ",") != "192.0.2.0/24,198.51.100.0/24" {
 		t.Errorf("entries = %v", got)
 	}
 	cfg.Aliases[0].Entries = cfg.Aliases[0].Entries[:2]
@@ -441,10 +441,10 @@ func TestPruneForgetsRemovedAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 	cache.Prune(config())
-	if got := cache.Entries(); len(got) != 0 {
+	if got := cache.entries(); len(got) != 0 {
 		t.Errorf("entries = %v", got)
 	}
-	if got := NewCache(cache.Dir).Entries(); len(got) != 0 {
+	if got := NewCache(cache.Dir).entries(); len(got) != 0 {
 		t.Errorf("the file survived: %v", got)
 	}
 }
@@ -604,7 +604,7 @@ func TestBogonListIsFetchedWhenAnInterfaceAsks(t *testing.T) {
 	if hits["/v4.txt"] != 1 || hits["/v6.txt"] != 1 {
 		t.Fatalf("hits = %v, want one per family", hits)
 	}
-	got := r.Cache.Entries()[BogonAlias]
+	got := r.Cache.entries()[BogonAlias]
 	if len(got) != 3 {
 		t.Errorf("cached %v, want both families", got)
 	}
@@ -627,7 +627,7 @@ func TestBogonListIsFetchedWhenAnInterfaceAsks(t *testing.T) {
 	// Turning the block off again drops the cached list.
 	cfg.Interfaces[0].BlockBogons = false
 	r.Tick(context.Background(), true)
-	if got := r.Cache.Entries()[BogonAlias]; len(got) != 0 {
+	if got := r.Cache.entries()[BogonAlias]; len(got) != 0 {
 		t.Errorf("the list outlived the block: %v", got)
 	}
 }
@@ -771,12 +771,12 @@ func TestOneFailingURLKeepsTheLastList(t *testing.T) {
 	ctx := context.Background()
 	r.Tick(ctx, false)
 	const want = "192.0.2.0/24,198.51.100.0/24"
-	if got := strings.Join(r.Cache.Entries()["drop"], ","); got != want {
+	if got := strings.Join(r.Cache.entries()["drop"], ","); got != want {
 		t.Fatalf("entries = %s, want %s", got, want)
 	}
 	failing.Store(true)
 	r.Tick(ctx, true)
-	if got := strings.Join(r.Cache.Entries()["drop"], ","); got != want {
+	if got := strings.Join(r.Cache.entries()["drop"], ","); got != want {
 		t.Errorf("after a failed refresh entries = %s, want the last list %s", got, want)
 	}
 	st := r.Cache.Statuses(cfg)
@@ -814,7 +814,7 @@ func TestNarrowedCacheIsRefetched(t *testing.T) {
 	if n := hits.Load(); n != 1 {
 		t.Errorf("fetched %d times, want once", n)
 	}
-	if got := strings.Join(r.Cache.Entries()["cloud"], ","); got != "192.0.2.0/24,198.51.100.0/24" {
+	if got := strings.Join(r.Cache.entries()["cloud"], ","); got != "192.0.2.0/24,198.51.100.0/24" {
 		t.Errorf("entries = %s", got)
 	}
 	if !NewCache(dir).Current(cfg, cfg.Aliases[0]) {

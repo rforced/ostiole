@@ -26,7 +26,7 @@ func TestLoadDropsFeedsThatDoNotParse(t *testing.T) {
 		}
 	}
 
-	if got := NewCache(cache.Dir).Entries(); len(got) != 1 || len(got["partners"]) != 1 {
+	if got := NewCache(cache.Dir).entries(); len(got) != 1 || len(got["partners"]) != 1 {
 		t.Errorf("entries = %v, want the one alias", got)
 	}
 	for _, path := range []string{broken, unnamed} {

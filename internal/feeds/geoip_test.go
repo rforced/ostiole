@@ -187,13 +187,13 @@ func TestCountryThatEmptiedKeepsTheLastList(t *testing.T) {
 	if err := refresh(); err != nil {
 		t.Fatal(err)
 	}
-	want := strings.Join(r.Cache.Entries()["countries"], ",")
+	want := strings.Join(r.Cache.entries()["countries"], ",")
 
 	body.Store(emptyCountry)
 	if err := refresh(); err == nil || !strings.Contains(err.Error(), "de came back empty; it held 3") {
 		t.Errorf("err = %v", err)
 	}
-	if got := strings.Join(r.Cache.Entries()["countries"], ","); got != want {
+	if got := strings.Join(r.Cache.entries()["countries"], ","); got != want {
 		t.Errorf("entries = %s, want the last list %s", got, want)
 	}
 
@@ -325,7 +325,7 @@ func TestCountryTakenOutLeavesTheSetsAtOnce(t *testing.T) {
 		if got := strings.Join(c.For(both)["countries"], ","); got != all {
 			t.Errorf("%s: for the alias as it was = %s, want it whole", name, got)
 		}
-		if got := strings.Join(c.Entries()["countries"], ","); got != all {
+		if got := strings.Join(c.entries()["countries"], ","); got != all {
 			t.Errorf("%s: entries = %s, want what was fetched", name, got)
 		}
 	}
