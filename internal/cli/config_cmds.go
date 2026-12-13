@@ -820,7 +820,7 @@ func waitForConfirmation(ctx context.Context, eng *engine.Engine, by audit.Actor
 	}
 }
 
-func stdinIsTerminal() bool {
+var stdinIsTerminal = func() bool {
 	return term.IsTerminal(int(os.Stdin.Fd()))
 }
 

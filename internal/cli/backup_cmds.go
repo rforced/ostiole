@@ -226,16 +226,26 @@ on anyway.`,
 					return err
 				}
 			}
+			var as *auth.Service
+			var tk *auth.Tokens
+			if withUsers {
+				if err := auth.CheckRestore(archive.Users); err != nil {
+					return err
+				}
+				as, err = g.accounts()
+				if err != nil {
+					return err
+				}
+				tk, err = auth.NewTokens(g.configDir)
+				if err != nil {
+					return err
+				}
+			}
 			if yes {
 				timeout = 0
 			}
 			if timeout > 0 && !stdinIsTerminal() {
 				return errors.New("confirmation needs an interactive terminal; use --yes to commit immediately")
-			}
-			if withUsers {
-				if err := restoreUsers(g, cmd, archive.Users); err != nil {
-					return err
-				}
 			}
 			eng, err := g.engine()
 			if err != nil {
@@ -249,8 +259,8 @@ on anyway.`,
 			if err != nil {
 				return err
 			}
-			// The settings are written once the configuration has gone in, and
-			// been confirmed when it asked to be.
+			// The accounts and settings are written once the configuration has
+			// gone in, and been confirmed when it asked to be.
 			if res.Pending {
 				fmt.Fprintf(out, "restored; press Enter within %s to confirm, or it reverts\n", timeout.Truncate(time.Second))
 				if err := waitForConfirmation(ctx, eng, by, res.Deadline, os.Stdin, out); err != nil {
@@ -258,7 +268,15 @@ on anyway.`,
 				}
 			}
 			if err := restoreAI(g, out, archive, withAI); err != nil {
-				return err
+				if withUsers {
+					return fmt.Errorf("the configuration was committed, but the AI settings were not restored and the accounts were left alone: %w", err)
+				}
+				return fmt.Errorf("the configuration was committed, but the AI settings were not restored: %w", err)
+			}
+			if withUsers {
+				if err := restoreUsers(g, cmd, as, tk, archive.Users); err != nil {
+					return fmt.Errorf("the configuration was committed, but the accounts were not restored: %w", err)
+				}
 			}
 			if !res.Pending {
 				fmt.Fprintln(out, "restored and committed")
@@ -289,22 +307,14 @@ var restoreAccounts = auth.RestoreAccounts
 
 // restoreUsers replaces the accounts with the backup's, revoking the tokens
 // they own and ending every session, and records it.
-func restoreUsers(g *globals, cmd *cobra.Command, users []auth.User) error {
-	as, err := g.accounts()
-	if err != nil {
-		return err
-	}
-	tk, err := auth.NewTokens(g.configDir)
-	if err != nil {
-		return err
-	}
+func restoreUsers(g *globals, cmd *cobra.Command, as *auth.Service, tk *auth.Tokens, users []auth.User) error {
 	revoked, cleared, err := restoreAccounts(as, tk, users)
 	if errors.Is(err, auth.ErrUndoFailed) {
 		g.audit().Add(audit.Event{Action: audit.AccountsRestoreFailed, By: audit.ShellActor(), Detail: audit.RestoreFailedDetail(revoked)})
 		return fmt.Errorf("restoring the accounts failed, and their tokens could not be put back: the accounts are unchanged, and %d owned token(s) are revoked: %w", revoked, err)
 	}
 	if err != nil {
-		return fmt.Errorf("restore accounts: %w", err)
+		return err
 	}
 	g.audit().Add(audit.Event{Action: audit.AccountsRestore, By: audit.ShellActor(), Detail: audit.RestoreDetail(len(users), revoked)})
 	out := cmd.OutOrStdout()

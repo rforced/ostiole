@@ -140,11 +140,15 @@ func TestRestoreWithUsersRefusesABackupWithNoAdministrator(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventsBefore := len(eventsOf(t, g.configDir))
+	_, sumBefore, errBefore := g.store().LoadSum()
 
 	out, err := runRestoreWithUsers(t, g, file)
 
 	if !errors.Is(err, auth.ErrNoAdministrator) {
 		t.Fatalf("%v\n%s, want an error that is ErrNoAdministrator", err, out)
+	}
+	if _, sumAfter, errAfter := g.store().LoadSum(); sumAfter != sumBefore || !errors.Is(errAfter, errBefore) {
+		t.Errorf("stored configuration changed: sum %q -> %q, err %v -> %v", sumBefore, sumAfter, errBefore, errAfter)
 	}
 	if got, err := os.ReadFile(filepath.Join(g.configDir, auth.UsersFile)); err != nil || string(got) != string(usersBefore) {
 		t.Errorf("users.json changed or unreadable (%v):\n%s", err, got)
@@ -169,7 +173,7 @@ func TestRestoreThatCouldNotBeUndoneIsRecordedAsFailed(t *testing.T) {
 	if !errors.Is(err, auth.ErrUndoFailed) {
 		t.Fatalf("%v\n%s, want an error that is ErrUndoFailed", err, out)
 	}
-	for _, want := range []string{"the accounts are unchanged", "3 owned token(s) are revoked"} {
+	for _, want := range []string{"the configuration was committed, but the accounts were not restored", "the accounts are unchanged", "3 owned token(s) are revoked"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the error %q lacks %q", err, want)
 		}
@@ -442,5 +446,135 @@ func TestRestoreApplyErrorStripsControlCharacters(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "BOOM") || strings.ContainsRune(err.Error(), 0x1b) {
 		t.Errorf("error = %q, want the key without its escape", err)
+	}
+}
+
+// A restore whose apply fails or whose confirmation window lapses leaves the
+// accounts, their owned tokens and the audit log alone. Not parallel: it swaps
+// package variables and stdin.
+func TestRestoreWithUsersLeavesAccountsAloneWhenApplyDoesNotStick(t *testing.T) {
+	checkUnchanged := func(t *testing.T, g *globals, epochBefore string, eventsBefore int, called bool) {
+		t.Helper()
+		if called {
+			t.Error("restoreAccounts ran even though the configuration did not stick")
+		}
+		if now := epochOf(t, g.configDir); now != epochBefore {
+			t.Errorf("epoch changed to %q, was %q", now, epochBefore)
+		}
+		tokens, err := auth.NewTokens(g.configDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := len(tokens.ListOwned("watcher")); n != 1 {
+			t.Errorf("%d owned tokens left, want 1", n)
+		}
+		if n := len(eventsOf(t, g.configDir)); n != eventsBefore {
+			t.Errorf("%d events recorded, want %d", n, eventsBefore)
+		}
+	}
+
+	t.Run("apply fails", func(t *testing.T) {
+		g, file := restoreSetup(t)
+		g.eng = engine.New(g.store(), &nfttest.Fake{ApplyErr: errors.New("nft refused")}, nil, slog.New(slog.DiscardHandler))
+		called := false
+		was := restoreAccounts
+		t.Cleanup(func() { restoreAccounts = was })
+		restoreAccounts = func(as *auth.Service, tk *auth.Tokens, users []auth.User) (int, error, error) {
+			called = true
+			return was(as, tk, users)
+		}
+		epochBefore := epochOf(t, g.configDir)
+		eventsBefore := len(eventsOf(t, g.configDir))
+
+		out, err := runRestoreWithUsers(t, g, file)
+
+		if err == nil || !strings.Contains(err.Error(), "nft refused") {
+			t.Fatalf("err = %v\n%s, want the apply error", err, out)
+		}
+		checkUnchanged(t, g, epochBefore, eventsBefore, called)
+	})
+
+	t.Run("confirmation not given", func(t *testing.T) {
+		g, file := restoreSetup(t)
+		called := false
+		was := restoreAccounts
+		t.Cleanup(func() { restoreAccounts = was })
+		restoreAccounts = func(as *auth.Service, tk *auth.Tokens, users []auth.User) (int, error, error) {
+			called = true
+			return was(as, tk, users)
+		}
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldStdin := os.Stdin
+		os.Stdin = r
+		oldTerm := stdinIsTerminal
+		stdinIsTerminal = func() bool { return true }
+		t.Cleanup(func() {
+			stdinIsTerminal = oldTerm
+			os.Stdin = oldStdin
+			_ = w.Close()
+			_ = r.Close()
+		})
+		epochBefore := epochOf(t, g.configDir)
+		eventsBefore := len(eventsOf(t, g.configDir))
+
+		out, err := runCmd(t, newRestoreCmd(g), file, "--apply", "--with-users", "--confirm-timeout", "50ms")
+
+		if err == nil || !strings.Contains(err.Error(), "not confirmed in time") {
+			t.Fatalf("err = %v\n%s, want the unconfirmed revert error", err, out)
+		}
+		checkUnchanged(t, g, epochBefore, eventsBefore, called)
+	})
+}
+
+// Pressing Enter in the confirmation window commits the configuration and then
+// restores the accounts. Not parallel: it swaps stdinIsTerminal and stdin.
+func TestRestoreWithUsersConfirmsAndRestoresAccounts(t *testing.T) {
+	g, file := restoreSetup(t)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.WriteString("\n"); err != nil {
+		t.Fatal(err)
+	}
+	oldStdin := os.Stdin
+	os.Stdin = r
+	oldTerm := stdinIsTerminal
+	stdinIsTerminal = func() bool { return true }
+	t.Cleanup(func() {
+		stdinIsTerminal = oldTerm
+		os.Stdin = oldStdin
+		_ = w.Close()
+		_ = r.Close()
+	})
+	epochBefore := epochOf(t, g.configDir)
+
+	out, err := runCmd(t, newRestoreCmd(g), file, "--apply", "--with-users", "--confirm-timeout", "5s")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"confirmed and committed",
+		"restored 2 account(s) and revoked 1 owned token(s); everyone must sign in again",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Index(out, "confirmed and committed") > strings.Index(out, "restored 2 account(s)") {
+		t.Errorf("accounts were restored before confirmation:\n%s", out)
+	}
+	if now := epochOf(t, g.configDir); now == "" || now == epochBefore {
+		t.Errorf("epoch = %q, was %q; want a new epoch", now, epochBefore)
+	}
+	tokens, err := auth.NewTokens(g.configDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(tokens.ListOwned("watcher")); n != 0 {
+		t.Errorf("%d owned tokens left, want 0", n)
 	}
 }

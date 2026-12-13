@@ -200,7 +200,7 @@ func RenameAccount(svc *Service, tokens *Tokens, username, next string) error {
 // other error. cleared is why the stored sessions could not be ended, when they
 // could not: the restore stands. tokens may be nil.
 func RestoreAccounts(svc *Service, tokens *Tokens, users []User) (revoked int, cleared, err error) {
-	if err := checkRestore(users); err != nil {
+	if err := CheckRestore(users); err != nil {
 		return 0, nil, err
 	}
 	if tokens == nil {

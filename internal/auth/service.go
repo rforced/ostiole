@@ -477,7 +477,7 @@ func (s *Service) Users() []User {
 // administrator. Every session, pending step and challenge ends with it. It
 // looks at no token; RestoreAccounts is the one to call where tokens are kept.
 func (s *Service) Restore(users []User) error {
-	if err := checkRestore(users); err != nil {
+	if err := CheckRestore(users); err != nil {
 		return err
 	}
 	return s.exclusive(func() error {
@@ -486,7 +486,8 @@ func (s *Service) Restore(users []User) error {
 	})
 }
 
-func checkRestore(users []User) error {
+// CheckRestore refuses a set of accounts that cannot replace the router's.
+func CheckRestore(users []User) error {
 	if len(users) == 0 {
 		return errors.New("a restore needs at least one account")
 	}
