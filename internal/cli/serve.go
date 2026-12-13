@@ -169,17 +169,11 @@ at your own.`,
 			// push straight into the loaded sets, so an update never
 			// disturbs the rules that use them.
 			refresher := &feeds.Refresher{
-				Cache:   g.feeds(),
-				Fetcher: g.fetcher(),
-				Source:  eng.Effective,
-				Log:     slog.Default(),
-				// A pending apply may be reverted to a configuration that
-				// names an alias it took out, and one being made may not
-				// go in.
-				CanPrune: func() bool {
-					g := eng.Glance()
-					return !g.Busy && g.Idle == engine.IdleRan
-				},
+				Cache:    g.feeds(),
+				Fetcher:  g.fetcher(),
+				Source:   eng.Effective,
+				Log:      slog.Default(),
+				CanPrune: func() bool { return canPrune(eng.Glance()) },
 			}
 			if os.Geteuid() == 0 {
 				// Without root nft answers neither a load nor a look, and

@@ -46,3 +46,9 @@ func (g *globals) loaderSets() feeds.SetLoader {
 	}
 	return engineSets{eng}
 }
+
+// canPrune says whether the daemon's refresher may remove the lists of
+// aliases the configuration dropped. A pending apply may be reverted to a
+// configuration that names one, and one being made or left unfinished may
+// not go in.
+func canPrune(g engine.Glance) bool { return !g.Busy && g.Idle == engine.IdleRan }
