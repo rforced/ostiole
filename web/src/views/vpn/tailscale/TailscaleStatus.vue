@@ -302,7 +302,7 @@ const removalWord = computed(() => {
             />
           </form>
           <p class="text-ink-muted">A key is used once and not kept.</p>
-          <p v-if="authUrl">
+          <p v-if="authUrl && auth.isAdmin">
             Open
             <a :href="authUrl" target="_blank" rel="noreferrer" class="link">{{ authUrl }}</a>
             <span class="ml-1 text-ink-muted">

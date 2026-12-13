@@ -218,6 +218,24 @@ describe('TailscaleStatus', () => {
     expect(api.tailscale.login).not.toHaveBeenCalled()
   })
 
+  // The link signs the node in as whoever opens it.
+  it.each([
+    ['admin', true],
+    ['operator', false],
+    ['viewer', false],
+  ] as const)('the login link, for a %s, is shown: %s', async (role, shown) => {
+    useAuthStore().user = { username: 'who', role } as Session
+    const link = 'https://login.tailscale.com/a/abc'
+    const both = config({ interfaces: [node()] })
+    const wrapper = await strip(status({ state: 'NeedsLogin', authUrl: link }), {
+      draft: both,
+      saved: both,
+    })
+    expect(wrapper.find(`a[href="${link}"]`).exists()).toBe(shown)
+    expect(wrapper.text().includes(link)).toBe(shown)
+    expect(wrapper.text().includes('Waiting for the login.')).toBe(shown)
+  })
+
   it('logs out through the confirmation', async () => {
     const both = config({ interfaces: [node()] })
     const wrapper = await strip(status({ dnsName: 'fw.tail1.ts.net.' }), {
