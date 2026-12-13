@@ -79,3 +79,45 @@ func TestAnEmptyGateHoldsAnInvertedRuleInKernel(t *testing.T) {
 		t.Errorf("a source outside the list: %d drops, want 1", n)
 	}
 }
+
+// A rule that sends traffic by a gateway marks it while an inverted list
+// it names is unknown: unmarked, it would leave by the default route, where
+// the kill switch cannot see it.
+func TestAnEmptyGateLeavesTheGatewayMarkInKernel(t *testing.T) {
+	if !netnstest.Enter(t, "nft") {
+		return
+	}
+	cfg := loadConfig(t, "testdata/policy.json")
+	cfg.Aliases = append(cfg.Aliases, geoAlias())
+	for i := range cfg.Rules {
+		if cfg.Rules[i].ID == "guest-kiosk" {
+			cfg.Rules[i].Destination = model.Endpoint{Alias: "geo", NotAddresses: true}
+		}
+	}
+	ruleset, err := RenderWithFeeds(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guest, peer := vethPair(t, "eth3", "peer3", "192.168.9.1/24")
+	wan := netnstest.Dummy(t, "eth0", "203.0.113.2/24")
+	netnstest.Dummy(t, "eth1", "198.51.100.2/24")
+	if err := netlink.AddRoute(netlink.Route{LinkIndex: wan.Index, Gw: net.ParseIP("203.0.113.1")}); err != nil {
+		t.Fatal(err)
+	}
+	forwardIPv4(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	x := &Exec{}
+	if err := x.Apply(ctx, ruleset); err != nil {
+		t.Fatalf("%v\n%s", err, ruleset)
+	}
+	outWAN := capture(t, wan)
+	sendFrame(t, peer, guest, tcpFrame(guest.HardwareAddr, peer.HardwareAddr,
+		net.ParseIP("192.168.9.50"), net.ParseIP("198.18.0.7"), 40000, 443, tcpSYN, 1, 0))
+	if n := waitForCounter(ctx, t, x, "forward/kill-switch:wan2_only", 1); n != 1 {
+		t.Errorf("the kill switch counted %d packets, want 1: the SYN went unmarked", n)
+	}
+	if s, ok := nextSegment(t, outWAN, func(s tcpSegment) bool { return s.dport == 443 }, 300*time.Millisecond); ok {
+		t.Errorf("%+v left by the WAN", s)
+	}
+}
