@@ -377,6 +377,12 @@ describe('RestorePreview redacted backup', () => {
     expect(w.findAll('button').find((b) => b.text() === 'Show 3 more')).toBeUndefined()
   })
 
+  it('says when cron jobs were turned off', () => {
+    const off = 'Cron jobs that need them are turned off until you turn them back on.'
+    expect(open('admin', redactedOf(paths(2))).text()).not.toContain(off)
+    expect(open('admin', redactedOf([...paths(1), 'crons[job-1].enabled'])).text()).toContain(off)
+  })
+
   it('keeps the older sentence when there is no blanked list', () => {
     for (const pending of [redactedOf(), redactedOf([])]) {
       const w = open('admin', pending)

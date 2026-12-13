@@ -293,11 +293,35 @@ func TestRestorePreviewPrintsBlankedPaths(t *testing.T) {
 	for _, want := range []string{
 		"secrets were left out of this backup; fill these in again before you apply:",
 		"  interfaces[wg0].wireguard.privateKey",
+		"  crons[notify].enabled",
 		"  crons[notify].args[1]",
+		"cron jobs that need them are turned off until you turn them back on",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
+	}
+
+	// Without a cron turned off, the list prints and the cron line does not.
+	cfg.Crons = nil
+	keyOnly, err := backup.Create(cfg, backup.Options{Redact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyRaw, err := keyOnly.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(t.TempDir(), "redacted-key.json")
+	if err := os.WriteFile(keyFile, keyRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCmd(t, newRestoreCmd(g), keyFile)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "  interfaces[wg0].wireguard.privateKey") || strings.Contains(out, "cron jobs that need them") {
+		t.Errorf("output with no cron turned off:\n%s", out)
 	}
 
 	// A redacted backup with no blanked list keeps the older notice.

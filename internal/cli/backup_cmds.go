@@ -181,8 +181,13 @@ on anyway.`,
 			if s.Redacted {
 				if len(s.Blanked) > 0 {
 					fmt.Fprintln(out, "secrets were left out of this backup; fill these in again before you apply:")
+					cronsOff := false
 					for _, p := range s.Blanked {
 						fmt.Fprintln(out, "  "+safePrint(p))
+						cronsOff = cronsOff || strings.HasPrefix(p, "crons[") && strings.HasSuffix(p, "].enabled")
+					}
+					if cronsOff {
+						fmt.Fprintln(out, "cron jobs that need them are turned off until you turn them back on")
 					}
 				} else {
 					fmt.Fprintln(out, "secrets were left out of this backup; validation names each one it needs")

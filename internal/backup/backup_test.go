@@ -790,6 +790,70 @@ func TestCreateRedactedBlankedHoldsNoSentinels(t *testing.T) {
 	}
 }
 
+func TestCreateRedactedDisablesCronsNeedingSecrets(t *testing.T) {
+	t.Parallel()
+	c := cfg()
+	c.Crons = []model.Cron{
+		{
+			ID:       "notify",
+			Enabled:  true,
+			Schedule: "@hourly",
+			Kind:     model.CronCommand,
+			Command:  "/usr/bin/curl",
+			Args:     []string{"-H", "Authorization: Bearer hunter2", "https://example.com"},
+		},
+		{
+			ID:       "clean",
+			Enabled:  true,
+			Schedule: "@hourly",
+			Kind:     model.CronCommand,
+			Command:  "/usr/bin/true",
+			Args:     []string{"-v", "/var/lib/example/out.json"},
+		},
+		{
+			ID:         "nightly",
+			Enabled:    true,
+			Schedule:   "@daily",
+			Kind:       model.CronBackup,
+			Passphrase: "correct horse",
+		},
+		{
+			ID:       "plain",
+			Enabled:  true,
+			Schedule: "@daily",
+			Kind:     model.CronBackup,
+		},
+	}
+	a, err := Create(c, Options{Redact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Config.Crons[0].Enabled {
+		t.Error("command cron with scrubbed arg stayed enabled")
+	}
+	if !slices.Contains(a.Blanked, "crons[notify].enabled") {
+		t.Errorf("blanked = %q, want crons[notify].enabled", a.Blanked)
+	}
+	if !a.Config.Crons[1].Enabled {
+		t.Error("command cron without secrets was disabled")
+	}
+	if a.Config.Crons[2].Enabled {
+		t.Error("encrypted backup cron stayed enabled without its passphrase")
+	}
+	if !slices.Contains(a.Blanked, "crons[nightly].enabled") {
+		t.Errorf("blanked = %q, want crons[nightly].enabled", a.Blanked)
+	}
+	if a.Config.Crons[2].Passphrase != "" {
+		t.Errorf("backup cron passphrase = %q, want empty", a.Config.Crons[2].Passphrase)
+	}
+	if !a.Config.Crons[3].Enabled {
+		t.Error("plain backup cron was disabled")
+	}
+	if !c.Crons[0].Enabled {
+		t.Error("Create mutated original cron")
+	}
+}
+
 func TestCreateRedactedOmitzeroWebhookReportsParent(t *testing.T) {
 	t.Parallel()
 	c := cfg()

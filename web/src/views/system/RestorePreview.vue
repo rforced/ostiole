@@ -60,6 +60,12 @@ const blankedLines = computed(() =>
   })),
 )
 
+const cronsOff = computed(() =>
+  (props.pending.summary.blanked ?? []).some(
+    (p) => p.startsWith('crons[') && p.endsWith('].enabled'),
+  ),
+)
+
 // The backup's passphrase is kept by the parent only while the settings can still be restored.
 const canRestoreAi = computed(
   () => !!heldAi.value && !heldAi.value.invalid && auth.isAdmin && !auth.readOnly,
@@ -150,6 +156,9 @@ function count(n: number, one: string, many = `${one}s`) {
         Secrets were left out of this backup. Fill these in again before you apply the draft:
       </p>
       <ChangeList :changes="blankedLines" bare :limit="12" />
+      <p v-if="cronsOff" class="mt-1">
+        Cron jobs that need them are turned off until you turn them back on.
+      </p>
     </div>
     <p v-else-if="pending.summary.redacted">
       Secrets were left out of this backup. The draft needs them before it applies.

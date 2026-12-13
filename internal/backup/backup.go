@@ -179,6 +179,21 @@ func Create(cfg *model.Config, opts Options) (*Archive, error) {
 	if opts.Redact {
 		orig := cfg
 		cfg = orig.Redacted()
+		if cfg != nil {
+			for i := range cfg.Crons {
+				if i >= len(orig.Crons) {
+					break
+				}
+				c, was := &cfg.Crons[i], orig.Crons[i]
+				// An encrypted backup cron left without its passphrase would
+				// write plain files, holding every secret, until it is typed in.
+				scrubbed := c.Kind == model.CronCommand && !slices.Equal(c.Args, was.Args)
+				unlocked := c.Kind == model.CronBackup && was.Passphrase != "" && c.Passphrase == ""
+				if scrubbed || unlocked {
+					c.Enabled = false
+				}
+			}
+		}
 		changes, err := diff.Compare(orig, cfg)
 		if err != nil {
 			return nil, err
