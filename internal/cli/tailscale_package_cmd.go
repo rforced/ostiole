@@ -416,12 +416,12 @@ func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) {
 // purgeEndJob waits up to limit for the job unit to end, and stops it, with a
 // warning, only when that runs out.
 func purgeEndJob(ctx context.Context, out, errOut io.Writer, unit string, limit time.Duration) {
-	if !services.JobUnitRunning(ctx, purgeRun, unit) {
+	if !purgeJobRunning(ctx, unit) {
 		return
 	}
 	fmt.Fprintf(out, "waiting for %s to end, up to %s\n", unit, limit)
 	deadline := time.Now().Add(limit)
-	for services.JobUnitRunning(ctx, purgeRun, unit) {
+	for purgeJobRunning(ctx, unit) {
 		if ctx.Err() != nil || !time.Now().Before(deadline) {
 			fmt.Fprintf(errOut, "warning: %s did not end within %s and was stopped; a package manager cut off mid-transaction may need repairing by hand\n", unit, limit)
 			_, _ = purgeRun.Run(ctx, "systemctl", "stop", unit)
@@ -432,6 +432,12 @@ func purgeEndJob(ctx context.Context, out, errOut io.Writer, unit string, limit 
 		case <-time.After(purgeWaits.poll):
 		}
 	}
+}
+
+// purgeJobRunning counts a unit systemd did not answer for as running.
+func purgeJobRunning(ctx context.Context, unit string) bool {
+	running, err := services.JobUnitRunning(ctx, purgeRun, unit)
+	return running || err != nil
 }
 
 type execChild struct {

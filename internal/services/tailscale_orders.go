@@ -132,41 +132,38 @@ func (t *Tailscale) Applied() bool {
 }
 
 // JobActive reports whether one of the three job units is running, asked of
-// systemd so a console command sees a job the daemon started.
+// systemd so a console command sees a job the daemon started. A question
+// systemd does not answer counts as a job: the moment a package transaction
+// makes systemd drop its bus is the moment a job runs.
 func (t *Tailscale) JobActive(ctx context.Context) bool {
-	for _, unit := range tailscaleJobUnits {
-		if t.unitRunning(ctx, unit) {
-			return true
-		}
-	}
-	return false
+	return t.unitsActive(ctx, tailscaleJobUnits)
 }
 
 // pkgJobActive reports whether an install or a removal is running: the jobs
-// an apply must not meet half way.
+// an apply must not meet half way. An unanswered question counts as one.
 func (t *Tailscale) pkgJobActive(ctx context.Context) bool {
-	for _, unit := range tailscalePackageUnits {
-		if t.unitRunning(ctx, unit) {
+	return t.unitsActive(ctx, tailscalePackageUnits)
+}
+
+func (t *Tailscale) unitsActive(ctx context.Context, units []string) bool {
+	for _, unit := range units {
+		if running, err := JobUnitRunning(ctx, t.cmd(), unit); running || err != nil {
 			return true
 		}
 	}
 	return false
-}
-
-// unitRunning asks systemd whether one of the job units is mid-run.
-func (t *Tailscale) unitRunning(ctx context.Context, unit string) bool {
-	return JobUnitRunning(ctx, t.cmd(), unit)
 }
 
 // JobUnitRunning reads a job unit's state the way the package jobs do: they
 // are oneshot units that stay after they exit, so "active" alone says
-// nothing.
-func JobUnitRunning(ctx context.Context, run Runner, unit string) bool {
+// nothing. It reports an error when systemctl gave no answer, which is not
+// the same as the unit being idle.
+func JobUnitRunning(ctx context.Context, run Runner, unit string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, unitAskTimeout)
 	defer cancel()
 	out, err := run.Run(ctx, "systemctl", "show", unit, "-p", "ActiveState", "-p", "SubState")
 	if err != nil && len(out) == 0 {
-		return false
+		return false, fmt.Errorf("read %s: %w", unit, err)
 	}
 	fields := map[string]string{}
 	for line := range strings.SplitSeq(string(out), "\n") {
@@ -176,7 +173,7 @@ func JobUnitRunning(ctx context.Context, run Runner, unit string) bool {
 	}
 	switch fields["ActiveState"] {
 	case "activating", "deactivating":
-		return true
+		return true, nil
 	}
-	return fields["SubState"] == "start" || fields["SubState"] == "running"
+	return fields["SubState"] == "start" || fields["SubState"] == "running", nil
 }

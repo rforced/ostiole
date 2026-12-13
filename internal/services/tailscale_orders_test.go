@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -281,12 +282,68 @@ func TestTailscaleJobActive(t *testing.T) {
 			t.Error("a finished unit counted as running")
 		}
 	})
-	t.Run("systemctl failing is no job", func(t *testing.T) {
+	t.Run("a question systemctl does not answer is a job", func(t *testing.T) {
 		t.Parallel()
 		ts, _, _ := tailscaleBackend(t)
 		ts.Cmd = failingCmd{}
-		if ts.JobActive(t.Context()) {
-			t.Error("a failed question counted as a job")
+		if !ts.JobActive(t.Context()) {
+			t.Error("a failed question counted as no job")
 		}
 	})
+	t.Run("one unit unread is enough", func(t *testing.T) {
+		t.Parallel()
+		ts, jc, _ := tailscaleBackendWithJobs(t)
+		jc.unread[TailscaleRepoUnit] = -1
+		if !ts.JobActive(t.Context()) {
+			t.Error("an unread unit counted as no job")
+		}
+	})
+}
+
+// An install or a removal the apply cannot rule out is one. The repository
+// job is no reason, read or not, since no apply meets it half way.
+func TestTailscalePkgJobActive(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		running []string
+		unread  []string
+		want    bool
+	}{
+		{"nothing at work", nil, nil, false},
+		{"an install", []string{TailscaleInstallUnit}, nil, true},
+		{"a removal", []string{TailscaleRemoveUnit}, nil, true},
+		{"the repository job", []string{TailscaleRepoUnit}, nil, false},
+		{"the install unit unread", nil, []string{TailscaleInstallUnit}, true},
+		{"the removal unit unread", nil, []string{TailscaleRemoveUnit}, true},
+		{"the repository unit unread", nil, []string{TailscaleRepoUnit}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ts, jc, _ := tailscaleBackendWithJobs(t, tc.running...)
+			for _, unit := range tc.unread {
+				jc.unread[unit] = -1
+			}
+			if got := ts.pkgJobActive(t.Context()); got != tc.want {
+				t.Errorf("pkgJobActive = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A failed read is an error and never "not running": only a readable unit
+// says it is idle.
+func TestJobUnitRunningReportsAFailedRead(t *testing.T) {
+	t.Parallel()
+	_, err := JobUnitRunning(t.Context(), failingCmd{}, TailscaleInstallUnit)
+	if err == nil || !strings.Contains(err.Error(), TailscaleInstallUnit) {
+		t.Errorf("a failed read gave %v", err)
+	}
+	ts, _, _ := tailscaleBackendWithJobs(t, TailscaleInstallUnit)
+	if running, err := JobUnitRunning(t.Context(), ts.Cmd, TailscaleInstallUnit); !running || err != nil {
+		t.Errorf("a running unit read as %v, %v", running, err)
+	}
+	if running, err := JobUnitRunning(t.Context(), ts.Cmd, TailscaleRemoveUnit); running || err != nil {
+		t.Errorf("a finished unit read as %v, %v", running, err)
+	}
 }

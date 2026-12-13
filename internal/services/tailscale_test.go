@@ -84,15 +84,23 @@ func tailscaleBackend(t *testing.T) (*Tailscale, *fakeCmd, *setRunner) {
 
 // jobCmd answers systemctl's question about the job units: running says
 // which of them are mid-run, and every other one has finished and stayed,
-// as a oneshot unit with RemainAfterExit does.
+// as a oneshot unit with RemainAfterExit does. unread is how many questions
+// about a unit get no answer, as when systemd drops its bus; -1 is for good.
 type jobCmd struct {
 	*fakeCmd
 	running map[string]bool
+	unread  map[string]int
 }
 
 func (j *jobCmd) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	if name == "systemctl" && len(args) > 1 && args[0] == "show" {
 		j.calls = append(j.calls, append([]string{name}, args...))
+		if n := j.unread[args[1]]; n != 0 {
+			if n > 0 {
+				j.unread[args[1]] = n - 1
+			}
+			return nil, errors.New("Failed to connect to bus")
+		}
 		if j.running[args[1]] {
 			return []byte("ActiveState=activating\nSubState=start\n"), nil
 		}
@@ -104,7 +112,7 @@ func (j *jobCmd) Run(ctx context.Context, name string, args ...string) ([]byte, 
 func tailscaleBackendWithJobs(t *testing.T, running ...string) (*Tailscale, *jobCmd, *setRunner) {
 	t.Helper()
 	ts, cmd, run := tailscaleBackend(t)
-	jc := &jobCmd{fakeCmd: cmd, running: map[string]bool{}}
+	jc := &jobCmd{fakeCmd: cmd, running: map[string]bool{}, unread: map[string]int{}}
 	for _, unit := range running {
 		jc.running[unit] = true
 	}
@@ -312,6 +320,41 @@ func TestTailscaleApplyDuringAJobStartsNothing(t *testing.T) {
 	}
 	if cmd.has("systemctl", "enable", "--now", TailscaleUnit) || len(run.calls) != 0 {
 		t.Errorf("a job was running and the apply started the daemon: %v %v", cmd.calls, run.calls)
+	}
+}
+
+// A look that gets no answer is not a look that found nothing: systemd drops
+// its bus while a package transaction runs. The files are written and the
+// daemon is left alone, as with a job at work.
+func TestTailscaleApplyWithAnUnreadJobStartsNothing(t *testing.T) {
+	t.Parallel()
+	ts, jc, run := tailscaleBackendWithJobs(t)
+	jc.unread[TailscaleRemoveUnit] = -1
+	files := mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))
+	if err := ts.Apply(t.Context(), files); err != nil {
+		t.Fatal(err)
+	}
+	if !ts.Applied() {
+		t.Error("the env file was not written")
+	}
+	if jc.has("systemctl", "enable", "--now", TailscaleUnit) || len(run.calls) != 0 {
+		t.Errorf("the job could not be read and the apply started the daemon: %v %v", jc.calls, run.calls)
+	}
+}
+
+func TestTailscalePreflightRefusesAChangeItCannotLookAt(t *testing.T) {
+	t.Parallel()
+	ts, jc, _ := tailscaleBackendWithJobs(t)
+	cfg := loadConfig(t, "testdata/tailscale.json")
+	if err := ts.Apply(t.Context(), mustRender(t, ts, cfg)); err != nil {
+		t.Fatal(err)
+	}
+	jc.unread[TailscaleInstallUnit] = -1
+	if err := ts.Preflight(t.Context(), network.Files{}); err == nil {
+		t.Error("a change was let through while the install unit could not be read")
+	}
+	if err := ts.Preflight(t.Context(), mustRender(t, ts, cfg)); err != nil {
+		t.Errorf("no change was refused: %v", err)
 	}
 }
 
