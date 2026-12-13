@@ -11,7 +11,7 @@ import (
 // secretName is what a field holding a secret is called. A new field whose
 // name matches has to be blanked in Redacted or listed in redactExempt
 // with a reason, or TestRedactedBlanksEverySecret fails.
-var secretName = regexp.MustCompile(`(?i)(password|passphrase|privatekey|presharedkey|secret|authkey|hmac|keypem|keyid|token|licencekey)$`)
+var secretName = regexp.MustCompile(`(?i)(password|passphrase|privatekey|presharedkey|secret|authkey|hmac|keypem|keyid|token|licencekey|apikey|accesskey|secretkey|signingkey|licensekey|credential)$`)
 
 // redactExempt are the matching fields a shared backup may keep, and why.
 var redactExempt = []string{
@@ -220,8 +220,14 @@ func walkURLs(v reflect.Value, path string, seen []reflect.Type, set string) []s
 		}
 		return walkURLs(v.Elem(), path, append(seen, v.Type().Elem()), set)
 	case reflect.Slice:
-		if v.Type().Elem().Kind() == reflect.Struct && set != "" && v.Len() == 0 {
-			v.Set(reflect.Append(v, reflect.New(v.Type().Elem()).Elem()))
+		if set != "" && v.Len() == 0 {
+			elem := v.Type().Elem()
+			switch {
+			case elem.Kind() == reflect.Struct:
+				v.Set(reflect.Append(v, reflect.New(elem).Elem()))
+			case elem.Kind() == reflect.Pointer && elem.Elem().Kind() == reflect.Struct && !slices.Contains(seen, elem.Elem()):
+				v.Set(reflect.Append(v, reflect.New(elem.Elem())))
+			}
 		}
 		for i := range v.Len() {
 			out = append(out, walkURLs(v.Index(i), path+"[]", seen, set)...)
@@ -317,7 +323,7 @@ func walk(t *testing.T, v reflect.Value, path string, seen []reflect.Type, fill 
 			t.Errorf("no redaction rule for the map at %s", path)
 		}
 	case reflect.String:
-		name := path[strings.LastIndex(path, ".")+1:]
+		name := strings.TrimSuffix(path[strings.LastIndex(path, ".")+1:], "[]")
 		if !secretName.MatchString(name) {
 			return nil
 		}
