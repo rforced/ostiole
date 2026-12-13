@@ -111,6 +111,11 @@ var procParent = func(pid int) int {
 	return 0
 }
 
+// procEnvironMax bounds what is read of a process's environment. The kernel
+// holds a process's arguments and environment to a quarter of its stack, which
+// is 2 MiB at the usual 8 MiB.
+const procEnvironMax = 4 << 20
+
 // procVar is one variable of a process's environment, or "" when it has none
 // or the environment cannot be read. Only the named entry is kept. Tests
 // replace it.
@@ -120,21 +125,24 @@ var procVar = func(pid int, name string) string {
 		return ""
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(io.LimitReader(f, 1<<20))
-	sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
-		if i := bytes.IndexByte(data, 0); i >= 0 {
-			return i + 1, data[:i], nil
-		}
-		if atEOF && len(data) > 0 {
-			return len(data), data, nil
-		}
-		return 0, nil, nil
-	})
+	raw, _ := io.ReadAll(io.LimitReader(f, procEnvironMax))
+	return environValue(raw, name, len(raw) == procEnvironMax)
+}
+
+// environValue is the value of the first entry called name in an environment
+// of NUL-ended NAME=value entries. truncated says the last entry may be cut
+// short, so it is not read.
+func environValue(raw []byte, name string, truncated bool) string {
+	if truncated {
+		raw = raw[:bytes.LastIndexByte(raw, 0)+1]
+	}
 	prefix := []byte(name + "=")
-	for sc.Scan() {
-		if v, ok := bytes.CutPrefix(sc.Bytes(), prefix); ok {
+	for len(raw) > 0 {
+		entry, rest, _ := bytes.Cut(raw, []byte{0})
+		if v, ok := bytes.CutPrefix(entry, prefix); ok {
 			return string(v)
 		}
+		raw = rest
 	}
 	return ""
 }

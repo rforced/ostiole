@@ -489,7 +489,9 @@ func TestSSHConnectionComesFromTheNearestAncestorThatHasIt(t *testing.T) {
 // environment of its own.
 func TestProcessReadersSeeAChild(t *testing.T) {
 	cmd := exec.Command("sleep", "30")
-	cmd.Env = []string{"OTHER_SSH_CONNECTION=elsewhere", "SSH_CONNECTION=" + sshSession, "EMPTY="}
+	// An entry past the 64 KiB a line scanner takes comes before the one asked
+	// for.
+	cmd.Env = []string{"BIG=" + strings.Repeat("x", 100_000), "OTHER_SSH_CONNECTION=elsewhere", "SSH_CONNECTION=" + sshSession, "EMPTY="}
 	if err := cmd.Start(); err != nil {
 		t.Skipf("no sleep to run: %v", err)
 	}
@@ -522,6 +524,32 @@ func TestProcessReadersSeeAChild(t *testing.T) {
 	const gone = 1 << 30
 	if procParent(gone) != 0 || procVar(gone, "SSH_CONNECTION") != "" {
 		t.Error("a process that does not exist has a parent or an environment")
+	}
+}
+
+func TestEnvironValue(t *testing.T) {
+	env := "A=1\x00OTHER_SSH_CONNECTION=elsewhere\x00SSH_CONNECTION=" + sshSession + "\x00SSH_CONNECTION=second\x00LAST=7"
+	for _, tc := range []struct {
+		name      string
+		raw       string
+		truncated bool
+		want      string
+	}{
+		{"the first entry of that name", env, false, sshSession},
+		{"an entry with no ending", "A=1\x00SSH_CONNECTION=" + sshSession, false, sshSession},
+		{"an entry cut short by the bound", "A=1\x00SSH_CONNECTION=203.0.113", true, ""},
+		{"an entry whole before the cut", "SSH_CONNECTION=" + sshSession + "\x00LAS", true, sshSession},
+		{"a cut with no entry whole", "SSH_CONNECTION=203.0.1", true, ""},
+		{"a name with no value", "SSH_CONNECTION\x00A=1\x00", false, ""},
+		{"an empty value", "SSH_CONNECTION=\x00", false, ""},
+		{"nothing", "", false, ""},
+	} {
+		if got := environValue([]byte(tc.raw), "SSH_CONNECTION", tc.truncated); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	if got := environValue([]byte(env), "LAST", false); got != "7" {
+		t.Errorf("the last entry = %q", got)
 	}
 }
 
