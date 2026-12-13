@@ -221,8 +221,9 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	// The login is the operator's, not the request's: a browser that gives
-	// up must not take the attempt with it. A turn-off ends it.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Minute)
+	// up must not take the attempt with it. A turn-off ends it. The time runs
+	// past up's own, so a link nobody opened ends in up's words, not a kill.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), tailscale.UpTimeout+15*time.Second)
 	var turnedOff atomic.Bool
 	exited, err := a.tailscale.BeginLogin(r.Context(), func() { turnedOff.Store(true); cancel() })
 	if err != nil {
@@ -233,28 +234,35 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	url, done, err := a.tsClient.Login(ctx, tailscale.UpArgs(settings, exitNode), settings.LoginServer, authKey, a.tailscale.Dir)
+	// A login a turn-off ended failed for that reason, whatever the kill said.
+	detail := func(why error) string {
+		if why != nil && turnedOff.Load() {
+			return "error: " + errTailscaleTurnedOff.Error()
+		}
+		return loginDetail(why)
+	}
 	// A login that needs a browser has only begun; it is recorded once up has
 	// exited, signed in or not.
 	browser := err == nil && url != ""
 	by := a.actor(r)
 	if !browser {
-		a.audit.Add(audit.Event{Action: audit.TailscaleLogin, By: by, Detail: loginDetail(err)})
+		a.audit.Add(audit.Event{Action: audit.TailscaleLogin, By: by, Detail: detail(err)})
+	}
+	answer := err
+	if err != nil && turnedOff.Load() {
+		answer = &badRequest{errTailscaleTurnedOff}
 	}
 	if done == nil {
 		exited()
 		cancel()
-		return err
+		return answer
 	}
 	go func() {
 		defer cancel()
 		upErr := <-done
 		exited()
 		if browser {
-			detail := loginDetail(upErr)
-			if upErr != nil && turnedOff.Load() {
-				detail = "error: Tailscale was turned off"
-			}
-			a.audit.Add(audit.Event{Action: audit.TailscaleLogin, By: by, Detail: detail})
+			a.audit.Add(audit.Event{Action: audit.TailscaleLogin, By: by, Detail: detail(upErr)})
 		}
 		if err == nil && upErr != nil {
 			slog.Warn("tailscale login", "err", upErr)
@@ -263,7 +271,7 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	}()
 	if err != nil {
 		cancel()
-		return err
+		return answer
 	}
 	writeJSON(w, http.StatusOK, tailscaleLoginReply{AuthURL: url, State: a.tsState(r.Context())})
 	return nil
@@ -338,6 +346,7 @@ var (
 	errTailscaleMissing    = errors.New("Tailscale is on in the configuration, and its package is not on this router")
 	errTailscaleCannot     = errors.New("This router cannot install Tailscale from here")
 	errTailscaleNotHere    = errors.New("Tailscale is not on this router")
+	errTailscaleTurnedOff  = errors.New("Tailscale was turned off")
 )
 
 // tailscaleLoginRefusal says why a login cannot go on, from where the

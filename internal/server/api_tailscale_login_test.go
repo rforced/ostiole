@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -153,42 +154,81 @@ func TestTailscaleBrowserLoginIsAuditedWhenItEnds(t *testing.T) {
 	}
 }
 
-// A turn-off ends a login that waits on its link before it puts the shields up,
-// and the log says why the login did not finish.
+// A turn-off ends a login before it puts the shields up, and the log says why
+// the login did not finish. One still waiting for its first answer, a key login
+// or a browser login before its link, is answered as turned off too.
 func TestTailscaleTurnOffEndsALoginInFlight(t *testing.T) {
 	t.Parallel()
-	hold := make(chan struct{})
-	t.Cleanup(sync.OnceFunc(func() { close(hold) }))
-	cli := &tsCLI{
-		status:      tsRunningStatus,
-		stream:      `{"AuthURL":"https://login.tailscale.com/a/abc"}` + "\n",
-		hold:        hold,
-		endOnCancel: true,
+	for name, tc := range map[string]struct {
+		stream string
+		key    string
+	}{
+		"a browser login waiting on its link": {stream: `{"AuthURL":"https://login.tailscale.com/a/abc"}` + "\n"},
+		"a browser login before its link":     {},
+		"a key login":                         {key: "tskey-auth-k123"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			hold := make(chan struct{})
+			t.Cleanup(sync.OnceFunc(func() { close(hold) }))
+			cli := &tsCLI{status: tsRunningStatus, stream: tc.stream, hold: hold, endOnCancel: true}
+			rig := loginRig(t, cli)
+			replied := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				replied <- rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{"authKey": tc.key})
+			}()
+			waitFor(t, func() bool { _, ok := cli.ran("up"); return ok }, "up never ran")
+			// The engine's backend is another value over the same directory.
+			off := &services.Tailscale{
+				Dir: rig.backend.Dir, Cmd: tsUnit{installed: true, active: true},
+				Client:   &tailscale.Client{Bin: "tailscale", Run: cli},
+				LookPath: func(string) string { return "/usr/sbin/tailscaled" },
+			}
+			if err := off.Apply(t.Context(), network.Files{}); err != nil {
+				t.Fatal(err)
+			}
+			if ended, set := cli.at("up-ended"), cli.at("set"); ended < 0 || set < ended {
+				t.Errorf("up ended at %d and the shields went up at %d, want up ended first", ended, set)
+			}
+			if !off.ShieldsUp() {
+				t.Error("no record that the shields went up")
+			}
+			var rec *httptest.ResponseRecorder
+			select {
+			case rec = <-replied:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the login never answered")
+			}
+			if tc.stream == "" && (rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "Tailscale was turned off")) {
+				t.Errorf("answer = %d %s, want 400 and that Tailscale was turned off", rec.Code, rec.Body)
+			}
+			waitFor(t, func() bool {
+				got := logins(t, rig)
+				return len(got) == 1 && got[0].Detail == "error: Tailscale was turned off"
+			}, "the login was not recorded as ended by the turn-off")
+		})
 	}
+}
+
+// up gives up on a link nobody opened after its own timeout, and says so; the
+// login's own time runs past that, so its kill does not cut up's words short.
+func TestTailscaleLoginOutlastsUpsOwnTimeout(t *testing.T) {
+	t.Parallel()
+	cli := &tsCLI{status: tsRunningStatus, stream: `{"AuthURL":"https://login.tailscale.com/a/abc"}` + "\n"}
 	rig := loginRig(t, cli)
-	rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("login: %d %s", rec.Code, rec.Body)
+	began := time.Now()
+	rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
+	argv, _ := cli.ran("up")
+	if !strings.Contains(argv, "--timeout="+tailscale.UpTimeout.String()) {
+		t.Errorf("up = %q, want --timeout=%s", argv, tailscale.UpTimeout)
 	}
-	// The engine's backend is another value over the same directory.
-	off := &services.Tailscale{
-		Dir: rig.backend.Dir, Cmd: tsUnit{installed: true, active: true},
-		Client:   &tailscale.Client{Bin: "tailscale", Run: cli},
-		LookPath: func(string) string { return "/usr/sbin/tailscaled" },
+	cli.mu.Lock()
+	ctx := cli.upCtx
+	cli.mu.Unlock()
+	if deadline, ok := ctx.Deadline(); !ok || deadline.Sub(began) <= tailscale.UpTimeout+5*time.Second {
+		t.Errorf("the login's time ends %v after it began, want well past up's %v", deadline.Sub(began), tailscale.UpTimeout)
 	}
-	if err := off.Apply(t.Context(), network.Files{}); err != nil {
-		t.Fatal(err)
-	}
-	if ended, set := cli.at("up-ended"), cli.at("set"); ended < 0 || set < ended {
-		t.Errorf("up ended at %d and the shields went up at %d, want up ended first", ended, set)
-	}
-	if !off.ShieldsUp() {
-		t.Error("no record that the shields went up")
-	}
-	waitFor(t, func() bool {
-		got := logins(t, rig)
-		return len(got) == 1 && got[0].Detail == "error: Tailscale was turned off"
-	}, "the login was not recorded as ended by the turn-off")
+	pushed(t, cli)
 }
 
 // Once Tailscale is off a login does not start, whatever the configuration

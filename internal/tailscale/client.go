@@ -12,12 +12,16 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"ostiole/internal/procgroup"
 )
 
 // Binary is the command this package drives.
 const Binary = "tailscale"
+
+// UpTimeout is how long `tailscale up` waits for a login before it gives up.
+const UpTimeout = 3 * time.Minute
 
 // Runner runs the tailscale command line. The real one execs it; tests
 // hand over canned output.
@@ -106,7 +110,7 @@ const upObjectLimit = 1 << 20
 // and the file is removed once up has exited. Every error Login hands back has
 // the key struck out.
 func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey, keyDir string) (string, <-chan error, error) {
-	argv := append([]string{"up", "--reset", "--json", "--timeout=3m"}, args...)
+	argv := append([]string{"up", "--reset", "--json", "--timeout=" + UpTimeout.String()}, args...)
 	if loginServer != "" {
 		argv = append(argv, "--login-server="+loginServer)
 	}
