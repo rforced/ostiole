@@ -904,14 +904,6 @@ dnf)
 		cat /tmp/ts-repo2.log
 		fail "a repo job that could not reach Tailscale succeeded"
 	fi
-	# A check now cannot read the repository and says so. A refused
-	# connection stands for the outage here: one that is silently dropped holds
-	# a check for the whole of its three minutes.
-	grep -v 'pkgs.tailscale.com' /etc/hosts >/tmp/hosts.clean
-	printf '127.0.0.1 pkgs.tailscale.com\n::1 pkgs.tailscale.com\n' >>/tmp/hosts.clean
-	cat /tmp/hosts.clean >/etc/hosts
-	os_check
-	unreadable_note_set || fail "a check that could not reach Tailscale's repository left no note: $(cat "$OS_CHECK_DIR/updates/state.json")"
 	grep -v 'pkgs.tailscale.com' /etc/hosts >/tmp/hosts.clean
 	cat /tmp/hosts.clean >/etc/hosts
 	[ ! -e /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale ] ||
@@ -924,6 +916,18 @@ dnf)
 		{ cat /tmp/ts-repo3.log; fail "the repo job did not recover once the network was back"; }
 	[ "$(cat /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale)" = "$(script_key TAILSCALE_KEY)" ] ||
 		fail "the key file is not the one the release carries after the retry"
+
+	step "a check that cannot reach Tailscale's repository says so, and stops saying so once it can"
+	# Here the key and its keyring are in place, so only the network can make
+	# the repository unreadable. A refused connection stands for the outage: one
+	# that is silently dropped holds a check for the whole of its three minutes.
+	os_check
+	! unreadable_note_set || fail "a check that could read Tailscale's repository left the note about it"
+	printf '127.0.0.1 pkgs.tailscale.com\n::1 pkgs.tailscale.com\n' >>/etc/hosts
+	os_check
+	grep -v 'pkgs.tailscale.com' /etc/hosts >/tmp/hosts.clean
+	cat /tmp/hosts.clean >/etc/hosts
+	unreadable_note_set || fail "a check that could not reach Tailscale's repository left no note: $(cat "$OS_CHECK_DIR/updates/state.json")"
 	os_check
 	! unreadable_note_set || fail "the note about Tailscale's repository stayed after a check could read it"
 
