@@ -83,11 +83,16 @@ type Status struct {
 	Logout string `json:"logout,omitempty"`
 }
 
+// Looker is a look at the engine that does not wait for an apply, for Status
+// and for a restart.
+type Looker interface {
+	Glance() engine.Glance
+}
+
 // Engine is the part of the engine the runner works through.
 type Engine interface {
+	Looker
 	WhileIdle(fn func() error) (engine.Idle, error)
-	// Glance is a look that does not wait for an apply, for Status.
-	Glance() engine.Glance
 }
 
 // Backend is the Tailscale services backend as the runner uses it.
@@ -199,7 +204,10 @@ type running struct {
 // Runner carries out the orders in orders.json, one job at a time, only
 // while no apply is being made, pending or left unfinished.
 type Runner struct {
-	Engine  Engine
+	Engine Engine
+	// Look is how a runner with no Engine, the shell's, sees an apply before
+	// it restarts tailscaled; nil means Engine's.
+	Look    Looker
 	Store   *store.Store
 	Backend Backend
 	Jobs    Jobs

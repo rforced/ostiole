@@ -455,6 +455,26 @@ func (e *Engine) Glance() Glance {
 	return e.look(e.pending)
 }
 
+// Reader is a Glance for a process that makes no apply, such as a command run
+// from the shell, which has no engine and takes no lock. It reads the record
+// on disk, so an apply another Ostiole process is making or holds pending
+// reads as IdlePending. A record whose process is gone reads as idle: nothing
+// is applying, and the daemon's start or the next apply settles it, which
+// must not hold up whoever asks.
+type Reader struct{ e *Engine }
+
+// NewReader returns a Reader over st.
+func NewReader(st *store.Store) *Reader { return &Reader{New(st, nil, nil, nil)} }
+
+// Glance reads the files alone and writes nothing.
+func (r *Reader) Glance() Glance {
+	g := r.e.look(nil)
+	if g.Idle == IdleUnfinished {
+		g.Idle = IdleRan
+	}
+	return g
+}
+
 func (e *Engine) saved() *model.Config {
 	cfg, err := e.store.Load()
 	if err != nil {

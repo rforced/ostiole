@@ -27,3 +27,13 @@ func TestTheShellsPackageManagerWaitsForTheTailscaleJobs(t *testing.T) {
 		t.Error("the shared list was changed through a copy")
 	}
 }
+
+// The restart a cron run from the shell makes must look at the daemon's apply
+// record first, since it has no engine to ask.
+func TestTheShellsTailscaleRestartLooksAtTheApplyRecord(t *testing.T) {
+	t.Parallel()
+	g := &globals{configDir: t.TempDir(), packageManager: "dnf"}
+	if r := g.tailscaleRunner(); r.Look == nil || r.Engine != nil {
+		t.Errorf("runner = %+v, want a look and no engine", r)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"ostiole/internal/audit"
 	"ostiole/internal/cron"
 	"ostiole/internal/dnsblock"
+	"ostiole/internal/engine"
 	"ostiole/internal/feeds"
 	"ostiole/internal/model"
 	"ostiole/internal/nft"
@@ -150,19 +151,27 @@ func packageGuard() []string {
 
 // packageOptions is the package manager of a cron run from the command line,
 // which is root. It waits for the Tailscale jobs the daemon runs, and has
-// tailscaled restarted after an update that replaced it, as the daemon's does.
+// tailscaled restarted after an update that replaced it, as the daemon's does,
+// unless the daemon's apply record on disk shows an apply under way.
 func (g *globals) packageOptions() sysupdate.Options {
-	tailscale := &tspkg.Runner{
-		Backend: services.NewTailscale(g.configDir),
-		Host:    tspkg.NewSystemHost(true),
-		Daemon:  tspkg.NewSystemDaemon(),
-	}
+	tailscale := g.tailscaleRunner()
 	return sysupdate.Options{
 		PackageManager: g.packageManager,
 		StateDir:       g.updatesDir(),
 		Root:           true,
 		Guard:          packageGuard(),
 		AfterInstall:   tailscale.Restart,
+	}
+}
+
+// tailscaleRunner is the runner that restarts tailscaled for a cron run from
+// the command line. It has no engine, so it looks at the record of an apply.
+func (g *globals) tailscaleRunner() *tspkg.Runner {
+	return &tspkg.Runner{
+		Backend: services.NewTailscale(g.configDir),
+		Host:    tspkg.NewSystemHost(true),
+		Daemon:  tspkg.NewSystemDaemon(),
+		Look:    engine.NewReader(g.store()),
 	}
 }
 

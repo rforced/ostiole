@@ -106,17 +106,30 @@ func (r *Runner) Restart(ctx context.Context) {
 	}
 }
 
-// restartHeld says what keeps a restart from being made now, if anything. A
-// runner with no engine, the one of a cron run from the shell, cannot tell
-// whether an apply is being made.
+// restartHeld says what keeps a restart from being made now, if anything. The
+// shell's runner has no Engine, and its Look reads the apply's record from
+// disk: an apply the daemon is making or holds pending shows, one whose
+// process is gone does not. Nothing is locked, so an apply that begins right
+// after the look still meets the restart.
 func (r *Runner) restartHeld(ctx context.Context) string {
 	if r.tracking() || r.Backend.JobActive(ctx) {
 		return "a package job is running"
 	}
-	if r.Engine != nil {
-		if g := r.Engine.Glance(); g.Busy || g.Idle != engine.IdleRan {
+	if look := r.looker(); look != nil {
+		if g := look.Glance(); g.Busy || g.Idle != engine.IdleRan {
 			return "an apply is being made or waits to be confirmed"
 		}
 	}
 	return ""
+}
+
+// looker is the Look, or else the Engine, or nil.
+func (r *Runner) looker() Looker {
+	if r.Look != nil {
+		return r.Look
+	}
+	if r.Engine != nil {
+		return r.Engine
+	}
+	return nil
 }

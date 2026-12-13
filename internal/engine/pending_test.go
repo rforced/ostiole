@@ -1302,6 +1302,57 @@ func TestGlanceSaysWhatTheRouterRunsAndWhetherItIsIdle(t *testing.T) {
 	}
 }
 
+// A command run from the shell has no engine. What it reads from the record
+// on disk is an apply that another live process makes or holds, and nothing
+// else: a record left by a process that is gone must not hold it up.
+func TestAReaderSeesAnApplyAnotherProcessMakesAndNothingLeftBehind(t *testing.T) {
+	t.Parallel()
+	e, _, st := committingEngine(t)
+	ctx := context.Background()
+	rd := NewReader(st)
+	if g := rd.Glance(); g.Idle != IdleRan || g.Config != nil {
+		t.Errorf("with nothing saved: %+v", g)
+	}
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if g := rd.Glance(); g.Idle != IdleRan || g.Config == nil || g.Config.System.Hostname != "saved" {
+		t.Errorf("with one saved: %+v", g)
+	}
+
+	write := func(r record) {
+		t.Helper()
+		raw, _ := json.Marshal(r)
+		if err := st.WriteState(store.PendingFile, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := os.Getpid() + 1
+	pending := record{ID: "x", PID: other, Boot: bootID(), Config: "other"}
+	committed := record{ID: "x", PID: other, Boot: bootID(), Config: digest(rd.Glance().Saved), Confirmed: true, Services: network.Files{"host": "older"}}
+	for name, c := range map[string]struct {
+		rec   record
+		alive bool
+		want  Idle
+	}{
+		"an apply awaiting its confirm in a live process": {pending, true, IdlePending},
+		"a committed record of a live process":            {committed, true, IdlePending},
+		"an unconfirmed apply of a process that is gone":  {pending, false, IdleRan},
+		"a committed record of a process that is gone":    {committed, false, IdleRan},
+		"an apply of another boot":                        {record{ID: "x", PID: other, Boot: "old", Config: "other"}, true, IdleRan},
+	} {
+		write(c.rec)
+		rd.e.alive = func(int) bool { return c.alive }
+		before := recordFile(t, st)
+		if g := rd.Glance(); g.Busy || g.Idle != c.want || g.Config == nil || g.Config.System.Hostname != "saved" {
+			t.Errorf("%s: %+v, want %v", name, g, c.want)
+		}
+		if got := recordFile(t, st); string(got) != string(before) {
+			t.Errorf("%s: the record changed: %q", name, got)
+		}
+	}
+}
+
 // A look is not a settle: a committed record left behind reads as idle and is
 // still there, and a damaged one is not dropped either.
 func TestGlanceWritesNothing(t *testing.T) {

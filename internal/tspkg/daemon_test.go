@@ -128,6 +128,74 @@ func TestRestartWaitsForWhatIsHappeningToTailscale(t *testing.T) {
 	}
 }
 
+// lookFake answers a glance with what it is told.
+type lookFake struct {
+	mu sync.Mutex
+	g  engine.Glance
+}
+
+func (l *lookFake) Glance() engine.Glance {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.g
+}
+
+func (l *lookFake) set(g engine.Glance) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.g = g
+}
+
+// The shell's runner has no engine but a look at the apply's record on disk,
+// and holds the restart for an apply the daemon makes or has pending.
+func TestARestartFromTheShellWaitsForAnApplyItCanSeeOnDisk(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name string
+		look engine.Glance
+		want int
+	}{
+		{"no apply", engine.Glance{Idle: engine.IdleRan}, 1},
+		{"an apply awaiting its confirm", engine.Glance{Idle: engine.IdlePending}, 0},
+		{"an apply being made", engine.Glance{Busy: true}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			g := newRig(t)
+			d := &fakeDaemon{replaced: true}
+			g.r.Daemon, g.r.Engine = d, nil
+			look := &lookFake{g: c.look}
+			g.r.Look = look
+			g.be.with(func() { g.be.applied, g.be.active = true, true })
+			g.r.Restart(g.ctx)
+			if got := d.count(); got != c.want {
+				t.Errorf("restarted %d times, want %d", got, c.want)
+			}
+			if c.want == 0 {
+				look.set(engine.Glance{Idle: engine.IdleRan})
+				g.r.Restart(g.ctx)
+				if got := d.count(); got != 1 {
+					t.Errorf("restarted %d times by the next trigger, want 1", got)
+				}
+			}
+		})
+	}
+}
+
+// The look of a runner that has one is the one that counts, over the engine's.
+func TestALookIsAskedBeforeTheEngine(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	d := &fakeDaemon{replaced: true}
+	g.r.Daemon = d
+	g.r.Look = &lookFake{g: engine.Glance{Idle: engine.IdlePending}}
+	g.be.with(func() { g.be.applied, g.be.active = true, true })
+	g.r.Restart(g.ctx)
+	if got := d.count(); got != 0 {
+		t.Errorf("restarted %d times with the look at an apply, want 0", got)
+	}
+}
+
 // deadlineBackend keeps the context its Active was asked with.
 type deadlineBackend struct {
 	*fakeBackend
