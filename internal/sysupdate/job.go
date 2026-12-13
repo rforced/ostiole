@@ -67,21 +67,29 @@ func (m *Manager) updateUnitActive(ctx context.Context) bool {
 }
 
 // claimJob takes the package manager for a job. An update running, in this
-// daemon or in its unit, is ErrBusy; another job, or a guarded unit, is
-// ErrManagerBusy.
-func (m *Manager) claimJob(ctx context.Context, unit string) error {
+// daemon or in its unit, is ErrBusy; another job, a guarded unit, or a claim
+// of another process is ErrManagerBusy. What it returns lets go of the lock
+// that keeps other processes out: the caller calls it once the job's unit has
+// started, since the unit is then what shows.
+func (m *Manager) claimJob(ctx context.Context, unit string) (func(), error) {
+	unlock, err := m.lockFor(ErrManagerBusy)
+	if err != nil {
+		return nil, err
+	}
 	guarded := m.guardActive(ctx, "")
 	updating := m.updateUnitActive(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch {
 	case m.running || updating:
-		return ErrBusy
+		unlock()
+		return nil, ErrBusy
 	case guarded || len(m.jobs) > 0:
-		return ErrManagerBusy
+		unlock()
+		return nil, ErrManagerBusy
 	}
 	m.holdJob(unit)
-	return nil
+	return unlock, nil
 }
 
 func (m *Manager) holdJob(unit string) {
@@ -108,8 +116,9 @@ func checkJobUnit(unit string) error {
 }
 
 // StartJob runs argv in the named transient unit and claims the package
-// manager. ErrBusy while an update runs, ErrManagerBusy while a job or a
-// guarded unit runs. Waiting for the result is Job.Wait's.
+// manager. ErrBusy while an update runs, ErrManagerBusy while a job, a guarded
+// unit or another process's claim holds it, and the error itself where the
+// lock for it cannot be had. Waiting for the result is Job.Wait's.
 func (m *Manager) StartJob(ctx context.Context, unit string, argv []string, timeout time.Duration) (*Job, error) {
 	switch {
 	case !m.root:
@@ -124,9 +133,11 @@ func (m *Manager) StartJob(ctx context.Context, unit string, argv []string, time
 		// systemd expands $VAR in the command it runs.
 		return nil, errors.New("a package job's command cannot hold a $")
 	}
-	if err := m.claimJob(ctx, unit); err != nil {
+	unlock, err := m.claimJob(ctx, unit)
+	if err != nil {
 		return nil, err
 	}
+	defer unlock()
 	t := m.jobUnit(unit)
 	if err := t.start(ctx, argv, timeout); err != nil {
 		m.releaseJob(unit)

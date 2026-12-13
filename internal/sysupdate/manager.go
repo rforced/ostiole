@@ -88,6 +88,8 @@ type Manager struct {
 
 	mu      sync.Mutex
 	running bool
+	// release lets go of the lock that running holds, when it holds one.
+	release func()
 	// jobs holds the units of the jobs in flight. A job sets this and not
 	// running, so the page does not say "Updating" during one.
 	jobs map[string]bool
@@ -416,7 +418,8 @@ func (m *Manager) runAll(ctx context.Context, cmds [][]string) (string, error) {
 	return strings.Join(outs, "\n\n"), errors.Join(errs...)
 }
 
-// begin claims the router for one update at a time.
+// begin claims the router for one update or check at a time, here and in any
+// other process of this router: the lock is held until end.
 func (m *Manager) begin(security bool) error {
 	if !m.Available() {
 		return m.unavailable()
@@ -424,24 +427,36 @@ func (m *Manager) begin(security bool) error {
 	if security && !m.Driver.SecurityCapable() {
 		return errors.New(SecurityUnavailable(m.Driver))
 	}
+	unlock, err := m.lockFor(ErrBusy)
+	if err != nil {
+		return err
+	}
 	guarded := m.guardActive(context.Background(), "")
 	updating := m.updateUnitActive(context.Background())
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch {
 	case m.running || updating:
+		unlock()
 		return ErrBusy
 	case guarded || len(m.jobs) > 0:
+		unlock()
 		return ErrManagerBusy
 	}
-	m.running = true
+	m.running, m.release = true, unlock
 	return nil
 }
 
+// end lets go of the router. The lock goes first, so that a claim which finds
+// it free also finds running cleared.
 func (m *Manager) end() {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.release != nil {
+		m.release()
+		m.release = nil
+	}
 	m.running = false
-	m.mu.Unlock()
 }
 
 // Start begins an update in the background and returns once it is
@@ -517,8 +532,14 @@ func (m *Manager) Reattach(ctx context.Context) {
 		m.installed(ctx)
 		return
 	}
+	// The unit is collected whether or not the lock can be had; where it can,
+	// it is held until the re-check is in, as an update's is.
+	unlock, err := m.lockPackageManager()
+	if err != nil {
+		m.Log.Debug("could not take the package manager lock to collect an update", "err", err)
+	}
 	m.mu.Lock()
-	m.running = true
+	m.running, m.release = true, unlock
 	m.mu.Unlock()
 	m.Log.Info("a system update was still running; reattaching", "unit", m.unit.unit)
 	go func() {

@@ -1,0 +1,213 @@
+package sysupdate
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// jobGuard is what the daemon and a cron run from a shell both guard.
+var jobGuard = []string{installUnit, removeUnit, repoUnit}
+
+// shellManager is a second manager on the state directory of m, which is what
+// a cron run from a shell is to the daemon.
+func shellManager(t *testing.T, m *Manager, run Runner) *Manager {
+	t.Helper()
+	s := New(Options{PackageManager: "dnf", StateDir: m.State.Dir, Run: run, Root: true, Direct: true, Guard: jobGuard, Log: discard()})
+	s.unit.poll = time.Millisecond
+	return s
+}
+
+// A check phase runs for minutes with no unit of ours, and neither process can
+// see the other's memory: the lock is what tells them apart.
+func TestAnUpdateOrCheckOfOneProcessKeepsOutTheOther(t *testing.T) {
+	m, run := jobManager(t, jobGuard...)
+	s := shellManager(t, m, run)
+
+	if err := s.begin(false); err != nil {
+		t.Fatal(err)
+	}
+	before := run.count()
+	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("job beside a shell's check = %v, want ErrManagerBusy", err)
+	}
+	if _, err := m.CheckNow(t.Context()); !errors.Is(err, ErrBusy) {
+		t.Errorf("CheckNow beside a shell's check = %v, want ErrBusy", err)
+	}
+	if _, err := m.CheckScheduled(t.Context()); !errors.Is(err, ErrBusy) {
+		t.Errorf("CheckScheduled = %v, want ErrBusy", err)
+	}
+	if _, err := m.RunScheduled(t.Context(), ModeAll, nil); !errors.Is(err, ErrBusy) {
+		t.Errorf("RunScheduled = %v, want ErrBusy", err)
+	}
+	if _, err := m.Apply(t.Context(), false, nil); !errors.Is(err, ErrBusy) {
+		t.Errorf("Apply = %v, want ErrBusy", err)
+	}
+	if err := m.Start(false, nil); !errors.Is(err, ErrBusy) {
+		t.Errorf("Start = %v, want ErrBusy", err)
+	}
+	for _, c := range run.calls[before:] {
+		if strings.Contains(c, "dnf") || strings.HasPrefix(c, "systemd-run") {
+			t.Errorf("a refused call ran %q", c)
+		}
+	}
+	if m.Status().Running {
+		t.Error("the daemon says it is updating beside a shell's check")
+	}
+
+	s.end()
+	if _, err := m.CheckNow(t.Context()); err != nil {
+		t.Errorf("CheckNow once the shell is done: %v", err)
+	}
+
+	// And the other way round: a daemon's update keeps a shell's out.
+	if err := m.begin(false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CheckNow(t.Context()); !errors.Is(err, ErrBusy) {
+		t.Errorf("a shell's CheckNow beside the daemon's update = %v, want ErrBusy", err)
+	}
+	m.end()
+	if _, err := s.CheckNow(t.Context()); err != nil {
+		t.Errorf("a shell's CheckNow once the daemon is done: %v", err)
+	}
+}
+
+// The unit of a job is not there until its start has been queued, so until
+// then the claim is held with the lock; after it, the unit is what shows.
+func TestAJobClaimKeepsOutOtherProcessesUntilItsUnitStarted(t *testing.T) {
+	m, run := jobManager(t, jobGuard...)
+	s := shellManager(t, m, run)
+	var during error
+	m.unit.run = &sequencedRunner{inner: run, before: func(line string) {
+		if strings.HasPrefix(line, "systemd-run --unit="+installUnit+" ") {
+			during = s.begin(false)
+			run.say(showOf(installUnit), unitRunning)
+		}
+	}}
+
+	job, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(during, ErrBusy) {
+		t.Errorf("a shell's update while the job's unit was being started = %v, want ErrBusy", during)
+	}
+	if err := s.begin(false); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("a shell's update beside the job's unit = %v, want ErrManagerBusy from the guard", err)
+	}
+
+	run.say(showOf(installUnit), unitExited)
+	run.say(journalOf, "installed")
+	if _, err := job.Wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	run.say(showOf(installUnit), unitAbsent)
+	if err := s.begin(false); err != nil {
+		t.Errorf("a shell's update once the job is collected: %v", err)
+	}
+}
+
+// A claim that is refused, or whose unit failed to start, let go of the lock.
+func TestARefusedClaimLetsGoOfTheLock(t *testing.T) {
+	m, run := jobManager(t, finishUnit)
+	s := shellManager(t, m, run)
+	run.say(showOf(finishUnit), unitRunning)
+
+	if err := m.begin(false); !errors.Is(err, ErrManagerBusy) {
+		t.Fatalf("begin beside a guarded unit = %v", err)
+	}
+	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); !errors.Is(err, ErrManagerBusy) {
+		t.Fatalf("StartJob beside a guarded unit = %v", err)
+	}
+	unlock, err := s.lockPackageManager()
+	if err != nil {
+		t.Fatalf("the lock is still held after the refusals: %v", err)
+	}
+	unlock()
+
+	run.say(showOf(finishUnit), unitAbsent)
+	m.unit.run = &failingRunner{inner: run, fail: func(line string) bool { return strings.HasPrefix(line, "systemd-run") }}
+	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); err == nil {
+		t.Fatal("a start that failed was reported as one that worked")
+	}
+	if unlock, err := s.lockPackageManager(); err != nil {
+		t.Errorf("the lock is still held after a start that failed: %v", err)
+	} else {
+		unlock()
+	}
+}
+
+// Running without the lock would be running beside whatever else holds the
+// package manager: it is refused, with the reason.
+func TestWithoutTheLockNothingRuns(t *testing.T) {
+	m, run := jobManager(t)
+	if err := os.Mkdir(filepath.Join(m.State.Dir, lockFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(what string, err error) {
+		t.Helper()
+		if err == nil || errors.Is(err, ErrBusy) || errors.Is(err, ErrManagerBusy) || !strings.Contains(err.Error(), "package manager lock") {
+			t.Errorf("%s = %v, want the lock's own error", what, err)
+		}
+	}
+	_, err := m.CheckNow(t.Context())
+	check("CheckNow", err)
+	_, err = m.Apply(t.Context(), false, nil)
+	check("Apply", err)
+	_, err = m.RunScheduled(t.Context(), ModeAll, nil)
+	check("RunScheduled", err)
+	check("Start", m.Start(false, nil))
+	_, err = m.StartJob(t.Context(), installUnit, installArgv, time.Minute)
+	check("StartJob", err)
+	if run.count() != 0 || m.Status().Running || m.Busy(t.Context()) {
+		t.Errorf("something ran without the lock:\n%s", run.transcript())
+	}
+
+	// A manager with nowhere to keep it has no lock either.
+	run = dnfRunner(t)
+	bare := New(Options{PackageManager: "dnf", Run: run, Root: true, Direct: true, Log: discard()})
+	_, err = bare.CheckNow(t.Context())
+	check("CheckNow with no state directory", err)
+}
+
+// An update that outlived the daemon is collected whether or not the lock can
+// be had, and where it can, it is held until the re-check is in.
+func TestAReattachedUpdateHoldsTheLockUntilItIsDone(t *testing.T) {
+	m, run := jobManager(t, jobGuard...)
+	s := shellManager(t, m, run)
+	run.say(showOf(TransientUnit), unitRunning)
+	m.Reattach(t.Context())
+	if !m.Status().Running {
+		t.Fatal("not reattached")
+	}
+	if _, err := s.lockPackageManager(); !errors.Is(err, errLockHeld) {
+		t.Errorf("the lock of a reattached update = %v, want it held", err)
+	}
+
+	run.say(showOf(TransientUnit), unitExited)
+	waitUntil(t, func() bool { return !m.Status().Running })
+	unlock, err := s.lockPackageManager()
+	if err != nil {
+		t.Fatalf("the lock was kept after the update was collected: %v", err)
+	}
+	unlock()
+
+	// A lock somebody else holds does not keep the update from being collected.
+	hold, err := s.lockPackageManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold()
+	run.say(showOf(TransientUnit), unitRunning)
+	m.Reattach(t.Context())
+	if !m.Status().Running {
+		t.Fatal("an update was left uncollected for want of the lock")
+	}
+	run.say(showOf(TransientUnit), unitExited)
+	waitUntil(t, func() bool { return !m.Status().Running })
+}
