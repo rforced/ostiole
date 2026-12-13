@@ -152,6 +152,46 @@ func TestStartFailsClosedWhenTheUnitCannotBeRead(t *testing.T) {
 	}
 }
 
+// A stop that failed leaves the old, finished unit loaded. systemd-run refuses
+// its name, and the read after that refusal finds a unit systemd knows: that is
+// not the new command, and its result must not be filed under it.
+func TestStartDoesNotTakeAnOldUnitForTheNewCommandWhenTheClearFailed(t *testing.T) {
+	t.Parallel()
+	show := showOf(TransientUnit)
+	const (
+		old    = "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=old1\n"
+		fresh  = "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=new2\n"
+		queued = "LoadState=loaded\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nInvocationID=\nJob=4711\n"
+	)
+	argv := []string{"apt-get", "-s", "remove", "ufw"}
+
+	run := &fakeRunner{out: map[string]string{show: old}}
+	tr := transient{unit: TransientUnit, run: &failingRunner{inner: run, fail: func(line string) bool {
+		return line == "systemctl stop "+TransientUnit || strings.HasPrefix(line, "systemd-run")
+	}}}
+	err := tr.start(t.Context(), argv, time.Minute)
+	if !errors.Is(err, ErrUnitUnreadable) || errors.Is(err, errUnitStart) {
+		t.Errorf("start over an old unit that could not be stopped = %v, want ErrUnitUnreadable", err)
+	}
+
+	// A unit with a run of its own after the failed systemd-run, finished or
+	// still queued, is the new command.
+	for name, after := range map[string]string{"finished": fresh, "queued": queued} {
+		run = &fakeRunner{out: map[string]string{show: old}}
+		reads := 0
+		tr = transient{unit: TransientUnit, run: &failingRunner{inner: &sequencedRunner{inner: run, before: func(line string) {
+			if line == show {
+				if reads++; reads == 2 {
+					run.say(show, after)
+				}
+			}
+		}}, fail: func(line string) bool { return strings.HasPrefix(line, "systemd-run") }}}
+		if err := tr.start(t.Context(), argv, time.Minute); err != nil {
+			t.Errorf("start whose unit was queued before systemd-run failed (%s) = %v", name, err)
+		}
+	}
+}
+
 // A start job that is queued leaves the unit inactive, which a read must not
 // take for a unit that does not exist or has ended.
 func TestAQueuedStartJobReadsAsRunning(t *testing.T) {

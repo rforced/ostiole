@@ -106,14 +106,17 @@ func (t transient) start(ctx context.Context, argv []string, timeout time.Durati
 	out, err := t.run.Run(ctx, "systemd-run", args...)
 	if err != nil {
 		// systemd-run can fail after the job was queued, if the bus
-		// dropped under it. A unit systemd knows is a unit that started,
-		// and one it cannot be asked about may be.
-		st, readErr := t.read(ctx)
+		// dropped under it. A unit that runs, or has a run of its own, is the
+		// new command, and one systemd cannot be asked about may be. The old
+		// unit, still there because its stop failed, is neither.
+		after, readErr := t.read(ctx)
 		switch {
 		case readErr != nil:
 			return fmt.Errorf("%w: %s: %w", ErrUnitUnreadable, t.unit, readErr)
-		case st.Known:
+		case after.Known && (after.Active || !st.Known || after.Invocation != st.Invocation):
 			return nil
+		case after.Known:
+			return fmt.Errorf("%w: %s was not cleared and systemd-run did not start a new run: %w", ErrUnitUnreadable, t.unit, err)
 		}
 		return fmt.Errorf("%w: systemd-run: %w: %s", errUnitStart, err, tail(out))
 	}
