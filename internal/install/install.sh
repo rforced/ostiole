@@ -1819,7 +1819,7 @@ fi
 # else waits on it. Once it holds, it removes the old network managers:
 # by itself when every address comes back, or when the next session
 # confirms it.
-echo "handing the network to systemd-networkd; if this session drops, reconnect within three minutes and run \`ostiole takeover --network --confirm\`, or the previous manager comes back on its own"
+echo "handing the network to systemd-networkd"
 handover_status=0
 if [ -n "$NETWORK_PKGS" ]; then
 	"$BIN_DIR/ostiole" takeover --network --for-install --remove-on-confirm "$(printf '%s' "$NETWORK_PKGS" | tr ' ' ',')" || handover_status=$?
