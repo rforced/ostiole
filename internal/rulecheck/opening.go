@@ -47,7 +47,8 @@ func openingHits(saved, draft *model.Config) []hit {
 // bridge or a PPPoE session in an outside zone is not. An interface left in no
 // zone that nothing owns is not one: the renderer drops all traffic on it. Each
 // is raised on the topmost interface that moved: a port whose owner moved
-// inside is that owner's risk.
+// inside is that owner's risk, when the owner held it before too. A port that
+// another owner, or none, held before is its own.
 func movedInside(saved, draft *model.Config, sl, dl links) []hit {
 	var out []hit
 	moved := map[string]bool{}
@@ -61,7 +62,9 @@ func movedInside(saved, draft *model.Config, sl, dl links) []hit {
 		}
 	}
 	return slices.DeleteFunc(out, func(h hit) bool {
-		return slices.ContainsFunc(dl.owners(h.id), func(owner string) bool { return moved[owner] })
+		return slices.ContainsFunc(dl.owners(h.id), func(owner string) bool {
+			return moved[owner] && slices.Contains(sl.owners(h.id), owner)
+		})
 	})
 }
 

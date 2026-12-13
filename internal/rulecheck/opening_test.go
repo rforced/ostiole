@@ -508,6 +508,20 @@ func TestOpeningAVLANReadsAsItsParent(t *testing.T) {
 	}
 }
 
+func TestOpeningAPortFromAnotherOutsideZoneIsItsOwnRisk(t *testing.T) {
+	t.Parallel()
+	saved := openingSaved()
+	saved.Zones = append(saved.Zones, model.Zone{Name: "wan2", External: true})
+	saved.Interfaces = append(saved.Interfaces, bridgeOf("brl", "wan2"))
+	got := DraftRisks(saved, draftOf(t, saved, func(c *model.Config) {
+		portless(c)
+		c.Interfaces[len(c.Interfaces)-1].Bridge.Members = []string{"eth0"}
+		c.Interfaces[len(c.Interfaces)-1].Zone = "lan"
+	}))
+	wantCodes(t, "the wan uplink put under a bridge that went inside", got, KindInterface, "eth0", CodeOpensWAN)
+	wantCodes(t, "the bridge that went inside", got, KindInterface, "brl", CodeOpensWAN)
+}
+
 func TestOpeningAnOutsideBridgeMovedInsideIsOneRisk(t *testing.T) {
 	t.Parallel()
 	flat := openingSaved()
