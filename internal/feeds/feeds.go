@@ -356,8 +356,6 @@ func (c *Cache) save(a model.Alias, parts []Part, entries []string, lists map[st
 	if err := os.MkdirAll(c.Dir, 0o700); err != nil {
 		return err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	path := c.path(a.Name)
 	tmp, err := atomicfile.Create(path, 0o600)
 	if err != nil {
@@ -367,12 +365,20 @@ func (c *Cache) save(a model.Alias, parts []Part, entries []string, lists map[st
 	if _, err := tmp.Write(raw); err != nil {
 		return err
 	}
-	// The stamp is the temporary file's, which the rename keeps, so the
-	// cache never reads its own save back.
+	// Synced before the lock, so a render does not wait on the disk. The
+	// stamp is the temporary file's, which the rename keeps, so the cache
+	// never reads its own save back.
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
 	info, err := tmp.Stat()
 	if err != nil {
 		return err
 	}
+	// The rename under the lock, so no look at the folder sees the file
+	// before its stamp is noted.
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if err := tmp.Commit(); err != nil {
 		return err
 	}
