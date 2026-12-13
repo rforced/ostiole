@@ -87,7 +87,9 @@ func TestParseAddress(t *testing.T) {
 	cases := map[string]string{
 		"10.0.0.1":          "10.0.0.1/32",
 		"10.0.0.7/8":        "10.0.0.0/8",
+		"192.0.2.1":         "192.0.2.1/32",
 		"2001:db8::1":       "2001:db8::1/128",
+		"2001:db8::/32":     "2001:db8::/32",
 		"2001:db8::ffff/32": "2001:db8::/32",
 	}
 	for in, want := range cases {
@@ -99,6 +101,42 @@ func TestParseAddress(t *testing.T) {
 	for _, in := range []string{"", "10.0.0.256", "10.0.0.0/33", "host.example", "10.0.0.1/-1"} {
 		if _, err := ParseAddress(in); err == nil {
 			t.Errorf("ParseAddress(%q) succeeded, want error", in)
+		}
+	}
+	for _, in := range []string{"2001:db8::1%x", "fe80::1%eth0", " fe80::1%x", "fe80::1%x/64"} {
+		want := fmt.Sprintf("invalid address %q: write it without the zone after %%", strings.TrimSpace(in))
+		if _, err := ParseAddress(in); err == nil || err.Error() != want {
+			t.Errorf("ParseAddress(%q) err = %v; want %q", in, err, want)
+		}
+	}
+}
+
+func TestParseIP(t *testing.T) {
+	t.Parallel()
+	good := []struct {
+		in   string
+		want string
+	}{
+		{"192.0.2.1", "192.0.2.1"},
+		{" 192.0.2.1 ", "192.0.2.1"},
+		{"2001:db8::1", "2001:db8::1"},
+	}
+	for _, tc := range good {
+		got, err := ParseIP(tc.in)
+		if err != nil || got.String() != tc.want {
+			t.Errorf("ParseIP(%q) = %v, %v; want %s", tc.in, got, err, tc.want)
+		}
+	}
+	for _, in := range []string{"", "2001:db8::/32", " example.com "} {
+		want := fmt.Sprintf("invalid IP address %q", strings.TrimSpace(in))
+		if _, err := ParseIP(in); err == nil || err.Error() != want {
+			t.Errorf("ParseIP(%q) err = %v; want %q", in, err, want)
+		}
+	}
+	for _, in := range []string{"2001:db8::1%x", "fe80::1%eth0", " fe80::1%x", "fe80::1%x/64"} {
+		want := fmt.Sprintf("invalid IP address %q: write it without the zone after %%", strings.TrimSpace(in))
+		if _, err := ParseIP(in); err == nil || err.Error() != want {
+			t.Errorf("ParseIP(%q) err = %v; want %q", in, err, want)
 		}
 	}
 }
@@ -194,6 +232,51 @@ func TestValidateDialZones(t *testing.T) {
 	cfg.Services.DNS.DomainOverrides[0].Servers = []string{"fe80::1%eth0"}
 	if err := cfg.Validate(); err != nil {
 		t.Errorf("valid interface zone refused: %v", err)
+	}
+}
+
+func TestValidateRefusesZonedAddresses(t *testing.T) {
+	t.Parallel()
+	cfg := Starter(StarterOptions{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	cfg.NAT.PortForwards = []PortForward{{
+		ID:       "pf-zone",
+		Enabled:  true,
+		Zone:     "wan",
+		Protocol: ProtocolTCP,
+		Ports:    []string{"443"},
+		Target:   "2001:db8::1%x",
+	}}
+	ruleIdx := len(cfg.Rules)
+	cfg.Rules = append(cfg.Rules, Rule{
+		ID:       "rule-zone",
+		Enabled:  true,
+		Zone:     "lan",
+		Action:   ActionAccept,
+		Protocol: ProtocolTCP,
+		Source:   Endpoint{Addresses: []string{"2001:db8::1%x"}},
+	})
+	var ve *ValidationError
+	if !errors.As(cfg.Validate(), &ve) {
+		t.Fatal("want validation issues")
+	}
+	got := map[string]string{}
+	for _, i := range ve.Issues {
+		got[i.Path] = i.Message
+	}
+	rulePath := fmt.Sprintf("rules[%d].source.addresses[0]", ruleIdx)
+	want := []struct {
+		path, msg string
+	}{
+		{"nat.portForwards[0].target", `invalid IP address "2001:db8::1%x": write it without the zone after %`},
+		{rulePath, `invalid address "2001:db8::1%x": write it without the zone after %`},
+	}
+	if len(ve.Issues) != len(want) {
+		t.Errorf("got %d issues, want %d: %v", len(ve.Issues), len(want), ve.Issues)
+	}
+	for _, tc := range want {
+		if got[tc.path] != tc.msg {
+			t.Errorf("%s = %q, want %q", tc.path, got[tc.path], tc.msg)
+		}
 	}
 }
 

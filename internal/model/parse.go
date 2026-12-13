@@ -99,14 +99,21 @@ func ParseAddress(s string) (netip.Prefix, error) {
 	if err != nil {
 		return netip.Prefix{}, fmt.Errorf("invalid address %q: want an IP or CIDR", s)
 	}
+	if a.Zone() != "" {
+		return netip.Prefix{}, fmt.Errorf("invalid address %q: write it without the zone after %%", s)
+	}
 	return netip.PrefixFrom(a, a.BitLen()), nil
 }
 
 // ParseIP accepts a bare IP address only.
 func ParseIP(s string) (netip.Addr, error) {
-	a, err := netip.ParseAddr(strings.TrimSpace(s))
+	s = strings.TrimSpace(s)
+	a, err := netip.ParseAddr(s)
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("invalid IP address %q", s)
+	}
+	if a.Zone() != "" {
+		return netip.Addr{}, fmt.Errorf("invalid IP address %q: write it without the zone after %%", s)
 	}
 	return a, nil
 }

@@ -481,7 +481,7 @@ func TestAIExplainSaysInFactsWhatDidNotReadAndKeepsTheModelsCaveatsApart(t *test
 	t.Parallel()
 	h := newExplainHarness(t)
 	h.say(explanation(t, "It lets the lan print.", nil, "The model's own caveat."))
-	// Validation lets an address with a zone through, and the view does not read it.
+	// Explaining a rule does not validate the draft, so a zoned or unparseable address reaches the view.
 	rule := &h.cfg.Rules[len(h.cfg.Rules)-1]
 	rule.Source.Addresses = []string{"2001:db8::1%eth1", "192.0.2.77", "not-an-address"}
 	got := h.explained(t, "rule", explainRuleID)
@@ -935,9 +935,18 @@ func TestAIExplainTheDraftOfASecretAloneIsNothingToExplainAndSendsNoSecret(t *te
 func TestAIExplainTheDraftSaysInFactsHowManyRowsDidNotRead(t *testing.T) {
 	t.Parallel()
 	h := newExplainHarness(t)
-	h.save(t, h.cfg)
+	// A valid draft has no unreadable values. Write the zoned address to config.json, which Load reads without validating.
+	saved := cloneCfg(t, h.cfg)
+	saved.Rules[len(saved.Rules)-1].Source.Addresses = []string{"2001:db8::1%eth1", "192.0.2.77"}
+	raw, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.dir, store.ConfigFile), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	rule := &h.cfg.Rules[len(h.cfg.Rules)-1]
-	rule.Source.Addresses = []string{"2001:db8::1%eth1", "192.0.2.77"}
+	rule.Source.Addresses = []string{"192.0.2.77"}
 	rule.Description = "Changed"
 	h.say(explanation(t, "A rule changed.", nil, "The model's own caveat."))
 	want := []string{"1 row holds values that could not be read. A change to it is not in this explanation."}
