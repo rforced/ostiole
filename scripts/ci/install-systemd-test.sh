@@ -1113,7 +1113,7 @@ OSTIOLE_TAILSCALE=install OSTIOLE_IGNORE_KERNEL=1 OSTIOLE_NO_DOWNLOAD=1 \
 	{ cat /tmp/ts-install3.err; fail "the script's install failed"; }
 only_key_value_lines /tmp/ts-install3.out ||
 	{ cat /tmp/ts-install3.out; fail "an install printed something other than source= and version= on stdout"; }
-grep -q '^version=' /tmp/ts-install3.out || { cat /tmp/ts-install3.out; fail "the install printed no version="; }
+grep -q '^version=.' /tmp/ts-install3.out || { cat /tmp/ts-install3.out; fail "the install printed no version="; }
 for f in /etc/yum.repos.d/ostiole-tailscale.repo /etc/apt/sources.list.d/ostiole-tailscale.sources; do
 	rm -f "$f"
 done
@@ -1138,11 +1138,29 @@ dnf)
 	dnf_ci install -y -q tailscale >/dev/null 2>&1 || fail "could not install tailscale the router's own way"
 	;;
 apt-get)
-	. /etc/os-release
+	# Read in subshells: os-release sets VERSION, which this script keeps.
+	os_id=$(. /etc/os-release && echo "$ID")
+	suite=$(. /etc/os-release && echo "${VERSION_CODENAME:-}")
+	# A release Tailscale has no repository for yet takes the one the
+	# script falls back on, which carries the same packages.
+	case "$os_id" in
+	debian) fallback=bookworm ;;
+	*) fallback=noble ;;
+	esac
+	suite_status=404
+	if [ -n "$suite" ]; then
+		suite_status=$(curl -sS -o /dev/null -w '%{http_code}' -I -L --max-redirs 3 --proto =https --max-time 15 \
+			"https://pkgs.tailscale.com/stable/$os_id/dists/$suite/InRelease") || fail "could not ask pkgs.tailscale.com about $suite"
+	fi
+	case "$suite_status" in
+	200) ;;
+	404) suite=$fallback ;;
+	*) fail "pkgs.tailscale.com answered $suite_status for the $suite release" ;;
+	esac
 	curl -fsSL -o /usr/share/keyrings/tailscale-archive-keyring.gpg \
-		"https://pkgs.tailscale.com/stable/$ID/$VERSION_CODENAME.noarmor.gpg" || fail "could not fetch the older release's keyring"
+		"https://pkgs.tailscale.com/stable/$os_id/$suite.noarmor.gpg" || fail "could not fetch the older release's keyring"
 	printf 'deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/%s %s main\n' \
-		"$ID" "$VERSION_CODENAME" >/etc/apt/sources.list.d/tailscale.list
+		"$os_id" "$suite" >/etc/apt/sources.list.d/tailscale.list
 	apt-get update -qq >/dev/null 2>&1 || fail "apt-get update failed with the older release's source"
 	DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tailscale >/dev/null 2>&1 ||
 		fail "could not install tailscale the router's own way"
@@ -1151,7 +1169,15 @@ pacman)
 	pacman -S --noconfirm --needed tailscale >/dev/null 2>&1 || fail "could not install tailscale the router's own way"
 	;;
 esac
-legacy_before=$(ls /etc/yum.repos.d/tailscale.repo /etc/apt/sources.list.d/tailscale.list 2>/dev/null || true)
+# The checksum of the source the package came from, which an install of ours
+# must leave as it is. Fedora and Arch have none.
+legacy_sum() { cksum /etc/yum.repos.d/tailscale.repo /etc/apt/sources.list.d/tailscale.list 2>/dev/null || true; }
+legacy_before=$(legacy_sum)
+case "$(manager):$(distro_id)" in
+apt-get:* | dnf:rocky | dnf:rhel | dnf:almalinux | dnf:centos)
+	[ -n "$legacy_before" ] || fail "the source the package came from was not written, so nothing is compared"
+	;;
+esac
 OSTIOLE_TAILSCALE=install OSTIOLE_IGNORE_KERNEL=1 OSTIOLE_NO_DOWNLOAD=1 \
 	sh /tmp/install.sh </dev/null >/tmp/ts-existing.out 2>/tmp/ts-existing.err ||
 	{ cat /tmp/ts-existing.err; fail "the install failed on a router that has Tailscale from elsewhere"; }
@@ -1165,7 +1191,7 @@ for f in $TS_OSTIOLE_FILES; do
 	[ ! -e "$f" ] || fail "the install wrote $f beside a package that was here already"
 done
 ! grep -qxF ostiole-tailscale /etc/ostiole/added-repos 2>/dev/null || fail "the install recorded a repository it did not add"
-[ "$legacy_before" = "$(ls /etc/yum.repos.d/tailscale.repo /etc/apt/sources.list.d/tailscale.list 2>/dev/null || true)" ] ||
+[ "$legacy_before" = "$(legacy_sum)" ] ||
 	fail "the install touched the source the package came from"
 # What removing it takes with it, whatever its origin; the script's own
 # output is held to the same two-key rule.
