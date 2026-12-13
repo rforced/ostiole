@@ -11,6 +11,7 @@ import (
 	"ostiole/internal/ai/propose"
 	"ostiole/internal/audit"
 	"ostiole/internal/model"
+	"ostiole/internal/nft"
 )
 
 func (a *api) registerAIExplain(mux *router) {
@@ -44,7 +45,7 @@ type explainPlan struct {
 
 // explainRequest reads the body and refuses what no setting could change: a
 // kind that is not one, one that is not built, a body with no draft, and a
-// target that is missing.
+// target that is missing or not for the kind.
 func explainRequest(r *http.Request) (aiExplainRequest, explain.Kind, error) {
 	var req aiExplainRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -52,17 +53,20 @@ func explainRequest(r *http.Request) (aiExplainRequest, explain.Kind, error) {
 	}
 	kind, ok := explain.ParseKind(req.Kind)
 	if !ok {
-		return req, "", &badRequest{errors.New("kind must be draft, rule, alias, review or log")}
+		return req, "", &badRequest{errors.New("kind must be draft, rule, alias, system, review or log")}
 	}
 	switch kind {
-	case explain.KindRule, explain.KindAlias:
+	case explain.KindRule, explain.KindAlias, explain.KindSystem:
 	default:
 		return req, "", &badRequest{errors.New("this kind of explanation is not available")}
 	}
 	if req.Config == nil {
 		return req, "", &badRequest{errors.New("config is required")}
 	}
-	if req.Target == "" {
+	switch {
+	case kind == explain.KindSystem && req.Target != "":
+		return req, "", &badRequest{errors.New("target is for a rule or an alias")}
+	case kind != explain.KindSystem && req.Target == "":
 		return req, "", &badRequest{errors.New("target is required")}
 	}
 	return req, kind, nil
@@ -74,11 +78,24 @@ func explainRequest(r *http.Request) (aiExplainRequest, explain.Kind, error) {
 // the text and the request shape of one call come from one snapshot.
 func (a *api) planExplain(kind explain.Kind, req aiExplainRequest, mode endpoint.Mode) (*explainPlan, error) {
 	cfg := req.Config.config()
-	sub, ok := explain.Item(kind, propose.View(cfg, nil), req.Target)
-	if !ok {
-		return nil, &aiRefusal{status: http.StatusNotFound, code: "no_such_item", msg: "the draft has no such " + string(kind)}
+	var sub explain.Subject
+	var rows []nft.SystemRule
+	switch kind {
+	case explain.KindRule, explain.KindAlias:
+		var ok bool
+		if sub, ok = explain.Item(kind, propose.View(cfg, nil), req.Target); !ok {
+			return nil, &aiRefusal{status: http.StatusNotFound, code: "no_such_item", msg: "the draft has no such " + string(kind)}
+		}
+	case explain.KindSystem:
+		var err error
+		if rows, err = a.engine.SystemRules(cfg); err != nil {
+			return nil, err
+		}
 	}
 	context, _, truncated := propose.Context(cfg, a.aiDevices())
+	if kind == explain.KindSystem {
+		sub = explain.System(rows, len(context) > propose.MaxContext)
+	}
 	system, user := explain.Prompt(kind, context, sub.Text, mode)
 	outgoing := "System:\n" + system + "\n\nUser:\n" + user
 	sum := sha256.Sum256([]byte(outgoing))

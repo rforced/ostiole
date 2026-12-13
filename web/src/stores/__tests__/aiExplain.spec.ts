@@ -50,7 +50,7 @@ describe('AI explain store', () => {
     vi.restoreAllMocks()
   })
 
-  it('sends the draft with the kind and the target', async () => {
+  it('sends the draft with the kind and the target, and no target for the system rules', async () => {
     const { config, store } = setup()
     const previewed = vi.spyOn(api.ai, 'explainPreview').mockResolvedValue(preview())
     const asked = vi.spyOn(api.ai, 'explain').mockResolvedValue(explained())
@@ -69,6 +69,8 @@ describe('AI explain store', () => {
       { kind: 'rule', config: config.draft, target: 'r1', previewHash: 'h1' },
       undefined,
     )
+    await store.explain('system')
+    expect(asked).toHaveBeenLastCalledWith({ kind: 'system', config: config.draft }, undefined)
   })
 
   it('sends nothing until asked to', () => {
@@ -99,8 +101,8 @@ describe('AI explain store', () => {
     vi.spyOn(api.ai, 'explain').mockResolvedValue(
       explained({ points: null, caveats: null, usage: undefined }),
     )
-    await store.explain('rule', 'r1')
-    expect(store.outcome('rule', 'r1')).toMatchObject({ points: [], caveats: [] })
+    await store.explain('system')
+    expect(store.outcome('system')).toMatchObject({ points: [], caveats: [] })
   })
 
   it('says why a reply could not be used, in one sentence each', async () => {
@@ -112,8 +114,8 @@ describe('AI explain store', () => {
       ['bad_reply', "The model's answer could not be read."],
     ] as const) {
       asked.mockResolvedValueOnce(explained({ status: 'failed', reason, summary: '' }))
-      await store.explain('rule', 'r1')
-      expect(store.outcome('rule', 'r1')).toEqual({
+      await store.explain('system')
+      expect(store.outcome('system')).toEqual({
         status: 'failed',
         text: `The explanation could not be made. ${text}`,
         facts: [],
@@ -124,10 +126,10 @@ describe('AI explain store', () => {
   it('says what a refusal means', async () => {
     const { store } = setup()
     const asked = vi.spyOn(api.ai, 'explain')
-    const refuse = async (kind: 'rule' | 'alias', e: ApiError) => {
+    const refuse = async (kind: 'rule' | 'alias' | 'system', e: ApiError) => {
       asked.mockRejectedValueOnce(e)
-      await store.explain(kind, 'x')
-      const o = store.outcome(kind, 'x')
+      await store.explain(kind, kind === 'system' ? '' : 'x')
+      const o = store.outcome(kind, kind === 'system' ? '' : 'x')
       return o?.status === 'failed' ? o.text : ''
     }
     expect(await refuse('rule', new ApiError(404, 'no', [], 'no_such_item'))).toBe(
@@ -135,6 +137,9 @@ describe('AI explain store', () => {
     )
     expect(await refuse('alias', new ApiError(404, 'no', [], 'no_such_item'))).toBe(
       'That alias is not in the draft.',
+    )
+    expect(await refuse('system', new ApiError(422, 'invalid', [], ''))).toBe(
+      'The draft does not pass the router checks yet, so the system rules cannot be explained.',
     )
     expect(await refuse('rule', new ApiError(409, 'off', [], 'ai_off'))).toBe(
       'The AI assistant is turned off.',
@@ -384,8 +389,8 @@ describe('AI explain store', () => {
     const { config, store } = setup()
     config.reset()
     const asked = vi.spyOn(api.ai, 'explain')
-    expect(await store.explain('rule', 'r1')).toBeNull()
-    await expect(store.preview('rule', 'r1')).rejects.toThrow('No draft to explain.')
+    expect(await store.explain('system')).toBeNull()
+    await expect(store.preview('system')).rejects.toThrow('No draft to explain.')
     expect(asked).not.toHaveBeenCalled()
   })
 })

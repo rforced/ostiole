@@ -607,4 +607,27 @@ describe('RulesPage Explain', () => {
       'data-open': 'true',
     })
   })
+
+  it('offers Explain on each group of system rules, and both ask about the system rules', async () => {
+    const wrapper = await as('operator', assistant())
+    const rows = wrapper.findAll('tr[data-system-summary]')
+    expect(rows).toHaveLength(2)
+    for (const row of rows) {
+      expect(row.findAll('button').map((b) => b.text())).toContain('Explain')
+      expect(row.find('button[aria-label="Explain the system rules"]').text()).toBe('Explain')
+    }
+    await must(rows[1]?.findAll('button').find((b) => b.text() === 'Explain')).trigger('click')
+    expect(wrapper.get('[data-explain]').attributes()).toMatchObject({
+      'data-kind': 'system',
+      'data-target': '',
+      'data-open': 'true',
+    })
+  })
+
+  it('leaves a group of system rules as it was for a viewer', async () => {
+    const wrapper = await as('viewer', assistant())
+    for (const row of wrapper.findAll('tr[data-system-summary]')) {
+      expect(row.findAll('button').map((b) => b.text())).not.toContain('Explain')
+    }
+  })
 })

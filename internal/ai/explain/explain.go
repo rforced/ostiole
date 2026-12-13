@@ -13,6 +13,7 @@ const (
 	KindDraft  Kind = "draft"
 	KindRule   Kind = "rule"
 	KindAlias  Kind = "alias"
+	KindSystem Kind = "system"
 	KindReview Kind = "review"
 	KindLog    Kind = "log"
 )
@@ -20,7 +21,7 @@ const (
 // ParseKind reads a kind as the API names it.
 func ParseKind(s string) (Kind, bool) {
 	switch k := Kind(s); k {
-	case KindDraft, KindRule, KindAlias, KindReview, KindLog:
+	case KindDraft, KindRule, KindAlias, KindSystem, KindReview, KindLog:
 		return k, true
 	}
 	return "", false

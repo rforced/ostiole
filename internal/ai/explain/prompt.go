@@ -28,6 +28,8 @@ const ruleLines = `The subject is one filter rule, as the context describes rule
 
 const aliasLines = `The subject is one alias. hosts holds addresses and prefixes, ports holds ports and ranges, geoip holds country codes and asn holds autonomous system numbers. listsFrom is the host name of each list the router fetches into the alias; its entries are not in the subject, so say that the alias also holds whatever those lists give. Say what the alias stands for. Name the rules in the context that use it in an alias or portAlias slot, and when the context says it left rules out, say the list may be incomplete.`
 
+const systemLines = `The subject is the system rules: rules Ostiole adds on its own around the rules a person wrote. Each row has its chain, its zones (none listed means every zone), its action, protocol, source, destination, a description and the setting that controls it. The rows come in the order a packet meets them. A row with after true is in the tail of its zone's chain: it is checked after the rules a person wrote for that zone, so one of theirs that matches first decides, and the row only sees what those rules did not decide. A row without after in a zone_ chain is checked before them. Rows in the chains output and dns_via are about traffic the router itself sends. A row in postrouting acts as a packet leaves, after the zones' rules, and one in reply_prerouting only marks the answers to what came in on a line so they go back out of it. A row with log true also logs what it matches. An action continue means the rule matched and evaluation goes on with the next one. Group what the rows do in plain words and name the setting that controls a group, so the person knows where to change it. A row with no setting is part of the baseline, which no setting turns off: do not name one for it. When left out counts rows or zones, say that the rest are not shown. Rows left out sit between the ones shown, so two neighbours in the list may not be neighbours in the chain.`
+
 const schemaText = `
 
 Reply format
@@ -41,6 +43,8 @@ func kindLines(kind Kind) string {
 		return ruleLines
 	case KindAlias:
 		return aliasLines
+	case KindSystem:
+		return systemLines
 	}
 	return ""
 }

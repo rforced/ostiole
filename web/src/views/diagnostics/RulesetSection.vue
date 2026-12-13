@@ -5,8 +5,10 @@ import ErrorLine from '@/components/ErrorLine.vue'
 import SectionCard from '@/components/SectionCard.vue'
 import { ApiError, api } from '@/lib/api'
 import { useAsync } from '@/lib/async'
+import { useCanExplain } from '@/stores/aiExplain'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
+import ExplainDialog from '@/views/firewall/ai/ExplainDialog.vue'
 
 const auth = useAuthStore()
 const config = useConfigStore()
@@ -44,6 +46,15 @@ const SOURCES: Record<string, () => Promise<string>> = {
   'confirmed ruleset': confirmedRuleset,
   'draft ruleset': draftRuleset,
   'draft network units': networkUnits,
+}
+
+const canExplain = useCanExplain()
+/** Stays mounted once opened, so closing it keeps its animation. */
+const explaining = ref(false)
+const explainOpen = ref(false)
+function explain() {
+  explaining.value = true
+  explainOpen.value = true
 }
 
 const render = useAsync(async (what: string) => {
@@ -92,8 +103,20 @@ const render = useAsync(async (what: string) => {
           Render network units
         </button>
       </template>
+      <button
+        v-if="canExplain"
+        type="button"
+        class="btn-secondary"
+        :disabled="!config.draft"
+        @click="explain"
+      >
+        Explain the system rules
+      </button>
     </template>
     <div class="space-y-3">
+      <p v-if="canExplain" class="text-sm text-ink-muted">
+        Explain the system rules goes by the draft, which may differ from the ruleset shown here.
+      </p>
       <ErrorLine v-if="render.error.value">{{ render.error.value }}</ErrorLine>
       <!-- The one black block in the product: a terminal is what this is. -->
       <pre
@@ -103,4 +126,5 @@ const render = useAsync(async (what: string) => {
         >{{ text }}</pre>
     </div>
   </SectionCard>
+  <ExplainDialog v-if="explaining" v-model:open="explainOpen" kind="system" />
 </template>

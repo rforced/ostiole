@@ -182,6 +182,14 @@ describe('ExplainDialog', () => {
     expect(wrapper.get('section[aria-label="Checked by Ostiole"]').text()).toContain('no entries')
   })
 
+  it('states nothing for the system rules, and says it covers every zone', async () => {
+    const { wrapper } = mountDialog('system', '')
+    await flushPromises()
+    expect(wrapper.get('[data-title]').attributes('data-title')).toBe('Explain System Rules')
+    expect(wrapper.get('[data-title]').attributes('data-description')).toContain('every zone')
+    expect(wrapper.find('section[aria-label="Checked by Ostiole"]').exists()).toBe(false)
+  })
+
   it('states nothing for an item the draft no longer holds', async () => {
     const { wrapper } = mountDialog('rule', 'r-gone')
     await flushPromises()

@@ -300,7 +300,9 @@ onMounted(() => {
             :rules="before"
             :open="groupsOpen.before"
             :packets="total(before)"
+            :can-explain="canExplain"
             @toggle="toggleGroup('before')"
+            @explain="explain('system')"
           />
           <SystemRuleRow
             v-for="s in shownBefore"
@@ -415,7 +417,9 @@ onMounted(() => {
             :rules="after"
             :open="groupsOpen.after"
             :packets="total(after)"
+            :can-explain="canExplain"
             @toggle="toggleGroup('after')"
+            @explain="explain('system')"
           />
           <SystemRuleRow
             v-for="s in shownAfter"

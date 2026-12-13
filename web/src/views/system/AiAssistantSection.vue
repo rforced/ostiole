@@ -436,8 +436,10 @@ const removeEndpointText = computed(() => {
         provider.
       </p>
       <p class="max-w-3xl">
-        Explain on a rule or an alias sends the same configuration and device list, with that rule
-        or that alias.
+        Explain on a rule, an alias or the system rules sends the same configuration and device
+        list, with that rule, that alias or the system rules. The system rules include the reverse
+        proxy's access entries, with their descriptions and sources, and each zone's anti-lockout
+        source list.
       </p>
       <ErrorLine v-if="failure">{{ failure }}</ErrorLine>
       <p v-if="!ai.settings && !load.error.value" class="text-ink-muted">Reading…</p>

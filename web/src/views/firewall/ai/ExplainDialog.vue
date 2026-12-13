@@ -13,13 +13,13 @@ import { useConfigStore } from '@/stores/config'
 import ExplainPanel from '@/views/firewall/ai/ExplainPanel.vue'
 
 /**
- * Explains one rule or one alias with the assistant. Above
+ * Explains one rule, one alias or the system rules with the assistant. Above
  * the panel it states the item as the draft holds it, so what the model says
  * is read next to what is so.
  */
 const props = defineProps({
   kind: { type: String as PropType<ExplainKind>, required: true },
-  /** The rule's id or the alias's name. */
+  /** The rule's id or the alias's name; empty for the system rules. */
   target: { type: String, default: '' },
 })
 const open = defineModel('open', { type: Boolean, default: false })
@@ -34,10 +34,16 @@ const title = computed(() => {
       return `Explain Rule ${props.target}`
     case 'alias':
       return `Explain Alias ${props.target}`
+    default:
+      return 'Explain System Rules'
   }
 })
 
-const description = 'The model explains it in plain words. Nothing in the draft changes.'
+const description = computed(() =>
+  props.kind === 'system'
+    ? 'The system rules the draft would make, for every zone. Nothing in the draft changes.'
+    : 'The model explains it in plain words. Nothing in the draft changes.',
+)
 
 /** The item as the draft holds it: its line, and what else is set on it. */
 const fact = computed(() => {

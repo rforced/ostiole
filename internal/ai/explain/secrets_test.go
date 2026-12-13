@@ -1,16 +1,26 @@
 package explain
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"math/big"
 	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/ai/propose"
 	"ostiole/internal/model"
+	"ostiole/internal/nft"
 )
 
 // marker is in every value planted for the secrets tests; the host a list URL
@@ -197,6 +207,7 @@ var outgoingOf = map[Kind]func(*testing.T) outgoing{
 	KindAlias: func(t *testing.T) outgoing {
 		return itemOutgoing(t, KindAlias, "feeds", `"listsFrom":["feeds.example.net"]`)
 	},
+	KindSystem: systemOutgoing,
 }
 
 func itemOutgoing(t *testing.T, kind Kind, target, want string) outgoing {
@@ -212,6 +223,24 @@ func itemOutgoing(t *testing.T, kind Kind, target, want string) outgoing {
 	}
 	system, user := Prompt(kind, ctx, s.Text, endpoint.ModePrompt)
 	return outgoing{text: system + user, fragments: plantedAddresses, want: []string{want, "feeds.example.net", "tablet"}}
+}
+
+func systemOutgoing(t *testing.T) outgoing {
+	t.Helper()
+	cfg, fragments := secretsConfig(t)
+	rows, err := nft.SystemRules(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, _ := json.Marshal(rows)
+	_, devs := fixture(t)
+	ctx, _, _ := propose.Context(cfg, devs)
+	s := System(rows, len(ctx) > propose.MaxContext)
+	system, user := Prompt(KindSystem, ctx, s.Text, endpoint.ModePrompt)
+	return outgoing{text: system + user, rows: string(all), fragments: fragments, want: []string{
+		`"setting":"proxy"`, `Reverse proxy access: Office access`, `"setting":"zone"`, `"192.0.2.10, 2001:db8:a::/48"`,
+		`"setting":"enforcement"`, `"setting":"wireguard"`, `"setting":"dns"`, "tablet",
+	}}
 }
 
 // Every outgoing text of every kind that is built holds none of the markers.
@@ -234,6 +263,214 @@ func TestNoMarkerLeavesInAnyOutgoingText(t *testing.T) {
 	}
 }
 
+// secretsJSON is a valid router with a marker in every secret and URL field
+// that Redacted lists, and with the parts of the ruleset that write free text:
+// the reverse proxy's access entries, anti-lockout sources, DNS enforcement
+// and a tunnel peer's network maps. The keys that have to parse are added by
+// secretsConfig.
+const secretsJSON = `{
+ "version": 17,
+ "system": {"hostname":"edge","management":{"webPort":8443,"sshPort":22},
+   "maxmindLicenceKey":"zqmark_licence_key_zqmark",
+   "geoIPv4Url":"https://zqmarkuser:zqmarkgeopass@geo.example.net/zqmarkgeopath/{country}?licence_key=zqmarkgeo#zqmarkgeofrag",
+   "geoIPv6Url":"https://zqmarkuser:zqmarkgeo6pass@geo6.example.net/zqmarkgeo6path/{country}?token=zqmarkgeo6#zqmarkgeo6frag",
+   "asnUrl":"https://zqmarkuser:zqmarkasnpass@asn.example.net/zqmarkasnpath/AS{asn}?key=zqmarkasn#zqmarkasnfrag",
+   "asnNamesUrl":"https://zqmarkuser:zqmarkasnnamespass@asn.example.net/zqmarkasnnamespath/names?resource={asns}&auth=zqmarkasnnames#zqmarkasnnamesfrag",
+   "bogonV4Url":"https://zqmarkuser:zqmarkbogon4pass@bogon.example.net/zqmarkbogon4path/v4?secret=zqmarkbogon4#zqmarkbogon4frag",
+   "bogonV6Url":"https://zqmarkuser:zqmarkbogon6pass@bogon.example.net/zqmarkbogon6path/v6?sig=zqmarkbogon6#zqmarkbogon6frag"},
+ "zones": [
+  {"name":"wan","external":true},
+  {"name":"lan","antiLockout":{"enabled":true,"sources":["192.0.2.10","2001:db8:a::/48"]}},
+  {"name":"guest"}],
+ "interfaces": [
+  {"name":"eth0","zone":"wan","enabled":true,"ipv4":{"mode":"dhcp"},"ipv6":{"mode":"none"}},
+  {"name":"eth1","zone":"lan","enabled":true,"ipv4":{"mode":"static","address":"192.0.2.1/24"},"ipv6":{"mode":"none"}},
+  {"name":"eth2","enabled":true,"ipv4":{"mode":"none"},"ipv6":{"mode":"none"}},
+  {"name":"ppp0","zone":"wan","enabled":true,"ipv4":{"mode":"ppp"},"ipv6":{"mode":"none"},
+    "pppoe":{"parent":"eth2","username":"anna-isp","password":"zqmark-pppoe"}},
+  {"name":"ap0","zone":"guest","enabled":true,"ipv4":{"mode":"static","address":"198.51.100.1/25"},"ipv6":{"mode":"none"},
+    "wireless":{"radio":"wlp3s0","ssid":"guests","security":"wpa3","passphrase":"zqmark-wireless"}},
+  {"name":"ovpn0","zone":"lan","enabled":true,"ipv4":{"mode":"none"},"ipv6":{"mode":"none"},
+    "openvpn":{"remotes":[{"host":"vpn.example","port":1194,"proto":"udp"}],
+      "caPem":"-----BEGIN CERTIFICATE-----\nTUFERS1VUCBDQQ==\n-----END CERTIFICATE-----\n",
+      "certPem":"-----BEGIN CERTIFICATE-----\nTUFERS1VUCBDTElFTlQ=\n-----END CERTIFICATE-----\n",
+      "keyPem":"-----BEGIN PRIVATE KEY-----\nzqmarkzqmarkkey=\n-----END PRIVATE KEY-----\n",
+      "tlsCryptKeyPem":"-----BEGIN OpenVPN Static key V1-----\nzqmarkzqmarkzqma\n-----END OpenVPN Static key V1-----\n",
+      "username":"anna","password":"zqmark-ovpn","routes":["203.0.113.128/26"]}},
+  {"name":"ovpn1","zone":"lan","enabled":true,"ipv4":{"mode":"none"},"ipv6":{"mode":"none"},
+    "openvpn":{"remotes":[{"host":"vpn2.example","port":1194,"proto":"udp"}],
+      "caPem":"-----BEGIN CERTIFICATE-----\nTUFERS1VUCBDQQ==\n-----END CERTIFICATE-----\n",
+      "tlsAuthKeyPem":"-----BEGIN OpenVPN Static key V1-----\nzqmarkzqmarkzqma\n-----END OpenVPN Static key V1-----\n","keyDirection":1,
+      "routes":["203.0.113.192/26"]}},
+  {"name":"wg0","zone":"lan","enabled":true,"ipv4":{"mode":"static","address":"203.0.113.1/25"},"ipv6":{"mode":"none"},
+    "wireguard":{"privateKey":"zqmarkzqmarkzqmarkzqmarkzqmarkzqmarkzqmarkA=","listenPort":51820,
+      "peers":[{"name":"branch","enabled":true,"publicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","presharedKey":"zqmarkzqmarkzqmarkzqmarkzqmarkzqmarkzqmarkA=",
+        "allowedIps":["203.0.113.2/32","192.0.2.128/25"],"endpoint":"vpn.example.net:51820","masquerade":true,
+        "theirs":[{"network":"192.0.2.128/25","as":"198.51.100.128/25"}]}]}}],
+ "wireless": {"country":"US","radios":[{"name":"wlp3s0","enabled":true,"band":"5g","channel":36,"width":80,"standard":"ax"}]},
+ "aliases": [{"name":"feeds","type":"hosts","entries":["https://zqmarkuser:zqmarkpass@feeds.example.net/zqmarkpath/list.txt?apikey=zqmarkkey#zqmarkfrag","192.0.2.77"]}],
+ "nat": {"outbound":{"mode":"automatic"}},
+ "services": {"dns":{"enabled":true,"domain":"lan","upstreams":["192.0.2.53"]},
+   "proxy":{"enabled":true,
+     "access":[{"id":"office","enabled":true,"zone":"wan","ports":["https"],"source":{"addresses":["203.0.113.0/24"]},"action":"accept","description":"Office access"}],
+     "pools":[{"id":"web","upstreams":[{"address":"192.0.2.20:8080"}]}],
+     "sites":[{"id":"shop","enabled":true,"hosts":["shop.example.com"],"pool":"web"}]}},
+ "blocking": {"enabled":true,"mode":"nxdomain","lists":[{"name":"ads","enabled":true,"url":"https://zqmarkuser:zqmarkblockpass@lists.example.net/zqmarkblockpath/hosts?token=zqmarkblock#zqmarkblockfrag","format":"hosts"}],
+   "enforce":{"redirectDns":true,"blockDot":true}},
+ "crons": [
+  {"id":"run","enabled":true,"schedule":"@daily","kind":"command","command":"/usr/bin/zqmark-cmd","args":["--token=zqmark-arg"]},
+  {"id":"save","enabled":true,"schedule":"@daily","kind":"backup","passphrase":"zqmark-cronpass"}],
+ "backup": {"remote":{"enabled":true,"endpoint":"https://s3.example.net","bucket":"router-backups","keyId":"zqmark-keyid","secret":"zqmark-secret","passphrase":"zqmark-backuppass"}},
+ "notifications": {"enabled":true,"report":{"enabled":true},
+   "email":{"enabled":true,"server":"mail.example.net:465","security":"tls","username":"router","password":"zqmark-mail","from":"router@example.com","to":["ops@example.com"]},
+   "webhook":{"enabled":true,"format":"json","url":"https://hooks.example.net/services/zqmarkhook","token":"zqmark-hook"}},
+ "dnsProviders": [{"id":"cf","kind":"cloudflare","settings":{"token":"zqmark-cftoken","zoneToken":"zqmark-cfzone"}}]
+}`
+
+// secretsConfig is secretsJSON with the secrets that have to be real: a CA
+// account's key and an uploaded certificate's. The stretches of their text it
+// returns are what the leak check looks for in place of a marker.
+func secretsConfig(t *testing.T) (*model.Config, []string) {
+	t.Helper()
+	var cfg model.Config
+	dec := json.NewDecoder(strings.NewReader(secretsJSON))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	_, accountKey, f1 := keyPair(t)
+	cert, certKey, f2 := keyPair(t)
+	cfg.ACME.Accounts = []model.ACMEAccount{{ID: "ca", Directory: "https://acme.example.net/dir", Email: "ops@example.com",
+		PrivateKey: accountKey, EABKeyID: marker + "-eabid", EABHMAC: marker + "-eabhmac"}}
+	cfg.Certificates = []model.Certificate{
+		{ID: "web", Enabled: true, Source: model.SourceUploaded, CertPEM: cert, KeyPEM: certKey},
+		{ID: "site", Enabled: true, Source: model.SourceACME, Names: []string{"shop.example.com"}, Account: "ca",
+			Challenge: model.ChallengeDNS, Provider: "cf"},
+	}
+	cfg.Services.Proxy.Sites[0].Certificate = "web"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("the configuration with secrets is not valid: %v", err)
+	}
+	return &cfg, []string{f1, f2}
+}
+
+// keyPair is a self-signed certificate and its key, with a stretch of the
+// key's text that is its own.
+func keyPair(t *testing.T) (certPEM, keyPEM, fragment string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "shop.example.com"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), DNSNames: []string{"shop.example.com"}}
+	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM = string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}))
+	certPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}))
+	return certPEM, keyPEM, strings.Split(keyPEM, "\n")[1][12:44]
+}
+
+// secretPaths lists the paths of a type that hold a secret or a URL, in the
+// form plant writes them: a string, a list of strings or bytes named like a
+// secret or a URL, and every map.
+func secretPaths(t reflect.Type, path string, seen []reflect.Type) []string {
+	if slices.Contains(seen, t) {
+		return nil
+	}
+	seen = append(seen, t)
+	name := fieldName(path)
+	switch t.Kind() {
+	case reflect.Pointer:
+		return secretPaths(t.Elem(), path, seen)
+	case reflect.Map:
+		return []string{path}
+	case reflect.Slice, reflect.Array:
+		if k := t.Elem().Kind(); k == reflect.String || k == reflect.Uint8 {
+			if secretNamed(name) || urlNamed(name) {
+				return []string{path}
+			}
+			return nil
+		}
+		return secretPaths(t.Elem(), path+"[]", seen)
+	case reflect.Struct:
+		var out []string
+		for i := range t.NumField() {
+			if f := t.Field(i); walked(f) {
+				out = append(out, secretPaths(f.Type, path+"."+f.Name, seen)...)
+			}
+		}
+		return out
+	case reflect.String:
+		if secretNamed(name) || urlNamed(name) {
+			return []string{path}
+		}
+	}
+	return nil
+}
+
+// held records the paths of v that hold a marker or a stretch of a generated
+// key.
+func held(t *testing.T, v reflect.Value, path string, fragments []string, out map[string]bool) {
+	t.Helper()
+	marked := func(s string) bool {
+		return strings.Contains(s, marker) || slices.ContainsFunc(fragments, func(f string) bool { return strings.Contains(s, f) })
+	}
+	switch v.Kind() {
+	case reflect.Pointer:
+		if !v.IsNil() {
+			held(t, v.Elem(), path, fragments, out)
+		}
+	case reflect.Map:
+		if v.Type().Elem().Kind() != reflect.String {
+			t.Errorf("the map at %s holds %s, which this check cannot read", path, v.Type().Elem())
+			return
+		}
+		for _, k := range v.MapKeys() {
+			if marked(v.MapIndex(k).String()) {
+				out[path] = true
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		switch v.Type().Elem().Kind() {
+		case reflect.String:
+			for i := range v.Len() {
+				if marked(v.Index(i).String()) {
+					out[path] = true
+				}
+			}
+		case reflect.Uint8:
+			text := make([]byte, v.Len())
+			for i := range text {
+				text[i] = byte(v.Index(i).Uint())
+			}
+			if marked(string(text)) {
+				out[path] = true
+			}
+		default:
+			for i := range v.Len() {
+				held(t, v.Index(i), path+"[]", fragments, out)
+			}
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if f := v.Type().Field(i); walked(f) {
+				held(t, v.Field(i), path+"."+f.Name, fragments, out)
+			}
+		}
+	case reflect.String:
+		if marked(v.String()) {
+			out[path] = true
+		}
+	}
+}
+
 // secretNotPlanted are the paths that look like a secret and are none.
 var secretNotPlanted = map[string]string{
 	".Interfaces[].IPv6.Token":                  "the host part of an IPv6 address, which the address itself shows",
@@ -241,6 +478,29 @@ var secretNotPlanted = map[string]string{
 	".Interfaces[].WireGuard.Peers[].PublicKey": "a public key, which the peer on the other end is given",
 	".Interfaces[].Bond.TransmitHashPolicy":     "the name of a bonding mode",
 	".Certificates[].KeyType":                   "the kind of key a certificate asks for, such as ec256",
+}
+
+// A field added to the model that is named like a secret or a URL, and any
+// new map, fails here until the system rules' fixture has a marker in it, so
+// a rule that came to print it would be caught.
+func TestEverySecretShapedFieldOfTheModelHasAMarkerInTheSystemFixture(t *testing.T) {
+	paths := secretPaths(reflect.TypeFor[model.Config](), "", nil)
+	if len(paths) < 30 {
+		t.Fatalf("%d secret-shaped paths; the walk is broken", len(paths))
+	}
+	cfg, fragments := secretsConfig(t)
+	got := map[string]bool{}
+	held(t, reflect.ValueOf(cfg).Elem(), "", fragments, got)
+	for _, p := range paths {
+		if _, skip := secretNotPlanted[p]; !skip && !got[p] {
+			t.Errorf("%s has no marker in the fixture: plant one in secretsJSON or secretsConfig, or say in secretNotPlanted why it is no secret", p)
+		}
+	}
+	for p, why := range secretNotPlanted {
+		if !slices.Contains(paths, p) {
+			t.Errorf("%s (%s) is not a secret-shaped path any more", p, why)
+		}
+	}
 }
 
 // A secret's name is found anywhere in a field name, not only at its end.

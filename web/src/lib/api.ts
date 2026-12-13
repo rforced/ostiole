@@ -772,7 +772,7 @@ export const api = {
     /** The exact text an explanation would send; it sends nothing. */
     explainPreview: (body: AiExplainRequest, signal?: AbortSignal) =>
       request<AiPreviewReply>('POST', '/ai/explain/preview', body, signal),
-    /** Sends the draft and one item to the model. A stale previewHash is a 409 whose body holds the new preview. */
+    /** Sends the draft and one item, or the system rules, to the model. A stale previewHash is a 409 whose body holds the new preview. */
     explain: (body: AiExplainRequest, signal?: AbortSignal) =>
       request<AiExplainReply>('POST', '/ai/explain', body, signal),
     /** Writes a backup's AI settings section at once: an uploaded file, or a copy in the bucket. */

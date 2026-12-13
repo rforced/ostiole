@@ -14,8 +14,10 @@ const props = defineProps({
   open: { type: Boolean, default: false },
   /** The group's packets summed, or an empty string when none of its rules keeps a count. */
   packets: { type: [Number, String] as PropType<number | ''>, default: '' },
+  /** Offers Explain, which asks the assistant about the system rules of every zone. */
+  canExplain: { type: Boolean, default: false },
 })
-defineEmits<{ toggle: [] }>()
+defineEmits<{ toggle: []; explain: [] }>()
 
 const ORDER = ['accept', 'drop', 'reject', 'redirect', 'continue']
 
@@ -57,6 +59,19 @@ const actions = computed(() => {
     <td class="num font-mono text-code max-sm:hidden">
       {{ packets === '' ? '' : formatCount(packets) }}
     </td>
-    <td class="max-sm:hidden"></td>
+    <td
+      class="actions max-sm:basis-full max-sm:text-left"
+      :class="{ 'max-sm:hidden': !canExplain }"
+    >
+      <button
+        v-if="canExplain"
+        type="button"
+        class="link-action"
+        aria-label="Explain the system rules"
+        @click="$emit('explain')"
+      >
+        Explain
+      </button>
+    </td>
   </tr>
 </template>

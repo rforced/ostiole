@@ -11,7 +11,7 @@ import (
 	"ostiole/internal/ai/propose"
 )
 
-var builtKinds = []Kind{KindRule, KindAlias}
+var builtKinds = []Kind{KindRule, KindAlias, KindSystem}
 
 func TestEverySystemTextHoldsTheSharedLinesInOrder(t *testing.T) {
 	for _, kind := range builtKinds {
@@ -45,8 +45,9 @@ func TestEverySystemTextHoldsTheSharedLinesInOrder(t *testing.T) {
 
 func TestEachKindHasItsOwnLines(t *testing.T) {
 	own := map[Kind]string{
-		KindRule:  "The subject is one filter rule",
-		KindAlias: "The subject is one alias",
+		KindRule:   "The subject is one filter rule",
+		KindAlias:  "The subject is one alias",
+		KindSystem: "The subject is the system rules",
 	}
 	for _, kind := range builtKinds {
 		for other, line := range own {
@@ -67,6 +68,25 @@ func TestEachKindHasItsOwnLines(t *testing.T) {
 			if !strings.Contains(systemText(kind), fact) {
 				t.Errorf("%s: the text does not say %q", kind, fact)
 			}
+		}
+	}
+}
+
+func TestTheSystemRulesTextSaysWhatAfterLogAndLeftOutMean(t *testing.T) {
+	text := systemText(KindSystem)
+	for _, want := range []string{
+		"after true", "checked after the rules a person wrote for that zone", "A row without after in a zone_ chain is checked before them", "log true",
+		"Rows in the chains output and dns_via are about traffic the router itself sends", "A row in postrouting acts as a packet leaves, after the zones' rules",
+		"one in reply_prerouting only marks the answers", "A row with no setting is part of the baseline, which no setting turns off",
+		"left out counts rows or zones", "Rows left out sit between the ones shown",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the text does not say %q", want)
+		}
+	}
+	for _, kind := range []Kind{KindRule, KindAlias} {
+		if strings.Contains(systemText(kind), "after true") {
+			t.Errorf("%s: holds the system rules' lines", kind)
 		}
 	}
 }
@@ -182,7 +202,7 @@ func TestSchemaIsStrictAndMatchesTheWireTypes(t *testing.T) {
 }
 
 func TestParseKind(t *testing.T) {
-	for _, k := range []Kind{KindDraft, KindRule, KindAlias, KindReview, KindLog} {
+	for _, k := range []Kind{KindDraft, KindRule, KindAlias, KindSystem, KindReview, KindLog} {
 		if got, ok := ParseKind(string(k)); !ok || got != k {
 			t.Errorf("ParseKind(%q) = %q, %v", k, got, ok)
 		}

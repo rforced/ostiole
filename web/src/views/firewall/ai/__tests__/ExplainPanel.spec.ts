@@ -106,6 +106,7 @@ describe('ExplainPanel', () => {
 
   it('names what goes with each kind', () => {
     expect(mountPanel('alias', 'servers').wrapper.text()).toContain('with this alias.')
+    expect(mountPanel('system', '').wrapper.text()).toContain('with the system rules.')
   })
 
   it('shows the exact text that would be sent, and can hide it', async () => {
@@ -422,6 +423,15 @@ describe('ExplainPanel', () => {
     expect(button(wrapper, 'Show what will be sent').element.disabled).toBe(true)
     await button(wrapper, 'Explain').trigger('click')
     expect(asked).not.toHaveBeenCalled()
+  })
+
+  it('says the system rules include the proxy access entries and the anti-lockout sources', () => {
+    const text = mountPanel('system', '').wrapper.text()
+    expect(text).toContain(
+      "That includes the reverse proxy's access entries, with their descriptions and sources, and each zone's anti-lockout source list.",
+    )
+    expect(mountPanel('rule', 'r1').wrapper.text()).not.toContain('anti-lockout')
+    expect(mountPanel('alias', 'servers').wrapper.text()).not.toContain('anti-lockout')
   })
 
   it("shows the router's own notes under its heading, outside the model box, for an answer", async () => {

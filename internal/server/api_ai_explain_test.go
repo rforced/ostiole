@@ -19,6 +19,7 @@ import (
 
 	"ostiole/internal/ai/endpoint/endpointtest"
 	"ostiole/internal/ai/explain"
+	"ostiole/internal/ai/propose"
 	"ostiole/internal/audit"
 	"ostiole/internal/auth"
 	"ostiole/internal/model"
@@ -108,6 +109,7 @@ func explanation(t *testing.T, summary string, points []aiExplainPoint, caveats 
 var explainKinds = []struct{ kind, target, subject string }{
 	{"rule", explainRuleID, `"rule":{"id":"print-in"`},
 	{"alias", "office_hosts", `"alias":{"name":"office_hosts"`},
+	{"system", "", `{"systemRules":[`},
 }
 
 func TestAIExplainPreviewShowsTheOutgoingTextAndSendsNothing(t *testing.T) {
@@ -268,10 +270,54 @@ func TestAIExplainSendsWhatWasPreviewedAndRecordsLittle(t *testing.T) {
 	}
 }
 
+func TestAIExplainTheSystemRulesAreTheRowsOfTheDraft(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.say(explanation(t, "Ostiole adds these rules on its own.", nil))
+	pv := h.explainPreviewReply(t, "system", "")
+	_, subject, _ := strings.Cut(pv.Text, "\n\nSubject:\n")
+	var got struct {
+		Rows []map[string]any `json:"systemRules"`
+	}
+	if err := json.Unmarshal([]byte(subject), &got); err != nil || len(got.Rows) < 5 {
+		t.Fatalf("%d rows, %v:\n%.300s", len(got.Rows), err, subject)
+	}
+	rows, err := h.api.engine.SystemRules(h.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Rows) != min(len(rows), 60) {
+		t.Errorf("%d rows sent of %d", len(got.Rows), len(rows))
+	}
+	for i, r := range got.Rows {
+		if r["chain"] != rows[i].Chain || r["description"] != rows[i].Description || r["action"] != rows[i].Action {
+			t.Errorf("row %d = %v, the page has %+v", i, r, rows[i])
+		}
+		for _, k := range []string{"keys", "logKeys"} {
+			if _, has := r[k]; has {
+				t.Errorf("row %d holds %q", i, k)
+			}
+		}
+		if after, _ := r["after"].(bool); after != rows[i].After {
+			t.Errorf("row %d: after = %v, the page has %v", i, after, rows[i].After)
+		}
+		if logged, _ := r["log"].(bool); logged != rows[i].Log {
+			t.Errorf("row %d: log = %v, the page has %v", i, logged, rows[i].Log)
+		}
+	}
+	status, raw := h.explain(t, "system", "", pv.Hash)
+	wantStatus(t, "system", status, http.StatusOK, raw)
+	if got := h.explained(t, "system", ""); got.Status != aiExplained || got.Summary != "Ostiole adds these rules on its own." {
+		t.Errorf("reply = %+v", got)
+	}
+}
+
 func TestAIExplainRefusesWhatItCannotRead(t *testing.T) {
 	t.Parallel()
 	h := newExplainHarness(t)
 	h.say(explanation(t, "?", nil))
+	invalid := *h.cfg
+	invalid.Zones = nil
 	for _, tc := range []struct {
 		name   string
 		body   any
@@ -287,11 +333,13 @@ func TestAIExplainRefusesWhatItCannotRead(t *testing.T) {
 		{"no draft", map[string]any{"kind": "rule", "target": explainRuleID}, http.StatusBadRequest, "config is required"},
 		{"a rule with no target", h.explainBody("rule", "", ""), http.StatusBadRequest, "target is required"},
 		{"an alias with no target", h.explainBody("alias", "", ""), http.StatusBadRequest, "target is required"},
+		{"a target on the system rules", h.explainBody("system", explainRuleID, ""), http.StatusBadRequest, "target is for"},
 		{"a field of another feature", map[string]any{"kind": "rule", "config": h.cfg, "target": explainRuleID, "seq": 1}, http.StatusBadRequest, ""},
 		{"a rule that is not in the draft", h.explainBody("rule", "no-such-rule", ""), http.StatusNotFound, "no_such_item"},
 		{"an alias named as a rule", h.explainBody("rule", "office_hosts", ""), http.StatusNotFound, "no_such_item"},
 		{"a rule named as an alias", h.explainBody("alias", explainRuleID, ""), http.StatusNotFound, "no_such_item"},
 		{"an alias that is not in the draft", h.explainBody("alias", "nowhere", ""), http.StatusNotFound, "no_such_item"},
+		{"system rules of a draft that does not validate", aiExplainRequest{Kind: "system", Config: (*draftConfig)(&invalid)}, http.StatusUnprocessableEntity, "invalid configuration"},
 	} {
 		for _, path := range []string{"/api/v1/ai/explain/preview", "/api/v1/ai/explain"} {
 			status, raw := h.reply(t, http.MethodPost, path, tc.body)
@@ -299,6 +347,9 @@ func TestAIExplainRefusesWhatItCannotRead(t *testing.T) {
 				t.Errorf("%s on %s: %d %s, want %d with %q", tc.name, path, status, raw, tc.status, tc.want)
 			}
 		}
+	}
+	if status, raw := h.reply(t, http.MethodPost, "/api/v1/ai/explain", aiExplainRequest{Kind: "system", Config: (*draftConfig)(&invalid)}); status != 422 || !strings.Contains(string(raw), `"issues"`) {
+		t.Errorf("an invalid draft: %d %s, want the issues", status, raw)
 	}
 	if n := len(h.fake.Requests()); n != 0 || len(h.auditExplains(t)) != 0 || h.log.String() != "" {
 		t.Errorf("a refused request: %d calls, audit %+v, log %q", n, h.auditExplains(t), h.log.String())
@@ -471,6 +522,96 @@ func TestAIExplainTruncatedSaysWhenACapCutTheSubject(t *testing.T) {
 	}
 }
 
+// A draft with many zones has a context nothing can shrink. The system rules
+// then send their smallest subject; a context that was cut and fits sends the
+// full one.
+func TestAIExplainSystemRulesSendTheirSmallestSubjectOnlyWhenTheContextIsStillOver(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	zones := func(n int, width int) {
+		h.cfg.Zones = h.cfg.Zones[:2]
+		h.cfg.Interfaces = h.cfg.Interfaces[:2]
+		for i := range n {
+			h.cfg.Zones = append(h.cfg.Zones, model.Zone{Name: fmt.Sprintf("z%04d_%s", i, strings.Repeat("z", width))})
+		}
+		if err := h.cfg.Validate(); err != nil {
+			t.Fatalf("the draft is not valid: %v", err)
+		}
+	}
+	// afterRows is how many of the rows sent are checked after the zone's own
+	// rules, which come last in the renderer's order.
+	var afterRows int
+	rowsOf := func(text string) int {
+		_, subject, _ := strings.Cut(text, "\n\nSubject:\n")
+		var s struct {
+			Rows []struct {
+				After bool `json:"after"`
+			} `json:"systemRules"`
+		}
+		if err := json.Unmarshal([]byte(subject), &s); err != nil {
+			t.Fatalf("%v: %.200s", err, subject)
+		}
+		afterRows = 0
+		for _, r := range s.Rows {
+			if r.After {
+				afterRows++
+			}
+		}
+		return len(s.Rows)
+	}
+	all, err := h.api.engine.SystemRules(h.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Small: every row up to 60.
+	small := h.explainPreviewReply(t, "system", "")
+	if got := rowsOf(small.Text); got != min(len(all), 60) || small.Truncated != (len(all) > 60) {
+		t.Fatalf("a small draft: %d rows of %d, truncated %v", got, len(all), small.Truncated)
+	}
+
+	// Cut but within the cap: the leases and alias entries go, and the subject is the full 60.
+	zones(60, 25)
+	for i := range 400 {
+		h.cfg.Aliases = append(h.cfg.Aliases, model.Alias{Name: fmt.Sprintf("big%03d", i), Type: model.AliasHosts, Entries: []string{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.5", "192.0.2.6"}, Description: strings.Repeat("d", 100)})
+	}
+	if err := h.cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if text, _, truncated := propose.Context(h.cfg, h.api.aiDevices()); !truncated || len(text) > propose.MaxContext {
+		t.Fatalf("the context is %d bytes, truncated %v: the case needs one that was cut and fits", len(text), truncated)
+	}
+	cut := h.explainPreviewReply(t, "system", "")
+	if all, _ := h.api.engine.SystemRules(h.cfg); len(all) <= 60 {
+		t.Fatalf("%d rows: the case needs more than 60", len(all))
+	}
+	if got := rowsOf(cut.Text); got != 60 || !cut.Truncated {
+		t.Errorf("a context that was cut and fits: %d rows, truncated %v, want 60 and true", got, cut.Truncated)
+	}
+	if afterRows < 30 {
+		t.Errorf("the 60 rows hold %d that are checked after the zone's rules, want at least half", afterRows)
+	}
+
+	// Over the cap after every cut: 20 rows.
+	h.cfg.Aliases = h.cfg.Aliases[:1]
+	zones(1000, 25)
+	if text, _, _ := propose.Context(h.cfg, h.api.aiDevices()); len(text) <= propose.MaxContext {
+		t.Fatalf("the context is %d bytes, within the cap", len(text))
+	}
+	over := h.explainPreviewReply(t, "system", "")
+	if got := rowsOf(over.Text); got != 20 || !over.Truncated {
+		t.Errorf("a context still over the cap: %d rows, truncated %v, want 20 and true", got, over.Truncated)
+	}
+	if afterRows != 10 {
+		t.Errorf("the 20 rows hold %d that are checked after the zone's rules, want 10", afterRows)
+	}
+	// A rule is the item alone whatever the context did, and the cut context says so.
+	rule := h.explainPreviewReply(t, "rule", explainRuleID)
+	if _, subject, _ := strings.Cut(rule.Text, "\n\nSubject:\n"); !rule.Truncated || !strings.HasPrefix(subject, `{"rule":{"id":"print-in"`) || strings.Contains(subject, "left out") {
+		t.Errorf("the rule's subject on a context over the cap: truncated %v, %.200s", rule.Truncated, subject)
+	}
+}
+
 func TestAIExplainIsHeldAndLimitedLikeAnAsk(t *testing.T) {
 	t.Parallel()
 	h := newExplainHarness(t)
@@ -505,7 +646,7 @@ func TestAIExplainIsHeldAndLimitedLikeAnAsk(t *testing.T) {
 	// Explanations and asks draw from one bucket of 6 a minute.
 	h.fake.Set(func(c *endpointtest.Config) { c.Gate = nil })
 	for i := range 5 {
-		kind := explainKinds[i%2]
+		kind := explainKinds[i%3]
 		if status, raw := h.explain(t, kind.kind, kind.target, ""); status != http.StatusOK {
 			t.Fatalf("explanation %d: %d %s", i+2, status, raw)
 		}
@@ -545,7 +686,7 @@ func TestAIExplainEndsWhenTheBrowserAborts(t *testing.T) {
 	h.say(explanation(t, "Late.", nil))
 	holdAt(t, h.fake)
 	ctx, cancel := context.WithCancel(t.Context())
-	raw, err := json.Marshal(h.explainBody("rule", explainRuleID, ""))
+	raw, err := json.Marshal(h.explainBody("system", "", ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -594,10 +735,10 @@ func TestEveryExplainKindHasACallKindWithADeadline(t *testing.T) {
 	t.Parallel()
 	var d AIDeps
 	want := map[explain.Kind]string{
-		explain.KindRule: aiKindExplainItem, explain.KindAlias: aiKindExplainItem,
+		explain.KindRule: aiKindExplainItem, explain.KindAlias: aiKindExplainItem, explain.KindSystem: aiKindExplainItem,
 		explain.KindDraft: aiKindExplainDraft, explain.KindReview: aiKindExplainReview, explain.KindLog: aiKindExplainLog,
 	}
-	for _, kind := range []explain.Kind{explain.KindDraft, explain.KindRule, explain.KindAlias, explain.KindReview, explain.KindLog} {
+	for _, kind := range []explain.Kind{explain.KindDraft, explain.KindRule, explain.KindAlias, explain.KindSystem, explain.KindReview, explain.KindLog} {
 		got := explainCallKind(kind)
 		if got != want[kind] {
 			t.Errorf("%s: call kind %q, want %q", kind, got, want[kind])

@@ -171,6 +171,9 @@ test('no Explain button appears while the assistant is not set up, and nothing i
   await page.goto('/firewall/aliases')
   await expect(page.getByRole('button', { name: 'Add alias' })).toBeVisible()
   await expect(page.getByRole('button', { name: /^Explain/ })).toHaveCount(0)
+  await page.goto('/diagnostics/ruleset')
+  await expect(page.getByRole('button', { name: 'Show confirmed ruleset' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Explain the system rules' })).toHaveCount(0)
   expect(seen).toEqual([])
 })
 
@@ -266,6 +269,33 @@ test('explain an alias', async ({ page }) => {
   expect(seen.slice(start).filter(isExplain)).toHaveLength(1)
 })
 
+test('explain the system rules, from the group row on Rules and from Ruleset', async ({ page }) => {
+  await login(page)
+  const start = seen.length
+
+  // The group row offers it, for every zone, and shows the text first.
+  await page.goto('/firewall/rules')
+  const group = page.locator('tr[data-system-summary]').first()
+  await group.getByRole('button', { name: 'Explain the system rules' }).click()
+  const system = page.getByRole('dialog', { name: 'Explain System Rules' })
+  await expect(system.getByText('for every zone')).toBeVisible()
+  await expect(system.getByRole('region', { name: 'Checked by Ostiole' })).toHaveCount(0)
+  await system.getByRole('button', { name: 'Show what will be sent' }).click()
+  await expect(system.locator('#explain-preview')).toContainText('{"systemRules":[')
+  expect(seen.slice(start).filter(isChat)).toHaveLength(0)
+  await system.getByRole('button', { name: 'Close', exact: true }).last().click()
+
+  // The Ruleset page offers the same, and asks it.
+  await page.goto('/diagnostics/ruleset')
+  await page.getByRole('button', { name: 'Explain the system rules' }).click()
+  const ruleset = page.getByRole('dialog', { name: 'Explain System Rules' })
+  await ruleset.getByRole('button', { name: 'Explain', exact: true }).click()
+  await expect(ruleset.getByRole('region', { name: 'From the Model' })).toContainText(COPIED)
+  const calls = seen.slice(start).filter(isExplain)
+  expect(calls).toHaveLength(1)
+  expect(userOf(calls[0] ?? { body: '{"messages":[]}' })).toContain('Subject:\n{"systemRules":[')
+})
+
 const VIEWER = { username: 'vera', password: 'a viewer for the explanations' }
 
 test('a viewer is offered no Explain, and both routes refuse it', async ({
@@ -303,7 +333,7 @@ test('a viewer is offered no Explain, and both routes refuse it', async ({
 
     for (const route of ['/api/v1/ai/explain/preview', '/api/v1/ai/explain']) {
       const reply = await viewer.request.post(route, {
-        data: { kind: 'rule', config, target: 'ex-first' },
+        data: { kind: 'system', config },
         headers,
       })
       expect(reply.status(), route).toBe(403)

@@ -11,7 +11,7 @@ func init() {
 }
 
 // aiExplainRequest asks for an explanation or, on the preview route, for the
-// text one would send. Kind says what is explained: rule or alias
+// text one would send. Kind says what is explained: rule, alias or system
 // (draft, review and log come with their own features). Config is the browser's
 // draft. Target is a rule's id or an alias's name, and only for those two
 // kinds. PreviewHash is the hash of a preview the person read; when what would

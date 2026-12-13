@@ -14,7 +14,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 
 /**
- * Asks the model to explain a rule or an alias, and shows
+ * Asks the model to explain a rule, an alias or the system rules, and shows
  * the answer. What Ostiole checked sits under "Checked by Ostiole", above
  * everything the model wrote: the `facts` slot, then the router's own notes
  * on the reply. The model's text is in a box of its own under its own
@@ -23,7 +23,7 @@ import { useConfigStore } from '@/stores/config'
  */
 const props = defineProps({
   kind: { type: String as PropType<ExplainKind>, required: true },
-  /** The rule's id or the alias's name. */
+  /** The rule's id or the alias's name; empty for the system rules. */
   target: { type: String, default: '' },
   /** False while the dialog around it is closed: nothing may be waiting then. */
   active: { type: Boolean, default: true },
@@ -38,6 +38,7 @@ const config = useConfigStore()
 const NOUN: Record<ExplainKind, string> = {
   rule: 'this rule',
   alias: 'this alias',
+  system: 'the system rules',
 }
 
 const KIND_LABEL: Record<string, string> = {
@@ -248,6 +249,10 @@ const usage = computed(() => {
     <AppNotice v-if="off" kind="info" role="status">{{ OFF_TEXT }}</AppNotice>
     <p class="text-sm text-ink-muted">
       This router's configuration and device list go as they are, with {{ NOUN[kind] }}.
+      <template v-if="kind === 'system'">
+        That includes the reverse proxy's access entries, with their descriptions and sources, and
+        each zone's anti-lockout source list.
+      </template>
       <template v-if="host && !off">Sent to {{ host }}.</template>
     </p>
 

@@ -5,14 +5,30 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"ostiole/internal/ai/propose"
+	"ostiole/internal/nft"
 )
 
 // maxListValues is how many values of one list a subject holds; the rest is a
 // count under "left out".
 const maxListValues = 50
+
+// The row caps of the system rules' subject: the full one, and the one sent
+// when the context is still over propose.MaxContext.
+const (
+	maxSystemRows   = 60
+	smallSystemRows = 20
+)
+
+// Caps of one system rule's text, in characters.
+const (
+	maxRowDescription = 200
+	maxRowEndpoint    = 300
+)
 
 // compact marshals v the way the context does, without HTML escaping. A value
 // of strings, numbers and booleans always marshals.
@@ -129,4 +145,99 @@ func unreadFact(n int) string {
 		return "1 value of this item could not be read and was not sent. The explanation does not cover it."
 	}
 	return fmt.Sprintf("%d values of this item could not be read and were not sent. The explanation does not cover them.", n)
+}
+
+// systemRow is one system rule as it is sent: no counter keys, and every text
+// one line of bounded length.
+type systemRow struct {
+	Chain       string   `json:"chain"`
+	After       bool     `json:"after,omitempty"`
+	Zones       []string `json:"zones,omitempty"`
+	Action      string   `json:"action"`
+	Protocol    string   `json:"protocol"`
+	Source      string   `json:"source"`
+	Destination string   `json:"destination"`
+	Description string   `json:"description"`
+	Log         bool     `json:"log,omitempty"`
+	Setting     string   `json:"setting,omitempty"`
+}
+
+type systemSubject struct {
+	Rows    []systemRow    `json:"systemRules"`
+	LeftOut map[string]int `json:"left out,omitempty"`
+}
+
+// System builds the subject of the system rules: at most 60 rows, or 20 when
+// the context text is still over propose.MaxContext after every cut (overCap).
+// Rows checked after the zone's own rules come last, so a cut that kept the
+// first rows would drop them all: half the cap, or every one of them when
+// fewer, goes to the rows with After, and the leading rows fill the rest. The
+// rows keep their order. A reverse proxy's access entry puts its description
+// and its source list in a row with no bound of their own, so each field is
+// cleaned to one line and cut here, and a row names at most 50 zones.
+func System(rows []nft.SystemRule, overCap bool) Subject {
+	limit := maxSystemRows
+	if overCap {
+		limit = smallSystemRows
+	}
+	cut := false
+	left := map[string]int{}
+	sub := systemSubject{Rows: []systemRow{}}
+	for _, i := range keptRows(rows, limit) {
+		r := rows[i]
+		row := systemRow{
+			Chain: propose.Clean(r.Chain, false), After: r.After, Action: propose.Clean(r.Action, false), Protocol: propose.Clean(r.Protocol, false),
+			Log: r.Log, Setting: propose.Clean(r.Setting, false),
+			Source:      boundLine(r.Source, maxRowEndpoint, &cut),
+			Destination: boundLine(r.Destination, maxRowEndpoint, &cut),
+			Description: boundLine(r.Description, maxRowDescription, &cut),
+		}
+		zones := r.Zones
+		if n := len(zones) - maxListValues; n > 0 {
+			left["zones"] += n
+			zones, cut = zones[:maxListValues], true
+		}
+		for _, z := range zones {
+			row.Zones = append(row.Zones, propose.Clean(z, false))
+		}
+		sub.Rows = append(sub.Rows, row)
+	}
+	if n := len(rows) - len(sub.Rows); n > 0 {
+		left["rows"] = n
+		cut = true
+	}
+	if len(left) > 0 {
+		sub.LeftOut = left
+	}
+	return Subject{Text: compact(sub), Truncated: cut}
+}
+
+// keptRows is the indexes of the rows a subject of at most limit rows holds,
+// in order.
+func keptRows(rows []nft.SystemRule, limit int) []int {
+	var lead, tail []int
+	for i, r := range rows {
+		if r.After {
+			tail = append(tail, i)
+		} else {
+			lead = append(lead, i)
+		}
+	}
+	takeTail, takeLead := len(tail), len(lead)
+	if len(rows) > limit {
+		takeTail = min(len(tail), max(limit/2, limit-len(lead)))
+		takeLead = min(len(lead), limit-takeTail)
+	}
+	kept := slices.Concat(lead[:takeLead], tail[:takeTail])
+	slices.Sort(kept)
+	return kept
+}
+
+func boundLine(s string, n int, cut *bool) string {
+	s = propose.Clean(s, false)
+	if utf8.RuneCountInString(s) > n {
+		s = strings.TrimSpace(string([]rune(s)[:n]))
+		*cut = true
+	}
+	return s
 }

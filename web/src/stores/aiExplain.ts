@@ -15,8 +15,8 @@ import { refusal, useAiStore } from '@/stores/ai'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 
-/** What an explanation is about: one rule or one alias. */
-export type ExplainKind = 'rule' | 'alias'
+/** What an explanation is about: one rule, one alias, or the system rules. */
+export type ExplainKind = 'rule' | 'alias' | 'system'
 
 /** How one explanation ended, as the panel shows it. `facts` are the router's own notes, never the model's. */
 export type ExplainOutcome =
@@ -50,6 +50,9 @@ const sentence = (text: string) => {
 function refused(e: ApiError, kind: ExplainKind) {
   if (e.status === 404 && e.code === 'no_such_item') {
     return `That ${kind === 'alias' ? 'alias' : 'rule'} is not in the draft.`
+  }
+  if (e.status === 422) {
+    return 'The draft does not pass the router checks yet, so the system rules cannot be explained.'
   }
   return refusal(e)
 }
@@ -85,7 +88,7 @@ function fingerprint(v: unknown) {
 const keyOf = (kind: ExplainKind, target: string) => `${kind}:${target}`
 
 /**
- * What the model said about a rule or an alias of the
+ * What the model said about a rule, an alias or the system rules of the
  * draft, and the text a person read before asking. Memory only: all of it is
  * dropped when the draft changes and when the account changes or signs out,
  * so what is shown always belongs to the draft on the screen. Nothing here
