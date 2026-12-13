@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
-	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -261,33 +260,37 @@ func TestSeedSingleNeedsADefaultRoute(t *testing.T) {
 	addressed := func(v4, v6 model.AddrMode) *model.Interface {
 		return &model.Interface{Name: "eth0", Enabled: true, IPv4: model.IPv4{Mode: v4}, IPv6: model.IPv6{Mode: v6}}
 	}
-	routes := func(v4, v6 map[string]netip.Addr) func() (map[string]netip.Addr, map[string]netip.Addr, error) {
-		return func() (map[string]netip.Addr, map[string]netip.Addr, error) { return v4, v6, nil }
+	// The seed says in which families the link has a default route, from its
+	// one reading of the routes.
+	seeding := func(in *model.Interface, found model.RoutedFamilies) func(string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error) {
+		return func(string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error) {
+			return in, nil, found, nil
+		}
 	}
-	gw4, gw6 := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("fe80::1")
-	on4, on6 := map[string]netip.Addr{"eth0": gw4}, map[string]netip.Addr{"eth0": gw6}
+	v4, v6, both := model.RoutedFamilies{IPv4: true}, model.RoutedFamilies{IPv6: true}, model.RoutedFamilies{IPv4: true, IPv6: true}
 	for _, tc := range []struct {
 		name   string
 		in     *model.Interface
-		routes func() (map[string]netip.Addr, map[string]netip.Addr, error)
+		found  model.RoutedFamilies
 		ok     bool
 		routed model.RoutedFamilies
 		text   string
 	}{
-		{"an IPv4 default route", addressed(model.AddrDHCP, model.AddrSLAAC), routes(on4, nil), true, model.RoutedFamilies{IPv4: true}, ""},
-		{"an IPv6 default route", addressed(model.AddrDHCP, model.AddrSLAAC), routes(nil, on6), true, model.RoutedFamilies{IPv6: true}, ""},
-		{"both", addressed(model.AddrDHCP, model.AddrSLAAC), routes(on4, on6), true, model.RoutedFamilies{IPv4: true, IPv6: true}, ""},
-		{"a default route on another link", addressed(model.AddrDHCP, model.AddrSLAAC), routes(map[string]netip.Addr{"eth1": gw4}, nil), false, model.RoutedFamilies{}, "has no default route"},
-		{"no default route", addressed(model.AddrDHCP, model.AddrSLAAC), routes(nil, nil), false, model.RoutedFamilies{}, "has no default route"},
-		{"a route in the one family the link is addressed in", addressed(model.AddrStatic, model.AddrNone), routes(on4, nil), true, model.RoutedFamilies{IPv4: true}, ""},
+		{"an IPv4 default route", addressed(model.AddrDHCP, model.AddrSLAAC), v4, true, v4, ""},
+		{"an IPv6 default route", addressed(model.AddrDHCP, model.AddrSLAAC), v6, true, v6, ""},
+		{"both", addressed(model.AddrDHCP, model.AddrSLAAC), both, true, both, ""},
+		{"no default route", addressed(model.AddrDHCP, model.AddrSLAAC), model.RoutedFamilies{}, false, model.RoutedFamilies{}, "has no default route"},
+		{"a route in the one family the link is addressed in", addressed(model.AddrStatic, model.AddrNone), v4, true, v4, ""},
 		// A link-local router advertisement route beside a static IPv4 address
 		// that has none: the seed ignores link-local IPv6.
-		{"a route only in the family the link has no address in", addressed(model.AddrStatic, model.AddrNone), routes(nil, on6), false, model.RoutedFamilies{}, "only in an address family it has no address in"},
-		{"the same the other way round", addressed(model.AddrNone, model.AddrSLAAC), routes(on4, nil), false, model.RoutedFamilies{}, "only in an address family it has no address in"},
-		{"a route in one of two families the link is addressed in", addressed(model.AddrStatic, model.AddrSLAAC), routes(nil, on6), true, model.RoutedFamilies{IPv6: true}, ""},
-		{"a route in a family the link has no address in beside one it has", addressed(model.AddrStatic, model.AddrNone), routes(on4, on6), true, model.RoutedFamilies{IPv4: true}, ""},
+		{"a route only in the family the link has no address in", addressed(model.AddrStatic, model.AddrNone), v6, false, model.RoutedFamilies{}, "only in an address family it has no address in"},
+		{"the same the other way round", addressed(model.AddrNone, model.AddrSLAAC), v4, false, model.RoutedFamilies{}, "only in an address family it has no address in"},
+		{"a route in one of two families the link is addressed in", addressed(model.AddrStatic, model.AddrSLAAC), v6, true, v6, ""},
+		{"a route in a family the link has no address in beside one it has", addressed(model.AddrStatic, model.AddrNone), both, true, v4, ""},
+		// A lease that came with no router is not a way out.
+		{"an IPv6 route and a DHCP lease with no router", addressed(model.AddrDHCP, model.AddrSLAAC), v6, true, v6, ""},
 	} {
-		got, err := seedSingle("eth0", func(string) (*model.Interface, []model.Gateway, error) { return tc.in, nil, nil }, tc.routes)
+		got, err := seedSingle("eth0", seeding(tc.in, tc.found))
 		if tc.ok != (err == nil) || (err != nil && (!strings.Contains(err.Error(), "eth0") || !strings.Contains(err.Error(), tc.text))) || (err == nil && got.Interface != tc.in) {
 			t.Errorf("%s: %v, want ok=%v and an error that names the link and says %q", tc.name, err, tc.ok, tc.text)
 		}
@@ -295,14 +298,11 @@ func TestSeedSingleNeedsADefaultRoute(t *testing.T) {
 			t.Errorf("%s: routed %+v, want %+v", tc.name, got.Routed, tc.routed)
 		}
 	}
-	in := addressed(model.AddrDHCP, model.AddrSLAAC)
-	seed := func(string) (*model.Interface, []model.Gateway, error) { return in, nil, nil }
 	want := errors.New("no interface named eth9")
-	if _, err := seedSingle("eth9", func(string) (*model.Interface, []model.Gateway, error) { return nil, nil, want }, routes(nil, nil)); !errors.Is(err, want) {
-		t.Errorf("seed error = %v, want it passed on", err)
+	failing := func(string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error) {
+		return nil, nil, model.RoutedFamilies{}, want
 	}
-	broken := errors.New("list routes")
-	if _, err := seedSingle("eth0", seed, func() (map[string]netip.Addr, map[string]netip.Addr, error) { return nil, nil, broken }); !errors.Is(err, broken) {
-		t.Errorf("routes error = %v, want it passed on", err)
+	if _, err := seedSingle("eth9", failing); !errors.Is(err, want) {
+		t.Errorf("seed error = %v, want it passed on", err)
 	}
 }

@@ -181,7 +181,7 @@ func TestSeedInterfacePicksTheAddressThatRoutes(t *testing.T) {
 
 func TestSeedInterfaceRefusesALinkItCannotSeed(t *testing.T) {
 	t.Parallel()
-	if _, _, err := SeedInterface("ostiole-no-such-link"); err == nil {
+	if _, _, _, err := SeedInterface("ostiole-no-such-link"); err == nil {
 		t.Error("an interface that does not exist was seeded")
 	}
 }
@@ -210,14 +210,14 @@ func TestSeedInterfaceRefusesTheLinksSeedNetworkSkips(t *testing.T) {
 		{"tailscale0", "tailscale0 is a tun link, which keeps its own addresses"},
 		{"eth1", "eth1 is a port of br0, which carries the addresses"},
 	} {
-		in, gws, err := seedLink(links, gw4, nil, c.name)
-		if err == nil || err.Error() != c.want || in != nil || gws != nil {
-			t.Errorf("%s: seeded %+v %+v, err = %v, want %q", c.name, in, gws, err, c.want)
+		in, gws, routed, err := seedLink(links, gw4, nil, c.name)
+		if err == nil || err.Error() != c.want || in != nil || gws != nil || routed != (model.RoutedFamilies{}) {
+			t.Errorf("%s: seeded %+v %+v %+v, err = %v, want %q", c.name, in, gws, routed, err, c.want)
 		}
 	}
-	in, gws, err := seedLink(links, gw4, nil, "eth0")
-	if err != nil || in == nil || in.Name != "eth0" || len(gws) != 1 {
-		t.Errorf("eth0: %+v %+v %v, want it seeded with its gateway", in, gws, err)
+	in, gws, routed, err := seedLink(links, gw4, nil, "eth0")
+	if err != nil || in == nil || in.Name != "eth0" || len(gws) != 1 || routed != (model.RoutedFamilies{IPv4: true}) {
+		t.Errorf("eth0: %+v %+v %+v %v, want it seeded with its gateway and an IPv4 route", in, gws, routed, err)
 	}
 	// What SeedNetwork skips and SeedInterface refuses is one rule.
 	for _, l := range links[:5] {
@@ -225,8 +225,39 @@ func TestSeedInterfaceRefusesTheLinksSeedNetworkSkips(t *testing.T) {
 			t.Errorf("%s is not skipped", l.Name)
 		}
 	}
-	if _, _, err := seedLink(links, gw4, nil, "eth9"); err == nil || err.Error() != "no interface named eth9" {
+	if _, _, _, err := seedLink(links, gw4, nil, "eth9"); err == nil || err.Error() != "no interface named eth9" {
 		t.Errorf("a link that does not exist: %v", err)
+	}
+}
+
+// The families a link has a default route in are read from the routes the
+// seed was given, so a lease that came with no router is not taken for one
+// that has a way out.
+func TestSeedLinkSaysWhichFamiliesAreRouted(t *testing.T) {
+	t.Parallel()
+	links := []network.Link{{
+		Name: "eth0", Kind: "ethernet", MTU: 1500,
+		Addresses:        []string{"203.0.113.10/24", "2001:db8::10/64"},
+		DynamicAddresses: []string{"203.0.113.10/24", "2001:db8::10/64"},
+	}}
+	on4 := map[string]netip.Addr{"eth0": netip.MustParseAddr("203.0.113.1")}
+	on6 := map[string]netip.Addr{"eth0": netip.MustParseAddr("fe80::1")}
+	other := map[string]netip.Addr{"eth1": netip.MustParseAddr("203.0.113.1")}
+	for _, c := range []struct {
+		name   string
+		v4, v6 map[string]netip.Addr
+		want   model.RoutedFamilies
+	}{
+		{"IPv4 only", on4, nil, model.RoutedFamilies{IPv4: true}},
+		{"IPv6 only, with a lease that has no router", nil, on6, model.RoutedFamilies{IPv6: true}},
+		{"both", on4, on6, model.RoutedFamilies{IPv4: true, IPv6: true}},
+		{"a route on another link", other, nil, model.RoutedFamilies{}},
+		{"none", nil, nil, model.RoutedFamilies{}},
+	} {
+		in, _, routed, err := seedLink(links, c.v4, c.v6, "eth0")
+		if err != nil || in == nil || routed != c.want {
+			t.Errorf("%s: %+v %+v %v, want routed %+v", c.name, in, routed, err, c.want)
+		}
 	}
 }
 

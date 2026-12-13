@@ -1282,38 +1282,26 @@ type SingleSeed struct {
 // with no default route in a family it has an address in, which would leave
 // the router unreachable or without a way out.
 func SeedSingleLink(name string) (SingleSeed, error) {
-	return seedSingle(name, install.SeedInterface, network.DefaultRoutes)
-}
-
-// SeedSingle is SeedSingleLink without the families, for a caller that
-// leaves them to the link's addressing.
-func SeedSingle(name string) (*model.Interface, []model.Gateway, error) {
-	s, err := SeedSingleLink(name)
-	return s.Interface, s.Gateways, err
+	return seedSingle(name, install.SeedInterface)
 }
 
 func seedSingle(
 	name string,
-	seed func(string) (*model.Interface, []model.Gateway, error),
-	routes func() (v4, v6 map[string]netip.Addr, err error),
+	seed func(string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error),
 ) (SingleSeed, error) {
-	in, gateways, err := seed(name)
-	if err != nil {
-		return SingleSeed{}, err
-	}
-	v4, v6, err := routes()
+	in, gateways, routes, err := seed(name)
 	if err != nil {
 		return SingleSeed{}, err
 	}
 	addressed := func(m model.AddrMode) bool { return m != "" && m != model.AddrNone }
 	routed := model.RoutedFamilies{
-		IPv4: addressed(in.IPv4.Mode) && v4[name].IsValid(),
-		IPv6: addressed(in.IPv6.Mode) && v6[name].IsValid(),
+		IPv4: addressed(in.IPv4.Mode) && routes.IPv4,
+		IPv6: addressed(in.IPv6.Mode) && routes.IPv6,
 	}
 	switch {
 	case routed.IPv4 || routed.IPv6:
 		return SingleSeed{Interface: in, Gateways: gateways, Routed: routed}, nil
-	case v4[name].IsValid() || v6[name].IsValid():
+	case routes.IPv4 || routes.IPv6:
 		// The first configuration gives the link the addresses it has, so a
 		// route in the other family is one nothing sends traffic to.
 		return SingleSeed{}, fmt.Errorf("%s has a default route only in an address family it has no address in", name)

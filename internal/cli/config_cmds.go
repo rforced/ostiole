@@ -87,7 +87,7 @@ func readConfigFile(path string) (*model.Config, error) {
 
 // singleSeed reads the link a configuration without a LAN is built on. Tests
 // replace it.
-var singleSeed = server.SeedSingle
+var singleSeed = server.SeedSingleLink
 
 // allowLockoutHelp is what --allow-lockout says on each command that has it.
 const allowLockoutHelp = "go on when the management sources may cut off your SSH session, or when this shell cannot tell where the session comes from"
@@ -473,14 +473,15 @@ func initIsSingle(cmd *cobra.Command, o model.StarterOptions, dnsServers, source
 // initSingleConfig is the configuration of a router with one interface, the
 // way the link is addressed now.
 func initSingleConfig(o model.StarterOptions, dnsServers, sources []string) (*model.Config, error) {
-	in, gateways, err := singleSeed(o.WAN)
+	seed, err := singleSeed(o.WAN)
 	if err != nil {
 		return nil, err
 	}
 	cfg, err := model.StarterSingle(model.SingleOptions{
 		Hostname:          o.Hostname,
-		Interface:         *in,
-		Gateways:          gateways,
+		Interface:         *seed.Interface,
+		Gateways:          seed.Gateways,
+		Routed:            &seed.Routed,
 		WebPort:           o.WebPort,
 		SSHPasswords:      o.SSHPasswords,
 		DNSServers:        dnsServers,

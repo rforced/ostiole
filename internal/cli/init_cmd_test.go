@@ -8,24 +8,33 @@ import (
 	"testing"
 
 	"ostiole/internal/model"
+	"ostiole/internal/server"
 	"ostiole/internal/store"
 )
 
 // seedWith has init read this link instead of the router's, and run as in an
-// SSH login with no variable of its own. Tests that use it cannot run in
-// parallel. The names asked about are collected in asked.
+// SSH login with no variable of its own. The link has a default route in each
+// family it has an address in. Tests that use it cannot run in parallel. The
+// names asked about are collected in asked.
 func seedWith(t *testing.T, in model.Interface, gws []model.Gateway, err error) *[]string {
+	t.Helper()
+	addressed := func(m model.AddrMode) bool { return m != "" && m != model.AddrNone }
+	return seedRouted(t, in, gws, model.RoutedFamilies{IPv4: addressed(in.IPv4.Mode), IPv6: addressed(in.IPv6.Mode)}, err)
+}
+
+// seedRouted is seedWith for a link whose default routes are the ones given.
+func seedRouted(t *testing.T, in model.Interface, gws []model.Gateway, routed model.RoutedFamilies, err error) *[]string {
 	t.Helper()
 	t.Setenv("SSH_CONNECTION", "")
 	procWith(t, loginAbove())
 	asked := new([]string)
 	old := singleSeed
-	singleSeed = func(name string) (*model.Interface, []model.Gateway, error) {
+	singleSeed = func(name string) (server.SingleSeed, error) {
 		*asked = append(*asked, name)
 		if err != nil {
-			return nil, nil, err
+			return server.SingleSeed{}, err
 		}
-		return &in, gws, nil
+		return server.SingleSeed{Interface: &in, Gateways: gws, Routed: routed}, nil
 	}
 	t.Cleanup(func() { singleSeed = old })
 	return asked
@@ -173,6 +182,25 @@ func TestInitRefusals(t *testing.T) {
 				t.Errorf("a flag refusal read the link %v", *asked)
 			}
 		})
+	}
+}
+
+// The resolvers follow the families the seed saw routed, not the addressing
+// alone: a lease that came with no router does not make the IPv4 resolvers
+// reachable.
+func TestInitWithOneInterfacePicksResolversByTheRoutesTheSeedSaw(t *testing.T) {
+	in := model.Interface{
+		Name: "eth0", Enabled: true,
+		IPv4: model.IPv4{Mode: model.AddrDHCP},
+		IPv6: model.IPv6{Mode: model.AddrSLAAC},
+	}
+	seedRouted(t, in, nil, model.RoutedFamilies{IPv6: true}, nil)
+	out, err := runInit(t, t.TempDir(), "--wan", "eth0")
+	if err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	if want := "Quad9 (2620:fe::fe, 2620:fe::9), unencrypted"; !strings.Contains(out, want) {
+		t.Errorf("output lacks %q:\n%s", want, out)
 	}
 }
 

@@ -71,35 +71,36 @@ func seedSkipped(l network.Link) string {
 
 // SeedInterface describes one link by its live addresses, in the form
 // SeedNetwork gives each interface, with the gateways its default routes
-// make. It is an error when the link does not exist, is one SeedNetwork
-// skips, or carries no global address.
-func SeedInterface(name string) (*model.Interface, []model.Gateway, error) {
+// make, and says in which families it has a default route, from the same
+// reading of the routes. It is an error when the link does not exist, is one
+// SeedNetwork skips, or carries no global address.
+func SeedInterface(name string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error) {
 	links, err := network.Discover()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, model.RoutedFamilies{}, err
 	}
 	v4gw, v6gw, err := network.DefaultRoutes()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, model.RoutedFamilies{}, err
 	}
 	return seedLink(links, v4gw, v6gw, name)
 }
 
-func seedLink(links []network.Link, v4gw, v6gw map[string]netip.Addr, name string) (*model.Interface, []model.Gateway, error) {
+func seedLink(links []network.Link, v4gw, v6gw map[string]netip.Addr, name string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error) {
 	for _, l := range links {
 		if l.Name != name {
 			continue
 		}
 		if why := seedSkipped(l); why != "" {
-			return nil, nil, fmt.Errorf("%s is %s", name, why)
+			return nil, nil, model.RoutedFamilies{}, fmt.Errorf("%s is %s", name, why)
 		}
 		in, gws := seedInterface(l, v4gw[name], v6gw[name])
 		if in == nil {
-			return nil, nil, fmt.Errorf("%s carries no global address", name)
+			return nil, nil, model.RoutedFamilies{}, fmt.Errorf("%s carries no global address", name)
 		}
-		return in, gws, nil
+		return in, gws, model.RoutedFamilies{IPv4: v4gw[name].IsValid(), IPv6: v6gw[name].IsValid()}, nil
 	}
-	return nil, nil, fmt.Errorf("no interface named %s", name)
+	return nil, nil, model.RoutedFamilies{}, fmt.Errorf("no interface named %s", name)
 }
 
 // seedInterface describes one link the way it is addressed now, with a
