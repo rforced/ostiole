@@ -199,6 +199,7 @@ func TestSeedInterfaceRefusesTheLinksSeedNetworkSkips(t *testing.T) {
 		{Name: "lo", Kind: "loopback", Addresses: []string{"127.0.0.1/8", "2001:db8::1/128"}},
 		{Name: "wg0", Kind: "wireguard", Addresses: addr},
 		{Name: "ppp0", Kind: "ppp", Addresses: addr},
+		{Name: "tailscale0", Kind: "tun", Addresses: []string{"100.64.0.2/32", "fd7a:115c:a1e0::2/128"}},
 		{Name: "eth1", Kind: "ethernet", Master: "br0", Addresses: addr},
 		{Name: "eth0", Kind: "ethernet", MTU: 1500, Addresses: addr},
 	}
@@ -206,6 +207,7 @@ func TestSeedInterfaceRefusesTheLinksSeedNetworkSkips(t *testing.T) {
 		{"lo", "lo is a loopback link, which keeps its own addresses"},
 		{"wg0", "wg0 is a wireguard link, which keeps its own addresses"},
 		{"ppp0", "ppp0 is a ppp link, which keeps its own addresses"},
+		{"tailscale0", "tailscale0 is a tun link, which keeps its own addresses"},
 		{"eth1", "eth1 is a port of br0, which carries the addresses"},
 	} {
 		in, gws, err := seedLink(links, gw4, nil, c.name)
@@ -218,7 +220,7 @@ func TestSeedInterfaceRefusesTheLinksSeedNetworkSkips(t *testing.T) {
 		t.Errorf("eth0: %+v %+v %v, want it seeded with its gateway", in, gws, err)
 	}
 	// What SeedNetwork skips and SeedInterface refuses is one rule.
-	for _, l := range links[:4] {
+	for _, l := range links[:5] {
 		if seedSkipped(l) == "" {
 			t.Errorf("%s is not skipped", l.Name)
 		}

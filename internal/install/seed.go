@@ -21,9 +21,10 @@ import (
 
 // seedSkip are the link kinds a handover has no business rendering:
 // whatever made them keeps their addresses, and networkd would strip
-// what it found. Everything else is fair game, including the veth and
-// tap devices a container has instead of an interface.
-var seedSkip = map[string]bool{"loopback": true, "wireguard": true, "ppp": true}
+// what it found. A tun device is a daemon's, such as Tailscale's or
+// OpenVPN's. Everything else is fair game, including the veth devices a
+// container has instead of an interface.
+var seedSkip = map[string]bool{"loopback": true, "wireguard": true, "ppp": true, "tun": true}
 
 // SeedNetwork builds a configuration from the router's live addressing,
 // one interface per link that carries a global address. It is never
