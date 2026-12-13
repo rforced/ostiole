@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -670,6 +671,50 @@ func TestProxyRefusalComesLast(t *testing.T) {
 	policies := conf.Apps.HTTP.Servers["https"].TLSConnPolicies
 	if n := len(policies); n == 0 || len(policies[n-1]) != 1 || policies[n-1]["drop"] != true {
 		t.Errorf("TLS policies %v, want a drop for anything last", policies)
+	}
+}
+
+// Caddy picks the hybrid key exchange whenever its connection policy names
+// no curves, and the render names none. A policy that listed curves
+// without the hybrid, or capped the protocol below TLS 1.3, would turn it
+// off for every site.
+func TestProxyRenderLeavesTheHybridOffered(t *testing.T) {
+	t.Parallel()
+	for _, http3 := range []bool{true, false} {
+		cfg := loadConfig(t, "testdata/proxy.json")
+		cfg.Services.Proxy.HTTP3 = http3
+		files, err := (&Proxy{Dir: "/etc/ostiole/proxy"}).Render(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var conf struct {
+			Apps struct {
+				HTTP struct {
+					Servers map[string]struct {
+						TLSConnPolicies []map[string]any `json:"tls_connection_policies"`
+					} `json:"servers"`
+				} `json:"http"`
+			} `json:"apps"`
+		}
+		if err := json.Unmarshal([]byte(files[proxyConfName]), &conf); err != nil {
+			t.Fatal(err)
+		}
+		sites := 0
+		for _, pol := range conf.Apps.HTTP.Servers["https"].TLSConnPolicies {
+			if pol["drop"] == true {
+				continue
+			}
+			sites++
+			if curves, _ := pol["curves"].([]any); len(curves) > 0 && !slices.Contains(curves, any("x25519mlkem768")) {
+				t.Errorf("http3 %v: a policy names curves without the hybrid: %v", http3, curves)
+			}
+			if limit, ok := pol["protocol_max"]; ok && limit != "tls1.3" {
+				t.Errorf("http3 %v: a policy caps the protocol at %v, below what the hybrid needs", http3, limit)
+			}
+		}
+		if sites == 0 {
+			t.Errorf("http3 %v: no policy but the drop, so nothing was checked", http3)
+		}
 	}
 }
 
