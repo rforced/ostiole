@@ -42,16 +42,25 @@ func logins(t *testing.T, rig *pkgRig) []audit.Event {
 // the time it fails.
 func TestTailscaleLoginIsAuditedWhateverItsOutcome(t *testing.T) {
 	t.Parallel()
-	t.Run("started", func(t *testing.T) {
+	t.Run("signed in with a key", func(t *testing.T) {
 		t.Parallel()
-		rig := loginRig(t, &tsCLI{status: tsRunningStatus, stream: `{"AuthURL":"https://login.tailscale.com/a/abc"}` + "\n"})
-		rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
+		hold := make(chan struct{})
+		release := sync.OnceFunc(func() { close(hold) })
+		t.Cleanup(release)
+		cli := &tsCLI{status: tsRunningStatus, stream: `{"BackendState":"Running"}` + "\n", hold: hold}
+		rig := loginRig(t, cli)
+		rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{"authKey": "tskey-x"})
 		if rec.Code != http.StatusOK {
 			t.Fatalf("login: %d %s", rec.Code, rec.Body)
 		}
 		got := logins(t, rig)
 		if len(got) != 1 || got[0].Detail != "" || got[0].By.Name != "alice" {
 			t.Errorf("audit = %+v, want one entry by alice with no detail", got)
+		}
+		release()
+		cli.loginEnded(t)
+		if got := logins(t, rig); len(got) != 1 {
+			t.Errorf("audit = %+v, want the one entry", got)
 		}
 	})
 	t.Run("refused by tailscale", func(t *testing.T) {
@@ -87,6 +96,46 @@ func TestTailscaleLoginIsAuditedWhateverItsOutcome(t *testing.T) {
 			t.Errorf("a login that never reached tailscale up was audited: %+v", got)
 		}
 	})
+}
+
+// A login that needs a browser is in the log once, when up has exited: signed
+// in, or why not, and never "signed in" for a link nobody opened.
+func TestTailscaleBrowserLoginIsAuditedWhenItEnds(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		upErr  error
+		detail string
+	}{
+		"signed in": {nil, ""},
+		"gave up":   {errors.New("timeout waiting for Tailscale service to enter a Running state"), "error: timeout waiting for Tailscale service to enter a Running state"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			hold := make(chan struct{})
+			release := sync.OnceFunc(func() { close(hold) })
+			t.Cleanup(release)
+			cli := &tsCLI{
+				status: tsRunningStatus,
+				stream: `{"AuthURL":"https://login.tailscale.com/a/abc"}` + "\n",
+				hold:   hold,
+				upErr:  tc.upErr,
+			}
+			rig := loginRig(t, cli)
+			rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("login: %d %s", rec.Code, rec.Body)
+			}
+			if got := logins(t, rig); len(got) != 0 {
+				t.Errorf("audit = %+v while the link waits, want nothing yet", got)
+			}
+			release()
+			cli.loginEnded(t)
+			got := logins(t, rig)
+			if len(got) != 1 || got[0].Detail != tc.detail || got[0].By.Name != "alice" {
+				t.Errorf("audit = %+v, want one entry by alice with detail %q", got, tc.detail)
+			}
+		})
+	}
 }
 
 // A key pasted with a space or a line break round it is the key: up is given it

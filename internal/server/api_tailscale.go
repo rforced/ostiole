@@ -220,7 +220,13 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	// up must not take the attempt with it.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Minute)
 	url, done, err := a.tsClient.Login(ctx, tailscale.UpArgs(settings, exitNode), settings.LoginServer, authKey)
-	a.record(r, audit.TailscaleLogin, "", loginDetail(err))
+	// A login that needs a browser has only begun; it is recorded once up has
+	// exited, signed in or not.
+	browser := err == nil && url != ""
+	by := a.actor(r)
+	if !browser {
+		a.audit.Add(audit.Event{Action: audit.TailscaleLogin, By: by, Detail: loginDetail(err)})
+	}
 	if done == nil {
 		cancel()
 		return err
@@ -228,6 +234,9 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	go func() {
 		defer cancel()
 		upErr := <-done
+		if browser {
+			a.audit.Add(audit.Event{Action: audit.TailscaleLogin, By: by, Detail: loginDetail(upErr)})
+		}
 		if err == nil && upErr != nil {
 			slog.Warn("tailscale login", "err", upErr)
 		}
@@ -241,8 +250,8 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// loginDetail is what the audit log says of a login attempt: nothing when it
-// started, "error: " and the first line of why when it did not. Login has
+// loginDetail is what the audit log says of a login: nothing when it signed
+// the router in, "error: " and the first line of why when it did not. Login has
 // struck the key out of its errors.
 func loginDetail(err error) string {
 	if err == nil {

@@ -98,8 +98,8 @@ const (
 	Backup            = "backup"        // Detail: "with accounts" or "without secrets"
 	RemoteDelete      = "remote-delete" // Target: the copy
 	RemoteDeleteAll   = "remote-delete-all"
-	Capture           = "capture" // Target: the interface
-	TailscaleLogin    = "tailscale-login"
+	Capture           = "capture"         // Target: the interface
+	TailscaleLogin    = "tailscale-login" // Detail: empty once signed in, or "error: " and why not; a login that needs a browser is recorded when it ends
 	TailscaleLogout   = "tailscale-logout"
 	TailscaleInstall  = "tailscale-install"  // Actor: the router; Target: who made the apply that ordered it; Detail: "ok", or "error: " and why not
 	TailscaleRemove   = "tailscale-remove"   // Actor: the router; Target: as above; Detail: the logout's word ("ok", "skipped", "not attempted", "failed: " and why), or "error: " and why the removal failed
