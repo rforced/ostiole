@@ -77,6 +77,34 @@ func TestAnUpdateOrCheckOfOneProcessKeepsOutTheOther(t *testing.T) {
 	}
 }
 
+// A check of a shell's, and an update before its unit has started, show nothing
+// but the lock. Busy asks it, and lets go at once.
+func TestBusyAsksTheLockOfOtherProcesses(t *testing.T) {
+	m, run := jobManager(t, jobGuard...)
+	s := shellManager(t, m, run)
+	if m.Busy(t.Context()) {
+		t.Fatal("busy with nothing running")
+	}
+	if err := s.begin(false); err != nil {
+		t.Fatal(err)
+	}
+	if !m.Busy(t.Context()) {
+		t.Error("not busy beside a shell's check")
+	}
+	s.end()
+	if m.Busy(t.Context()) {
+		t.Error("busy once the shell is done")
+	}
+	unlock, err := s.lockPackageManager()
+	if err != nil {
+		t.Fatalf("Busy kept the lock: %v", err)
+	}
+	unlock()
+	if m.Busy(t.Context()) {
+		t.Error("busy with the lock free again")
+	}
+}
+
 // The unit of a job is not there until its start has been queued, so until
 // then the claim is held with the lock; after it, the unit is what shows.
 func TestAJobClaimKeepsOutOtherProcessesUntilItsUnitStarted(t *testing.T) {

@@ -213,7 +213,8 @@ func (m *Manager) JobActive(ctx context.Context, unit string) bool {
 }
 
 // Busy reports whether an update, a check, a job or a guarded unit holds the
-// package manager.
+// package manager, here or in another process: a check or the start of an
+// update of a shell's has no unit to show, only the lock.
 func (m *Manager) Busy(ctx context.Context) bool {
 	m.mu.Lock()
 	held := m.running || len(m.jobs) > 0
@@ -221,8 +222,13 @@ func (m *Manager) Busy(ctx context.Context) bool {
 	if held {
 		return true
 	}
-	if m.updateUnitActive(ctx) {
+	if m.updateUnitActive(ctx) || m.guardActive(ctx) {
 		return true
 	}
-	return m.guardActive(ctx)
+	// Any other lock error is the claims' to report; Busy only asks.
+	unlock, err := m.lockPackageManager()
+	if unlock != nil {
+		unlock()
+	}
+	return errors.Is(err, errLockHeld)
 }
