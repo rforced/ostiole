@@ -48,9 +48,13 @@ func zeroPrefix(s string) bool {
 	return err == nil && p.Bits() == 0
 }
 
+// routerAddrs are the addresses of the enabled interfaces.
 func routerAddrs(cfg *model.Config) []netip.Addr {
 	var out []netip.Addr
 	for _, in := range cfg.Interfaces {
+		if !in.Enabled {
+			continue
+		}
 		for _, s := range []string{in.IPv4.Address, in.IPv6.Address} {
 			if p, err := netip.ParsePrefix(s); err == nil {
 				out = append(out, p.Addr())

@@ -196,3 +196,17 @@ func TestCheckForward(t *testing.T) {
 		}
 	}
 }
+
+func TestRouterAddressesAreThoseOfEnabledInterfaces(t *testing.T) {
+	t.Parallel()
+	cfg := router()
+	cfg.Interfaces[0].Enabled = false
+	d := model.Endpoint{Addresses: []string{"192.0.2.1"}}
+	if NamesRouter(cfg, InConfig(cfg), d) || CoversRouter(cfg, InConfig(cfg), d) {
+		t.Error("the address of an interface that is off names the router")
+	}
+	cfg.Interfaces[0].Enabled = true
+	if !NamesRouter(cfg, InConfig(cfg), d) {
+		t.Error("the address of an interface that is on does not name the router")
+	}
+}
