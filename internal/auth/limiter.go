@@ -1,10 +1,13 @@
 package auth
 
 import (
+	"container/list"
 	"encoding/json"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,10 +23,13 @@ import (
 // the account that signed in. Holding one account buys no extra guesses at
 // another, from one address or from many.
 const (
-	MaxFailures    = 5
-	MaxFailuresAll = 30
-	FailureWindow  = 15 * time.Minute
-	TrustedFor     = 30 * 24 * time.Hour
+	MaxFailures       = 5
+	MaxFailuresAll    = 30
+	FailureWindow     = 15 * time.Minute
+	TrustedFor        = 30 * 24 * time.Hour
+	hitsTableMax      = 10000
+	trustedPerNameMax = 64
+	limiterSweepEvery = time.Minute
 )
 
 // SignInsFile keeps when each name last signed in from each address, so a
@@ -34,12 +40,25 @@ const SignInsFile = "signins.json"
 type limiter struct {
 	mu   sync.Mutex
 	hits map[string]*bucket
-	all  bucket
-	// trusted is when each name last signed in, by address.
-	trusted map[string]map[string]time.Time
-	now     func() time.Time
+	// hitsOrder holds all buckets in hits by window start, oldest first;
+	// open holds only the unblocked ones in the same order so eviction
+	// never lifts a block.
+	hitsOrder *list.List
+	open      *list.List
+	hitsSwept time.Time
+	maxHits   int
+	all       bucket
+	// trusted is when each name last signed in, by address; trustedByName
+	// indexes the same entries by name so each account's cap is enforced
+	// without evicting another account's trust.
+	trusted           map[string]map[string]time.Time
+	trustedByName     map[string]map[string]time.Time
+	trustedSwept      time.Time
+	maxTrustedPerName int
+	now               func() time.Time
 	// path keeps trusted across a restart; empty keeps it in memory.
-	path string
+	path      string
+	persistMu sync.Mutex
 }
 
 // signInsFile drops the "addresses" of older releases, which named no
@@ -49,17 +68,29 @@ type signInsFile struct {
 }
 
 type bucket struct {
+	key      string
 	failures int
 	start    time.Time
 	// names counts failures by the name typed, for the first MaxFailures
 	// names an account could hold. A failure it leaves out stays in failures
 	// and is never forgiven.
-	names map[string]int
+	names     map[string]int
+	orderElem *list.Element
+	openElem  *list.Element
 }
 
 // newLimiter keeps its sign-ins in dir, or in memory when dir is empty.
 func newLimiter(dir string, now func() time.Time) *limiter {
-	l := &limiter{hits: map[string]*bucket{}, trusted: map[string]map[string]time.Time{}, now: now}
+	l := &limiter{
+		hits:              map[string]*bucket{},
+		hitsOrder:         list.New(),
+		open:              list.New(),
+		maxHits:           hitsTableMax,
+		trusted:           map[string]map[string]time.Time{},
+		trustedByName:     map[string]map[string]time.Time{},
+		maxTrustedPerName: trustedPerNameMax,
+		now:               now,
+	}
 	if dir != "" {
 		l.path = filepath.Join(dir, SignInsFile)
 	}
@@ -83,29 +114,116 @@ func (l *limiter) load() {
 		return
 	}
 	now := l.now()
+	type pair struct {
+		key string
+		at  time.Time
+	}
+	byName := map[string][]pair{}
 	for key, names := range f.SignIns {
+		for name, at := range names {
+			if usernameRe.MatchString(name) && now.Sub(at) <= TrustedFor {
+				byName[name] = append(byName[name], pair{key: key, at: at})
+			}
+		}
+	}
+	for name, entries := range byName {
+		slices.SortFunc(entries, func(a, b pair) int {
+			if c := a.at.Compare(b.at); c != 0 {
+				return c
+			}
+			return strings.Compare(a.key, b.key)
+		})
+		if l.maxTrustedPerName > 0 && len(entries) > l.maxTrustedPerName {
+			entries = entries[len(entries)-l.maxTrustedPerName:]
+		}
+		keys := make(map[string]time.Time, len(entries))
+		for _, e := range entries {
+			if l.trusted[e.key] == nil {
+				l.trusted[e.key] = map[string]time.Time{}
+			}
+			l.trusted[e.key][name] = e.at
+			keys[e.key] = e.at
+		}
+		l.trustedByName[name] = keys
+	}
+}
+
+func (l *limiter) trustLocked(key, username string, at time.Time) {
+	l.pruneTrustedLocked(at)
+	if l.trusted[key] == nil {
+		l.trusted[key] = map[string]time.Time{}
+	}
+	l.trusted[key][username] = at
+	if l.trustedByName[username] == nil {
+		l.trustedByName[username] = map[string]time.Time{}
+	}
+	l.trustedByName[username][key] = at
+	l.trimNameLocked(username, at)
+}
+
+func (l *limiter) trimNameLocked(name string, now time.Time) {
+	keys := l.trustedByName[name]
+	if l.maxTrustedPerName <= 0 || len(keys) <= l.maxTrustedPerName {
+		return
+	}
+	for k, at := range keys {
+		if now.Sub(at) > TrustedFor {
+			l.dropTrustPairLocked(k, name)
+		}
+	}
+	for len(keys) > l.maxTrustedPerName {
+		var oldestKey string
+		var oldestAt time.Time
+		first := true
+		for k, at := range keys {
+			if first || at.Before(oldestAt) || (at.Equal(oldestAt) && k < oldestKey) {
+				oldestKey, oldestAt, first = k, at, false
+			}
+		}
+		l.dropTrustPairLocked(oldestKey, name)
+	}
+}
+
+func (l *limiter) pruneTrustedLocked(now time.Time) {
+	if !l.trustedSwept.IsZero() && now.Sub(l.trustedSwept) < limiterSweepEvery {
+		return
+	}
+	l.trustedSwept = now
+	for key, names := range l.trusted {
 		for name, last := range names {
-			if usernameRe.MatchString(name) && now.Sub(last) <= TrustedFor {
-				l.trust(key, name, last)
+			if now.Sub(last) > TrustedFor {
+				l.dropTrustPairLocked(key, name)
 			}
 		}
 	}
 }
 
-func (l *limiter) trust(key, username string, at time.Time) {
-	if l.trusted[key] == nil {
-		l.trusted[key] = map[string]time.Time{}
+func (l *limiter) dropTrustPairLocked(key, name string) {
+	if names := l.trusted[key]; names != nil {
+		delete(names, name)
+		if len(names) == 0 {
+			delete(l.trusted, key)
+		}
 	}
-	l.trusted[key][username] = at
+	if keys := l.trustedByName[name]; keys != nil {
+		delete(keys, key)
+		if len(keys) == 0 {
+			delete(l.trustedByName, name)
+		}
+	}
 }
 
-// persist writes the sign-ins out, with the lock held. Like the
-// sessions it is best effort: a sign-in does not fail over a full disk.
+// persist writes the sign-ins out. persistMu serialises disk writes so a slower
+// write cannot overwrite a newer state, while l.mu is held only to marshal.
 func (l *limiter) persist() {
 	if l.path == "" {
 		return
 	}
+	l.persistMu.Lock()
+	defer l.persistMu.Unlock()
+	l.mu.Lock()
 	raw, err := json.Marshal(signInsFile{SignIns: l.trusted})
+	l.mu.Unlock()
 	if err != nil {
 		return
 	}
@@ -172,12 +290,38 @@ func (l *limiter) bucketFullLocked(key string) bool {
 	now := l.now()
 	if b, ok := l.hits[key]; ok {
 		if now.Sub(b.start) > FailureWindow {
-			delete(l.hits, key)
+			l.dropHitLocked(b)
 		} else if b.failures >= MaxFailures {
 			return true
 		}
 	}
 	return false
+}
+
+func (l *limiter) dropHitLocked(b *bucket) {
+	delete(l.hits, b.key)
+	if b.orderElem != nil {
+		l.hitsOrder.Remove(b.orderElem)
+		b.orderElem = nil
+	}
+	if b.openElem != nil {
+		l.open.Remove(b.openElem)
+		b.openElem = nil
+	}
+}
+
+func (l *limiter) sweepHitsLocked(now time.Time) {
+	if !l.hitsSwept.IsZero() && now.Sub(l.hitsSwept) < limiterSweepEvery {
+		return
+	}
+	l.hitsSwept = now
+	for el := l.hitsOrder.Front(); el != nil; el = l.hitsOrder.Front() {
+		b := el.Value.(*bucket)
+		if now.Sub(b.start) <= FailureWindow {
+			return
+		}
+		l.dropHitLocked(b)
+	}
 }
 
 func (l *limiter) floodLocked() bool {
@@ -195,19 +339,44 @@ func (l *limiter) failure(remote, username string) bool {
 		l.all = bucket{start: now}
 	}
 	l.all.failures++
-	if len(l.hits) > 10000 {
-		for k, b := range l.hits {
-			if now.Sub(b.start) > FailureWindow {
-				delete(l.hits, k)
+
+	b, ok := l.hits[key]
+	switch {
+	case ok && now.Sub(b.start) <= FailureWindow:
+		b.failures++
+		if b.failures >= MaxFailures && b.openElem != nil {
+			l.open.Remove(b.openElem)
+			b.openElem = nil
+		}
+	case ok:
+		b.failures = 1
+		b.start = now
+		b.names = map[string]int{}
+		l.hitsOrder.MoveToBack(b.orderElem)
+		if b.openElem != nil {
+			l.open.MoveToBack(b.openElem)
+		} else {
+			b.openElem = l.open.PushBack(b)
+		}
+	default:
+		l.sweepHitsLocked(now)
+		if l.maxHits > 0 && len(l.hits) >= l.maxHits {
+			if front := l.hitsOrder.Front(); front != nil && now.Sub(front.Value.(*bucket).start) > FailureWindow {
+				l.dropHitLocked(front.Value.(*bucket))
+			} else if open := l.open.Front(); open != nil {
+				l.dropHitLocked(open.Value.(*bucket))
+			} else {
+				// Every slot holds a live block; refuse to track the new key
+				// rather than lifting an existing block. l.all still counts it
+				// for the flood guard.
+				return l.blockedLocked(key, username)
 			}
 		}
-	}
-	b, ok := l.hits[key]
-	if !ok || now.Sub(b.start) > FailureWindow {
-		b = &bucket{start: now, names: map[string]int{}}
+		b = &bucket{key: key, failures: 1, start: now, names: map[string]int{}}
+		b.orderElem = l.hitsOrder.PushBack(b)
+		b.openElem = l.open.PushBack(b)
 		l.hits[key] = b
 	}
-	b.failures++
 	if _, held := b.names[username]; usernameRe.MatchString(username) && (held || len(b.names) < MaxFailures) {
 		b.names[username]++
 	}
@@ -221,8 +390,8 @@ func (l *limiter) failure(remote, username string) bool {
 func (l *limiter) admit(remote, username string) bool {
 	key := limitKey(remote)
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.blockedLocked(key, username) {
+		l.mu.Unlock()
 		return false
 	}
 	now := l.now()
@@ -230,23 +399,16 @@ func (l *limiter) admit(remote, username string) bool {
 		b.failures -= b.names[username]
 		delete(b.names, username)
 		if b.failures <= 0 {
-			delete(l.hits, key)
+			l.dropHitLocked(b)
 		}
 	}
-	if len(l.trusted) > 1000 {
-		for k, names := range l.trusted {
-			for name, last := range names {
-				if now.Sub(last) > TrustedFor {
-					delete(names, name)
-				}
-			}
-			if len(names) == 0 {
-				delete(l.trusted, k)
-			}
-		}
-	}
+	persist := false
 	if usernameRe.MatchString(username) {
-		l.trust(key, username, now)
+		l.trustLocked(key, username, now)
+		persist = true
+	}
+	l.mu.Unlock()
+	if persist {
 		l.persist()
 	}
 	return true
@@ -260,24 +422,40 @@ func (l *limiter) moveName(from, to string) {
 		return
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	changed := false
-	for key, names := range l.trusted {
-		last, had := names[from]
-		_, stale := names[to]
-		if !had && !stale {
-			continue
-		}
-		changed = true
-		delete(names, from)
-		delete(names, to)
-		if had && to != "" {
-			names[to] = last
-		}
-		if len(names) == 0 {
-			delete(l.trusted, key)
+	if to != "" {
+		if stale := l.trustedByName[to]; len(stale) > 0 {
+			changed = true
+			delete(l.trustedByName, to)
+			for k := range stale {
+				if names := l.trusted[k]; names != nil {
+					delete(names, to)
+					if len(names) == 0 {
+						delete(l.trusted, k)
+					}
+				}
+			}
 		}
 	}
+	if carried := l.trustedByName[from]; len(carried) > 0 {
+		changed = true
+		delete(l.trustedByName, from)
+		for k, last := range carried {
+			if names := l.trusted[k]; names != nil {
+				delete(names, from)
+				if to != "" {
+					names[to] = last
+				} else if len(names) == 0 {
+					delete(l.trusted, k)
+				}
+			}
+		}
+		if to != "" {
+			l.trustedByName[to] = carried
+			l.trimNameLocked(to, l.now())
+		}
+	}
+	l.mu.Unlock()
 	if changed {
 		l.persist()
 	}

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -542,5 +543,232 @@ func TestOfflineAccountsLeaveTheSignInsFileAlone(t *testing.T) {
 	s.limiter.moveName("carol", "dave")
 	if _, err := os.Stat(filepath.Join(dir, SignInsFile)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("signins.json: %v, want none written", err)
+	}
+}
+
+func TestLimiterHitsCapAndFloodGuard(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	l := newLimiter("", func() time.Time { return now })
+	l.maxHits = 8
+
+	for i := range 200 {
+		l.failure(fmt.Sprintf("2001:db8:1:%x::1", i), "admin")
+	}
+	if len(l.hits) > l.maxHits {
+		t.Errorf("hits len = %d, want <= %d", len(l.hits), l.maxHits)
+	}
+	if l.hitsOrder.Len() != len(l.hits) || l.open.Len() != len(l.hits) {
+		t.Errorf("list lengths out of sync: hits=%d order=%d open=%d", len(l.hits), l.hitsOrder.Len(), l.open.Len())
+	}
+	if !l.blocked("198.51.100.1") {
+		t.Error("flood guard did not block a stranger after bounded-table flood")
+	}
+}
+
+func TestLimiterBlockedKeySurvivesFlood(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	l := newLimiter("", func() time.Time { return now })
+	l.maxHits = 4
+
+	const attacker = "192.0.2.10"
+	for range MaxFailures {
+		l.failure(attacker, "admin")
+	}
+	for i := range 50 {
+		l.failure(fmt.Sprintf("2001:db8:2:%x::1", i), "admin")
+	}
+	if len(l.hits) != l.maxHits {
+		t.Errorf("hits len = %d, want %d", len(l.hits), l.maxHits)
+	}
+	// Trust attacker for admin so only its own bucket can block it.
+	l.mu.Lock()
+	l.trustLocked(attacker, "admin", now)
+	l.mu.Unlock()
+	if !l.blockedFor(attacker, "admin") {
+		t.Error("blocked key was evicted by a flood of new keys")
+	}
+
+	blockedKeys := []string{attacker, "192.0.2.11", "192.0.2.12", "192.0.2.13"}
+	for _, k := range blockedKeys[1:] {
+		for range MaxFailures {
+			l.failure(k, "admin")
+		}
+		l.mu.Lock()
+		l.trustLocked(k, "admin", now)
+		l.mu.Unlock()
+	}
+	if l.open.Len() != 0 {
+		t.Fatalf("open len = %d, want 0 when all slots are blocked", l.open.Len())
+	}
+	allBefore := l.all.failures
+	l.failure("192.0.2.99", "admin")
+	if len(l.hits) != l.maxHits {
+		t.Errorf("hits len = %d, want %d", len(l.hits), l.maxHits)
+	}
+	if _, tracked := l.hits["192.0.2.99"]; tracked {
+		t.Error("new key was tracked when every slot held a live block")
+	}
+	if l.all.failures != allBefore+1 {
+		t.Errorf("l.all.failures = %d, want %d", l.all.failures, allBefore+1)
+	}
+	for _, k := range blockedKeys {
+		if !l.blockedFor(k, "admin") {
+			t.Errorf("blocked key %s lost its block", k)
+		}
+	}
+}
+
+func TestLimiterSweepsExpiredHits(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	l := newLimiter("", func() time.Time { return now })
+	l.maxHits = 10
+
+	for range MaxFailures {
+		l.failure("192.0.2.1", "admin")
+	}
+	l.failure("192.0.2.2", "admin")
+
+	now = now.Add(2 * time.Minute)
+	l.failure("192.0.2.3", "admin")
+
+	now = now.Add(FailureWindow - time.Minute)
+	l.failure("192.0.2.4", "admin")
+	if len(l.hits) != 2 || l.hitsOrder.Len() != 2 || l.open.Len() != 2 {
+		t.Fatalf("after first sweep: hits=%d order=%d open=%d, want 2", len(l.hits), l.hitsOrder.Len(), l.open.Len())
+	}
+	if _, ok := l.hits["192.0.2.1"]; ok {
+		t.Error("expired blocked key was not swept")
+	}
+	if _, ok := l.hits["192.0.2.2"]; ok {
+		t.Error("expired unblocked key was not swept")
+	}
+
+	t0 := time.Date(2026, 6, 1, 13, 0, 0, 0, time.UTC)
+	clock := t0
+	l2 := newLimiter("", func() time.Time { return clock })
+	l2.failure("198.51.100.1", "admin")
+	clock = t0.Add(FailureWindow - 30*time.Second)
+	l2.failure("198.51.100.2", "admin")
+	clock = t0.Add(FailureWindow + 10*time.Second)
+	l2.failure("198.51.100.3", "admin")
+	if _, ok := l2.hits["198.51.100.1"]; !ok {
+		t.Error("sweep ran before limiterSweepEvery elapsed")
+	}
+	clock = t0.Add(FailureWindow + 40*time.Second)
+	l2.failure("198.51.100.4", "admin")
+	if _, ok := l2.hits["198.51.100.1"]; ok {
+		t.Error("expired entry survived after limiterSweepEvery elapsed")
+	}
+}
+
+func TestLimiterTrustedPerNameCap(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	l := newLimiter("", func() time.Time { return now })
+
+	const adminAddr = "192.0.2.1"
+	l.admit(adminAddr, "admin")
+	for i := range 1000 {
+		now = now.Add(time.Second)
+		l.admit(fmt.Sprintf("2001:db8:1:%x::1", i), "viewer")
+	}
+	if len(l.trustedByName["viewer"]) != trustedPerNameMax {
+		t.Fatalf("viewer trusted len = %d, want %d", len(l.trustedByName["viewer"]), trustedPerNameMax)
+	}
+	if _, ok := l.trusted[adminAddr]["admin"]; !ok {
+		t.Fatal("viewer sign-ins evicted admin's trusted address")
+	}
+	for i := range MaxFailuresAll {
+		l.failure(fmt.Sprintf("2001:db8:2:%x::1", i), "admin")
+	}
+	if l.blockedFor(adminAddr, "admin") {
+		t.Error("admin was blocked during a flood after viewer sign-ins")
+	}
+
+	l2 := newLimiter("", func() time.Time { return now })
+	t0 := now
+	for i := range trustedPerNameMax {
+		now = t0.Add(time.Duration(i) * time.Second)
+		l2.admit(fmt.Sprintf("2001:db8:3:%x::1", i), "alice")
+	}
+	now = t0.Add(time.Duration(trustedPerNameMax) * time.Second)
+	l2.admit("2001:db8:3:0::1", "alice")
+	now = now.Add(time.Second)
+	l2.admit("2001:db8:3:ffff::1", "alice")
+	if len(l2.trustedByName["alice"]) != trustedPerNameMax || len(l2.trusted) != trustedPerNameMax {
+		t.Fatalf("alice trusted len=%d map=%d, want %d", len(l2.trustedByName["alice"]), len(l2.trusted), trustedPerNameMax)
+	}
+	if _, ok := l2.trusted["2001:db8:3:1::/64"]; ok {
+		t.Error("alice's oldest address 2001:db8:3:1::/64 was not evicted")
+	}
+	if _, ok := l2.trusted["2001:db8:3::/64"]; !ok {
+		t.Error("alice's refreshed address 2001:db8:3::/64 was evicted")
+	}
+
+	now = now.Add(TrustedFor + time.Second)
+	l2.admit("192.0.2.5", "alice")
+	if len(l2.trusted) != 1 || len(l2.trustedByName["alice"]) != 1 {
+		t.Errorf("expired trusted entries were not pruned: map=%d byName=%d", len(l2.trusted), len(l2.trustedByName["alice"]))
+	}
+
+	dir := t.TempDir()
+	signIns := make(map[string]map[string]time.Time, trustedPerNameMax+10)
+	for i := range trustedPerNameMax + 5 {
+		key := fmt.Sprintf("2001:db8:9:%x::/64", i)
+		signIns[key] = map[string]time.Time{
+			"admin":  now.Add(-time.Duration(trustedPerNameMax+5-i) * time.Second),
+			"viewer": now.Add(-time.Duration(trustedPerNameMax+5-i) * time.Second),
+		}
+	}
+	raw, err := json.Marshal(signInsFile{SignIns: signIns})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, SignInsFile), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := newLimiter(dir, func() time.Time { return now })
+	for _, name := range []string{"admin", "viewer"} {
+		if len(reloaded.trustedByName[name]) != trustedPerNameMax {
+			t.Fatalf("reloaded %s len = %d, want %d", name, len(reloaded.trustedByName[name]), trustedPerNameMax)
+		}
+		if _, ok := reloaded.trusted["2001:db8:9:0::/64"][name]; ok {
+			t.Errorf("oldest loaded key survived cap for %s", name)
+		}
+		newestKey := fmt.Sprintf("2001:db8:9:%x::/64", trustedPerNameMax+4)
+		if _, ok := reloaded.trusted[newestKey][name]; !ok {
+			t.Errorf("newest loaded key %s was dropped for %s", newestKey, name)
+		}
+	}
+
+	l3 := newLimiter("", func() time.Time { return now })
+	for i := range 5 {
+		now = now.Add(time.Second)
+		l3.admit(fmt.Sprintf("2001:db8:a:%x::1", i), "bob")
+	}
+	l3.admit("198.51.100.9", "carol")
+	l3.maxTrustedPerName = 3
+	l3.moveName("bob", "carol")
+	if len(l3.trustedByName["bob"]) != 0 {
+		t.Errorf("bob kept trust after rename: %v", l3.trustedByName["bob"])
+	}
+	if _, ok := l3.trusted["198.51.100.9"]; ok {
+		t.Error("carol kept its pre-rename trust")
+	}
+	if len(l3.trustedByName["carol"]) != 3 || len(l3.trusted) != 3 {
+		t.Fatalf("carol trusted len=%d map=%d, want 3", len(l3.trustedByName["carol"]), len(l3.trusted))
+	}
+	for _, dropped := range []string{"2001:db8:a:0::/64", "2001:db8:a:1::/64"} {
+		if _, ok := l3.trusted[dropped]; ok {
+			t.Errorf("oldest moved key %s survived cap", dropped)
+		}
+	}
+	for _, kept := range []string{"2001:db8:a:2::/64", "2001:db8:a:3::/64", "2001:db8:a:4::/64"} {
+		if _, ok := l3.trusted[kept]["carol"]; !ok {
+			t.Errorf("newest moved key %s missing after rename", kept)
+		}
 	}
 }

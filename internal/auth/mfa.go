@@ -621,7 +621,7 @@ func (s *Service) FailPending(token, remote string) {
 		username = p.username
 	}
 	f.mu.Unlock()
-	// Counted outside f.mu: the limiter can wait on a disk write.
+	// Counted outside f.mu so f.mu and the limiter lock never nest.
 	shut := s.limiter.failure(remote, username)
 	f.mu.Lock()
 	defer f.mu.Unlock()
