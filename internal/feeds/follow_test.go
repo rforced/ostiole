@@ -45,6 +45,9 @@ func TestTheCacheReadsAListAnotherProcessWrote(t *testing.T) {
 	}
 
 	cli := NewCache(dir)
+	if cli.TookOutside() {
+		t.Error("the first load reads as another process's write")
+	}
 	saveLists(t, cli, a, map[string][]string{a.Entries[0]: {"198.51.100.0/24"}})
 	if got := daemon.For(cfg)["drop"]; !slices.Equal(got, []string{"198.51.100.0/24"}) {
 		t.Errorf("For = %v, want the other process's list", got)
