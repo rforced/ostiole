@@ -1027,6 +1027,18 @@ func TestAnUnknownAliasIsEmpty(t *testing.T) {
 	}
 }
 
+func TestHeldCountsReadWhatARenderLoads(t *testing.T) {
+	t.Parallel()
+	got := heldCounts([]feeds.Status{
+		{Alias: "cut", Entries: 10, Known: true},
+		{Alias: "whole", Entries: 3, Known: true},
+		{Alias: "moved", Entries: 7},
+	}, map[string][]string{"whole": {"192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"}})
+	if got[0].Entries != 0 || got[1].Entries != 3 || got[2].Entries != 7 {
+		t.Errorf("counts = %+v", got)
+	}
+}
+
 func TestNotLoadedWarnings(t *testing.T) {
 	t.Parallel()
 	got := notLoadedWarnings([]feeds.Status{

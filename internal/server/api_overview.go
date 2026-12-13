@@ -1012,11 +1012,12 @@ func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status,
 	// inside out: "drop these networks" drops nothing, and "drop unless"
 	// drops everything.
 	if cfg != nil {
-		var statuses []feeds.Status
+		var statuses, inForce []feeds.Status
 		if a.feedCache != nil {
 			statuses = a.feedCache.Statuses(cfg)
+			inForce = heldCounts(statuses, a.feedCache.For(cfg))
 		}
-		for _, e := range emptyRuleAliases(cfg, statuses) {
+		for _, e := range emptyRuleAliases(cfg, inForce) {
 			out = append(out, Warning{Kind: "alias-empty", Level: "warn", Key: e.alias, Title: e.title(), Detail: e.detail()})
 		}
 		out = append(out, notLoadedWarnings(statuses)...)
@@ -1308,6 +1309,19 @@ func (e emptyAlias) detail() string {
 		s += " A rule that routes addresses not in it through a gateway routes every address."
 	}
 	return e.users() + ". " + s + " Details under Firewall › Aliases."
+}
+
+// heldCounts sets each known list's count to what a render puts in its
+// sets. A status counts the whole saved list, which a list cut back to the
+// sources its alias still names may hold none of.
+func heldCounts(statuses []feeds.Status, lists map[string][]string) []feeds.Status {
+	out := slices.Clone(statuses)
+	for i, s := range out {
+		if s.Known {
+			out[i].Entries = len(lists[s.Alias])
+		}
+	}
+	return out
 }
 
 // notLoadedWarnings names each list a push could not load into the
