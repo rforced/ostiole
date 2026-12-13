@@ -351,6 +351,20 @@ func TestTheProbeRepairsAMissingList(t *testing.T) {
 	})
 }
 
+// A list another process saved, as `ostiole aliases refresh` does, is
+// pushed at the next pass though this cache fetched nothing.
+func TestAListAnotherProcessSavedIsPushed(t *testing.T) {
+	t.Parallel()
+	a := urlAlias("drop", "http://example.invalid/a")
+	cfg := config(a)
+	r, sets := passRefresher(t, cfg)
+	saveLists(t, NewCache(r.Cache.Dir), a, map[string][]string{a.Entries[0]: {"192.0.2.0/24"}})
+	r.settle(context.Background(), cfg, false, false)
+	if sets.count() != 1 {
+		t.Errorf("loads = %d", sets.count())
+	}
+}
+
 // A push error belongs to the list it failed for: another list for the
 // alias, or the list gone, does not carry it.
 func TestAPushErrorGoesWithTheList(t *testing.T) {

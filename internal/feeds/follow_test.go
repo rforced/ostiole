@@ -74,6 +74,9 @@ func TestTheCacheDropsAListAnotherProcessRemoved(t *testing.T) {
 	if _, ok := got["a"]; ok || len(got["b"]) != 1 {
 		t.Errorf("after a removal: %v", got)
 	}
+	if daemon.TookOutside() {
+		t.Error("a removal asks for a push")
+	}
 
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatal(err)

@@ -48,7 +48,6 @@ func (c *Cache) syncFiles(first bool) {
 		for name, t := range c.files {
 			c.drop(t.alias)
 			delete(c.files, name)
-			c.outside = true
 		}
 		return
 	}
@@ -71,11 +70,12 @@ func (c *Cache) syncFiles(first bool) {
 		}
 		c.read(name, first)
 	}
+	// A list another process removed is dropped, and pushes nothing: the
+	// sets keep what they hold, as for any list the cache does not know.
 	for name, t := range c.files {
 		if !seen[name] {
 			c.drop(t.alias)
 			delete(c.files, name)
-			c.outside = true
 		}
 	}
 }
@@ -139,7 +139,7 @@ func (c *Cache) drop(alias string) {
 }
 
 // TookOutside reports, once, that the cache picked up a list another
-// process wrote or removed since it last said so.
+// process wrote since it last said so.
 func (c *Cache) TookOutside() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
