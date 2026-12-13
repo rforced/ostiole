@@ -63,7 +63,7 @@ func (System) Route(dst netip.Addr) (Route, error) {
 	longest := -1
 	var matched []netlink.Route
 	for _, r := range routes {
-		if r.Type != unix.RTN_UNICAST {
+		if r.Type != unix.RTN_UNICAST || len(hopIndexes(r)) == 0 {
 			continue
 		}
 		bits := 0
@@ -107,7 +107,7 @@ func (System) Route(dst netip.Addr) (Route, error) {
 // main table or in a WAN line's own (model.ReplyTableBase and the ones
 // above it). The tables of a VPN or of Tailscale's exit node are left out:
 // an interface whose only default route is there is not one a connection
-// from the internet comes in on.
+// from the internet comes in on. Nor is one whose route is down.
 func (System) Uplinks(family int) (map[string]bool, error) {
 	names, err := linkNames()
 	if err != nil {
@@ -140,14 +140,23 @@ func isLineTable(t int) bool {
 	return t == unix.RT_TABLE_MAIN || (t > model.ReplyTableBase && t <= model.ReplyTableBase+model.MaxReplyLines)
 }
 
-// hopIndexes are the links a route leaves by.
+// down marks a route or a hop on a link that is down or has no carrier. The
+// kernel keeps it, and passes over it where it is told to ignore such routes.
+const down = unix.RTNH_F_DEAD | unix.RTNH_F_LINKDOWN
+
+// hopIndexes are the links a route leaves by, less those that are down.
 func hopIndexes(r netlink.Route) []int {
+	if r.Flags&down != 0 {
+		return nil
+	}
 	if len(r.MultiPath) == 0 {
 		return []int{r.LinkIndex}
 	}
 	out := make([]int, 0, len(r.MultiPath))
 	for _, h := range r.MultiPath {
-		out = append(out, h.LinkIndex)
+		if h.Flags&down == 0 {
+			out = append(out, h.LinkIndex)
+		}
 	}
 	return out
 }

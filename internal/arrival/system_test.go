@@ -5,6 +5,7 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"testing"
 
@@ -94,5 +95,58 @@ func TestSystemAnswersFromTheKernel(t *testing.T) {
 		if got := slices.Sorted(maps.Keys(up)); err != nil || !slices.Equal(got, tc.want) {
 			t.Errorf("Uplinks(%d) = %v, %v, want %v: the main table and the lines' own, not vpn0's", tc.family, got, err, tc.want)
 		}
+	}
+}
+
+// A route on a link with no carrier and a hop on a link that is down are
+// passed over, as the kernel passes over them once it is told to ignore such
+// routes: they make no route specific, no hop of an equal-cost route and no
+// uplink.
+func TestSystemPassesOverRoutesOnALinkThatIsDown(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	if err := os.WriteFile("/proc/sys/net/ipv4/conf/all/ignore_routes_with_linkdown", []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eth0 := netnstest.Dummy(t, "eth0", "198.51.100.10/24")
+	eth2 := netnstest.Dummy(t, "eth2", "203.0.113.2/24")
+	// The peer stays down, so veth0 has no carrier.
+	if err := netlink.AddVeth("veth0", "veth1"); err != nil {
+		t.Fatal(err)
+	}
+	veth := netnstest.Link(t, "veth0")
+	if err := netlink.SetLinkUp(veth.Index); err != nil {
+		t.Fatal(err)
+	}
+	netnstest.AddAddr(t, veth.Index, netip.MustParsePrefix("192.0.2.1/24"))
+	for _, r := range []netlink.Route{
+		{LinkIndex: eth0.Index, Gw: net.ParseIP("198.51.100.1")},
+		{LinkIndex: veth.Index, Gw: net.ParseIP("192.0.2.50"), Dst: ipnet("100.64.0.0/16"), Flags: unix.RTNH_F_ONLINK},
+		{LinkIndex: veth.Index, Gw: net.ParseIP("192.0.2.50"), Table: model.ReplyTableBase + 1, Flags: unix.RTNH_F_ONLINK},
+		{Dst: ipnet("100.65.0.0/16"), MultiPath: []netlink.Nexthop{
+			{LinkIndex: eth0.Index, Gw: net.ParseIP("198.51.100.1")},
+			{LinkIndex: eth2.Index, Gw: net.ParseIP("203.0.113.1")},
+		}},
+	} {
+		if err := netlink.AddRoute(r); err != nil {
+			t.Fatalf("add %+v: %v", r, err)
+		}
+	}
+	if err := netlink.SetLinkDown(eth2.Index); err != nil {
+		t.Fatal(err)
+	}
+	var k arrival.System
+	got, err := k.Route(netip.MustParseAddr("100.64.5.5"))
+	if err != nil || got.Link != "eth0" || !got.Default {
+		t.Errorf("Route(100.64.5.5) = %+v, %v, want eth0 by the default route, past the one on veth0", got, err)
+	}
+	got, err = k.Route(netip.MustParseAddr("100.65.5.5"))
+	if err != nil || got.Link != "eth0" || got.Default || got.Hops != nil {
+		t.Errorf("Route(100.65.5.5) = %+v, %v, want eth0 with no hops, the one over eth2 dead", got, err)
+	}
+	up, err := k.Uplinks(unix.AF_INET)
+	if got := slices.Sorted(maps.Keys(up)); err != nil || !slices.Equal(got, []string{"eth0"}) {
+		t.Errorf("Uplinks = %v, %v, want eth0 alone, not veth0 with no carrier", got, err)
 	}
 }
