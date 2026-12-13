@@ -292,6 +292,62 @@ func TestApplyRefusesSourcesThatLeaveOutTheSSHClient(t *testing.T) {
 	}
 }
 
+// A config.json changed by hand is not what the router runs, which is then
+// not known: whatever is applied, a list that leaves the session out is
+// refused. The saved configuration applied again goes on.
+func TestApplyAfterAHandEditRefusesAListThatLeavesOutTheSSHClient(t *testing.T) {
+	refused := "your SSH session comes from 203.0.113.9, which the management sources of zone wan do not admit"
+	for _, tc := range []struct {
+		name   string
+		edited []string // config.json's list after the edit; nil is no edit
+		source string   // "file" and "revision" apply that list, as config.json had it before
+		want   string
+	}{
+		{"the saved configuration again", nil, "", terminal},
+		{"an edit that drops the address", []string{"203.0.113.7"}, "", refused},
+		{"an edit that keeps the address", []string{"203.0.113.9", "203.0.113.8"}, "", terminal},
+		{"a file that drops the address after an edit that did", []string{"203.0.113.7"}, "file", refused},
+		{"a revision that drops the address after an edit that did", []string{"203.0.113.7"}, "revision", refused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, gws := cloudLink()
+			seedWith(t, in, gws, nil)
+			linksWith(t, cloudLinks(), nil)
+			dir := t.TempDir()
+			st := store.New(dir)
+			if _, err := st.Save(singleWith(t, "203.0.113.7"), "", store.Author{}); err != nil {
+				t.Fatal(err)
+			}
+			rev, err := st.Save(singleWith(t, "203.0.113.9"), "", store.Author{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.edited != nil {
+				raw, err := json.MarshalIndent(singleWith(t, tc.edited...), "", "  ")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, store.ConfigFile), raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var args []string
+			switch tc.source {
+			case "file":
+				args = []string{"--file", writeConfigFile(t, singleWith(t, "203.0.113.7"))}
+			case "revision":
+				args = []string{"--revision", rev.ID}
+			}
+			stdinIsNoTerminal(t)
+			t.Setenv("SSH_CONNECTION", sshSession)
+			out, err := runApply(t, dir, args...)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q\n%s", err, tc.want, out)
+			}
+		})
+	}
+}
+
 // A draft is validated before the guard reads its lists: one it cannot read
 // would be refused as leaving the session out.
 func TestApplyReportsABadSourceBeforeJudgingIt(t *testing.T) {

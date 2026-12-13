@@ -303,11 +303,12 @@ func limitsChange(running, next *model.Config) bool {
 // the web guard's questions with the same rules: the interface the session
 // came in on, from its two addresses and the kernel's routes, and the zones
 // that let it in under the running configuration and would not under next.
-// running is the saved configuration, nil when there is none. When the
-// interface cannot be named, every zone is a candidate, and the message says
-// so. fix says how to add the address. At the console it passes. When the
-// shell may be in a session it cannot name, it refuses a change that limits
-// management to a list the running configuration does not hold.
+// running is what the router runs, nil when it runs none or that is not
+// known. When the interface cannot be named, every zone is a candidate, and
+// the message says so. fix says how to add the address. At the console it
+// passes. When the shell may be in a session it cannot name, it refuses a
+// change that limits management to a list the running configuration does
+// not hold.
 func guardSSHSource(running, next *model.Config, allow bool, fix func(client netip.Addr) string) error {
 	if allow {
 		return nil
@@ -352,11 +353,19 @@ func guardSSHSource(running, next *model.Config, allow bool, fix func(client net
 		client, zones, unknown, fix(client))
 }
 
-// savedConfig is the configuration the router runs by the saved record, nil
-// when there is none or it cannot be read.
+// savedConfig is the configuration the router runs: the saved one, while the
+// ruleset saved beside it still names it and its record says the store wrote
+// it. It is nil when there is none or it cannot be read, and when something
+// else wrote it, as an edit by hand does, since what runs is then not known.
 func savedConfig(st *store.Store) *model.Config {
-	cfg, err := st.Load()
+	if _, err := st.LoadRuleset(); err != nil {
+		return nil
+	}
+	cfg, sum, err := st.LoadSum()
 	if err != nil {
+		return nil
+	}
+	if a, err := st.Applied(); err != nil || a == nil || a.Outside || a.Sum != sum {
 		return nil
 	}
 	return cfg

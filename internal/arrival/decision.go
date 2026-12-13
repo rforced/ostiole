@@ -30,7 +30,8 @@ type Refusal struct {
 // through a bridge, a bond or a dialled session. When the interface is not
 // known every zone with an interface under both is a candidate. A nil running
 // configuration is a router that has none, whose bootstrap ruleset lets
-// everybody in. Nothing is refused for the router itself.
+// everybody in, or one whose running configuration is not known. Nothing is
+// refused for the router itself.
 func Judge(running, next *model.Config, res Result, client netip.Addr) []Refusal {
 	if res.Self {
 		return nil
