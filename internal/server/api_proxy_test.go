@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -48,9 +52,52 @@ func (u proxyUnit) Run(_ context.Context, name string, args ...string) ([]byte, 
 	return nil, nil
 }
 
+// proxyDial is the Dial a status test gives the proxy: it counts what was
+// asked, and reaches to when that is set and nothing at all otherwise, so a
+// test never dials the machine it runs on.
+type proxyDial struct {
+	to    string
+	mu    sync.Mutex
+	asked []string
+}
+
+func (d *proxyDial) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	d.mu.Lock()
+	d.asked = append(d.asked, address)
+	d.mu.Unlock()
+	if d.to == "" {
+		return nil, errors.New("no proxy in this test")
+	}
+	return (&net.Dialer{}).DialContext(ctx, network, d.to)
+}
+
+func (d *proxyDial) addresses() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.asked...)
+}
+
+// tlsServer answers handshakes with Go's own groups, as the proxy's
+// listener does, and returns its address.
+func tlsServer(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	return srv.Listener.Addr().String()
+}
+
 func newProxyServer(t *testing.T, unit proxyUnit, cfg *model.Config, events *waflog.Log) *httptest.Server {
 	t.Helper()
+	return newProxyServerDial(t, unit, cfg, events, &proxyDial{})
+}
+
+func newProxyServerDial(t *testing.T, unit proxyUnit, cfg *model.Config, events *waflog.Log, dial *proxyDial) *httptest.Server {
+	t.Helper()
 	dir := t.TempDir()
+	bin := filepath.Join(dir, "ostiole-proxy")
+	if err := os.WriteFile(bin, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	st := store.New(dir)
 	if cfg != nil {
 		if _, err := st.Save(cfg, "table inet ostiole {}\n", store.Author{}); err != nil {
@@ -64,7 +111,7 @@ func newProxyServer(t *testing.T, unit proxyUnit, cfg *model.Config, events *waf
 	}
 	srv := httptest.NewServer(Handler(Deps{
 		Engine: eng, Auth: as,
-		Proxy:  &services.Proxy{Dir: dir, Cmd: unit},
+		Proxy:  &services.Proxy{Dir: dir, Cmd: unit, Binary: bin, Dial: dial.dial},
 		WAFLog: events,
 	}))
 	jar, _ := cookiejar.New(nil)
@@ -101,19 +148,23 @@ func proxyConfig() *model.Config {
 // rather than an error: the page's own text covers each of them.
 func TestProxyStatusIsNeverAnError(t *testing.T) {
 	t.Parallel()
+	pq := services.ProxyKeyExchange{Group: "X25519MLKEM768", PostQuantum: true}
 	for _, tc := range []struct {
 		name    string
 		unit    proxyUnit
 		setUp   bool
 		running bool
+		kex     services.ProxyKeyExchange
+		dials   int
 	}{
-		{"no unit", proxyUnit{}, false, false},
-		{"unit but stopped", proxyUnit{installed: true}, true, false},
-		{"running", proxyUnit{installed: true, active: true}, true, true},
+		{"no unit", proxyUnit{}, false, false, services.ProxyKeyExchange{}, 0},
+		{"unit but stopped", proxyUnit{installed: true}, true, false, services.ProxyKeyExchange{}, 0},
+		{"running", proxyUnit{installed: true, active: true}, true, true, pq, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			srv := newProxyServer(t, tc.unit, proxyConfig(), nil)
+			dial := &proxyDial{to: tlsServer(t)}
+			srv := newProxyServerDial(t, tc.unit, proxyConfig(), nil, dial)
 			resp, raw := do(t, srv, http.MethodGet, "/api/v1/proxy/status", nil)
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("status: %d %s", resp.StatusCode, raw)
@@ -134,8 +185,70 @@ func TestProxyStatusIsNeverAnError(t *testing.T) {
 			if tc.setUp && got.Release != "v1.2.3" {
 				t.Errorf("release = %q", got.Release)
 			}
+			if got.KeyExchange != tc.kex {
+				t.Errorf("keyExchange = %+v, want %+v", got.KeyExchange, tc.kex)
+			}
+			if asked := dial.addresses(); len(asked) != tc.dials || (tc.dials > 0 && asked[0] != "127.0.0.1:443") {
+				t.Errorf("dialled %v, want %d dial of the proxy's own port", asked, tc.dials)
+			}
+			if !strings.Contains(string(raw), `"keyExchange":{"group":`) {
+				t.Errorf("keyExchange is not an object in %s", raw)
+			}
 		})
 	}
+}
+
+// A unit that is running while the applied configuration has the proxy off
+// is not asked, and nor is a server that has no engine to say what is
+// applied.
+func TestProxyStatusAsksNothingWithoutAProxyConfigured(t *testing.T) {
+	t.Parallel()
+	off := proxyConfig()
+	off.Services.Proxy.Enabled = false
+
+	t.Run("the saved configuration has the proxy off", func(t *testing.T) {
+		t.Parallel()
+		dial := &proxyDial{to: tlsServer(t)}
+		srv := newProxyServerDial(t, proxyUnit{installed: true, active: true}, off, nil, dial)
+		resp, raw := do(t, srv, http.MethodGet, "/api/v1/proxy/status", nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status: %d %s", resp.StatusCode, raw)
+		}
+		var got proxyStatus
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if !got.Running || got.KeyExchange != (services.ProxyKeyExchange{}) {
+			t.Errorf("running %v, keyExchange %+v", got.Running, got.KeyExchange)
+		}
+		if asked := dial.addresses(); len(asked) != 0 {
+			t.Errorf("dialled %v", asked)
+		}
+	})
+
+	t.Run("no engine", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		dial := &proxyDial{to: tlsServer(t)}
+		a := &api{proxy: &services.Proxy{
+			Dir: dir, Cmd: proxyUnit{installed: true, active: true},
+			Binary: filepath.Join(dir, "ostiole-proxy"), Dial: dial.dial,
+		}}
+		rec := httptest.NewRecorder()
+		if err := a.proxyStatus(rec, httptest.NewRequest(http.MethodGet, "/api/v1/proxy/status", nil)); err != nil {
+			t.Fatal(err)
+		}
+		var got proxyStatus
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if !got.Running || got.KeyExchange != (services.ProxyKeyExchange{}) {
+			t.Errorf("running %v, keyExchange %+v", got.Running, got.KeyExchange)
+		}
+		if asked := dial.addresses(); len(asked) != 0 {
+			t.Errorf("dialled %v", asked)
+		}
+	})
 }
 
 // wouldBlockEvent and blockedEvent are one event per mode, as the proxy

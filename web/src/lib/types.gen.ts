@@ -3017,6 +3017,7 @@ export interface ProxyStatus {
   release?: string
   ports: ProxyPorts
   upstreams: ServicesUpstream[] | null
+  keyExchange: ProxyKeyExchange
 }
 
 export interface ProxyPorts {
@@ -3030,6 +3031,11 @@ export interface ServicesUpstream {
   healthy: boolean
   requests: number
   fails: number
+}
+
+export interface ProxyKeyExchange {
+  group: string
+  postQuantum: boolean
 }
 
 export interface WafEventsPage {

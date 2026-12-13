@@ -38,6 +38,19 @@ const healthy = computed(() => (status.value?.upstreams ?? []).filter((u) => u.h
         </dd>
         <dt>Upstreams</dt>
         <dd>{{ healthy }} of {{ (status.upstreams ?? []).length }} healthy</dd>
+        <template v-if="status.keyExchange">
+          <dt>Key exchange</dt>
+          <dd v-if="status.keyExchange.postQuantum">
+            Post-quantum (<span class="font-mono">{{ status.keyExchange.group }}</span
+            >)
+            <p class="text-sm text-ink-muted">A client that lacks it connects without it.</p>
+          </dd>
+          <dd v-else-if="status.keyExchange.group">
+            Classical (<span class="font-mono">{{ status.keyExchange.group }}</span
+            >)
+          </dd>
+          <dd v-else class="text-ink-muted">Not checked</dd>
+        </template>
       </dl>
       <p v-else class="text-ink-muted">Stopped.</p>
     </SectionCard>

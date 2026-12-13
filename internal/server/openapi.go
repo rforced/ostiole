@@ -155,7 +155,7 @@ var routeDocs = map[string]routeDoc{
 	"GET /api/v1/tailscale/log":            {summary: "A page of the tailnet's peers going online and offline and changing paths, newest first, searched with q and read on from before; kept at the Info and Debug log levels.", role: auth.RoleViewer},
 	"GET /api/v1/tailscale/log/stream":     {summary: "The tailnet's peers going online and offline and changing paths, as it happens (server-sent events).", role: auth.RoleViewer},
 	"DELETE /api/v1/tailscale/log":         {summary: "Empty the Tailscale log and delete its files.", role: auth.RoleAdmin},
-	"GET /api/v1/proxy/status":             {summary: "Whether the reverse proxy is set up and running, the ports it answers on, and its upstreams.", role: auth.RoleViewer},
+	"GET /api/v1/proxy/status":             {summary: "Whether the reverse proxy is set up and running, the ports it answers on, its upstreams, and the key exchange it negotiates.", role: auth.RoleViewer},
 	"GET /api/v1/proxy/events":             {summary: "A page of what the web application firewall matched, newest first, searched with q and read on from before.", role: auth.RoleViewer},
 	"GET /api/v1/proxy/events/stream":      {summary: "What the web application firewall matches, as it happens (server-sent events).", role: auth.RoleViewer},
 	"DELETE /api/v1/proxy/events":          {summary: "Empty the WAF event log and delete its files. The journal keeps the proxy's own lines.", role: auth.RoleAdmin},

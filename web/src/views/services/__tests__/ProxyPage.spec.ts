@@ -189,6 +189,43 @@ describe('ProxyStatus', () => {
     const wrapper = await strip(status({ running: false }))
     expect(wrapper.text()).toContain('Stopped.')
   })
+
+  it('shows no key exchange row when the daemon sends none', async () => {
+    const wrapper = await strip(status())
+    expect(wrapper.text()).not.toContain('Key exchange')
+  })
+
+  it('says the key exchange is post-quantum and what a client without it gets', async () => {
+    const wrapper = await strip(
+      status({ keyExchange: { group: 'X25519MLKEM768', postQuantum: true } }),
+    )
+    expect(wrapper.text()).toContain('Key exchange')
+    expect(wrapper.text()).toContain('Post-quantum (X25519MLKEM768)')
+    expect(wrapper.text()).toContain('A client that lacks it connects without it.')
+    expect(wrapper.findAll('dd .font-mono').map((e) => e.text())).toContain('X25519MLKEM768')
+  })
+
+  it('names a classical key exchange without comment', async () => {
+    const wrapper = await strip(status({ keyExchange: { group: 'X25519', postQuantum: false } }))
+    expect(wrapper.text()).toContain('Classical (X25519)')
+    expect(wrapper.findAll('dd .font-mono').map((e) => e.text())).toContain('X25519')
+    expect(wrapper.text()).not.toContain('Post-quantum')
+    expect(wrapper.text()).not.toContain('A client that lacks it')
+  })
+
+  it('says the key exchange was not checked when the proxy gave no group', async () => {
+    const wrapper = await strip(status({ keyExchange: { group: '', postQuantum: false } }))
+    expect(wrapper.find('dd.text-ink-muted').text()).toBe('Not checked')
+    expect(wrapper.text()).not.toContain('Classical')
+    expect(wrapper.text()).not.toContain('Post-quantum')
+  })
+
+  it('leaves the key exchange out while the unit is stopped', async () => {
+    const wrapper = await strip(
+      status({ running: false, keyExchange: { group: 'X25519', postQuantum: false } }),
+    )
+    expect(wrapper.text()).not.toContain('Key exchange')
+  })
 })
 
 function event(over: DeepPartial<WaflogEntry> = {}) {

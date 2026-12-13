@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"ostiole/internal/logring"
+	"ostiole/internal/model"
 	"ostiole/internal/requestlog"
 	"ostiole/internal/services"
 	"ostiole/internal/wafevent"
@@ -22,6 +23,9 @@ type proxyStatus struct {
 	Release   string              `json:"release,omitempty"`
 	Ports     proxyPorts          `json:"ports"`
 	Upstreams []services.Upstream `json:"upstreams"`
+	// KeyExchange is what the proxy negotiated when asked; its group is
+	// empty when it was not asked or did not answer.
+	KeyExchange services.ProxyKeyExchange `json:"keyExchange"`
 }
 
 // proxyPorts are the ports the proxy listens on.
@@ -46,8 +50,9 @@ func (a *api) registerProxy(mux *router) {
 
 func (a *api) proxyStatus(w http.ResponseWriter, r *http.Request) error {
 	out := proxyStatus{Upstreams: []services.Upstream{}}
+	var cfg *model.Config
 	if a.engine != nil {
-		if cfg := a.engine.Effective(); cfg != nil {
+		if cfg = a.engine.Effective(); cfg != nil {
 			p := cfg.Services.Proxy
 			out.Ports.HTTP, out.Ports.HTTPS, out.Ports.HTTP3 = p.HTTPPortOr(), p.HTTPSPortOr(), p.HTTP3
 		}
@@ -62,6 +67,11 @@ func (a *api) proxyStatus(w http.ResponseWriter, r *http.Request) error {
 	if out.Running = a.proxy.Active(ctx); out.Running {
 		if ups, err := a.proxy.Upstreams(ctx); err == nil && ups != nil {
 			out.Upstreams = ups
+		}
+		// A unit still running while the applied configuration has the
+		// proxy off is not asked: its port may be the web UI's.
+		if cfg != nil && cfg.ProxyEnabled() {
+			out.KeyExchange = a.proxy.KeyExchange(ctx, cfg.Services.Proxy)
 		}
 	}
 	writeJSON(w, http.StatusOK, out)

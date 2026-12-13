@@ -63,6 +63,9 @@ type Proxy struct {
 	// Binary is the sidecar's path, empty to look it up; Proc is where the
 	// processes are, empty for /proc. Tests point both elsewhere.
 	Binary, Proc string
+	// Dial opens the connection KeyExchange makes; nil dials with a
+	// net.Dialer. Tests point it at a listener of their own.
+	Dial Dialer
 
 	// The strip polls every few seconds: the release is kept until the
 	// binary changes, and one client keeps one admin connection open.
@@ -70,6 +73,11 @@ type Proxy struct {
 	release    string
 	releaseMod time.Time
 	admin      *http.Client
+
+	// The key exchange is asked once and kept (proxy_kex.go); its own lock
+	// is held for the run, which mu must not be.
+	kexMu sync.Mutex
+	kex   kexSlot
 }
 
 var (
