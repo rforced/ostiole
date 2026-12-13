@@ -222,7 +222,7 @@ func TestFollowOffsetLoadsTheWholeTableForAnUnnamedLoad(t *testing.T) {
 	clock.move(3600, time.Time{})
 	loads := fr.count()
 	after := make(chan struct{}, 1)
-	go e.FollowOffset(ctx, func(context.Context) { after <- struct{}{} })
+	follow(t, e, func(context.Context) { after <- struct{}{} })
 	select {
 	case <-after:
 	case <-time.After(5 * time.Second):
@@ -403,7 +403,7 @@ func TestFollowOffsetReloadsWhenTheOffsetChanges(t *testing.T) {
 	loads := fr.count()
 	change := time.Now().Add(50 * time.Millisecond)
 	clock.move(7200, change)
-	go e.FollowOffset(ctx, nil)
+	follow(t, e, nil)
 	// The watcher sleeps until the change; the offset moves on time.
 	time.Sleep(time.Until(change))
 	clock.move(3600, time.Time{})
@@ -414,4 +414,16 @@ func TestFollowOffsetReloadsWhenTheOffsetChanges(t *testing.T) {
 	if got, _ := clock.kernelOffset(); got != 3600 {
 		t.Errorf("kernel = %d, want 3600", got)
 	}
+}
+
+// follow runs FollowOffset until the test ends and waits for it to return,
+// so a retime in flight cannot write into a temp dir being removed.
+func follow(t *testing.T, e *Engine, after func(context.Context)) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.FollowOffset(t.Context(), after)
+	}()
+	t.Cleanup(func() { <-done })
 }
