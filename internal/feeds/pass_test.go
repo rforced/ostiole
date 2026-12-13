@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -388,6 +389,32 @@ func TestAPushErrorGoesWithTheList(t *testing.T) {
 	saveLists(t, other, a, map[string][]string{a.Entries[0]: {"198.51.100.0/24"}})
 	if st := r.Cache.Statuses(cfg)[0]; st.LoadError != "" {
 		t.Errorf("a list saved after a removal carries %q", st.LoadError)
+	}
+}
+
+// A refresh that waited for another pass reads the configuration that
+// pass left, not the one before it.
+func TestARefreshReadsTheConfigurationOnceItsTurnComes(t *testing.T) {
+	t.Parallel()
+	a := urlAlias("drop", "http://example.invalid/a")
+	var cfg atomic.Pointer[model.Config]
+	cfg.Store(config(a))
+	r, _ := passRefresher(t, cfg.Load())
+	r.Source = cfg.Load
+	ctx := context.Background()
+	if !r.take(ctx) {
+		t.Fatal("no slot")
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.RefreshOne(ctx, "drop")
+		done <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cfg.Store(config())
+	r.release()
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "nothing called") {
+		t.Errorf("err = %v, want the alias gone", err)
 	}
 }
 

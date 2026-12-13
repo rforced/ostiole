@@ -207,6 +207,12 @@ func (r *Refresher) Tick(ctx context.Context, force bool) {
 // ended up with.
 func (r *Refresher) RefreshOne(ctx context.Context, name string) (int, error) {
 	defer r.Countries.Wake()
+	// The configuration is read once the pass is this one's: an apply
+	// while it waited may have changed the alias or taken it out.
+	if !r.take(ctx) {
+		return 0, ctx.Err()
+	}
+	defer r.release()
 	cfg := r.config()
 	if cfg == nil {
 		return 0, fmt.Errorf("nothing is configured yet")
@@ -221,10 +227,6 @@ func (r *Refresher) RefreshOne(ctx context.Context, name string) (int, error) {
 	if want == nil {
 		return 0, fmt.Errorf("nothing called %q is fetched from anywhere", name)
 	}
-	if !r.take(ctx) {
-		return 0, ctx.Err()
-	}
-	defer r.release()
 	updated, err := r.refresh(ctx, cfg, *want)
 	if err != nil {
 		return 0, err
