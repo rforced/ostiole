@@ -170,6 +170,17 @@ describe('WizardView modes', () => {
     expect(options).toEqual(['', 'eth0'])
   })
 
+  // The seed refuses every tun link, not only Tailscale's, so the picker offers none.
+  it('leaves out a tun link whatever it is called', async () => {
+    const w = await page([
+      eth0,
+      fixture<LiveLink>({ name: 'tun0', kind: 'tun', addresses: ['10.8.0.1/24'] }),
+    ])
+    expect(radio(w, 'Single interface').element.checked).toBe(true)
+    const options = w.findAll('#single-interface option').map((o) => o.attributes('value'))
+    expect(options).toEqual(['', 'eth0'])
+  })
+
   it('offers the same links for the router', async () => {
     const w = await page([
       eth0,

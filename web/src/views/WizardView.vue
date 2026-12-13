@@ -52,7 +52,7 @@ const busy = ref('')
 const finishing = ref(false)
 
 // What the router's own seed leaves out (internal/install/seed.go): a daemon or a bridge owns these.
-const SKIPPED_KINDS = new Set(['loopback', 'wireguard', 'ppp'])
+const SKIPPED_KINDS = new Set(['loopback', 'wireguard', 'ppp', 'tun'])
 const TAILSCALE_DEVICE = 'tailscale0'
 const candidates = computed(() =>
   links.value.filter(
