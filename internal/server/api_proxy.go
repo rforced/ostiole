@@ -68,9 +68,7 @@ func (a *api) proxyStatus(w http.ResponseWriter, r *http.Request) error {
 		if ups, err := a.proxy.Upstreams(ctx); err == nil && ups != nil {
 			out.Upstreams = ups
 		}
-		// A unit still running while the applied configuration has the
-		// proxy off is not asked: its port may be the web UI's.
-		if cfg != nil && cfg.ProxyEnabled() {
+		if cfg != nil {
 			out.KeyExchange = a.proxy.KeyExchange(ctx, cfg.Services.Proxy)
 		}
 	}

@@ -50,8 +50,6 @@ func (k kexKey) same(o kexKey) bool {
 	return k.bin.Equal(o.bin) && k.conf.Equal(o.conf) && k.confSize == o.confSize && k.pid == o.pid && k.port == o.port && k.sni == o.sni
 }
 
-// kexSlot is the last answer, the time its run started and how long it
-// lives from then.
 type kexSlot struct {
 	held    bool
 	key     kexKey
@@ -62,6 +60,8 @@ type kexSlot struct {
 
 // KeyExchange asks the proxy once, on this router's own address.
 func (p *Proxy) KeyExchange(ctx context.Context, pr model.Proxy) ProxyKeyExchange {
+	// A unit still running while the applied configuration has the proxy off
+	// is not asked: its port may be the web UI's.
 	if !pr.Enabled {
 		return ProxyKeyExchange{}
 	}
@@ -125,7 +125,7 @@ func (p *Proxy) kexKey(ctx context.Context, port uint16, sni string) kexKey {
 // written, as the old configuration or binary may still be serving; a time
 // in the future is young too.
 func kexLife(out ProxyKeyExchange, key kexKey, started time.Time) time.Duration {
-	young := func(mod time.Time) bool { return !mod.IsZero() && started.Sub(mod) < reloadSettle }
+	young := func(mod time.Time) bool { return started.Sub(mod) < reloadSettle }
 	if out.Group == "" || young(key.bin) || young(key.conf) {
 		return kexShort
 	}
@@ -161,7 +161,6 @@ func (p *Proxy) negotiate(ctx context.Context, port uint16, sni string) ProxyKey
 	return keyExchangeOf(c.ConnectionState())
 }
 
-// keyExchangeOf names the group a finished handshake used.
 func keyExchangeOf(state tls.ConnectionState) ProxyKeyExchange {
 	if state.CurveID == 0 {
 		return ProxyKeyExchange{}

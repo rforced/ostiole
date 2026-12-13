@@ -451,6 +451,15 @@ func TestKeyExchangeLivesAsLongAsItsFilesAreSettled(t *testing.T) {
 	}
 }
 
+// A file that is not there has the zero time, which is no reason to keep an
+// answer short.
+func TestKeyExchangeLifeIgnoresAFileThatIsNotThere(t *testing.T) {
+	t.Parallel()
+	if got := kexLife(kexHybrid, kexKey{}, time.Now()); got != kexSettled {
+		t.Errorf("life %v, want %v", got, kexSettled)
+	}
+}
+
 func TestKeyExchangeMissIsAskedAgainAfterFourSeconds(t *testing.T) {
 	t.Parallel()
 	d := &kexDial{to: kexRefused}
