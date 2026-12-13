@@ -568,14 +568,22 @@ added_repo() {
 	(umask 077 && echo "$1" >>"$ADDED_REPOS") && chmod 0600 "$ADDED_REPOS"
 }
 
-# added_repo_remove drops one id; an emptied file goes with it.
+# added_repo_remove drops one id; an emptied file goes with it. The new list
+# replaces the file in one step, so a crash keeps the ids that stay.
 added_repo_remove() {
 	[ -f "$ADDED_REPOS" ] || return 0
-	grep -vxF "$1" "$ADDED_REPOS" >"$TMP/added-repos" || true
-	if [ -s "$TMP/added-repos" ]; then
-		cat "$TMP/added-repos" >"$ADDED_REPOS"
+	ar_new="$ADDED_REPOS.new"
+	(umask 077 && : >"$ar_new") || return 1
+	ar_rc=0
+	grep -vxF "$1" "$ADDED_REPOS" >"$ar_new" || ar_rc=$?
+	if [ "$ar_rc" -gt 1 ]; then
+		rm -f "$ar_new"
+		return 1
+	fi
+	if [ -s "$ar_new" ]; then
+		chmod 0600 "$ar_new" && mv -f "$ar_new" "$ADDED_REPOS"
 	else
-		rm -f "$ADDED_REPOS"
+		rm -f "$ar_new" "$ADDED_REPOS"
 	fi
 }
 

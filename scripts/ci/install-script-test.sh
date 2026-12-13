@@ -194,6 +194,22 @@ out=$(ts_mode repo-remove 2>/tmp/ts-repo-remove.err) ||
 	{ cat /tmp/ts-repo-remove.err; fail "a second repo-remove failed"; }
 [ -z "$out" ] || fail "a second repo-remove said '$out', want nothing"
 
+step "repo-remove replaces the registry in one step and keeps the repositories that stay"
+registry=/etc/ostiole/added-repos
+mkdir -p /etc/ostiole
+(umask 077 && printf 'elrepo\nostiole-tailscale\n' >"$registry")
+# A second name for the file: a rewrite in place changes it as well, a
+# replacement leaves it as it was.
+ln "$registry" "$registry.link"
+ts_mode repo-remove >/dev/null 2>/tmp/ts-repo-remove.err ||
+	{ cat /tmp/ts-repo-remove.err; fail "repo-remove failed with another repository in the registry"; }
+[ "$(cat "$registry")" = elrepo ] || fail "the registry holds '$(cat "$registry")', want elrepo"
+[ "$(stat -c %a "$registry")" = 600 ] || fail "the registry is mode $(stat -c %a "$registry"), want 600"
+grep -qxF ostiole-tailscale "$registry.link" ||
+	fail "repo-remove rewrote the registry in place: a crash in the middle would lose the other repositories"
+[ ! -e "$registry.new" ] || fail "repo-remove left $registry.new"
+rm -f "$registry" "$registry.link"
+
 step "an unknown OSTIOLE_TAILSCALE mode is refused without running the installer"
 if ts_mode bogus >/tmp/ts-bogus.out 2>/tmp/ts-bogus.err; then
 	cat /tmp/ts-bogus.out /tmp/ts-bogus.err
