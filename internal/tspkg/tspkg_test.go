@@ -1246,13 +1246,13 @@ func (s *setCalls) Stream(context.Context, string, ...string) (io.ReadCloser, fu
 	return nil, nil, errors.New("not used")
 }
 
-// A job unit that was nobody's at the daemon's start is taken on a later pass,
-// before anything is started beside it: its result is collected and audited
-// once, and the order is not carried out again over it.
 // errMaybeQueued is the refusal of a start whose systemd-run failed and whose
 // unit could not be read after it.
 var errMaybeQueued = fmt.Errorf("%w: %w: %w", sysupdate.ErrManagerBusy, sysupdate.ErrMaybeQueued, sysupdate.ErrUnitUnreadable)
 
+// A job unit that was nobody's at the daemon's start is taken on a later pass,
+// before anything is started beside it: its result is collected and audited
+// once, and the order is not carried out again over it.
 func TestAUnitNobodyHeldIsAttachedOnALaterPass(t *testing.T) {
 	t.Parallel()
 	t.Run("one whose read failed at the start", func(t *testing.T) {
@@ -1395,11 +1395,11 @@ func TestAUnitNobodyHeldIsAttachedOnALaterPass(t *testing.T) {
 }
 
 // The mark of a start systemd may have queued names the unit found next, or the
-// one a start that works makes, and is used up then: a unit older than the
-// order, found after that, does not settle it.
+// one a start that works makes, and is used up then, or by a start that fails
+// outright: a unit older than the order, found after that, does not settle it.
 func TestTheMarkOfAStartThatMayHaveQueuedIsUsedOnce(t *testing.T) {
 	t.Parallel()
-	for _, how := range []string{"taken over", "started"} {
+	for _, how := range []string{"taken over", "started", "failed"} {
 		t.Run(how, func(t *testing.T) {
 			t.Parallel()
 			g := newRig(t)
@@ -1408,19 +1408,25 @@ func TestTheMarkOfAStartThatMayHaveQueuedIsUsedOnce(t *testing.T) {
 			g.pass()
 			g.advance(busyRetry)
 			var first *fakeJob
-			if how == "taken over" {
+			switch how {
+			case "taken over":
 				first = newJob()
 				g.jobs.attach[RemoveUnit] = first
-			} else {
+			case "started":
 				delete(g.jobs.startErr, RemoveUnit)
+			case "failed":
+				// systemd-run failed, and no unit was there after it.
+				g.jobs.startErr[RemoveUnit] = errors.New("could not start the transient unit: systemd-run: exit status 1")
 			}
 			g.pass()
-			g.tracked(RemoveUnit)
-			if first == nil {
-				first = g.jobs.job(RemoveUnit)
+			if how != "failed" {
+				g.tracked(RemoveUnit)
+				if first == nil {
+					first = g.jobs.job(RemoveUnit)
+				}
+				first.end("the package manager refused\n", errors.New("exit status 1"))
+				g.ended(RemoveUnit)
 			}
-			first.end("the package manager refused\n", errors.New("exit status 1"))
-			g.ended(RemoveUnit)
 
 			// The try after the backoff is refused before systemd-run, and an
 			// older unit turns up.

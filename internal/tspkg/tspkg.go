@@ -622,8 +622,7 @@ func (r *Runner) start(ctx context.Context, k kind, orders *services.TailscaleOr
 		return false
 	}
 	job, err := r.Jobs.StartJob(ctx, k.unit, argv, k.timeout)
-	switch {
-	case errors.Is(err, sysupdate.ErrBusy), errors.Is(err, sysupdate.ErrManagerBusy):
+	if errors.Is(err, sysupdate.ErrBusy) || errors.Is(err, sysupdate.ErrManagerBusy) {
 		r.mu.Lock()
 		h := r.holdOf(k)
 		h.busyUntil = now.Add(busyRetry)
@@ -632,16 +631,18 @@ func (r *Runner) start(ctx context.Context, k kind, orders *services.TailscaleOr
 		}
 		r.mu.Unlock()
 		return false
-	case err != nil:
-		r.failed(k, keyOf(order), err.Error())
-		return false
 	}
 	r.mu.Lock()
 	if h := r.holds[k.name]; h != nil {
-		// The start found no unit, so nothing an earlier start queued is left.
+		// A start not refused as busy found no unit, or can start none, so
+		// nothing an earlier start queued is left.
 		h.queued = orderKey{}
 	}
 	r.mu.Unlock()
+	if err != nil {
+		r.failed(k, keyOf(order), err.Error())
+		return false
+	}
 	run := &running{kind: k, job: job, order: keyOf(order), started: true}
 	if order != nil {
 		run.by = order.By
