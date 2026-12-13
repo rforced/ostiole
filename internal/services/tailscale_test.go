@@ -100,7 +100,7 @@ func (j *jobCmd) Run(ctx context.Context, name string, args ...string) ([]byte, 
 			if n > 0 {
 				j.unread[args[1]] = n - 1
 			}
-			return nil, errors.New("Failed to connect to bus")
+			return []byte("Failed to connect to bus: No such file or directory\n"), errors.New("exit status 1")
 		}
 		if j.running[args[1]] {
 			return []byte("ActiveState=activating\nSubState=start\n"), nil

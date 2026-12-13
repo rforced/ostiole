@@ -340,7 +340,13 @@ func TestJobUnitRunningReportsAFailedRead(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), TailscaleInstallUnit) {
 		t.Errorf("a failed read gave %v", err)
 	}
-	ts, _, _ := tailscaleBackendWithJobs(t, TailscaleInstallUnit)
+	// The runners return systemctl's stderr as output, beside the error.
+	ts, jc, _ := tailscaleBackendWithJobs(t)
+	jc.unread[TailscaleInstallUnit] = -1
+	if running, err := JobUnitRunning(t.Context(), ts.Cmd, TailscaleInstallUnit); running || err == nil || !strings.Contains(err.Error(), TailscaleInstallUnit) {
+		t.Errorf("a failed read with output read as %v, %v", running, err)
+	}
+	ts, _, _ = tailscaleBackendWithJobs(t, TailscaleInstallUnit)
 	if running, err := JobUnitRunning(t.Context(), ts.Cmd, TailscaleInstallUnit); !running || err != nil {
 		t.Errorf("a running unit read as %v, %v", running, err)
 	}

@@ -190,7 +190,7 @@ func JobUnitRunning(ctx context.Context, run Runner, unit string) (bool, error) 
 	ctx, cancel := context.WithTimeout(ctx, unitAskTimeout)
 	defer cancel()
 	out, err := run.Run(ctx, "systemctl", "show", unit, "-p", "ActiveState", "-p", "SubState")
-	if err != nil && len(out) == 0 {
+	if err != nil {
 		return false, fmt.Errorf("read %s: %w", unit, err)
 	}
 	fields := map[string]string{}
