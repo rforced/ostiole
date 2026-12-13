@@ -72,12 +72,21 @@ func excludes(cfg *model.Config, zone string, client netip.Addr) bool {
 // configuration: its own, or for a port of a bridge or a bond, or the link a
 // session is dialled over, the one of the interface that carries its traffic,
 // which is the one the ruleset sees. It is "" for an interface the
-// configuration does not manage.
+// configuration does not manage. A disabled interface carries nothing.
 func Zone(cfg *model.Config, link string) string {
-	carriers := cfg.MasterOf()
-	for port, session := range cfg.PPPoEParents() {
-		if _, taken := carriers[port]; !taken {
-			carriers[port] = session
+	carriers := map[string]string{}
+	for _, in := range cfg.Interfaces {
+		if in.Enabled {
+			for _, m := range in.Members() {
+				carriers[m] = in.Name
+			}
+		}
+	}
+	for _, in := range cfg.Interfaces {
+		if in.Enabled && in.PPPoE != nil && in.PPPoE.Parent != "" {
+			if _, taken := carriers[in.PPPoE.Parent]; !taken {
+				carriers[in.PPPoE.Parent] = in.Name
+			}
 		}
 	}
 	for range len(cfg.Interfaces) + 1 {

@@ -141,3 +141,21 @@ func TestZoneFollowsThePortToItsCarrier(t *testing.T) {
 		t.Errorf("Zone of a disabled interface = %q, want none", got)
 	}
 }
+
+// A disabled bridge or bond that still names a port carries nothing, so the
+// port goes on to the session dialled over it.
+func TestZonePassesOverADisabledCarrier(t *testing.T) {
+	t.Parallel()
+	cfg := lanWAN(lockout(), lockout())
+	cfg.Interfaces = append(cfg.Interfaces,
+		model.Interface{Name: "br9", Zone: "lan", Bridge: &model.Bridge{Members: []string{"eth2"}}},
+		model.Interface{Name: "bond9", Zone: "lan", Bond: &model.Bond{Members: []string{"eth3"}}},
+		model.Interface{Name: "ppp0", Enabled: true, Zone: "wan", PPPoE: &model.PPPoE{Parent: "eth2"}},
+		model.Interface{Name: "ppp1", Zone: "wan", PPPoE: &model.PPPoE{Parent: "eth3"}},
+	)
+	for link, want := range map[string]string{"eth2": "wan", "eth3": "", "br9": "", "ppp1": ""} {
+		if got := arrival.Zone(cfg, link); got != want {
+			t.Errorf("Zone(%s) = %q, want %q", link, got, want)
+		}
+	}
+}
