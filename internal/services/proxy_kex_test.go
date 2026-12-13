@@ -20,14 +20,23 @@ import (
 	"ostiole/internal/requestlog"
 )
 
+// kexRefused is an address Linux refuses a connection to, with no port
+// that another test's listener could be given.
+const kexRefused = "127.0.0.1:0"
+
+// kexHybrid is the answer of a proxy that offers the hybrid.
+var kexHybrid = ProxyKeyExchange{Group: "X25519MLKEM768", PostQuantum: true}
+
 // kexDial is a Dial that counts. It returns ctx.Err() once the context is
 // done and otherwise dials with a net.Dialer: to when set, else the address
 // it was asked for. A test that has a release channel makes it wait there
-// first, after telling entered.
+// first, after telling entered. A test that has a closed channel is told
+// each time the conn it was given is closed.
 type kexDial struct {
 	to      string
 	release chan struct{}
 	entered chan struct{}
+	closed  chan struct{}
 
 	n     atomic.Int32
 	mu    sync.Mutex
@@ -54,7 +63,24 @@ func (d *kexDial) dial(ctx context.Context, network, address string) (net.Conn, 
 	if d.to != "" {
 		address = d.to
 	}
-	return (&net.Dialer{}).DialContext(ctx, network, address)
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+	if err != nil || d.closed == nil {
+		return conn, err
+	}
+	return &watchedConn{Conn: conn, closed: d.closed}, nil
+}
+
+type watchedConn struct {
+	net.Conn
+	closed chan<- struct{}
+}
+
+func (c *watchedConn) Close() error {
+	select {
+	case c.closed <- struct{}{}:
+	default:
+	}
+	return c.Conn.Close()
 }
 
 // kexUnit answers the proxy unit's MainPID with the pid it holds, and
@@ -80,13 +106,20 @@ func (u *kexUnit) Run(_ context.Context, name string, args ...string) ([]byte, e
 type kexServer struct {
 	addr  string
 	port  uint16
-	hold  chan struct{} // when set, a ClientHello waits for it
+	hold  chan struct{}
 	hello chan string
 	mu    sync.Mutex
 	names []string
 }
 
 func newKexServer(t *testing.T, curves []tls.CurveID) *kexServer {
+	t.Helper()
+	return newHeldKexServer(t, curves, nil)
+}
+
+// newHeldKexServer is a server whose ClientHello waits for hold when it is
+// not nil.
+func newHeldKexServer(t *testing.T, curves []tls.CurveID, hold chan struct{}) *kexServer {
 	t.Helper()
 	cert, key, err := certs.GenerateSelfSigned([]string{"127.0.0.1"})
 	if err != nil {
@@ -96,7 +129,7 @@ func newKexServer(t *testing.T, curves []tls.CurveID) *kexServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &kexServer{hello: make(chan string, 16)}
+	s := &kexServer{hello: make(chan string, 16), hold: hold}
 	l, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
 		Certificates:     []tls.Certificate{pair},
 		MinVersion:       tls.VersionTLS12,
@@ -246,7 +279,7 @@ func TestKeyExchangeReadsWhatTheServerPicks(t *testing.T) {
 	}
 	t.Run("a closed port", func(t *testing.T) {
 		t.Parallel()
-		got := kexProxy(t, &kexDial{}, time.Minute).KeyExchange(t.Context(), kexSettings(freePort(t)))
+		got := kexProxy(t, &kexDial{to: kexRefused}, time.Minute).KeyExchange(t.Context(), kexSettings(8443))
 		if got != (ProxyKeyExchange{}) {
 			t.Errorf("%+v, want nothing", got)
 		}
@@ -399,13 +432,17 @@ func TestKeyExchangeLivesAsLongAsItsFilesAreSettled(t *testing.T) {
 			setAge(t, p.Binary, tc.bin)
 			setAge(t, p.ConfPath(), tc.conf)
 			pr := kexSettings(srv.port)
-			p.KeyExchange(t.Context(), pr)
+			if got := p.KeyExchange(t.Context(), pr); got != kexHybrid {
+				t.Fatalf("the first read was %+v, want %+v", got, kexHybrid)
+			}
 			for _, probe := range []struct {
 				age   time.Duration
 				dials int32
 			}{{tc.kept - time.Second, 1}, {tc.kept + time.Second, 2}} {
 				p.kex.started = time.Now().Add(-probe.age)
-				p.KeyExchange(t.Context(), pr)
+				if got := p.KeyExchange(t.Context(), pr); got != kexHybrid {
+					t.Errorf("run %v ago: read %+v, want %+v", probe.age, got, kexHybrid)
+				}
 				if n := d.n.Load(); n != probe.dials {
 					t.Errorf("run %v ago: %d dials, want %d", probe.age, n, probe.dials)
 				}
@@ -416,21 +453,27 @@ func TestKeyExchangeLivesAsLongAsItsFilesAreSettled(t *testing.T) {
 
 func TestKeyExchangeMissIsAskedAgainAfterFourSeconds(t *testing.T) {
 	t.Parallel()
-	d := &kexDial{}
+	d := &kexDial{to: kexRefused}
 	p := kexProxy(t, d, time.Hour)
-	pr := kexSettings(freePort(t))
-	p.KeyExchange(t.Context(), pr)
-	p.KeyExchange(t.Context(), pr)
+	pr := kexSettings(8443)
+	read := func(what string) {
+		t.Helper()
+		if got := p.KeyExchange(t.Context(), pr); got != (ProxyKeyExchange{}) {
+			t.Errorf("%s: read %+v, want a miss", what, got)
+		}
+	}
+	read("the first read")
+	read("the second read")
 	if n := d.n.Load(); n != 1 {
 		t.Fatalf("dialled %d times, want a miss kept", n)
 	}
 	p.kex.started = time.Now().Add(-3 * time.Second)
-	p.KeyExchange(t.Context(), pr)
+	read("a miss 3 s old")
 	if n := d.n.Load(); n != 1 {
 		t.Errorf("a miss 3 s old was asked again: %d dials", n)
 	}
 	p.kex.started = time.Now().Add(-5 * time.Second)
-	p.KeyExchange(t.Context(), pr)
+	read("a miss 5 s old")
 	if n := d.n.Load(); n != 2 {
 		t.Errorf("a miss 5 s old was not asked again: %d dials", n)
 	}
@@ -441,7 +484,7 @@ func TestKeyExchangeMissIsAskedAgainAfterFourSeconds(t *testing.T) {
 // the handshake, return the caller's cancellation and fail this.
 func TestKeyExchangeSurvivesACallerThatGoesAway(t *testing.T) {
 	t.Parallel()
-	want := ProxyKeyExchange{Group: "X25519MLKEM768", PostQuantum: true}
+	want := kexHybrid
 	check := func(t *testing.T, p *Proxy, pr model.Proxy, d *kexDial, got <-chan ProxyKeyExchange) {
 		t.Helper()
 		if out := receive(t, got, "the cancelled caller's answer"); out != want {
@@ -471,18 +514,73 @@ func TestKeyExchangeSurvivesACallerThatGoesAway(t *testing.T) {
 
 	t.Run("in the handshake", func(t *testing.T) {
 		t.Parallel()
-		srv := newKexServer(t, kexCaddyGroups)
-		srv.hold = make(chan struct{})
-		d := &kexDial{}
+		hold := make(chan struct{})
+		srv := newHeldKexServer(t, kexCaddyGroups, hold)
+		d := &kexDial{closed: make(chan struct{}, 4)}
 		p, pr := kexProxy(t, d, time.Minute), kexSettings(srv.port)
 		ctx, cancel := context.WithCancel(t.Context())
 		got := make(chan ProxyKeyExchange, 1)
 		go func() { got <- p.KeyExchange(ctx, pr) }()
 		receive(t, srv.hello, "the client hello")
 		cancel()
-		close(srv.hold)
+		// A handshake under the caller's context has its conn closed as soon
+		// as the cancel lands, and this one must be given that time.
+		select {
+		case <-d.closed:
+			t.Error("the caller's cancellation closed the conn in the handshake")
+		case <-time.After(250 * time.Millisecond):
+		}
+		close(hold)
 		check(t, p, pr, d, got)
 	})
+}
+
+// Reads that land together share one run: the first holds the lock while it
+// dials, and the others wait for it and are served from what it kept.
+func TestKeyExchangeConcurrentReadsShareOneRun(t *testing.T) {
+	t.Parallel()
+	srv := newKexServer(t, kexCaddyGroups)
+	d := &kexDial{release: make(chan struct{}), entered: make(chan struct{}, 4)}
+	p, pr := kexProxy(t, d, time.Minute), kexSettings(srv.port)
+	const readers = 4
+	got := make(chan ProxyKeyExchange, readers)
+	read := func() { got <- p.KeyExchange(t.Context(), pr) }
+	go read()
+	receive(t, d.entered, "the first dial")
+	for range readers - 1 {
+		go read()
+	}
+	// A read that did not wait for the first reaches the dial well within this.
+	select {
+	case <-d.entered:
+	case <-time.After(250 * time.Millisecond):
+	}
+	close(d.release)
+	for range readers {
+		if out := receive(t, got, "a read"); out != kexHybrid {
+			t.Errorf("a read was %+v, want %+v", out, kexHybrid)
+		}
+	}
+	if n := d.n.Load(); n != 1 {
+		t.Errorf("dialled %d times, want the run shared", n)
+	}
+}
+
+// An answer lives from the start of its run, not from its end: a miss that
+// took its two seconds must not outlive the page's second poll.
+func TestKeyExchangeLifeStartsBeforeTheDial(t *testing.T) {
+	t.Parallel()
+	d := &kexDial{to: kexRefused, release: make(chan struct{}), entered: make(chan struct{}, 1)}
+	p := kexProxy(t, d, time.Hour)
+	got := make(chan ProxyKeyExchange, 1)
+	go func() { got <- p.KeyExchange(t.Context(), kexSettings(8443)) }()
+	receive(t, d.entered, "the dial")
+	reached := time.Now()
+	close(d.release)
+	receive(t, got, "the answer")
+	if !p.kex.started.Before(reached) {
+		t.Errorf("the run's start was taken %v after its dial was reached", p.kex.started.Sub(reached))
+	}
 }
 
 // requestsFor counts the request lines in out that name site.

@@ -70,6 +70,7 @@ func dialOnly(addr, sni string, group tls.CurveID) (tls.ConnectionState, error) 
 // change all three.
 func onlyX25519(t *testing.T) func(conf string) string {
 	return func(conf string) string {
+		t.Helper()
 		const key = `"certificate_selection"`
 		if n := strings.Count(conf, key); n != 3 {
 			t.Fatalf("%d site policies in the configuration, want 3", n)
