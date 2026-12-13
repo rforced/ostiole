@@ -206,6 +206,9 @@ var ErrAuthKey = errors.New("an auth key holds only letters, digits, - and _")
 // ValidAuthKey reports whether key is made of the characters an auth key has.
 func ValidAuthKey(key string) bool { return authKeyChars.MatchString(key) }
 
+// KeyFiles is the pattern of the names of the files Login puts a key in.
+const KeyFiles = "login-key-*"
+
 // writeKey puts the key in a new file in dir, made with O_EXCL and mode 0600,
 // and returns its path.
 func writeKey(dir, key string) (string, error) {
@@ -215,7 +218,7 @@ func writeKey(dir, key string) (string, error) {
 	if dir == "" {
 		return "", errors.New("no directory for the auth key")
 	}
-	f, err := os.CreateTemp(dir, "login-key-*")
+	f, err := os.CreateTemp(dir, KeyFiles)
 	if err != nil {
 		return "", err
 	}

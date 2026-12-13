@@ -256,6 +256,37 @@ func TestTailscaleLoginPushAlwaysTurnsTheUpdateCheckOff(t *testing.T) {
 	}
 }
 
+// A daemon killed while a login ran leaves that login's key file. The next
+// login removes it, but not while another login runs, whose file it may be.
+func TestTailscaleLoginRemovesTheKeyFileAKilledOneLeft(t *testing.T) {
+	t.Parallel()
+	_, server, _ := turnOffRig(t)
+	left := server.path("login-key-123")
+	if err := os.WriteFile(left, []byte("tskey-auth-old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first, err := server.BeginLogin(t.Context(), func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first()
+	if _, err := os.Stat(left); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the key file a killed login left is still there: %v", err)
+	}
+	mine := server.path("login-key-456")
+	if err := os.WriteFile(mine, []byte("tskey-auth-new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	second, err := server.BeginLogin(t.Context(), func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second()
+	if _, err := os.Stat(mine); err != nil {
+		t.Errorf("a login removed the key file of one still running: %v", err)
+	}
+}
+
 // dupOpen copies this process's open descriptor of path, as a fork does.
 func dupOpen(t *testing.T, path string) int {
 	t.Helper()

@@ -63,6 +63,7 @@ func (t *Tailscale) BeginLogin(ctx context.Context, stop func()) (exited func(),
 	if !t.Applied() {
 		return nil, ErrTailscaleOff
 	}
+	t.sweepKeys()
 	held, err := t.lockWithin(ctx, tailscaleLoginLock, syscall.LOCK_SH)
 	if err != nil {
 		return nil, err
@@ -85,6 +86,30 @@ func (t *Tailscale) BeginLogin(ctx context.Context, stop func()) (exited func(),
 		logins.Unlock()
 		close(l.exited)
 	}), nil
+}
+
+// sweepKeys removes the key files of logins whose process was killed before
+// `up` exited. It does so only while it holds login.lock alone, so no login
+// that runs, here or in another process, loses its file. The caller holds the
+// prefs lock, so none begins meanwhile.
+func (t *Tailscale) sweepKeys() {
+	f, err := t.openLock(tailscaleLoginLock)
+	if err != nil {
+		return
+	}
+	defer unlockFile(f)
+	if alone, err := tryLock(f, syscall.LOCK_EX); err != nil || !alone {
+		return
+	}
+	entries, err := os.ReadDir(t.Dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if left, _ := filepath.Match(tailscale.KeyFiles, e.Name()); left {
+			_ = os.Remove(t.path(e.Name()))
+		}
+	}
 }
 
 // PushIfApplied pushes the preferences the last apply wrote through client,
