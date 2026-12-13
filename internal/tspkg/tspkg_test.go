@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	"ostiole/internal/services"
 	"ostiole/internal/store"
 	"ostiole/internal/sysupdate"
+	"ostiole/internal/tailscale"
 )
 
 // fakeEngine is idle or not as it is told, and holds the store's lock while
@@ -97,6 +99,11 @@ type fakeBackend struct {
 	starts    int
 	startErr  error
 	ordered   []string
+	// owed is a push an apply skipped; Push pays it, unless pushErr says it
+	// cannot, and counts every call in pushes.
+	owed    bool
+	pushErr error
+	pushes  int
 	// onStart runs inside Start, holding nothing of the backend's.
 	onStart func()
 }
@@ -139,6 +146,20 @@ func (b *fakeBackend) Start(context.Context) error {
 	defer b.mu.Unlock()
 	b.starts++
 	return b.startErr
+}
+
+func (b *fakeBackend) Push(context.Context) (bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pushes++
+	if !b.owed {
+		return false, nil
+	}
+	if b.pushErr != nil {
+		return true, b.pushErr
+	}
+	b.owed = false
+	return true, nil
 }
 
 func (b *fakeBackend) OrderInstall(by string) error {
@@ -968,6 +989,193 @@ func TestTheThreeUnitsAttachedAreFinishedEachAsItsOwnAction(t *testing.T) {
 	if len(got) != 2 || got[audit.TailscaleRemove] != want[audit.TailscaleRemove] || got[audit.TailscaleInstall] != want[audit.TailscaleInstall] {
 		t.Errorf("audit = %v, want %v", got, want)
 	}
+}
+
+// A push an apply skipped is made by a pass that finds no job at work and
+// nothing to start, and by no other: not beside a job, not while an apply is
+// pending, and not instead of a job an order calls for. A failure waits, a
+// little longer each time.
+func TestAPushOwedIsMadeByAPassWithNoJobAtWork(t *testing.T) {
+	t.Parallel()
+	owe := func(g *rig) {
+		g.be.with(func() { g.be.applied, g.be.installed, g.be.active, g.be.owed = true, true, true, true })
+	}
+	pushes := func(g *rig) int {
+		g.be.mu.Lock()
+		defer g.be.mu.Unlock()
+		return g.be.pushes
+	}
+	t.Run("a quiet pass pays it once", func(t *testing.T) {
+		t.Parallel()
+		g := newRig(t)
+		owe(g)
+		g.pass()
+		g.pass()
+		if g.be.owed {
+			t.Error("the push is still owed")
+		}
+		if n := pushes(g); n != 2 {
+			t.Errorf("Push was asked %d times, want once a pass", n)
+		}
+	})
+	t.Run("not beside a job of ours", func(t *testing.T) {
+		t.Parallel()
+		g := newRig(t)
+		owe(g)
+		g.be.with(func() { g.be.jobActive = true })
+		g.pass()
+		if n := pushes(g); n != 0 {
+			t.Errorf("Push was asked %d times beside a job", n)
+		}
+	})
+	t.Run("not while an apply is pending", func(t *testing.T) {
+		t.Parallel()
+		g := newRig(t)
+		owe(g)
+		g.eng.set(engine.IdlePending)
+		g.pass()
+		if n := pushes(g); n != 0 {
+			t.Errorf("Push was asked %d times during an apply", n)
+		}
+	})
+	t.Run("not instead of a job an order calls for", func(t *testing.T) {
+		t.Parallel()
+		g := newRig(t)
+		owe(g)
+		g.be.with(func() { g.be.applied = false })
+		g.write(services.TailscaleOrders{Remove: g.order("alice")})
+		g.pass()
+		if got := g.jobs.units(); !slices.Equal(got, []string{RemoveUnit}) {
+			t.Fatalf("units started = %v", got)
+		}
+		if n := pushes(g); n != 0 {
+			t.Errorf("Push was asked %d times in the pass that started a job", n)
+		}
+	})
+	t.Run("a failure waits and then tries again", func(t *testing.T) {
+		t.Parallel()
+		g := newRig(t)
+		owe(g)
+		g.be.with(func() { g.be.pushErr = errors.New("tailscale set: no daemon") })
+		g.pass()
+		g.pass()
+		if n := pushes(g); n != 1 {
+			t.Fatalf("Push was asked %d times, want the failure to wait", n)
+		}
+		g.advance(startBackoff(1))
+		g.pass()
+		if n := pushes(g); n != 2 {
+			t.Errorf("Push was asked %d times after the wait, want 2", n)
+		}
+		g.be.with(func() { g.be.pushErr = nil })
+		g.advance(startBackoff(2))
+		g.pass()
+		if g.be.owed {
+			t.Error("the push was not made once it could be")
+		}
+	})
+	t.Run("it stands in for the start of a stopped daemon", func(t *testing.T) {
+		t.Parallel()
+		g := newRig(t)
+		owe(g)
+		g.be.with(func() { g.be.active = false })
+		g.r.init()
+		g.r.wantStart()
+		g.pass()
+		g.be.mu.Lock()
+		starts := g.be.starts
+		g.be.mu.Unlock()
+		if starts != 0 {
+			t.Errorf("Start ran %d times in the pass that pushed", starts)
+		}
+	})
+}
+
+// With the real backend under the runner: a push a skipped apply left, with
+// its restart, is made by the pass and the file is gone.
+func TestAPassPushesWhatASkippedApplyLeftWithItsRestart(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	cmd, set := &unitCmd{}, &setCalls{}
+	ts := &services.Tailscale{
+		Dir: g.dir, Cmd: cmd, LookPath: func(string) string { return "/usr/sbin/tailscaled" },
+		Client: &tailscale.Client{Bin: "tailscale", Run: set},
+	}
+	g.r.Backend = ts
+	files, err := ts.Render(tailscaleConfig(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.setUnread(true)
+	if err := ts.Apply(g.ctx, files); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(g.dir, "push-owed")); err != nil {
+		t.Fatalf("the skipped apply left no word: %v", err)
+	}
+	if slices.Contains(cmd.log(), "restart") {
+		t.Fatalf("the skipped apply restarted the daemon: %v", cmd.log())
+	}
+	cmd.setUnread(false)
+	g.pass()
+	if !slices.Contains(cmd.log(), "restart") {
+		t.Errorf("the pass did not restart the daemon: %v", cmd.log())
+	}
+	if _, err := os.Stat(filepath.Join(g.dir, "push-owed")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the word is still there: %v", err)
+	}
+	if set.n != 1 {
+		t.Errorf("preferences pushed %d times, want 1", set.n)
+	}
+}
+
+// unitCmd is systemctl for the real backend: the unit is there and running,
+// and the job units read as finished, or not at all.
+type unitCmd struct {
+	mu     sync.Mutex
+	unread bool
+	calls  []string
+}
+
+func (c *unitCmd) setUnread(v bool) {
+	c.mu.Lock()
+	c.unread = v
+	c.mu.Unlock()
+}
+
+func (c *unitCmd) log() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.calls)
+}
+
+func (c *unitCmd) Run(_ context.Context, _ string, args ...string) ([]byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch args[0] {
+	case "show":
+		if c.unread {
+			return []byte("Failed to connect to bus\n"), errors.New("exit status 1")
+		}
+		return []byte("ActiveState=active\nSubState=exited\nJob=\n"), nil
+	case "is-active":
+		return []byte("active\n"), nil
+	case "restart", "enable":
+		c.calls = append(c.calls, args[0])
+	}
+	return nil, nil
+}
+
+// setCalls counts the `tailscale set` runs.
+type setCalls struct{ n int }
+
+func (s *setCalls) Run(context.Context, string, ...string) ([]byte, error) {
+	s.n++
+	return nil, nil
+}
+
+func (s *setCalls) Stream(context.Context, string, ...string) (io.ReadCloser, func() error, error) {
+	return nil, nil, errors.New("not used")
 }
 
 // A job unit that was nobody's at the daemon's start is taken on a later pass,

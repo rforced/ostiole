@@ -105,6 +105,9 @@ type Backend interface {
 	JobActive(ctx context.Context) bool
 	// Start enables and starts the unit and pushes the preferences.
 	Start(ctx context.Context) error
+	// Push makes the push an apply skipped, restart included, and says
+	// whether one was owed.
+	Push(ctx context.Context) (bool, error)
 	// OrderInstall writes an install order by hand. The caller holds the
 	// store's lock.
 	OrderInstall(by string) error
@@ -237,6 +240,9 @@ type Runner struct {
 	// how many times in a row it has.
 	startAt    time.Time
 	startFails int
+	// pushAt and pushFails are the same for the push an apply left owed.
+	pushAt    time.Time
+	pushFails int
 }
 
 func (r *Runner) init() {
@@ -477,6 +483,9 @@ func (r *Runner) act(ctx context.Context) error {
 	if stale && r.start(ctx, kindRepo, &orders) {
 		return nil
 	}
+	if r.pushOwed(ctx) {
+		return nil
+	}
 	r.mu.Lock()
 	due := r.startDue && !r.now().Before(r.startAt)
 	if due {
@@ -509,6 +518,34 @@ func (r *Runner) act(ctx context.Context) error {
 	r.mu.Unlock()
 	r.log().Warn("could not start tailscaled after its package was installed", "err", err, "next", next)
 	return nil
+}
+
+// pushOwed has the backend make the push an apply skipped because it could
+// not read a job unit, now that no job runs, and says whether it tried. That
+// covers the start of a stopped daemon too, so nothing else is done this
+// pass. A failure is tried again, a little later each time.
+func (r *Runner) pushOwed(ctx context.Context) bool {
+	r.mu.Lock()
+	held := r.now().Before(r.pushAt)
+	r.mu.Unlock()
+	if held {
+		return false
+	}
+	sctx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+	tried, err := r.Backend.Push(sctx)
+	r.mu.Lock()
+	if err == nil {
+		r.pushFails = 0
+		r.mu.Unlock()
+		return tried
+	}
+	r.pushFails++
+	r.pushAt = r.now().Add(startBackoff(r.pushFails))
+	next := r.pushAt
+	r.mu.Unlock()
+	r.log().Warn("could not push what an apply left to tailscaled", "err", err, "next", next)
+	return true
 }
 
 // wantStart has the next pass start tailscaled if it is on, here and not

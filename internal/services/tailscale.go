@@ -167,7 +167,8 @@ func (t *Tailscale) Preflight(ctx context.Context, files network.Files) error {
 // Apply implements network.Backend: write what changed, keep the unit in
 // step, and push the preferences. It installs and removes nothing: a
 // daemon that is not here, or an install or a removal at work, leaves the
-// files written and the unit alone, and Start brings it up later.
+// files written and the unit alone, and Start brings it up later. A job unit
+// that cannot be read does the same and leaves a push owed, for Push.
 func (t *Tailscale) Apply(ctx context.Context, files network.Files) error {
 	env, wanted := files[tailscaleEnvName]
 	current, err := t.Snapshot()
@@ -225,14 +226,22 @@ func (t *Tailscale) owePush(restart bool) error {
 	return writeFile(t.path(tailscalePushName), word)
 }
 
-// restartOwed says a skipped apply changed env, so the daemon still runs the
-// old one. A word that cannot be read is taken as owing it.
-func (t *Tailscale) restartOwed() bool {
+// pushOwed reads the word an apply left: whether a push is owed, and whether
+// it takes a restart because env changed. A word that cannot be read owes both.
+func (t *Tailscale) pushOwed() (owed, restart bool) {
 	raw, err := os.ReadFile(t.path(tailscalePushName))
-	if err != nil {
-		return !errors.Is(err, os.ErrNotExist)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return false, false
+	case err != nil:
+		return true, true
 	}
-	return strings.TrimSpace(string(raw)) == "restart"
+	return true, strings.TrimSpace(string(raw)) == "restart"
+}
+
+func (t *Tailscale) restartOwed() bool {
+	_, restart := t.pushOwed()
+	return restart
 }
 
 func (t *Tailscale) clearPushOwed() error {
@@ -272,6 +281,30 @@ func (t *Tailscale) withdraw(ctx context.Context) error {
 		}
 	}
 	return t.clearPushOwed()
+}
+
+// Push makes the push an apply skipped, from the files that apply wrote: the
+// unit is brought up, restarted when env changed and the daemon runs, and the
+// preferences are pushed. It reports whether one was owed and tried. It does
+// nothing while the daemon is not installed, which the start after an install
+// pays, and forgets the push once Tailscale is not applied. The caller sees to
+// it that no job and no apply is at work.
+func (t *Tailscale) Push(ctx context.Context) (bool, error) {
+	owed, restart := t.pushOwed()
+	if !owed {
+		return false, nil
+	}
+	current, err := t.Snapshot()
+	if err != nil {
+		return false, err
+	}
+	if _, on := current[tailscaleEnvName]; !on {
+		return false, t.clearPushOwed()
+	}
+	if !t.Installed(ctx) {
+		return false, nil
+	}
+	return true, t.bringUp(ctx, restart && t.Active(ctx), current[tailscalePrefsName])
 }
 
 // Start enables and starts the unit and pushes the preferences from the files

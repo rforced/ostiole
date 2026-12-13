@@ -462,6 +462,113 @@ func TestTailscaleApplyPaysAPushOwed(t *testing.T) {
 	}
 }
 
+// Push makes what a skipped apply left, and only that.
+func TestTailscalePush(t *testing.T) {
+	t.Parallel()
+	setup := func(t *testing.T, word string) (*Tailscale, *fakeCmd, *setRunner) {
+		t.Helper()
+		ts, cmd, run := tailscaleBackend(t)
+		for name, body := range mustRender(t, ts, loadConfig(t, "testdata/tailscale.json")) {
+			if err := os.WriteFile(ts.path(name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if word != "" {
+			if err := os.WriteFile(ts.path(tailscalePushName), []byte(word+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return ts, cmd, run
+	}
+	t.Run("nothing owed", func(t *testing.T) {
+		t.Parallel()
+		ts, cmd, run := setup(t, "")
+		if tried, err := ts.Push(t.Context()); tried || err != nil {
+			t.Errorf("Push = %v, %v", tried, err)
+		}
+		if len(cmd.calls) != 0 || len(run.calls) != 0 {
+			t.Errorf("something ran: %v %v", cmd.calls, run.calls)
+		}
+	})
+	t.Run("a restart for a running daemon", func(t *testing.T) {
+		t.Parallel()
+		ts, cmd, run := setup(t, "restart")
+		cmd.active = true
+		if tried, err := ts.Push(t.Context()); !tried || err != nil {
+			t.Fatalf("Push = %v, %v", tried, err)
+		}
+		if !cmd.has("systemctl", "restart", TailscaleUnit) || len(run.calls) != 1 {
+			t.Errorf("the restart and the push were not made: %v %v", cmd.calls, run.calls)
+		}
+		if got := pushOwed(t, ts); got != "" {
+			t.Errorf("%q is left", got)
+		}
+	})
+	t.Run("a restart for a stopped daemon is its start", func(t *testing.T) {
+		t.Parallel()
+		ts, cmd, run := setup(t, "restart")
+		if tried, err := ts.Push(t.Context()); !tried || err != nil {
+			t.Fatalf("Push = %v, %v", tried, err)
+		}
+		if !cmd.has("systemctl", "enable", "--now", TailscaleUnit) || cmd.has("systemctl", "restart", TailscaleUnit) || len(run.calls) != 1 {
+			t.Errorf("the daemon was not started once: %v %v", cmd.calls, run.calls)
+		}
+		if got := pushOwed(t, ts); got != "" {
+			t.Errorf("%q is left", got)
+		}
+	})
+	t.Run("preferences only", func(t *testing.T) {
+		t.Parallel()
+		ts, cmd, run := setup(t, "push")
+		cmd.active = true
+		if tried, err := ts.Push(t.Context()); !tried || err != nil {
+			t.Fatalf("Push = %v, %v", tried, err)
+		}
+		if cmd.has("systemctl", "restart", TailscaleUnit) || len(run.calls) != 1 {
+			t.Errorf("a push of the preferences restarted the daemon: %v %v", cmd.calls, run.calls)
+		}
+	})
+	t.Run("a push that fails stays owed, restart included", func(t *testing.T) {
+		t.Parallel()
+		ts, cmd, run := setup(t, "restart")
+		cmd.active = true
+		run.err = errors.New("no daemon")
+		if tried, err := ts.Push(t.Context()); !tried || err == nil {
+			t.Fatalf("Push = %v, %v, want a failed try", tried, err)
+		}
+		if got := pushOwed(t, ts); got != "restart" {
+			t.Errorf("the word is %q", got)
+		}
+	})
+	t.Run("no daemon to push to keeps it for the install", func(t *testing.T) {
+		t.Parallel()
+		ts, cmd, _ := setup(t, "restart")
+		cmd.installed = false
+		if tried, err := ts.Push(t.Context()); tried || err != nil {
+			t.Errorf("Push = %v, %v", tried, err)
+		}
+		if got := pushOwed(t, ts); got != "restart" {
+			t.Errorf("the word is %q", got)
+		}
+	})
+	t.Run("Tailscale no longer applied forgets it", func(t *testing.T) {
+		t.Parallel()
+		ts, cmd, run := setup(t, "restart")
+		if err := os.Remove(ts.EnvPath()); err != nil {
+			t.Fatal(err)
+		}
+		if tried, err := ts.Push(t.Context()); tried || err != nil {
+			t.Errorf("Push = %v, %v", tried, err)
+		}
+		if got := pushOwed(t, ts); got != "" {
+			t.Errorf("%q is left", got)
+		}
+		if len(cmd.calls) != 0 || len(run.calls) != 0 {
+			t.Errorf("something ran: %v %v", cmd.calls, run.calls)
+		}
+	})
+}
+
 // A turn-off has nothing left to push.
 func TestTailscaleApplyOffForgetsAPushOwed(t *testing.T) {
 	t.Parallel()
