@@ -1265,6 +1265,11 @@ var systemUnitDirs = []string{
 	"/run/systemd/system",
 }
 
+// IsAddressingManager reports whether name owns network addressing.
+func IsAddressingManager(name string) bool {
+	return name != "cockpit.socket" && !strings.Contains(name, "wait-online")
+}
+
 // Restorable is the subset of managers that still have a unit on this
 // router. The install script removes the old manager once the handover is
 // confirmed, so a revert that runs after that would stop networkd and bring
@@ -1314,7 +1319,7 @@ func hasUnitFile(unit string) bool {
 // installed its own. A sweep that finds no replacement removes nothing.
 func NetworkRevert(ctx context.Context, sc Systemctl, routes RouteSweeper, managers []string, log *slog.Logger) error {
 	managers = Restorable(ctx, sc, managers)
-	if len(managers) == 0 {
+	if !slices.ContainsFunc(managers, IsAddressingManager) {
 		log.Warn("no previous network manager is left on this router; systemd-networkd stays in charge")
 		return nil
 	}

@@ -825,6 +825,27 @@ func TestRestorableChecksMaskedUnitsOnDisk(t *testing.T) {
 	})
 }
 
+func TestNetworkRevertKeepsNetworkdWithoutAnAddressingManager(t *testing.T) {
+	t.Parallel()
+	sc := &fakeSystemctl{enabled: map[string]string{
+		"cockpit.socket":                     "enabled",
+		"NetworkManager-wait-online.service": "enabled",
+	}}
+	sweeper := &fakeRoutes{}
+	var logged strings.Builder
+	err := NetworkRevert(t.Context(), sc, sweeper, []string{"cockpit.socket", "NetworkManager-wait-online"},
+		slog.New(slog.NewTextHandler(&logged, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sc.has("disable", "--now", NetworkdSocket, NetworkdUnit) || sweeper.swept {
+		t.Errorf("networkd was stopped with no addressing manager to restore: %v", sc.calls)
+	}
+	if !strings.Contains(logged.String(), "systemd-networkd stays in charge") {
+		t.Errorf("log = %q, want warning that networkd stays in charge", logged.String())
+	}
+}
+
 func TestNetworkRevertAndRecord(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

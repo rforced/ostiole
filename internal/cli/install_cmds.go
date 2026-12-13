@@ -647,22 +647,17 @@ func seedOrStored(g *globals) (*model.Config, error) {
 }
 
 func isAddressingManager(name string) bool {
-	return name != "cockpit.socket" && !strings.Contains(name, "wait-online")
+	return install.IsAddressingManager(name)
 }
 
 func restoresAddressing(managers []string) bool {
-	for _, name := range managers {
-		if isAddressingManager(name) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(managers, install.IsAddressingManager)
 }
 
 func addressingManagers(managers []string) []string {
 	var out []string
 	for _, name := range managers {
-		if isAddressingManager(name) {
+		if install.IsAddressingManager(name) {
 			out = append(out, name)
 		}
 	}
