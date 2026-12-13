@@ -33,7 +33,7 @@ func limitedConfig(t *testing.T) *model.Config {
 func pathsRouter(t *testing.T, dir string) (*globals, *nfttest.Fake) {
 	t.Helper()
 	linksWith(t, cloudLinks(), nil)
-	procWith(t, nil, nil)
+	procWith(t, loginAbove())
 	g := &globals{configDir: dir}
 	fake := &nfttest.Fake{}
 	g.eng = engine.New(g.store(), fake, nil, slog.New(slog.DiscardHandler))
@@ -191,6 +191,42 @@ func TestRestoreIsJudgedAgainstWhatTheRouterRuns(t *testing.T) {
 			out, err := runCmd(t, newRestoreCmd(g), file, "--apply", "--yes")
 			if tc.refused {
 				if err == nil || !strings.Contains(err.Error(), "your SSH session comes from 203.0.113.9") || len(fake.Applied()) != 0 {
+					t.Fatalf("err = %v, %d rulesets\n%s", err, len(fake.Applied()), out)
+				}
+				return
+			}
+			if err != nil || len(fake.Applied()) != 1 {
+				t.Fatalf("restore: %v, %d rulesets\n%s", err, len(fake.Applied()), out)
+			}
+		})
+	}
+}
+
+// A restore from a shell that cannot name its session goes on when the backup
+// holds the lists the router runs, and is refused when it changes them.
+func TestRestoreFromAnUnsureSession(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		backup  []string
+		refused bool
+	}{
+		{"the same lists", []string{"203.0.113.7"}, false},
+		{"a list that changes", []string{"203.0.113.8"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if _, err := store.New(dir).Save(limitedConfig(t), "", store.Author{}); err != nil {
+				t.Fatal(err)
+			}
+			g, fake := pathsRouter(t, dir)
+			procWith(t, fakeProc{parent: map[int]int{os.Getpid(): 500, 500: 1}, pty: true})
+			next := limitedConfig(t)
+			next.Zones[0].AntiLockout.Sources = tc.backup
+			file := writeBackup(t, next, nil)
+
+			out, err := runCmd(t, newRestoreCmd(g), file, "--apply", "--yes")
+			if tc.refused {
+				if err == nil || !strings.Contains(err.Error(), "this shell cannot tell where your SSH session comes from") || len(fake.Applied()) != 0 {
 					t.Fatalf("err = %v, %d rulesets\n%s", err, len(fake.Applied()), out)
 				}
 				return

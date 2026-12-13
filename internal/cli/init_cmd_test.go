@@ -11,12 +11,13 @@ import (
 	"ostiole/internal/store"
 )
 
-// seedWith has init read this link instead of the router's, and run as at the
-// console. Tests that use it cannot run in parallel. The names asked about are collected in asked.
+// seedWith has init read this link instead of the router's, and run as in an
+// SSH login with no variable of its own. Tests that use it cannot run in
+// parallel. The names asked about are collected in asked.
 func seedWith(t *testing.T, in model.Interface, gws []model.Gateway, err error) *[]string {
 	t.Helper()
 	t.Setenv("SSH_CONNECTION", "")
-	procWith(t, nil, nil)
+	procWith(t, loginAbove())
 	asked := new([]string)
 	old := singleSeed
 	singleSeed = func(name string) (*model.Interface, []model.Gateway, error) {

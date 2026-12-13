@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -37,22 +38,43 @@ func linksWith(t *testing.T, links []network.Link, err error) {
 	kernelWith(t, k)
 }
 
-// procWith has the SSH source check read these parents and SSH_CONNECTION
-// values instead of the process table, and returns the pids whose environment
-// it read. A pid with no parent is the end of the walk.
-func procWith(t *testing.T, parent map[int]int, conn map[int]string) *[]int {
+// fakeProc is a process table for the SSH source check: each process's
+// parent, the SSH_CONNECTION its environment holds, and its name. A pid with
+// no parent is the end of the walk. pty is whether the shell's controlling
+// terminal is a pseudo-terminal.
+type fakeProc struct {
+	parent map[int]int
+	conn   map[int]string
+	comm   map[int]string
+	pty    bool
+}
+
+// loginAbove is a shell started by an SSH login, a process of the test's own
+// under it: the test, then sshd-session, then sshd, then PID 1.
+func loginAbove() fakeProc {
+	return fakeProc{
+		parent: map[int]int{os.Getpid(): 900, 900: 800, 800: 1},
+		comm:   map[int]string{900: "sshd-session", 800: "sshd"},
+	}
+}
+
+// procWith has the SSH source check read this process table instead of the
+// router's, and returns the pids whose environment it read.
+func procWith(t *testing.T, p fakeProc) *[]int {
 	t.Helper()
 	read := new([]int)
-	oldParent, oldVar := procParent, procVar
-	procParent = func(pid int) int { return parent[pid] }
+	oldParent, oldVar, oldComm, oldPTY := procParent, procVar, procComm, onPseudoTerminal
+	procParent = func(pid int) int { return p.parent[pid] }
 	procVar = func(pid int, name string) string {
 		if name != "SSH_CONNECTION" {
 			t.Errorf("the walk read %q, not only SSH_CONNECTION", name)
 		}
 		*read = append(*read, pid)
-		return conn[pid]
+		return p.conn[pid]
 	}
-	t.Cleanup(func() { procParent, procVar = oldParent, oldVar })
+	procComm = func(pid int) string { return p.comm[pid] }
+	onPseudoTerminal = func() bool { return p.pty }
+	t.Cleanup(func() { procParent, procVar, procComm, onPseudoTerminal = oldParent, oldVar, oldComm, oldPTY })
 	return read
 }
 
@@ -445,47 +467,79 @@ func TestApplyOfAnUnrelatedEditGoesOnWhenTheInterfaceIsNotKnown(t *testing.T) {
 
 const sshSession = "203.0.113.9 50000 192.0.2.10 22"
 
-func TestSSHClientComesFromTheNearestAncestorThatHasOne(t *testing.T) {
+func TestFindSSHSession(t *testing.T) {
 	self := os.Getpid()
-	chain := map[int]int{self: 500, 500: 400, 400: 300, 300: 1}
+	// The test, a shell, sudo's parent, an sshd session, sshd, PID 1.
+	chain := map[int]int{self: 500, 500: 400, 400: 300, 300: 200, 200: 1}
+	sshd := map[int]string{300: "sshd-session", 200: "sshd"}
 	cycle := map[int]int{self: 500, 500: 400, 400: 500}
 	const (
 		own      = "203.0.113.9 192.0.2.10"
 		other    = "198.51.100.1 192.0.2.10"
 		otherEnv = "198.51.100.1 1 192.0.2.10 22"
+		tmux     = "no SSH login above it, as in tmux"
+		pane     = "pseudo-terminal and sees no SSH_CONNECTION"
 	)
 	for _, tc := range []struct {
 		name     string
 		env      string
-		parent   map[int]int
-		conn     map[int]string
+		p        fakeProc
 		want     string // client and server, or empty for none
+		unsure   string // a part of the reason, or empty
 		wantRead []int
 	}{
-		{"its own environment", sshSession, chain, map[int]string{500: otherEnv}, own, nil},
-		{"a shell above sudo", "", chain, map[int]string{400: sshSession}, own, []int{500, 400}},
-		{"the nearest of two", "", chain, map[int]string{500: otherEnv, 300: sshSession}, other, []int{500}},
-		{"none, and PID 1 is never read", "", chain, map[int]string{1: sshSession}, "", []int{500, 400, 300}},
-		{"an ancestor that cannot be read", "", map[int]int{self: 500, 500: 400, 400: 300}, map[int]string{300: sshSession}, own, []int{500, 400, 300}},
-		{"a parent that cannot be read", "", map[int]int{self: 500, 500: 400}, map[int]string{300: sshSession}, "", []int{500, 400}},
-		{"a parent that is itself", "", map[int]int{self: 500, 500: 500}, nil, "", slices.Repeat([]int{500}, sshAncestors)},
-		{"a cycle", "", cycle, nil, "", nil},
+		{"its own environment", sshSession, fakeProc{parent: chain, conn: map[int]string{500: otherEnv}, comm: sshd}, own, "", nil},
+		{"a shell above sudo", "", fakeProc{parent: chain, conn: map[int]string{400: sshSession}, comm: sshd}, own, "", []int{500, 400}},
+		{"the nearest of two", "", fakeProc{parent: chain, conn: map[int]string{500: otherEnv, 300: sshSession}, comm: sshd}, other, "", []int{500}},
+		{"none, and PID 1 is never read", "", fakeProc{parent: chain, conn: map[int]string{1: sshSession}, comm: sshd}, "", "", []int{500, 400, 300, 200}},
+		{"an ancestor that cannot be read", "", fakeProc{parent: map[int]int{self: 500, 500: 400, 400: 300, 300: 200, 200: 1}, conn: map[int]string{400: sshSession}, comm: sshd}, own, "", []int{500, 400}},
+		{"a parent that cannot be read", "", fakeProc{parent: map[int]int{self: 500, 500: 400}, conn: map[int]string{300: sshSession}}, "", "", []int{500, 400}},
+		{"a parent that is itself", "", fakeProc{parent: map[int]int{self: 500, 500: 500}}, "", "", slices.Repeat([]int{500}, sshAncestors)},
+		{"a cycle", "", fakeProc{parent: cycle}, "", "", nil},
 		// A value that does not read is skipped, whoever holds it.
-		{"its own value is no connection", "not a session", chain, map[int]string{500: sshSession}, own, []int{500}},
-		{"its own value has too few fields", "203.0.113.9 50000", chain, map[int]string{500: sshSession}, own, []int{500}},
-		{"its own value has an address that is none", "203.0.113.9 50000 nowhere 22", chain, map[int]string{500: sshSession}, own, []int{500}},
-		{"an ancestor's value is no connection", "", chain, map[int]string{500: "garbage", 400: "1 2 3", 300: sshSession}, own, []int{500, 400, 300}},
-		{"every value is no connection", "x", chain, map[int]string{500: "garbage", 400: "1 2 3 4"}, "", []int{500, 400, 300}},
+		{"its own value is no connection", "not a session", fakeProc{parent: chain, conn: map[int]string{500: sshSession}, comm: sshd}, own, "", []int{500}},
+		{"its own value has too few fields", "203.0.113.9 50000", fakeProc{parent: chain, conn: map[int]string{500: sshSession}, comm: sshd}, own, "", []int{500}},
+		{"its own value has an address that is none", "203.0.113.9 50000 nowhere 22", fakeProc{parent: chain, conn: map[int]string{500: sshSession}, comm: sshd}, own, "", []int{500}},
+		{"an ancestor's value is no connection", "", fakeProc{parent: chain, conn: map[int]string{500: "garbage", 400: "1 2 3", 300: sshSession}, comm: sshd}, own, "", []int{500, 400, 300}},
+		{"every value is no connection", "x", fakeProc{parent: chain, conn: map[int]string{500: "garbage", 400: "1 2 3 4"}, comm: sshd}, "", "", []int{500, 400, 300, 200}},
+		// A value counts when an sshd session is above its holder.
+		{"dropbear above the holder", sshSession, fakeProc{parent: chain, comm: map[int]string{200: "dropbear"}}, own, "", nil},
+		{"sshd itself above the holder", sshSession, fakeProc{parent: chain, comm: map[int]string{300: "bash", 200: "sshd"}}, own, "", nil},
+		{"a tmux pane started over SSH, attached again", "", fakeProc{
+			parent: map[int]int{self: 500, 500: 400, 400: 1}, conn: map[int]string{500: sshSession}, comm: map[int]string{400: "tmux: server"},
+		}, "", tmux, []int{500}},
+		{"its own value in a screen", sshSession, fakeProc{parent: map[int]int{self: 500, 500: 400, 400: 1}, comm: map[int]string{400: "screen"}}, "", tmux, nil},
+		{"mosh", "", fakeProc{
+			parent: map[int]int{self: 500, 500: 400, 400: 1}, conn: map[int]string{400: sshSession}, comm: map[int]string{500: "bash", 400: "mosh-server"},
+		}, "", tmux, []int{500, 400}},
+		{"a subreaper that is not PID 1", "", fakeProc{
+			parent: map[int]int{self: 500, 500: 400, 400: 350, 350: 1}, conn: map[int]string{500: sshSession}, comm: map[int]string{400: "systemd", 350: "systemd"},
+		}, "", tmux, []int{500}},
+		{"an sshd below the holder, not above it", "", fakeProc{
+			parent: map[int]int{self: 500, 500: 400, 400: 1}, conn: map[int]string{400: sshSession}, comm: map[int]string{500: "sshd-session"},
+		}, "", tmux, []int{500, 400}},
+		// No value at all.
+		{"a pseudo-terminal and no value", "", fakeProc{parent: map[int]int{self: 500, 500: 1}, pty: true}, "", pane, []int{500}},
+		{"a pseudo-terminal and a value that does not read", "garbage", fakeProc{parent: map[int]int{self: 500, 500: 1}, pty: true}, "", pane, []int{500}},
+		{"a tty or a serial line and no value", "", fakeProc{parent: map[int]int{self: 500, 500: 1}}, "", "", []int{500}},
+		{"a pseudo-terminal under an SSH login", sshSession, fakeProc{parent: chain, comm: sshd, pty: true}, own, "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("SSH_CONNECTION", tc.env)
-			read := procWith(t, tc.parent, tc.conn)
+			read := procWith(t, tc.p)
+			s := findSSHSession()
 			got := ""
-			if c, s, ok := sshClient(); ok {
-				got = c.String() + " " + s.String()
+			if s.found {
+				got = s.client.String() + " " + s.server.String()
 			}
 			if got != tc.want {
-				t.Errorf("sshClient() = %q, want %q", got, tc.want)
+				t.Errorf("session = %q, want %q", got, tc.want)
+			}
+			if (tc.unsure == "") != (s.unsure == "") || !strings.Contains(s.unsure, tc.unsure) {
+				t.Errorf("unsure = %q, want one with %q", s.unsure, tc.unsure)
+			}
+			if s.found && s.unsure != "" {
+				t.Errorf("a session that is found and unsure: %+v", s)
 			}
 			if tc.name == "a cycle" {
 				if len(*read) != sshAncestors {
@@ -497,6 +551,72 @@ func TestSSHClientComesFromTheNearestAncestorThatHasOne(t *testing.T) {
 				t.Errorf("read the environment of %v, want %v", *read, tc.wantRead)
 			}
 		})
+	}
+}
+
+// The controlling terminal is read from the fifth field after the name, which
+// may hold spaces and brackets itself.
+func TestPtyInStat(t *testing.T) {
+	for _, tc := range []struct {
+		name, stat string
+		want       bool
+	}{
+		{"pts/0", "812 (bash) S 811 812 812 34816 812 4194560 1 0 0", true},
+		{"pts/255, the last with the first major", "812 (bash) S 811 812 812 " + strconv.Itoa(136<<8|255) + " 812", true},
+		{"pts/300, a minor past the first byte", "812 (bash) S 811 812 812 " + strconv.Itoa(44|136<<8|256<<12) + " 812", true},
+		{"the last pts major", "812 (bash) S 811 812 812 " + strconv.Itoa(143<<8) + " 812", true},
+		{"tty1", "1 (login) S 0 1 1 " + strconv.Itoa(4<<8|1) + " 1", false},
+		{"ttyS0", "1 (login) S 0 1 1 " + strconv.Itoa(4<<8|64) + " 1", false},
+		{"ttyUSB0", "1 (login) S 0 1 1 " + strconv.Itoa(188<<8) + " 1", false},
+		{"the major before the pts ones", "1 (x) S 0 1 1 " + strconv.Itoa(135<<8) + " 1", false},
+		{"the major after them", "1 (x) S 0 1 1 " + strconv.Itoa(144<<8) + " 1", false},
+		{"no terminal", "1 (systemd) S 0 1 1 0 -1 4194560", false},
+		{"a name with spaces and brackets", "812 (tmux: (server) x) S 1 812 812 34816 -1", true},
+		{"a name with a bracket and no terminal", "812 (a) b) S 1 812 812 0 -1", false},
+		{"too few fields", "812 (bash) S 811 812", false},
+		{"no name", "812 bash S 811", false},
+		{"a field that is no number", "812 (bash) S 811 812 812 pts 812", false},
+		{"nothing", "", false},
+	} {
+		if got := ptyInStat(tc.stat); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestLimitsChange(t *testing.T) {
+	single := func(wan ...string) *model.Config { return singleWith(t, wan...) }
+	withLAN := func(wan, lan []string) *model.Config { return lanWAN(t, wan, lan) }
+	moved := func() *model.Config {
+		c := withLAN([]string{"203.0.113.7"}, nil)
+		c.Interfaces[0].Zone, c.Interfaces[1].Zone = c.Interfaces[1].Zone, c.Interfaces[0].Zone
+		return c
+	}()
+	off := single("203.0.113.7")
+	off.Zones[0].AntiLockout.Enabled = false
+	for _, tc := range []struct {
+		name          string
+		running, next *model.Config
+		want          bool
+	}{
+		{"no list", single(), single(), false},
+		{"the same list", single("203.0.113.7"), single("203.0.113.7"), false},
+		{"the same list in another order", single("203.0.113.7", "203.0.113.8"), single("203.0.113.8", "203.0.113.7"), false},
+		{"a list that is new", single(), single("203.0.113.7"), true},
+		{"a list that changes", single("203.0.113.7"), single("203.0.113.8"), true},
+		{"a list that grows", single("203.0.113.7"), single("203.0.113.7", "203.0.113.8"), true},
+		{"a list that goes", single("203.0.113.7"), single(), false},
+		{"a list that was off", off, single("203.0.113.7"), true},
+		{"no running configuration", nil, single("203.0.113.7"), true},
+		{"no running configuration and no list", nil, single(), false},
+		{"a zone the router did not have", single("203.0.113.7"), withLAN([]string{"203.0.113.7"}, []string{"192.168.1.0/24"}), true},
+		{"interfaces that moved into the zone", withLAN([]string{"203.0.113.7"}, nil), moved, true},
+		{"the other zone's list changes", withLAN([]string{"203.0.113.7"}, []string{"192.168.1.0/24"}), withLAN([]string{"203.0.113.7"}, []string{"192.168.1.0/30"}), true},
+		{"a list that is held where it was", withLAN([]string{"203.0.113.7"}, []string{"192.168.1.0/24"}), withLAN([]string{"203.0.113.7"}, []string{"192.168.1.0/24"}), false},
+	} {
+		if got := limitsChange(tc.running, tc.next); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -530,6 +650,9 @@ func TestProcessReadersSeeAChild(t *testing.T) {
 			t.Errorf("%s of the child = %q, want none", name, got)
 		}
 	}
+	if got := procComm(pid); got != "sleep" {
+		t.Errorf("name of the child = %q", got)
+	}
 	if got := procParent(pid); got != os.Getpid() {
 		t.Errorf("parent of the child = %d, want %d", got, os.Getpid())
 	}
@@ -537,7 +660,7 @@ func TestProcessReadersSeeAChild(t *testing.T) {
 		t.Errorf("parent of this test = %d, want %d", got, os.Getppid())
 	}
 	const gone = 1 << 30
-	if procParent(gone) != 0 || procVar(gone, "SSH_CONNECTION") != "" {
+	if procParent(gone) != 0 || procVar(gone, "SSH_CONNECTION") != "" || procComm(gone) != "" {
 		t.Error("a process that does not exist has a parent or an environment")
 	}
 }
@@ -575,7 +698,11 @@ func TestInitAndApplyFindTheSessionAboveSudo(t *testing.T) {
 	seedWith(t, in, gws, nil)
 	linksWith(t, cloudLinks(), nil)
 	self := os.Getpid()
-	procWith(t, map[int]int{self: 500, 500: 400, 400: 1}, map[int]string{500: sshSession})
+	procWith(t, fakeProc{
+		parent: map[int]int{self: 500, 500: 400, 400: 300, 300: 1},
+		conn:   map[int]string{500: sshSession},
+		comm:   map[int]string{500: "sudo", 400: "bash", 300: "sshd-session"},
+	})
 	dir := t.TempDir()
 	out, err := runInit(t, dir, "--wan", "eth0", "--management-source", "203.0.113.7")
 	if err == nil || !strings.Contains(err.Error(), "your SSH session comes from 203.0.113.9") {
@@ -597,11 +724,76 @@ func TestInitAndApplyFindTheSessionAboveSudo(t *testing.T) {
 func TestNoSourceListMeansNoWalk(t *testing.T) {
 	in, gws := cloudLink()
 	seedWith(t, in, gws, nil)
-	read := procWith(t, map[int]int{os.Getpid(): 500}, map[int]string{500: sshSession})
+	read := procWith(t, fakeProc{parent: map[int]int{os.Getpid(): 500}, conn: map[int]string{500: sshSession}, pty: true})
 	if out, err := runInit(t, t.TempDir(), "--wan", "eth0"); err != nil {
 		t.Fatalf("init: %v\n%s", err, out)
 	}
 	if len(*read) != 0 {
 		t.Errorf("read the environment of %v with no list to judge", *read)
+	}
+}
+
+// A shell that may be in a session it cannot name refuses a change that
+// limits management, and says why and how to go on. A change that leaves the
+// lists as they are goes on.
+func TestUnsureSessionRefusesAChangeThatLimits(t *testing.T) {
+	self := os.Getpid()
+	stale := fakeProc{ // a tmux pane that kept the variable of an earlier login
+		parent: map[int]int{self: 500, 500: 400, 400: 1},
+		conn:   map[int]string{500: sshSession},
+		comm:   map[int]string{500: "bash", 400: "tmux: server"},
+	}
+	blank := fakeProc{parent: map[int]int{self: 500, 500: 1}, pty: true} // run0, or tmux started at the console
+	const why = "this shell cannot tell where your SSH session comes from ("
+	for _, tc := range []struct {
+		name string
+		proc fakeProc
+		part string // of the reason
+	}{
+		{"a variable with no SSH login above it", stale, "has no SSH login above it, as in tmux, screen or mosh"},
+		{"a pseudo-terminal and no variable", blank, "it is on a pseudo-terminal and sees no SSH_CONNECTION, as in tmux, run0 or machinectl shell"},
+	} {
+		t.Run("init, "+tc.name, func(t *testing.T) {
+			in, gws := cloudLink()
+			seedWith(t, in, gws, nil)
+			linksWith(t, cloudLinks(), nil)
+			procWith(t, tc.proc)
+			dir := t.TempDir()
+			out, err := runInit(t, dir, "--wan", "eth0", "--management-source", "203.0.113.9")
+			if err == nil || !strings.Contains(err.Error(), why) || !strings.Contains(err.Error(), tc.part) || !strings.Contains(err.Error(), "pass --allow-lockout to go on") {
+				t.Fatalf("err = %v\n%s", err, out)
+			}
+			if store.New(dir).Exists() {
+				t.Error("a refused init wrote a configuration")
+			}
+			if out, err := runInit(t, dir, "--wan", "eth0", "--management-source", "203.0.113.9", "--allow-lockout"); err != nil || !store.New(dir).Exists() {
+				t.Fatalf("init with the flag: %v\n%s", err, out)
+			}
+			if out, err := runInit(t, t.TempDir(), "--wan", "eth0"); err != nil {
+				t.Errorf("init with no list: %v\n%s", err, out)
+			}
+		})
+		t.Run("apply, "+tc.name, func(t *testing.T) {
+			in, gws := cloudLink()
+			seedWith(t, in, gws, nil)
+			linksWith(t, cloudLinks(), nil)
+			dir := t.TempDir()
+			if _, err := store.New(dir).Save(singleWith(t, "203.0.113.9"), "", store.Author{}); err != nil {
+				t.Fatal(err)
+			}
+			procWith(t, tc.proc)
+			stdinIsNoTerminal(t)
+			// The saved configuration again changes no list.
+			if out, err := runApply(t, dir); err == nil || !strings.Contains(err.Error(), terminal) {
+				t.Fatalf("apply of the saved configuration: %v, want it to go on\n%s", err, out)
+			}
+			file := writeConfigFile(t, singleWith(t, "203.0.113.9", "203.0.113.8"))
+			if out, err := runApply(t, dir, "--file", file); err == nil || !strings.Contains(err.Error(), why) || !strings.Contains(err.Error(), tc.part) {
+				t.Fatalf("apply of a changed list: %v, want a refusal\n%s", err, out)
+			}
+			if out, err := runApply(t, dir, "--file", file, "--allow-lockout"); err == nil || !strings.Contains(err.Error(), terminal) {
+				t.Fatalf("apply with the flag: %v, want it to go on\n%s", err, out)
+			}
+		})
 	}
 }

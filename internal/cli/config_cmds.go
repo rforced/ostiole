@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -88,6 +89,9 @@ func readConfigFile(path string) (*model.Config, error) {
 // replace it.
 var singleSeed = server.SeedSingle
 
+// allowLockoutHelp is what --allow-lockout says on each command that has it.
+const allowLockoutHelp = "go on when the management sources may cut off your SSH session, or when this shell cannot tell where the session comes from"
+
 // guardKernel is what the SSH source check reads of the router's links and
 // routes. Tests replace it.
 var guardKernel arrival.Kernel = arrival.System{}
@@ -110,6 +114,45 @@ var procParent = func(pid int) int {
 	}
 	return 0
 }
+
+// procComm is the name of a process, or "" when it cannot be read. Tests
+// replace it.
+var procComm = func(pid int) string {
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// onPseudoTerminal says whether this process's controlling terminal is a
+// pseudo-terminal: what an SSH login, a tmux pane or a run0 shell has, and a
+// console on a tty or a serial line does not. Tests replace it.
+var onPseudoTerminal = func() bool {
+	raw, err := os.ReadFile("/proc/self/stat")
+	return err == nil && ptyInStat(string(raw))
+}
+
+// ptyInStat reads the controlling terminal out of a /proc/<pid>/stat line:
+// the fifth field after the process name, which may itself hold spaces and
+// brackets. Its major number is 136 to 143 for a Unix98 pseudo-terminal.
+func ptyInStat(stat string) bool {
+	i := strings.LastIndexByte(stat, ')')
+	if i < 0 {
+		return false
+	}
+	f := strings.Fields(stat[i+1:])
+	if len(f) < 5 {
+		return false
+	}
+	dev, err := strconv.Atoi(f[4])
+	major := dev >> 8 & 0xfff
+	return err == nil && major >= 136 && major <= 143
+}
+
+// sshdNames are the processes that hold an SSH login open, as the kernel
+// names them.
+var sshdNames = []string{"sshd", "sshd-session", "dropbear"}
 
 // procEnvironMax bounds what is read of a process's environment. The kernel
 // holds a process's arguments and environment to a quarter of its stack, which
@@ -167,27 +210,92 @@ func parseSSHConnection(v string) (client, server netip.Addr, ok bool) {
 	return c.Unmap(), s.Unmap(), true
 }
 
-// sshClient reads the client and server addresses of the SSH session this
-// process runs in from its own $SSH_CONNECTION or, when that is missing or
-// does not read, from the nearest ancestor whose does: sudo resets the
-// environment, and the login shell and sudo above it still hold the variable.
-// The walk ends below PID 1 or after sshAncestors steps. It is false at the
-// console.
-func sshClient() (client, server netip.Addr, ok bool) {
-	if c, s, ok := parseSSHConnection(os.Getenv("SSH_CONNECTION")); ok {
-		return c, s, true
+// sshFinding is what the shell can tell of the SSH session it runs in.
+type sshFinding struct {
+	// client and server are the session's addresses when found.
+	client, server netip.Addr
+	found          bool
+	// unsure is why the shell cannot tell, when it may be in a session it
+	// cannot name.
+	unsure string
+}
+
+// findSSHSession reads the session from this process's own $SSH_CONNECTION
+// or, when that is missing or does not read, from the nearest ancestor whose
+// does: sudo resets the environment, and the login shell and sudo above it
+// still hold the variable. The walk ends below PID 1 or after sshAncestors
+// steps, and crosses a change of user, as sudo and su make.
+//
+// The variable is the environment its process was started with, so it is
+// believed only when an sshd session is above the process that holds it. A
+// tmux or screen that was attached again, mosh and a process whose parent
+// went away keep a variable whose session is gone or is not the one the shell
+// is in, and are unsure. So is a shell on a pseudo-terminal that has no value
+// at all: tmux started at the console and attached over SSH, run0 and
+// machinectl shell. A console on a tty or a serial line is not.
+func findSSHSession() sshFinding {
+	holder := os.Getpid()
+	client, server, ok := parseSSHConnection(os.Getenv("SSH_CONNECTION"))
+	if !ok {
+		pid := procParent(os.Getpid())
+		for range sshAncestors {
+			if pid <= 1 {
+				break
+			}
+			if client, server, ok = parseSSHConnection(procVar(pid, "SSH_CONNECTION")); ok {
+				holder = pid
+				break
+			}
+			pid = procParent(pid)
+		}
 	}
-	pid := procParent(os.Getpid())
+	switch {
+	case ok && underSSHD(holder):
+		return sshFinding{client: client, server: server, found: true}
+	case ok:
+		return sshFinding{unsure: "the SSH_CONNECTION it can see has no SSH login above it, as in tmux, screen or mosh"}
+	case onPseudoTerminal():
+		return sshFinding{unsure: "it is on a pseudo-terminal and sees no SSH_CONNECTION, as in tmux, run0 or machinectl shell"}
+	}
+	return sshFinding{}
+}
+
+// underSSHD says whether an sshd session is an ancestor of the process.
+func underSSHD(pid int) bool {
 	for range sshAncestors {
-		if pid <= 1 {
-			break
+		if pid = procParent(pid); pid <= 1 {
+			return false
 		}
-		if c, s, ok := parseSSHConnection(procVar(pid, "SSH_CONNECTION")); ok {
-			return c, s, true
+		if slices.Contains(sshdNames, procComm(pid)) {
+			return true
 		}
-		pid = procParent(pid)
 	}
-	return netip.Addr{}, netip.Addr{}, false
+	return false
+}
+
+// limitsChange says whether next limits management to a list that running
+// does not: a zone with anti-lockout and sources whose interfaces or list are
+// not the ones a zone of the same name has in running, which is nil for a
+// router with no configuration.
+func limitsChange(running, next *model.Config) bool {
+	key := func(c *model.Config, z *model.Zone) string {
+		return strings.Join(slices.Sorted(slices.Values(c.ZoneInterfaces(z.Name))), ",") + "|" +
+			strings.Join(slices.Sorted(slices.Values(z.AntiLockout.Sources)), ",")
+	}
+	for i := range next.Zones {
+		z := &next.Zones[i]
+		if !z.AntiLockout.Enabled || len(z.AntiLockout.Sources) == 0 {
+			continue
+		}
+		if running == nil {
+			return true
+		}
+		was, ok := running.Zone(z.Name)
+		if !ok || !was.AntiLockout.Enabled || key(running, was) != key(next, z) {
+			return true
+		}
+	}
+	return false
 }
 
 // guardSSHSource refuses a configuration whose management source list would
@@ -197,7 +305,9 @@ func sshClient() (client, server netip.Addr, ok bool) {
 // that let it in under the running configuration and would not under next.
 // running is the saved configuration, nil when there is none. When the
 // interface cannot be named, every zone is a candidate, and the message says
-// so. fix says how to add the address. At the console it passes.
+// so. fix says how to add the address. At the console it passes. When the
+// shell may be in a session it cannot name, it refuses a change that limits
+// management to a list the running configuration does not hold.
 func guardSSHSource(running, next *model.Config, allow bool, fix func(client netip.Addr) string) error {
 	if allow {
 		return nil
@@ -209,11 +319,18 @@ func guardSSHSource(running, next *model.Config, allow bool, fix func(client net
 	if !limited {
 		return nil
 	}
-	client, server, ok := sshClient()
-	if !ok {
+	session := findSSHSession()
+	if session.unsure != "" {
+		if !limitsChange(running, next) {
+			return nil
+		}
+		return fmt.Errorf("this shell cannot tell where your SSH session comes from (%s), so it cannot check that this change to the management sources leaves you in the web UI and SSH; pass --allow-lockout to go on", session.unsure)
+	}
+	if !session.found {
 		return nil
 	}
-	conn := arrival.Conn{Client: client, Local: server}
+	client := session.client
+	conn := arrival.Conn{Client: client, Local: session.server}
 	refusals := arrival.Judge(running, next, arrival.Resolve(guardKernel, conn), client)
 	if len(refusals) == 0 {
 		return nil
@@ -263,7 +380,9 @@ needs a link that has a global address and a default route.
 
 Over SSH it refuses a management source list that leaves out the address
 you are connected from, since the next boot would lock you out. Add the
-address with --management-source, or pass --allow-lockout.`,
+address with --management-source, or pass --allow-lockout. It follows the
+session through sudo and su, and refuses a list when it cannot tell where the
+session comes from (tmux, screen, mosh, run0), unless --allow-lockout is given.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			single, err := initIsSingle(cmd, opts, dnsServers, sources)
@@ -322,7 +441,7 @@ address with --management-source, or pass --allow-lockout.`,
 	f.StringSliceVar(&dnsServers, "dns-server", nil, "where the router's own lookups go, repeatable; without --lan only (default Quad9 in the family the link has, unencrypted)")
 	f.StringSliceVar(&sources, "management-source", nil, "limit the web UI and SSH to this address or network, repeatable; without --lan only (default any address; a list needs an address of yours that does not change)")
 	f.BoolVar(&force, "force", false, "overwrite an existing configuration")
-	f.BoolVar(&allowLockout, "allow-lockout", false, "go on when the management sources leave out the address of your SSH session")
+	f.BoolVar(&allowLockout, "allow-lockout", false, allowLockoutHelp)
 	return cmd
 }
 
@@ -488,7 +607,9 @@ within the timeout (for example because the change cut your session), the
 previous ruleset is restored automatically. Use --yes to commit immediately.
 
 Over SSH it refuses a configuration whose management source list leaves out
-the address you are connected from; --allow-lockout goes on anyway.`,
+the address you are connected from, or changes it when the shell cannot tell
+where the session comes from (tmux, screen, mosh, run0); --allow-lockout goes
+on anyway.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, base, err := src.load(g.store())
@@ -535,7 +656,7 @@ the address you are connected from; --allow-lockout goes on anyway.`,
 	src.addFlags(cmd)
 	cmd.Flags().DurationVar(&timeout, "confirm-timeout", 60*time.Second, "how long to wait for confirmation before reverting")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "commit immediately without a confirmation window")
-	cmd.Flags().BoolVar(&allowLockout, "allow-lockout", false, "go on when the management sources leave out the address of your SSH session")
+	cmd.Flags().BoolVar(&allowLockout, "allow-lockout", false, allowLockoutHelp)
 	return cmd
 }
 
