@@ -203,7 +203,8 @@ type outgoing struct {
 // outgoingOf builds, for each kind that is built, what it sends. A kind that
 // is built and has no entry fails TestNoMarkerLeavesInAnyOutgoingText.
 var outgoingOf = map[Kind]func(*testing.T) outgoing{
-	KindRule: func(t *testing.T) outgoing { return itemOutgoing(t, KindRule, "feed-in", `"alias":"feeds"`) },
+	KindDraft: draftOutgoing,
+	KindRule:  func(t *testing.T) outgoing { return itemOutgoing(t, KindRule, "feed-in", `"alias":"feeds"`) },
 	KindAlias: func(t *testing.T) outgoing {
 		return itemOutgoing(t, KindAlias, "feeds", `"listsFrom":["feeds.example.net"]`)
 	},
@@ -223,6 +224,62 @@ func itemOutgoing(t *testing.T, kind Kind, target, want string) outgoing {
 	}
 	system, user := Prompt(kind, ctx, s.Text, endpoint.ModePrompt)
 	return outgoing{text: system + user, fragments: plantedAddresses, want: []string{want, "feeds.example.net", "tablet"}}
+}
+
+// descriptionMarker is free text a rule's description legitimately sends; a
+// risk's text must never hold it.
+const descriptionMarker = "zzdescription"
+
+// draftedAddresses are the valid addresses the draft puts in the lists that
+// only the system rules may send, beside the saved side's.
+var draftedAddresses = []string{"198.51.100.211", "2001:db8:f001::2", "203.0.113.212", "2001:db8:f002::2"}
+
+// draftOutgoing is the draft's explanation: a saved configuration with a secret
+// in every field, a draft with another secret in each, and changes that reach
+// every part of the subject, so a comparison of raw values would leak.
+func draftOutgoing(t *testing.T) outgoing {
+	t.Helper()
+	saved, devs, planted := plantedConfig(t)
+	if planted < 25 {
+		t.Fatalf("planted %d markers; the walk is broken", planted)
+	}
+	raw, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var draft model.Config
+	if err := json.Unmarshal([]byte(strings.ReplaceAll(string(raw), marker, marker+"draft")), &draft); err != nil {
+		t.Fatal(err)
+	}
+	zone := &draft.Zones[len(draft.Zones)-1]
+	zone.AntiLockout.Sources = []string{marker + "-antilockout-draft", draftedAddresses[0], draftedAddresses[1]}
+	draft.Services.Proxy.Access[0].Source.Addresses = []string{marker + "-proxy-draft", draftedAddresses[2], draftedAddresses[3]}
+	draft.Rules = append(draft.Rules, model.Rule{ID: "wan-in", Description: descriptionMarker + " opens the wan", Enabled: true, Zone: "wan",
+		Action: model.ActionAccept, Protocol: model.ProtocolTCP, Destination: model.Endpoint{Ports: []string{"8080"}}})
+	ctx, _, _ := propose.Context(&draft, devs)
+	s, err := Draft(saved, &draft, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	system, user := Prompt(KindDraft, ctx, s.Text, endpoint.ModePrompt)
+
+	var parsed struct {
+		Risks []json.RawMessage `json:"risks"`
+	}
+	if err := json.Unmarshal([]byte(s.Text), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Risks) == 0 {
+		t.Fatal("the draft opens the wan and has no risk")
+	}
+	for _, r := range parsed.Risks {
+		if strings.Contains(string(r), descriptionMarker) {
+			t.Errorf("a risk holds a description: %s", r)
+		}
+	}
+	return outgoing{text: system + user, fragments: append(slices.Clone(plantedAddresses), draftedAddresses...), want: []string{
+		`"field":"list URL"`, `"id":"wan-in"`, descriptionMarker, `"codes":["opens_wan"`, `"sections":{`, "feeds.example.net", "tablet",
+	}}
 }
 
 func systemOutgoing(t *testing.T) outgoing {

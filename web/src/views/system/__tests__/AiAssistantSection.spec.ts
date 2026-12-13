@@ -111,6 +111,9 @@ describe('AiAssistantSection', () => {
     expect(card).toContain(
       "Explain on a rule, an alias or the system rules sends the same configuration and device list, with that rule, that alias or the system rules. The system rules include the reverse proxy's access entries, with their descriptions and sources, and each zone's anti-lockout source list.",
     )
+    expect(card).toContain(
+      "Explain on the draft, in the Apply bar, sends the same configuration and device list, with what the draft changes against the saved configuration, old values and removed rows included, in the names, addresses, ports and descriptions of zones, interfaces, aliases, schedules, gateways, VPN peers, rules, NAT and management ports. For every other part, DHCP, DNS, notifications, the reverse proxy, cron jobs and sign-in settings among them, only a count of how many settings changed in each goes. Ostiole's list of the draft's risks goes with it.",
+    )
     expect(card).toContain('“Show what will be sent” shows the exact text first.')
     expect(card).toContain('Whoever runs the endpoint can store and read what is sent.')
     expect(card).toContain(

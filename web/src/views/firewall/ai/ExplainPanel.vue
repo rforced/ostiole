@@ -7,19 +7,20 @@ import AppNotice from '@/components/AppNotice.vue'
 import ErrorLine from '@/components/ErrorLine.vue'
 import { errorMessage } from '@/lib/async'
 import { formatCount } from '@/lib/format'
-import type { AiExplainPoint } from '@/lib/types.gen'
+import { KIND_LABEL, useRefLink } from '@/lib/refLink'
 import { OFF_TEXT, useAiStore } from '@/stores/ai'
 import { useAiExplainStore, type ExplainKind } from '@/stores/aiExplain'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 
 /**
- * Asks the model to explain a rule, an alias or the system rules, and shows
- * the answer. What Ostiole checked sits under "Checked by Ostiole", above
+ * Asks the model to explain a rule, an alias, the system rules or the draft,
+ * and shows the answer. What Ostiole checked sits under "Checked by Ostiole", above
  * everything the model wrote: the `facts` slot, then the router's own notes
  * on the reply. The model's text is in a box of its own under its own
  * heading, so a line of the model's that claims a check stays inside that box.
- * It is drawn as text, never as markup and never as a link.
+ * It is drawn as text, never as markup and never as a link. The `after` slot
+ * sits under that box, outside it, for a line Ostiole writes about the text.
  */
 const props = defineProps({
   kind: { type: String as PropType<ExplainKind>, required: true },
@@ -39,15 +40,8 @@ const NOUN: Record<ExplainKind, string> = {
   rule: 'this rule',
   alias: 'this alias',
   system: 'the system rules',
-}
-
-const KIND_LABEL: Record<string, string> = {
-  rule: 'Rule',
-  portForward: 'Port forward',
-  outboundRule: 'Outbound rule',
-  oneToOne: '1:1 NAT',
-  alias: 'Alias',
-  zone: 'Zone',
+  draft:
+    "what this draft changes, old values and removed rows included, and Ostiole's risk list for it",
 }
 
 /** A slow model is waited for; the line that says so shows after this many seconds. */
@@ -109,10 +103,11 @@ function forget() {
   stopped.value = false
   previewError.value = ''
 }
-watch(() => explain.generation, forget)
+// What the draft's explanation compares against can move on its own; no other kind depends on that.
+watch(() => (props.kind === 'draft' ? explain.draftGeneration : explain.generation), forget)
 // A sentence about a read-out or a stale text is about the draft as it was.
 watch(
-  () => explain.edits,
+  () => config.edits,
   () => {
     previewError.value = ''
     stale.value = false
@@ -190,28 +185,7 @@ const label = computed(() => {
   return explained.value ? 'Explain again' : 'Explain'
 })
 
-/** Where a point's reference leads, when the draft holds what it names; null otherwise. */
-function linkOf(p: AiExplainPoint) {
-  if (!p.ref) return null
-  switch (p.kind) {
-    case 'rule': {
-      const r = config.rules.find((x) => x.id === p.ref)
-      return r ? `/firewall/rules#${r.zone}` : null
-    }
-    case 'alias':
-      return config.aliases.some((a) => a.name === p.ref) ? '/firewall/aliases' : null
-    case 'portForward':
-      return (config.nat.portForwards ?? []).some((f) => f.id === p.ref) ? '/firewall/nat' : null
-    case 'outboundRule':
-      return (config.nat.outbound.rules ?? []).some((o) => o.id === p.ref) ? '/firewall/nat' : null
-    case 'oneToOne':
-      return (config.nat.oneToOne ?? []).some((o) => o.id === p.ref) ? '/firewall/nat' : null
-    case 'zone':
-      return config.zones.some((z) => z.name === p.ref) ? '/interfaces#zones' : null
-    default:
-      return null
-  }
-}
+const linkOf = useRefLink()
 
 /** The points with where each reference leads and how it reads. */
 const points = computed(() =>
@@ -219,7 +193,7 @@ const points = computed(() =>
     text: p.text,
     ref: p.ref,
     label: `${KIND_LABEL[p.kind] ?? p.kind} ${p.ref}`,
-    to: linkOf(p),
+    to: linkOf(p.kind, p.ref),
   })),
 )
 
@@ -252,6 +226,10 @@ const usage = computed(() => {
       <template v-if="kind === 'system'">
         That includes the reverse proxy's access entries, with their descriptions and sources, and
         each zone's anti-lockout source list.
+      </template>
+      <template v-if="kind === 'draft'">
+        Settings in the other parts, DHCP, DNS, notifications, the reverse proxy, cron jobs and
+        sign-in among them, go only as a count of how many changed in each part.
       </template>
       <template v-if="host && !off">Sent to {{ host }}.</template>
     </p>
@@ -328,6 +306,7 @@ const usage = computed(() => {
           </ul>
         </div>
       </section>
+      <slot name="after" />
       <p v-if="explained.truncated" class="text-sm text-ink-muted">
         Part of what was sent was cut to fit, so the model did not see all of it.
       </p>

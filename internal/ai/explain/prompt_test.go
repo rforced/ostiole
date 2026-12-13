@@ -11,7 +11,7 @@ import (
 	"ostiole/internal/ai/propose"
 )
 
-var builtKinds = []Kind{KindRule, KindAlias, KindSystem}
+var builtKinds = []Kind{KindDraft, KindRule, KindAlias, KindSystem}
 
 func TestEverySystemTextHoldsTheSharedLinesInOrder(t *testing.T) {
 	for _, kind := range builtKinds {
@@ -45,6 +45,7 @@ func TestEverySystemTextHoldsTheSharedLinesInOrder(t *testing.T) {
 
 func TestEachKindHasItsOwnLines(t *testing.T) {
 	own := map[Kind]string{
+		KindDraft:  "The subject is a draft",
 		KindRule:   "The subject is one filter rule",
 		KindAlias:  "The subject is one alias",
 		KindSystem: "The subject is the system rules",
@@ -87,6 +88,26 @@ func TestTheSystemRulesTextSaysWhatAfterLogAndLeftOutMean(t *testing.T) {
 	for _, kind := range []Kind{KindRule, KindAlias} {
 		if strings.Contains(systemText(kind), "after true") {
 			t.Errorf("%s: holds the system rules' lines", kind)
+		}
+	}
+}
+
+func TestTheDraftTextSaysWhatItsThreePartsAre(t *testing.T) {
+	text := systemText(KindDraft)
+	for _, want := range []string{
+		"sections counts every changed setting in each part of the configuration. changes lists the ones sent in detail. When a section has a count and nothing, or less, in changes, say that settings there changed and are not shown. A count is approximate. Do not guess what the settings are.",
+		"An order change lists the rows whose neighbour above changed. It does not say which single row was dragged.",
+		"Explain these. Do not say a change is safe. Do not dispute a check.",
+		"rules moved up or down", "the interface this router is managed through", "the proxy's access lists",
+		"list URL and no values", "left out counts changes or risks",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the draft's text does not say %q", want)
+		}
+	}
+	for _, kind := range []Kind{KindRule, KindAlias, KindSystem} {
+		if strings.Contains(systemText(kind), "sections counts") {
+			t.Errorf("%s: holds the draft's lines", kind)
 		}
 	}
 }

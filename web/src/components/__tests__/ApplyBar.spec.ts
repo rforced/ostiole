@@ -27,6 +27,7 @@ vi.mock('@/lib/api', () => ({
       drift: vi.fn(),
       risks: vi.fn(),
     },
+    ai: { settings: vi.fn() },
   },
   ApiError: class ApiError extends Error {
     status: number
@@ -85,6 +86,7 @@ describe('ApplyBar', () => {
     vi.clearAllMocks()
     vi.mocked(api.config.diff).mockResolvedValue([])
     vi.mocked(api.config.risks).mockResolvedValue({ risks: [] })
+    vi.mocked(api.ai.settings).mockRejectedValue(new Error('no assistant here'))
     route.name = 'rules'
   })
   afterEach(() => vi.useRealTimers())

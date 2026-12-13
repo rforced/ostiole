@@ -7,8 +7,8 @@ package explain
 // Kind is what an explanation is about.
 type Kind string
 
-// The kinds. The subject builders and prompts of draft, review and log come
-// with the features that use them.
+// The kinds. The subject builders and prompts of review and log come with the
+// features that use them.
 const (
 	KindDraft  Kind = "draft"
 	KindRule   Kind = "rule"

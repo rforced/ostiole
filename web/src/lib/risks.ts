@@ -24,6 +24,12 @@ const LABELS: Record<string, string> = {
 export const NOT_CHECKED =
   "Not checked here: rules moved up or down, changes to the interface you manage this router through, and the proxy's access lists. Confirming after Apply is what keeps you in."
 
+/** The line after the model's text when a check above found a way to lose access or open the WAN. */
+export const CHECKS_COUNT = "Ostiole's checks above count, whatever this text says."
+
+/** The line after the model's text when the checks above did not run for this draft. */
+export const CHECKS_FAILED = "Ostiole's checks did not run for this draft."
+
 /** Whether a code is only a note. A code the page does not know reads wide, as a warning. */
 export const isNoteCode = (code: string) => NOTES.has(code)
 
@@ -58,3 +64,7 @@ export function summary(risks: Risk[]): { count: number; level: RiskLevel } | nu
     level: risks.some((r) => levelOf(r) === 'warning') ? 'warning' : 'note',
   }
 }
+
+/** Whether any risk is one the fixed line after the model's text answers. */
+export const losesAccessOrOpens = (risks: Risk[]) =>
+  risks.some((r) => r.codes?.includes('may_lock_out') || r.codes?.includes('opens_wan'))

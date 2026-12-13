@@ -11,9 +11,10 @@ func init() {
 }
 
 // aiExplainRequest asks for an explanation or, on the preview route, for the
-// text one would send. Kind says what is explained: rule, alias or system
-// (draft, review and log come with their own features). Config is the browser's
-// draft. Target is a rule's id or an alias's name, and only for those two
+// text one would send. Kind says what is explained: draft, rule, alias or
+// system (review and log come with their own features). Config is the
+// browser's draft; the draft's explanation reads the saved configuration
+// itself. Target is a rule's id or an alias's name, and only for those two
 // kinds. PreviewHash is the hash of a preview the person read; when what would
 // go out has changed since, nothing is sent and the answer is 409 with the new
 // preview. The preview route ignores it.

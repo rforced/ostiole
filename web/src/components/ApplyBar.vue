@@ -13,11 +13,13 @@ import { applyWithConfirm } from '@/lib/apply'
 import { errorMessage } from '@/lib/async'
 import { useDraftRisks } from '@/lib/draftRisks'
 import { useNarrow } from '@/lib/media'
-import { summary } from '@/lib/risks'
+import { CHECKS_COUNT, CHECKS_FAILED, losesAccessOrOpens, summary } from '@/lib/risks'
+import { useCanExplain } from '@/stores/aiExplain'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import { useConfirmStore } from '@/stores/confirm'
 import { useSystemStore } from '@/stores/system'
+import ExplainPanel from '@/views/firewall/ai/ExplainPanel.vue'
 
 const CONFIRM_SECONDS = 60
 const SHOWN_CHANGES = 20
@@ -152,6 +154,14 @@ const toggleLabel = computed(
   () =>
     `${showChanges.value ? 'Hide' : 'Show'} ${count.value ? `${count.value} ${count.value === 1 ? 'change' : 'changes'}` : 'details'}`,
 )
+/** The line under the model's text. Never from the list of an older draft, and never silent when the checks did not run. */
+const checksLine = computed(() => {
+  if (risksState.value === 'failed') return CHECKS_FAILED
+  return risksState.value === 'ready' && losesAccessOrOpens(risks.value) ? CHECKS_COUNT : ''
+})
+/** The assistant is a help here, never a step: the panel shows only when it is ready. */
+const canExplain = useCanExplain()
+const showPanel = computed(() => forDraft.value && canExplain.value)
 
 watch(
   () => config.dirty,
@@ -376,6 +386,20 @@ async function settle() {
                 class="max-h-[22dvh] shrink-0 overflow-y-auto"
                 tabindex="0"
               />
+              <section
+                v-if="showPanel"
+                aria-label="Explain this draft"
+                class="max-h-[28dvh] shrink-0 space-y-2 overflow-y-auto"
+                tabindex="0"
+                data-draft-explain
+              >
+                <h3 class="group-title">Explain This Draft</h3>
+                <ExplainPanel kind="draft">
+                  <template v-if="checksLine" #after>
+                    <p class="text-sm font-medium" data-checks-line>{{ checksLine }}</p>
+                  </template>
+                </ExplainPanel>
+              </section>
               <div
                 v-if="showChanges"
                 role="region"

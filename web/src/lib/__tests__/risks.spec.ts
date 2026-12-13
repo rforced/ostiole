@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { codeLabel, levelOf, sorted, summary } from '@/lib/risks'
+import { codeLabel, levelOf, losesAccessOrOpens, sorted, summary } from '@/lib/risks'
 import type { Risk } from '@/lib/types.gen'
 
 const risk = (id: string, ...codes: string[]): Risk => ({
@@ -42,6 +42,12 @@ describe('risks', () => {
       count: 2,
       level: 'warning',
     })
+  })
+
+  it('says when a risk is one the line after the model text answers', () => {
+    expect(losesAccessOrOpens([risk('a', 'closes'), risk('b', 'any_to_any')])).toBe(false)
+    expect(losesAccessOrOpens([risk('a', 'opens_wan')])).toBe(true)
+    expect(losesAccessOrOpens([risk('a', 'any_to_any', 'may_lock_out')])).toBe(true)
   })
 
   it('has a word for each code the router sends, and shows another as it is', () => {

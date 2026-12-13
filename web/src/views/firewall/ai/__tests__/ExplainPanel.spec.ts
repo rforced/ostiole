@@ -107,6 +107,33 @@ describe('ExplainPanel', () => {
   it('names what goes with each kind', () => {
     expect(mountPanel('alias', 'servers').wrapper.text()).toContain('with this alias.')
     expect(mountPanel('system', '').wrapper.text()).toContain('with the system rules.')
+    const draft = mountPanel('draft', '').wrapper.text()
+    // The same disclosure as the settings card's: old values and removed rows, a count for the rest, the risk list.
+    expect(draft).toContain(
+      "go as they are, with what this draft changes, old values and removed rows included, and Ostiole's risk list for it.",
+    )
+    expect(draft).toContain(
+      'Settings in the other parts, DHCP, DNS, notifications, the reverse proxy, cron jobs and sign-in among them, go only as a count of how many changed in each part.',
+    )
+    expect(mountPanel('rule', 'r1').wrapper.text()).not.toContain('go only as a count')
+  })
+
+  it('puts a line of the router after the model box, outside it, and only once there is a text', async () => {
+    vi.spyOn(api.ai, 'explain').mockResolvedValue(explained())
+    setActivePinia(createPinia())
+    const config = useConfigStore()
+    config.saved = emptyConfig()
+    config.replaceDraft(emptyConfig())
+    useAuthStore().user = sessionOf({ username: 'op', role: 'operator' })
+    useAiStore().settings = settings()
+    const wrapper = mount(ExplainPanel, {
+      props: { kind: 'draft' },
+      slots: { after: '<p data-after>Ostiole checks count.</p>' },
+    })
+    expect(wrapper.find('[data-after]').exists()).toBe(false)
+    await explain(wrapper)
+    expect(box(wrapper).text()).not.toContain('Ostiole checks count.')
+    expect(box(wrapper).element.nextElementSibling?.hasAttribute('data-after')).toBe(true)
   })
 
   it('shows the exact text that would be sent, and can hide it', async () => {
@@ -403,6 +430,35 @@ describe('ExplainPanel', () => {
     await flushPromises()
     expect(signal?.aborted).toBe(true)
     expect(hasButton(wrapper, 'Explaining…')).toBe(false)
+  })
+
+  it('stops waiting for the draft when what is saved changes, and leaves a rule or an alias to finish', async () => {
+    const hang = (record: (s: AbortSignal | undefined) => void) =>
+      vi.spyOn(api.ai, 'explain').mockImplementation(
+        (_, s) =>
+          new Promise((_resolve, reject) => {
+            record(s)
+            s?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+          }),
+      )
+    let ruleSignal: AbortSignal | undefined
+    hang((s) => (ruleSignal = s))
+    const rulePanel = mountPanel('rule', 'r1')
+    await button(rulePanel.wrapper, 'Explain').trigger('click')
+    rulePanel.config.saved = { ...emptyConfig(), rules: [] }
+    await flushPromises()
+    expect(ruleSignal?.aborted).toBe(false)
+    expect(hasButton(rulePanel.wrapper, 'Explaining…')).toBe(true)
+
+    vi.restoreAllMocks()
+    let draftSignal: AbortSignal | undefined
+    hang((s) => (draftSignal = s))
+    const draftPanel = mountPanel('draft', '')
+    await button(draftPanel.wrapper, 'Explain').trigger('click')
+    draftPanel.config.saved = { ...emptyConfig(), rules: [] }
+    await flushPromises()
+    expect(draftSignal?.aborted).toBe(true)
+    expect(hasButton(draftPanel.wrapper, 'Explaining…')).toBe(false)
   })
 
   it('drops the answer on sign-out', async () => {

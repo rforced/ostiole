@@ -23,6 +23,7 @@ import (
 	"ostiole/internal/audit"
 	"ostiole/internal/auth"
 	"ostiole/internal/model"
+	"ostiole/internal/store"
 )
 
 const explainRuleID = "print-in"
@@ -110,6 +111,7 @@ var explainKinds = []struct{ kind, target, subject string }{
 	{"rule", explainRuleID, `"rule":{"id":"print-in"`},
 	{"alias", "office_hosts", `"alias":{"name":"office_hosts"`},
 	{"system", "", `{"systemRules":[`},
+	{"draft", "", `{"changes":[`},
 }
 
 func TestAIExplainPreviewShowsTheOutgoingTextAndSendsNothing(t *testing.T) {
@@ -327,7 +329,8 @@ func TestAIExplainRefusesWhatItCannotRead(t *testing.T) {
 		{"no kind", map[string]any{"config": h.cfg, "target": "x"}, http.StatusBadRequest, "kind must be"},
 		{"an unknown kind", h.explainBody("item", "x", ""), http.StatusBadRequest, "kind must be"},
 		{"a kind in another case", h.explainBody("Rule", explainRuleID, ""), http.StatusBadRequest, "kind must be"},
-		{"a draft that is not built yet", h.explainBody("draft", "", ""), http.StatusBadRequest, "not available"},
+		{"a target on the draft", h.explainBody("draft", explainRuleID, ""), http.StatusBadRequest, "target is for"},
+		{"a draft that does not validate", aiExplainRequest{Kind: "draft", Config: (*draftConfig)(&invalid)}, http.StatusUnprocessableEntity, "invalid configuration"},
 		{"a review that is not built yet", h.explainBody("review", "", ""), http.StatusBadRequest, "not available"},
 		{"a log line that is not built yet", h.explainBody("log", "", ""), http.StatusBadRequest, "not available"},
 		{"no draft", map[string]any{"kind": "rule", "target": explainRuleID}, http.StatusBadRequest, "config is required"},
@@ -348,8 +351,10 @@ func TestAIExplainRefusesWhatItCannotRead(t *testing.T) {
 			}
 		}
 	}
-	if status, raw := h.reply(t, http.MethodPost, "/api/v1/ai/explain", aiExplainRequest{Kind: "system", Config: (*draftConfig)(&invalid)}); status != 422 || !strings.Contains(string(raw), `"issues"`) {
-		t.Errorf("an invalid draft: %d %s, want the issues", status, raw)
+	for _, kind := range []string{"system", "draft"} {
+		if status, raw := h.reply(t, http.MethodPost, "/api/v1/ai/explain", aiExplainRequest{Kind: kind, Config: (*draftConfig)(&invalid)}); status != 422 || !strings.Contains(string(raw), `"issues"`) {
+			t.Errorf("%s of an invalid draft: %d %s, want the issues", kind, status, raw)
+		}
 	}
 	if n := len(h.fake.Requests()); n != 0 || len(h.auditExplains(t)) != 0 || h.log.String() != "" {
 		t.Errorf("a refused request: %d calls, audit %+v, log %q", n, h.auditExplains(t), h.log.String())
@@ -759,5 +764,223 @@ func TestExplainTypesAreAmongTheGeneratedOnes(t *testing.T) {
 		if !slices.Contains(names, want) {
 			t.Errorf("%s is not among the API types", want)
 		}
+	}
+}
+
+// save writes cfg as the saved configuration, the side a draft is compared with.
+func (h *askHarness) save(t *testing.T, cfg *model.Config) {
+	t.Helper()
+	if _, err := h.api.engine.Store().Save(cfg, "", store.Author{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// cloneCfg is a deep copy of cfg through its JSON.
+func cloneCfg(t *testing.T, cfg *model.Config) *model.Config {
+	t.Helper()
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out model.Config
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	return &out
+}
+
+// subjectOf is the subject of a preview's text.
+func subjectOf(t *testing.T, text string) string {
+	t.Helper()
+	_, subject, ok := strings.Cut(text, "\n\nSubject:\n")
+	if !ok {
+		t.Fatalf("no subject in:\n%.300s", text)
+	}
+	return subject
+}
+
+func TestAIExplainTheDraftIsItsChangesAgainstTheSavedConfiguration(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	saved := cloneCfg(t, h.cfg)
+	saved.Rules = append(saved.Rules, model.Rule{ID: "old-rule", Enabled: true, Zone: "lan", Action: model.ActionAccept, Protocol: model.ProtocolTCP})
+	h.save(t, saved)
+	h.cfg.Rules[len(h.cfg.Rules)-1].Description = "Print from the lan, upstairs only"
+	h.cfg.Aliases[0].Entries = append(h.cfg.Aliases[0].Entries, "192.0.2.78")
+	h.cfg.Services.DHCP.StaticLeases[0].IP = "192.0.2.11"
+	h.cfg.Rules = append(h.cfg.Rules, model.Rule{ID: "wan-web", Enabled: true, Zone: "wan", Action: model.ActionAccept, Protocol: model.ProtocolTCP,
+		Destination: model.Endpoint{Ports: []string{"8080"}}})
+	if err := h.cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h.say(explanation(t, "The draft changes a rule, an alias and opens a port on the wan.",
+		[]aiExplainPoint{{Kind: "rule", Ref: "old-rule", Text: "The old rule is gone."}, {Kind: "rule", Ref: "wan-web", Text: "New."}, {Kind: "rule", Ref: "nowhere", Text: "None."}}))
+
+	pv := h.explainPreviewReply(t, "draft", "")
+	if pv.Truncated {
+		t.Error("a small draft was reported as cut")
+	}
+	var sub struct {
+		Changes  []map[string]any `json:"changes"`
+		Sections map[string]int   `json:"sections"`
+		Risks    []struct {
+			ID    string   `json:"id"`
+			Codes []string `json:"codes"`
+		} `json:"risks"`
+	}
+	if err := json.Unmarshal([]byte(subjectOf(t, pv.Text)), &sub); err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	for _, c := range sub.Changes {
+		seen = append(seen, fmt.Sprint(c["in"], "/", c["id"], "/", c["change"]))
+	}
+	for _, want := range []string{"rules/print-in/changed", "rules/wan-web/row added", "rules/old-rule/row removed", "aliases/office_hosts/changed"} {
+		if !slices.Contains(seen, want) {
+			t.Errorf("the changes lack %s: %v", want, seen)
+		}
+	}
+	if sub.Sections["services.dhcp"] != 1 || sub.Sections["rules"] < 3 || strings.Contains(subjectOf(t, pv.Text), "192.0.2.11") {
+		t.Errorf("sections = %v, or the mapping's address is in the subject", sub.Sections)
+	}
+	opens := false
+	for _, r := range sub.Risks {
+		opens = opens || r.ID == "wan-web" && slices.Contains(r.Codes, "opens_wan")
+	}
+	if !opens {
+		t.Errorf("risks = %+v, want opens_wan on wan-web", sub.Risks)
+	}
+	if !strings.Contains(pv.Text, "wan-web") || !strings.Contains(strings.SplitN(pv.Text, "\n\nSubject:", 2)[0], "192.0.2.78") {
+		t.Error("the context is not the draft")
+	}
+
+	status, raw := h.explain(t, "draft", "", pv.Hash)
+	wantStatus(t, "draft", status, http.StatusOK, raw)
+	var got aiExplainReply
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []aiExplainPoint{{"rule", "old-rule", "The old rule is gone."}, {"rule", "wan-web", "New."}, {"", "", "None."}}
+	if got.Status != aiExplained || !slices.Equal(got.Points, want) || len(got.Facts) != 0 {
+		t.Errorf("reply = %s", raw)
+	}
+	bodies := chatBodies(h.fake)
+	var sent struct {
+		Messages []struct{ Role, Content string }
+	}
+	if err := json.Unmarshal(bodies[len(bodies)-1], &sent); err != nil || len(sent.Messages) != 2 || "System:\n"+sent.Messages[0].Content+"\n\nUser:\n"+sent.Messages[1].Content != pv.Text {
+		t.Errorf("the request is not the text the preview showed: %v", err)
+	}
+	if !strings.Contains(h.log.String(), "kind=explain-draft") || strings.Contains(h.log.String(), "wan-web") {
+		t.Errorf("log = %q", h.log.String())
+	}
+	if entries := h.auditExplains(t); len(entries) != 1 || entries[0].Target != "" || entries[0].Detail != "" {
+		t.Errorf("audit = %+v", entries)
+	}
+
+	// The saved configuration is read on every call: saving the draft leaves nothing to explain.
+	h.save(t, h.cfg)
+	for _, path := range []string{"/api/v1/ai/explain/preview", "/api/v1/ai/explain"} {
+		status, raw := h.reply(t, http.MethodPost, path, h.explainBody("draft", "", ""))
+		if status != http.StatusBadRequest || !strings.Contains(string(raw), `"code":"nothing_to_explain"`) || !strings.Contains(string(raw), "never leave the router") {
+			t.Errorf("%s of a draft that is saved: %d %s", path, status, raw)
+		}
+	}
+	if n := calls(h.fake, aiChatPath); n != 1 || len(h.auditExplains(t)) != 1 {
+		t.Errorf("%d chat calls, %d audit entries: a refusal sent or recorded something", n, len(h.auditExplains(t)))
+	}
+	// Nothing saved at all compares against an empty configuration.
+	h2 := newExplainHarness(t)
+	if got := h2.explainPreviewReply(t, "draft", ""); !strings.Contains(got.Text, `"change":"row added"`) {
+		t.Errorf("nothing saved: %.300s", subjectOf(t, got.Text))
+	}
+}
+
+func TestAIExplainTheDraftOfASecretAloneIsNothingToExplainAndSendsNoSecret(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	saved := cloneCfg(t, h.cfg)
+	saved.System.MaxMindLicenceKey = "licence_key_one_000"
+	saved.Aliases = append(saved.Aliases, model.Alias{Name: "feeds", Type: model.AliasHosts, Entries: []string{
+		"https://listuser:listpass-secret@lists.example.net/pathsecret/ips.txt?apikey=apikey-secret#fragsecret"}})
+	if err := saved.Validate(); err != nil {
+		t.Fatalf("the saved configuration is not valid: %v", err)
+	}
+	h.save(t, saved)
+	h.cfg = cloneCfg(t, saved)
+	h.cfg.System.MaxMindLicenceKey = "licence_key_two_000"
+	last := &h.cfg.Aliases[len(h.cfg.Aliases)-1]
+	last.Entries[0] = strings.NewReplacer("listpass-secret", "listpass-rotated", "apikey-secret", "apikey-rotated").Replace(last.Entries[0])
+	for _, path := range []string{"/api/v1/ai/explain/preview", "/api/v1/ai/explain"} {
+		status, raw := h.reply(t, http.MethodPost, path, h.explainBody("draft", "", ""))
+		if status != http.StatusBadRequest || !strings.Contains(string(raw), `"code":"nothing_to_explain"`) {
+			t.Errorf("%s: %d %s", path, status, raw)
+		}
+	}
+	h.cfg.Rules = append(h.cfg.Rules, model.Rule{ID: "extra", Enabled: true, Zone: "lan", Action: model.ActionDrop, Protocol: model.ProtocolTCP})
+	pv := h.explainPreviewReply(t, "draft", "")
+	for _, s := range []string{"licence_key_one_000", "licence_key_two_000", "listpass-secret", "listpass-rotated", "apikey-secret", "apikey-rotated", "pathsecret", "fragsecret"} {
+		if strings.Contains(pv.Text, s) {
+			t.Errorf("the preview holds %q", s)
+		}
+	}
+	if !strings.Contains(pv.Text, "lists.example.net") {
+		t.Error("the list's host is not in the text")
+	}
+	if n := len(h.fake.Requests()); n != 0 {
+		t.Errorf("%d calls to the endpoint", n)
+	}
+}
+
+func TestAIExplainTheDraftSaysInFactsHowManyRowsDidNotRead(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.save(t, h.cfg)
+	rule := &h.cfg.Rules[len(h.cfg.Rules)-1]
+	rule.Source.Addresses = []string{"2001:db8::1%eth1", "192.0.2.77"}
+	rule.Description = "Changed"
+	h.say(explanation(t, "A rule changed.", nil, "The model's own caveat."))
+	want := []string{"1 row holds values that could not be read. A change to it is not in this explanation."}
+	if got := h.explained(t, "draft", ""); !slices.Equal(got.Facts, want) || !slices.Equal(got.Caveats, []string{"The model's own caveat."}) {
+		t.Errorf("facts = %q, caveats = %q", got.Facts, got.Caveats)
+	}
+	h.rawEndpoint(t, "not JSON", "stop")
+	if failed := h.explained(t, "draft", ""); failed.Status != aiExplainFailed || !slices.Equal(failed.Facts, want) {
+		t.Errorf("a failed reply: %+v", failed)
+	}
+}
+
+func TestAIExplainTheDraftSendsItsSmallestSubjectOnlyWhenTheContextIsStillOver(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	changes := func(text string) int {
+		var s struct {
+			Changes []json.RawMessage `json:"changes"`
+		}
+		if err := json.Unmarshal([]byte(subjectOf(t, text)), &s); err != nil {
+			t.Fatal(err)
+		}
+		return len(s.Changes)
+	}
+	for i := range 120 {
+		h.cfg.Aliases = append(h.cfg.Aliases, model.Alias{Name: fmt.Sprintf("a%03d", i), Type: model.AliasHosts, Entries: []string{"192.0.2.1"}})
+	}
+	if text, _, _ := propose.Context(h.cfg, h.api.aiDevices()); len(text) > propose.MaxContext {
+		t.Fatalf("the context is %d bytes, over the cap", len(text))
+	}
+	if pv := h.explainPreviewReply(t, "draft", ""); changes(pv.Text) != 100 || !pv.Truncated {
+		t.Errorf("a draft within the cap: %d changes, truncated %v, want 100 and true", changes(pv.Text), pv.Truncated)
+	}
+	for i := range 1000 {
+		h.cfg.Zones = append(h.cfg.Zones, model.Zone{Name: fmt.Sprintf("z%04d_%s", i, strings.Repeat("z", 25))})
+	}
+	if err := h.cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if text, _, _ := propose.Context(h.cfg, h.api.aiDevices()); len(text) <= propose.MaxContext {
+		t.Fatalf("the context is %d bytes, within the cap", len(text))
+	}
+	if pv := h.explainPreviewReply(t, "draft", ""); changes(pv.Text) != 20 || !pv.Truncated {
+		t.Errorf("a context still over the cap: %d changes, want 20", changes(pv.Text))
 	}
 }

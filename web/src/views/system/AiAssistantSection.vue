@@ -441,6 +441,15 @@ const removeEndpointText = computed(() => {
         proxy's access entries, with their descriptions and sources, and each zone's anti-lockout
         source list.
       </p>
+      <p class="max-w-3xl">
+        Explain on the draft, in the Apply bar, sends the same configuration and device list, with
+        what the draft changes against the saved configuration, old values and removed rows
+        included, in the names, addresses, ports and descriptions of zones, interfaces, aliases,
+        schedules, gateways, VPN peers, rules, NAT and management ports. For every other part, DHCP,
+        DNS, notifications, the reverse proxy, cron jobs and sign-in settings among them, only a
+        count of how many settings changed in each goes. Ostiole's list of the draft's risks goes
+        with it.
+      </p>
       <ErrorLine v-if="failure">{{ failure }}</ErrorLine>
       <p v-if="!ai.settings && !load.error.value" class="text-ink-muted">Reading…</p>
 

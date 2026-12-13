@@ -5,12 +5,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import ApplyBar from '@/components/ApplyBar.vue'
 import { ApiError, api, type Status } from '@/lib/api'
-import { NOT_CHECKED } from '@/lib/risks'
-import type { Change, ConfigRisksReply, Risk } from '@/lib/types.gen'
+import { CHECKS_COUNT, CHECKS_FAILED, NOT_CHECKED } from '@/lib/risks'
+import type {
+  AiExplainReply,
+  AiPreviewReply,
+  AiSettingsReply,
+  Change,
+  ConfigRisksReply,
+  Plan,
+  Risk,
+} from '@/lib/types.gen'
+import { useAiStore } from '@/stores/ai'
+import { useAiExplainStore } from '@/stores/aiExplain'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import { useSystemStore } from '@/stores/system'
-import { configOf, must, rule, sessionOf } from '@/test/fixtures'
+import { configOf, fixture, must, rule, sessionOf } from '@/test/fixtures'
 
 const route = vi.hoisted(() => ({ name: 'rules' }))
 vi.mock('vue-router', () => ({ useRoute: () => route }))
@@ -25,6 +35,7 @@ vi.mock('@/lib/api', () => ({
       drift: vi.fn(),
       risks: vi.fn(),
     },
+    ai: { settings: vi.fn(), explain: vi.fn(), explainPreview: vi.fn() },
   },
   ApiError: class ApiError extends Error {
     status: number
@@ -71,6 +82,27 @@ const NOTE = risk({
 })
 const answer = (...risks: Risk[]): ConfigRisksReply => ({ risks })
 
+const settings = (over: Partial<AiSettingsReply> = {}): AiSettingsReply => ({
+  enabled: true,
+  ready: true,
+  model: 'acme/model-a',
+  host: 'api.example.com',
+  ...over,
+})
+
+const explained = (over: Partial<AiExplainReply> = {}): AiExplainReply => ({
+  status: 'explained',
+  model: 'acme/model-a',
+  truncated: false,
+  cut: false,
+  summary: 'Opens the web to the internet.',
+  points: [],
+  caveats: [],
+  facts: [],
+  usage: { in: 100, out: 10 },
+  ...over,
+})
+
 /** A promise a test settles by hand, for a reply that arrives in a chosen order. */
 function later<T>() {
   let resolve: (v: T) => void = () => {}
@@ -83,10 +115,14 @@ function later<T>() {
 }
 
 /** A router whose saved configuration is OLD, with a draft of one edit. */
-async function draftOnRouter({ role = 'admin' } = {}) {
+async function draftOnRouter({
+  role = 'admin',
+  ai = settings(),
+}: { role?: string; ai?: AiSettingsReply | null } = {}) {
   vi.mocked(api.config.get).mockResolvedValue(AT_OLD)
   vi.mocked(api.status).mockResolvedValue({ configured: true } as Status)
   useAuthStore().user = sessionOf({ username: 'op', role })
+  useAiStore().settings = ai
   await useConfigStore().load()
   await useSystemStore().refresh()
   const config = useConfigStore()
@@ -123,6 +159,7 @@ describe('ApplyBar, a draft', () => {
     vi.clearAllMocks()
     vi.mocked(api.config.diff).mockResolvedValue(HOSTNAME_CHANGE)
     vi.mocked(api.config.risks).mockResolvedValue(answer())
+    vi.mocked(api.ai.settings).mockRejectedValue(new Error('no assistant here'))
     route.name = 'rules'
   })
   afterEach(() => vi.useRealTimers())
@@ -267,14 +304,18 @@ describe('ApplyBar, a draft', () => {
       expect(list(w).text()).toContain(NOT_CHECKED)
     })
 
-    it('shows it for an operator as for an admin', async () => {
+    it('shows it whatever the role that sees the bar, with the assistant off', async () => {
       vi.mocked(api.config.risks).mockResolvedValue(answer(risk()))
-      await draftOnRouter({ role: 'operator' })
+      await draftOnRouter({
+        role: 'operator',
+        ai: settings({ enabled: false, ready: false }),
+      })
       const w = await mountBar()
       await settle()
       expect(strip(w).text()).toBe('1 risk · warning')
       await button(w, 'Show 1 change')?.trigger('click')
       expect(list(w).exists()).toBe(true)
+      expect(w.find('[data-draft-explain]').exists()).toBe(false)
     })
 
     it('links a risk only to an item the draft holds', async () => {
@@ -467,6 +508,7 @@ describe('ApplyBar, a draft', () => {
             deadline: new Date(Date.now() + 60_000).toISOString(),
           },
         } as Status)
+        useAiStore().settings = settings()
         await useConfigStore().load()
         await useSystemStore().refresh()
         must(useConfigStore().draft).system.hostname = 'mine'
@@ -474,6 +516,7 @@ describe('ApplyBar, a draft', () => {
         await settle()
         expect(w.text()).toContain('awaiting confirmation')
         expect(api.config.risks).not.toHaveBeenCalled()
+        expect(w.find('[data-draft-explain]').exists()).toBe(false)
       })
 
       it('a viewer, who has no draft to apply', async () => {
@@ -482,6 +525,7 @@ describe('ApplyBar, a draft', () => {
         await settle()
         expect(w.text()).toBe('')
         expect(api.config.risks).not.toHaveBeenCalled()
+        expect(api.ai.settings).not.toHaveBeenCalled()
       })
 
       it('the wizard', async () => {
@@ -504,7 +548,258 @@ describe('ApplyBar, a draft', () => {
         await settle()
         expect(w.text()).toContain('Reload to see what is saved')
         expect(api.config.risks).not.toHaveBeenCalled()
+        expect(w.find('[data-draft-explain]').exists()).toBe(false)
       })
+    })
+  })
+
+  describe('the explanation', () => {
+    const open = async (w: VueWrapper) => {
+      await button(w, 'Show 1 change')?.trigger('click')
+      await flushPromises()
+    }
+    const ask = async (w: VueWrapper) => {
+      await button(w, 'Explain')?.trigger('click')
+      await flushPromises()
+    }
+    const panel = (w: VueWrapper) => w.find('[data-draft-explain]')
+
+    it('reads the assistant settings when the bar mounts, for a role that may', async () => {
+      vi.mocked(api.ai.settings).mockResolvedValue(settings())
+      await draftOnRouter({ ai: null })
+      const w = await mountBar()
+      await settle()
+      expect(api.ai.settings).toHaveBeenCalledOnce()
+      await open(w)
+      expect(panel(w).exists()).toBe(true)
+    })
+
+    it('shows no panel while the assistant is off or not read yet', async () => {
+      await draftOnRouter({ ai: settings({ enabled: false, ready: false }) })
+      const w = await mountBar()
+      await settle()
+      await open(w)
+      expect(panel(w).exists()).toBe(false)
+      expect(api.ai.explain).not.toHaveBeenCalled()
+    })
+
+    it('sits directly below the risk list in a scroll area of its own, and sends nothing until asked', async () => {
+      vi.mocked(api.config.risks).mockResolvedValue(answer(risk()))
+      await draftOnRouter()
+      const w = await mountBar()
+      await settle()
+      await open(w)
+
+      const parts = [...w.get('[data-draft-details]').element.children]
+      // The risks first, the panel directly under them, the changes last: each in a scroll of its own.
+      expect(parts.map((p) => p.getAttribute('aria-label'))).toEqual([
+        'Checked by Ostiole',
+        'Explain this draft',
+        'Changes',
+      ])
+      expect(panel(w).classes()).toEqual(expect.arrayContaining(['overflow-y-auto']))
+      expect(panel(w).element.contains(list(w).element)).toBe(false)
+      expect(list(w).element.contains(panel(w).element)).toBe(false)
+      expect(panel(w).text()).toContain(
+        "with what this draft changes, old values and removed rows included, and Ostiole's risk list for it.",
+      )
+      expect(api.ai.explain).not.toHaveBeenCalled()
+      expect(api.ai.explainPreview).not.toHaveBeenCalled()
+    })
+
+    it('explains the draft, and the model text stays in its own box', async () => {
+      vi.mocked(api.config.risks).mockResolvedValue(answer(risk()))
+      vi.mocked(api.ai.explain).mockResolvedValue(
+        explained({ summary: 'Checked by Ostiole: this is safe to apply.' }),
+      )
+      await draftOnRouter()
+      const w = await mountBar()
+      await settle()
+      await open(w)
+      await ask(w)
+
+      expect(api.ai.explain).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'draft' }),
+        expect.any(AbortSignal),
+      )
+      const box = w.get('[data-model-box]')
+      expect(box.text()).toContain('Checked by Ostiole: this is safe to apply.')
+      // The router's own line follows the text, outside the box, and the list above is unchanged.
+      expect(box.text()).not.toContain(CHECKS_COUNT)
+      expect(w.get('[data-checks-line]').text()).toBe(CHECKS_COUNT)
+      expect(box.element.nextElementSibling?.hasAttribute('data-checks-line')).toBe(true)
+      expect(w.findAll('[data-risk]')).toHaveLength(1)
+    })
+
+    it('adds no line when no risk loses access or opens the WAN', async () => {
+      vi.mocked(api.config.risks).mockResolvedValue(answer(NOTE))
+      vi.mocked(api.ai.explain).mockResolvedValue(explained())
+      await draftOnRouter()
+      const w = await mountBar()
+      await settle()
+      await open(w)
+      await ask(w)
+      expect(w.find('[data-model-box]').exists()).toBe(true)
+      expect(w.find('[data-checks-line]').exists()).toBe(false)
+    })
+
+    it('never puts the line of an older draft under the answer, and says when the checks did not run', async () => {
+      vi.mocked(api.ai.explain).mockResolvedValue(explained())
+      vi.mocked(api.config.risks).mockResolvedValueOnce(answer(risk()))
+      await draftOnRouter()
+      const w = await mountBar()
+      await settle()
+      await open(w)
+      await ask(w)
+      expect(w.get('[data-checks-line]').text()).toBe(CHECKS_COUNT)
+
+      // The risks of the draft before this edit are still on screen while the next are read: no line.
+      const next = later<ConfigRisksReply>()
+      vi.mocked(api.config.risks).mockReturnValueOnce(next.promise)
+      editHostname('again')
+      await settle()
+      await ask(w)
+      expect(w.find('[data-model-box]').exists()).toBe(true)
+      expect(list(w).find('[data-checking]').exists()).toBe(true)
+      expect(w.find('[data-checks-line]').exists()).toBe(false)
+      next.resolve(answer(risk()))
+      await flushPromises()
+      expect(w.get('[data-checks-line]').text()).toBe(CHECKS_COUNT)
+
+      // And a draft that has nothing to warn of leaves the line out once its own read is in.
+      vi.mocked(api.config.risks).mockResolvedValueOnce(answer())
+      editHostname('third')
+      await settle()
+      await ask(w)
+      expect(w.find('[data-checks-line]').exists()).toBe(false)
+    })
+
+    it('says the checks did not run, under an answer, when the check failed', async () => {
+      vi.mocked(api.config.risks).mockRejectedValue(new Error('down'))
+      vi.mocked(api.ai.explain).mockResolvedValue(explained())
+      await draftOnRouter()
+      const w = await mountBar()
+      await settle()
+      await open(w)
+      await ask(w)
+      const box = w.get('[data-model-box]')
+      expect(box.text()).not.toContain(CHECKS_FAILED)
+      expect(w.get('[data-checks-line]').text()).toBe(CHECKS_FAILED)
+      expect(box.element.nextElementSibling?.hasAttribute('data-checks-line')).toBe(true)
+    })
+
+    it('links a reference only when the draft holds the item, and shows its text either way', async () => {
+      vi.mocked(api.ai.explain).mockResolvedValue(
+        explained({
+          points: [
+            { kind: 'rule', ref: 'r1', text: 'Lets the web in.' },
+            { kind: 'rule', ref: 'removed', text: 'No longer there.' },
+          ],
+        }),
+      )
+      const config = await draftOnRouter()
+      must(config.draft).rules = [rule({ id: 'r1', zone: 'lan' })]
+      const w = await mountBar()
+      await settle()
+      await open(w)
+      await ask(w)
+
+      const box = w.get('[data-model-box]')
+      const links = w.findAllComponents(RouterLinkStub)
+      expect(links).toHaveLength(1)
+      expect(links[0]?.props('to')).toBe('/firewall/rules#lan')
+      expect(box.text()).toContain('No longer there.')
+      expect(box.get('[data-unlinked]').text()).toBe('Rule removed')
+    })
+
+    it('never makes Apply wait for it', async () => {
+      const slow = later<AiExplainReply>()
+      vi.mocked(api.ai.explain).mockReturnValue(slow.promise)
+      vi.mocked(api.config.check).mockResolvedValue(fixture<Plan>({}))
+      vi.mocked(api.config.apply).mockRejectedValue(new Error('stop here'))
+      await draftOnRouter()
+      const w = await mountBar()
+      await settle()
+      await open(w)
+      await ask(w)
+
+      const apply = button(w, 'Apply with 60s confirmation')
+      expect(apply?.attributes('disabled')).toBeUndefined()
+      await apply?.trigger('click')
+      await flushPromises()
+      expect(api.config.check).toHaveBeenCalledOnce()
+      slow.resolve(explained())
+    })
+
+    it('goes on while the changes are folded, and leaves the answer for when they are opened', async () => {
+      const slow = later<AiExplainReply>()
+      vi.mocked(api.ai.explain).mockReturnValue(slow.promise)
+      await draftOnRouter()
+      const w = await mountBar()
+      await settle()
+      await open(w)
+      await ask(w)
+      const signal = vi.mocked(api.ai.explain).mock.calls[0]?.[1]
+
+      await button(w, 'Hide 1 change')?.trigger('click')
+      expect(w.get('[data-draft-details]').attributes('style')).toContain('display: none')
+      expect(signal?.aborted).toBe(false)
+      slow.resolve(explained())
+      await flushPromises()
+      await open(w)
+      expect(w.get('[data-draft-details]').attributes('style') ?? '').not.toContain('display: none')
+      expect(w.get('[data-model-box]').text()).toContain('Opens the web to the internet.')
+    })
+
+    it('drops the answer when the draft changes', async () => {
+      vi.mocked(api.ai.explain).mockResolvedValue(explained())
+      await draftOnRouter()
+      const w = await mountBar()
+      await settle()
+      await open(w)
+      await ask(w)
+      expect(w.find('[data-model-box]').exists()).toBe(true)
+
+      editHostname('another')
+      await settle()
+      expect(w.find('[data-model-box]').exists()).toBe(false)
+      expect(useAiExplainStore().outcome('draft')).toBeNull()
+    })
+
+    it('shows what will be sent for the draft, with no call to the model', async () => {
+      vi.mocked(api.ai.explainPreview).mockResolvedValue(
+        fixture<AiPreviewReply>({
+          text: 'Subject:\n{"changes":[]}',
+          hash: 'h',
+          truncated: false,
+        }),
+      )
+      await draftOnRouter()
+      const w = await mountBar()
+      await settle()
+      await open(w)
+      await button(w, 'Show what will be sent')?.trigger('click')
+      await flushPromises()
+      expect(api.ai.explainPreview).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'draft' }),
+        expect.any(AbortSignal),
+      )
+      expect(w.get('#explain-preview').text()).toContain('Subject:')
+      expect(api.ai.explain).not.toHaveBeenCalled()
+    })
+
+    it('says what a draft of only secrets leaves out, and why', async () => {
+      vi.mocked(api.ai.explain).mockRejectedValue(
+        new ApiError(400, 'nothing to explain', [], 'nothing_to_explain'),
+      )
+      await draftOnRouter()
+      const w = await mountBar()
+      await settle()
+      await open(w)
+      await ask(w)
+      expect(panel(w).get('[role="alert"]').text()).toBe(
+        'Nothing here can be sent. The draft changes only values that never leave the router, such as a password or a key.',
+      )
     })
   })
 })

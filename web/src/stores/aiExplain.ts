@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 import { ApiError, api } from '@/lib/api'
 import { errorMessage } from '@/lib/async'
@@ -15,8 +15,8 @@ import { refusal, useAiStore } from '@/stores/ai'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 
-/** What an explanation is about: one rule, one alias, or the system rules. */
-export type ExplainKind = 'rule' | 'alias' | 'system'
+/** What an explanation is about: one rule, one alias, the system rules, or the draft as a whole. */
+export type ExplainKind = 'rule' | 'alias' | 'system' | 'draft'
 
 /** How one explanation ended, as the panel shows it. `facts` are the router's own notes, never the model's. */
 export type ExplainOutcome =
@@ -42,6 +42,9 @@ const FAILED: Record<string, string> = {
 const CHANGED =
   'What would be sent changed since you read it. Read the new text, then explain again.'
 
+const NOTHING =
+  'Nothing here can be sent. The draft changes only values that never leave the router, such as a password or a key.'
+
 const sentence = (text: string) => {
   const t = text.trim()
   return `${t.charAt(0).toUpperCase()}${t.slice(1)}${/[.!?]$/.test(t) ? '' : '.'}`
@@ -51,8 +54,11 @@ function refused(e: ApiError, kind: ExplainKind) {
   if (e.status === 404 && e.code === 'no_such_item') {
     return `That ${kind === 'alias' ? 'alias' : 'rule'} is not in the draft.`
   }
+  if (e.status === 400 && e.code === 'nothing_to_explain') return NOTHING
   if (e.status === 422) {
-    return 'The draft does not pass the router checks yet, so the system rules cannot be explained.'
+    return kind === 'draft'
+      ? 'The draft does not pass the router checks yet, so it cannot be explained.'
+      : 'The draft does not pass the router checks yet, so the system rules cannot be explained.'
   }
   return refusal(e)
 }
@@ -88,8 +94,8 @@ function fingerprint(v: unknown) {
 const keyOf = (kind: ExplainKind, target: string) => `${kind}:${target}`
 
 /**
- * What the model said about a rule, an alias or the system rules of the
- * draft, and the text a person read before asking. Memory only: all of it is
+ * What the model said about a rule, an alias, the system rules or the whole
+ * of the draft, and the text a person read before asking. Memory only: all of it is
  * dropped when the draft changes and when the account changes or signs out,
  * so what is shown always belongs to the draft on the screen. Nothing here
  * reaches the endpoint except explain, which a person asks for.
@@ -101,8 +107,9 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
   const previews = ref<Record<string, AiPreviewReply>>({})
   /** Moves whenever everything is dropped, so a panel can end what it was waiting for. */
   const generation = ref(0)
-  /** Moves on every edit of the draft, for what a panel shows about the draft it read but the store does not hold. */
-  const edits = ref(0)
+  /** Moves with `generation`, and also when what is saved changes, which only the draft's explanation depends on. */
+  const draftGeneration = ref(0)
+  const genOf = (kind: ExplainKind) => (kind === 'draft' ? draftGeneration.value : generation.value)
   /** Calls in flight, which belong to the draft as it was when they went out. */
   let calls = 0
   /** The draft that what is held belongs to; set when the first thing is held. */
@@ -116,20 +123,29 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
     previews.value = {}
     baseline = ''
     generation.value++
+    draftGeneration.value++
   }
 
   // The draft is compared in full only while something is held, and only when it changes.
   watch(
-    () => config.draft,
+    () => config.edits,
     () => {
-      edits.value++
       if (holding() && fingerprint(config.draft) !== baseline) reset()
     },
-    { deep: true },
   )
   watch(
     () => (auth.user ? `${auth.user.username}\n${auth.user.role}` : ''),
     () => reset(),
+  )
+  // An explanation of the draft compares it with what is saved. When that moves, as it does once an apply is
+  // confirmed, the old text is about something else.
+  watch(
+    () => config.saved,
+    () => {
+      delete results.value[keyOf('draft', '')]
+      delete previews.value[keyOf('draft', '')]
+      draftGeneration.value++
+    },
   )
 
   function outcome(kind: ExplainKind, target = ''): ExplainOutcome | null {
@@ -162,15 +178,15 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
     const draft = config.draft
     if (!draft) throw new Error('No draft to explain.')
     if (!baseline || !holding()) baseline = fingerprint(draft)
-    const gen = generation.value
+    const gen = genOf(kind)
     calls++
     try {
       const reply = await api.ai.explainPreview(request(kind, target, draft), signal)
-      if (!signal?.aborted && gen === generation.value) {
+      if (!signal?.aborted && gen === genOf(kind)) {
         previews.value[keyOf(kind, target)] = reply
       }
     } catch (e) {
-      if (signal?.aborted || gen !== generation.value) return
+      if (signal?.aborted || gen !== genOf(kind)) return
       throw new Error(e instanceof ApiError ? refused(e, kind) : sentence(errorMessage(e)), {
         cause: e,
       })
@@ -195,16 +211,16 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
     const draft = config.draft
     if (!draft) return null
     if (!baseline || !holding()) baseline = fingerprint(draft)
-    const gen = generation.value
+    const gen = genOf(kind)
     const key = keyOf(kind, target)
     const keep = (o: ExplainOutcome) => {
-      if (gen === generation.value) results.value[key] = o
+      if (gen === genOf(kind)) results.value[key] = o
     }
     calls++
     try {
       keep(take(await api.ai.explain(request(kind, target, draft, previewHash), signal)))
     } catch (e) {
-      if (signal?.aborted || gen !== generation.value) return null
+      if (signal?.aborted || gen !== genOf(kind)) return null
       const fresh = e instanceof ApiError && e.status === 409 && e.code === 'stale_preview'
       const newer = fresh ? (e.body as AiStaleReply | null)?.preview : undefined
       if (newer) {
@@ -226,25 +242,41 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
     return null
   }
 
-  return { generation, edits, outcome, previewOf, forget, hidePreview, preview, explain, reset }
+  return {
+    generation,
+    draftGeneration,
+    outcome,
+    previewOf,
+    forget,
+    hidePreview,
+    preview,
+    explain,
+    reset,
+  }
 })
 
 /**
  * Whether the page may offer Explain: for an operator or an admin, while the
- * assistant is on. Reads the assistant's settings when the page mounts, for a
- * role that may, as the Ask AI button does; a router with no assistant shows
- * no button.
+ * assistant is on. Reads the assistant's settings once a person that may is
+ * signed in, as the Ask AI button does; a router with no assistant shows no
+ * button. The shell mounts before the session is known, so this waits for it
+ * instead of reading on mount: a viewer, or a visitor to the sign-in page,
+ * never asks.
  */
 export function useCanExplain() {
   const auth = useAuthStore()
   const ai = useAiStore()
-  onMounted(async () => {
-    if (auth.readOnly || ai.settings) return
-    try {
-      await ai.loadSettings()
-    } catch {
-      /* no assistant here, so no button */
-    }
-  })
-  return computed(() => !auth.readOnly && ai.ready)
+  watch(
+    () => auth.loggedIn && !auth.readOnly,
+    async (may) => {
+      if (!may || ai.settings) return
+      try {
+        await ai.loadSettings()
+      } catch {
+        /* no assistant here, so no button */
+      }
+    },
+    { immediate: true },
+  )
+  return computed(() => auth.loggedIn && !auth.readOnly && ai.ready)
 }

@@ -28,6 +28,12 @@ const ruleLines = `The subject is one filter rule, as the context describes rule
 
 const aliasLines = `The subject is one alias. hosts holds addresses and prefixes, ports holds ports and ranges, geoip holds country codes and asn holds autonomous system numbers. listsFrom is the host name of each list the router fetches into the alias; its entries are not in the subject, so say that the alias also holds whatever those lists give. Say what the alias stands for. Name the rules in the context that use it in an alias or portAlias slot, and when the context says it left rules out, say the list may be incomplete.`
 
+const draftLines = `The subject is a draft: changes to this router's configuration that are not applied yet. The context is the draft. The subject has three parts.
+- changes lists what changed between the saved configuration and the draft, as the context describes it, with the old and the new value. A row added or removed comes whole. A list of values comes as the values added and the values removed. An order change lists the rows whose neighbour above changed. It does not say which single row was dragged. A change with the field list URL and no values means a URL in that alias's lists changed. The URL is not sent. A point may name an item the draft removed, by the id or name the changes give.
+- sections counts every changed setting in each part of the configuration. changes lists the ones sent in detail. When a section has a count and nothing, or less, in changes, say that settings there changed and are not shown. A count is approximate. Do not guess what the settings are.
+- risks are Ostiole's own checks of the draft. Each has a code, the item it is about and one fixed sentence. Explain these. Do not say a change is safe. Do not dispute a check. The checks do not look at rules moved up or down, at changes to the interface this router is managed through, or at the proxy's access lists, so an empty risks does not mean there is no risk.
+When left out counts changes or risks, say that the rest are not shown. Say in plain words what the draft does.`
+
 const systemLines = `The subject is the system rules: rules Ostiole adds on its own around the rules a person wrote. Each row has its chain, its zones (none listed means every zone), its action, protocol, source, destination, a description and the setting that controls it. The rows come in the order a packet meets them. A row with after true is in the tail of its zone's chain: it is checked after the rules a person wrote for that zone, so one of theirs that matches first decides, and the row only sees what those rules did not decide. A row without after in a zone_ chain is checked before them. Rows in the chains output and dns_via are about traffic the router itself sends. A row in postrouting acts as a packet leaves, after the zones' rules, and one in reply_prerouting only marks the answers to what came in on a line so they go back out of it. A row with log true also logs what it matches. An action continue means the rule matched and evaluation goes on with the next one. Group what the rows do in plain words and name the setting that controls a group, so the person knows where to change it. A row with no setting is part of the baseline, which no setting turns off: do not name one for it. When left out counts rows or zones, say that the rest are not shown. Rows left out sit between the ones shown, so two neighbours in the list may not be neighbours in the chain.`
 
 const schemaText = `
@@ -39,6 +45,8 @@ Reply format
 
 func kindLines(kind Kind) string {
 	switch kind {
+	case KindDraft:
+		return draftLines
 	case KindRule:
 		return ruleLines
 	case KindAlias:

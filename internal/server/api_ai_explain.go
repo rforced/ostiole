@@ -35,9 +35,11 @@ func explainCallKind(kind explain.Kind) string {
 
 // explainPlan is one explanation as it would go out: the two messages, the
 // text and hash the preview shows, the facts the answer carries and the draft
-// the reply's references are read against.
+// the reply's references are read against, with the saved configuration when
+// the subject is the draft's changes, so a reference to an item the draft
+// removed stays.
 type explainPlan struct {
-	cfg          *model.Config
+	cfg, saved   *model.Config
 	system, user string
 	facts        []string
 	preview      aiPreviewReply
@@ -45,7 +47,8 @@ type explainPlan struct {
 
 // explainRequest reads the body and refuses what no setting could change: a
 // kind that is not one, one that is not built, a body with no draft, and a
-// target that is missing or not for the kind.
+// target that is missing or not for the kind. The draft and the system rules
+// take no target.
 func explainRequest(r *http.Request) (aiExplainRequest, explain.Kind, error) {
 	var req aiExplainRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -56,17 +59,18 @@ func explainRequest(r *http.Request) (aiExplainRequest, explain.Kind, error) {
 		return req, "", &badRequest{errors.New("kind must be draft, rule, alias, system, review or log")}
 	}
 	switch kind {
-	case explain.KindRule, explain.KindAlias, explain.KindSystem:
+	case explain.KindDraft, explain.KindRule, explain.KindAlias, explain.KindSystem:
 	default:
 		return req, "", &badRequest{errors.New("this kind of explanation is not available")}
 	}
 	if req.Config == nil {
 		return req, "", &badRequest{errors.New("config is required")}
 	}
+	whole := kind == explain.KindDraft || kind == explain.KindSystem
 	switch {
-	case kind == explain.KindSystem && req.Target != "":
+	case whole && req.Target != "":
 		return req, "", &badRequest{errors.New("target is for a rule or an alias")}
-	case kind != explain.KindSystem && req.Target == "":
+	case !whole && req.Target == "":
 		return req, "", &badRequest{errors.New("target is required")}
 	}
 	return req, kind, nil
@@ -80,7 +84,16 @@ func (a *api) planExplain(kind explain.Kind, req aiExplainRequest, mode endpoint
 	cfg := req.Config.config()
 	var sub explain.Subject
 	var rows []nft.SystemRule
+	var saved *model.Config
 	switch kind {
+	case explain.KindDraft:
+		var err error
+		if err = cfg.Validate(); err != nil {
+			return nil, err
+		}
+		if saved, err = a.savedOrEmpty(); err != nil {
+			return nil, err
+		}
 	case explain.KindRule, explain.KindAlias:
 		var ok bool
 		if sub, ok = explain.Item(kind, propose.View(cfg, nil), req.Target); !ok {
@@ -93,13 +106,23 @@ func (a *api) planExplain(kind explain.Kind, req aiExplainRequest, mode endpoint
 		}
 	}
 	context, _, truncated := propose.Context(cfg, a.aiDevices())
-	if kind == explain.KindSystem {
+	switch kind {
+	case explain.KindSystem:
 		sub = explain.System(rows, len(context) > propose.MaxContext)
+	case explain.KindDraft:
+		var err error
+		switch sub, err = explain.Draft(saved, cfg, len(context) > propose.MaxContext); {
+		case errors.Is(err, explain.ErrNothingToExplain):
+			return nil, &aiRefusal{status: http.StatusBadRequest, code: "nothing_to_explain",
+				msg: "Nothing here can be sent. The draft changes only values that never leave the router, such as a password or a key."}
+		case err != nil:
+			return nil, err
+		}
 	}
 	system, user := explain.Prompt(kind, context, sub.Text, mode)
 	outgoing := "System:\n" + system + "\n\nUser:\n" + user
 	sum := sha256.Sum256([]byte(outgoing))
-	return &explainPlan{cfg: cfg, system: system, user: user, facts: sub.Facts, preview: aiPreviewReply{
+	return &explainPlan{cfg: cfg, saved: saved, system: system, user: user, facts: sub.Facts, preview: aiPreviewReply{
 		Text: outgoing, Hash: hex.EncodeToString(sum[:]), Truncated: truncated || sub.Truncated,
 	}}, nil
 }
@@ -182,7 +205,7 @@ func (a *api) aiExplain(w http.ResponseWriter, r *http.Request) error {
 	case reply.Truncated:
 		return finish(aiExplainFailed, string(propose.ReasonTruncated))
 	}
-	ex, err := explain.Decode(kind, []byte(reply.Text), plan.cfg)
+	ex, err := explain.Decode(kind, []byte(reply.Text), plan.cfg, plan.saved)
 	if err != nil {
 		reason := propose.ReasonBadReply
 		if errors.Is(err, explain.ErrTruncated) {

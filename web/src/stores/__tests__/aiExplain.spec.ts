@@ -1,10 +1,12 @@
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { nextTick } from 'vue'
+import { defineComponent, h, nextTick } from 'vue'
 
 import { ApiError, api } from '@/lib/api'
-import type { AiExplainReply, AiPreviewReply, Config } from '@/lib/types.gen'
-import { useAiExplainStore } from '@/stores/aiExplain'
+import type { AiExplainReply, AiPreviewReply, AiSettingsReply, Config } from '@/lib/types.gen'
+import { useAiStore } from '@/stores/ai'
+import { useAiExplainStore, useCanExplain } from '@/stores/aiExplain'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import { emptyConfig, rule, sessionOf } from '@/test/fixtures'
@@ -71,6 +73,14 @@ describe('AI explain store', () => {
     )
     await store.explain('system')
     expect(asked).toHaveBeenLastCalledWith({ kind: 'system', config: config.draft }, undefined)
+    await store.preview('draft')
+    expect(previewed).toHaveBeenLastCalledWith({ kind: 'draft', config: config.draft }, undefined)
+    await store.explain('draft', '', 'h2')
+    expect(asked).toHaveBeenLastCalledWith(
+      { kind: 'draft', config: config.draft, previewHash: 'h2' },
+      undefined,
+    )
+    expect(store.outcome('draft')?.status).toBe('explained')
   })
 
   it('sends nothing until asked to', () => {
@@ -126,10 +136,11 @@ describe('AI explain store', () => {
   it('says what a refusal means', async () => {
     const { store } = setup()
     const asked = vi.spyOn(api.ai, 'explain')
-    const refuse = async (kind: 'rule' | 'alias' | 'system', e: ApiError) => {
+    const refuse = async (kind: 'rule' | 'alias' | 'system' | 'draft', e: ApiError) => {
+      const target = kind === 'system' || kind === 'draft' ? '' : 'x'
       asked.mockRejectedValueOnce(e)
-      await store.explain(kind, kind === 'system' ? '' : 'x')
-      const o = store.outcome(kind, kind === 'system' ? '' : 'x')
+      await store.explain(kind, target)
+      const o = store.outcome(kind, target)
       return o?.status === 'failed' ? o.text : ''
     }
     expect(await refuse('rule', new ApiError(404, 'no', [], 'no_such_item'))).toBe(
@@ -140,6 +151,12 @@ describe('AI explain store', () => {
     )
     expect(await refuse('system', new ApiError(422, 'invalid', [], ''))).toBe(
       'The draft does not pass the router checks yet, so the system rules cannot be explained.',
+    )
+    expect(await refuse('draft', new ApiError(422, 'invalid', [], ''))).toBe(
+      'The draft does not pass the router checks yet, so it cannot be explained.',
+    )
+    expect(await refuse('draft', new ApiError(400, 'nothing', [], 'nothing_to_explain'))).toBe(
+      'Nothing here can be sent. The draft changes only values that never leave the router, such as a password or a key.',
     )
     expect(await refuse('rule', new ApiError(409, 'off', [], 'ai_off'))).toBe(
       'The AI assistant is turned off.',
@@ -392,5 +409,163 @@ describe('AI explain store', () => {
     expect(await store.explain('system')).toBeNull()
     await expect(store.preview('system')).rejects.toThrow('No draft to explain.')
     expect(asked).not.toHaveBeenCalled()
+  })
+})
+
+describe('useCanExplain, in a shell that mounts before the session is known', () => {
+  const settings = (): AiSettingsReply => ({
+    enabled: true,
+    ready: true,
+    model: 'acme/model-a',
+    host: 'api.example.com',
+  })
+  const Probe = defineComponent({
+    setup() {
+      const can = useCanExplain()
+      return () => h('span', can.value ? 'yes' : 'no')
+    },
+  })
+
+  beforeEach(() => {
+    vi.restoreAllMocks()
+    setActivePinia(createPinia())
+  })
+
+  it('reads nothing until a person that may ask has signed in, then reads once', async () => {
+    const read = vi.spyOn(api.ai, 'settings').mockResolvedValue(settings())
+    const w = mount(Probe)
+    await flushPromises()
+    // Nobody yet: the sign-in page and a cold load before the session answers.
+    expect(read).not.toHaveBeenCalled()
+    expect(w.text()).toBe('no')
+
+    useAuthStore().user = sessionOf({ username: 'op', role: 'operator' })
+    await flushPromises()
+    expect(read).toHaveBeenCalledOnce()
+    expect(w.text()).toBe('yes')
+  })
+
+  it('never reads for a viewer, whenever the viewer arrives', async () => {
+    const read = vi.spyOn(api.ai, 'settings').mockResolvedValue(settings())
+    const w = mount(Probe)
+    useAuthStore().user = sessionOf({ username: 'look', role: 'viewer' })
+    await flushPromises()
+    expect(read).not.toHaveBeenCalled()
+    expect(w.text()).toBe('no')
+
+    const late = mount(Probe)
+    await flushPromises()
+    expect(read).not.toHaveBeenCalled()
+    expect(late.text()).toBe('no')
+  })
+
+  it('reads at once when the person is there already, and not at all when the settings are', async () => {
+    useAuthStore().user = sessionOf({ username: 'op', role: 'admin' })
+    const read = vi.spyOn(api.ai, 'settings').mockResolvedValue(settings())
+    expect(mount(Probe).text()).toBe('no')
+    await flushPromises()
+    expect(read).toHaveBeenCalledOnce()
+
+    mount(Probe)
+    await flushPromises()
+    expect(read).toHaveBeenCalledOnce()
+  })
+
+  it('reads again for the next sign-in once the first was reset', async () => {
+    const read = vi.spyOn(api.ai, 'settings').mockResolvedValue(settings())
+    const auth = useAuthStore()
+    mount(Probe)
+    auth.user = sessionOf({ username: 'op', role: 'operator' })
+    await flushPromises()
+    auth.user = null
+    useAiStore().reset()
+    await flushPromises()
+    auth.user = sessionOf({ username: 'other', role: 'operator' })
+    await flushPromises()
+    expect(read).toHaveBeenCalledTimes(2)
+  })
+
+  it('shows no button where the assistant is not there', async () => {
+    vi.spyOn(api.ai, 'settings').mockRejectedValue(new Error('not found'))
+    const w = mount(Probe)
+    useAuthStore().user = sessionOf({ username: 'op', role: 'operator' })
+    await flushPromises()
+    expect(w.text()).toBe('no')
+  })
+})
+
+describe('AI explain store, the draft against what is saved', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('drops the explanation and the preview of the draft when what is saved changes, and keeps the others', async () => {
+    const { config, store } = setup()
+    vi.spyOn(api.ai, 'explainPreview').mockResolvedValue(preview())
+    vi.spyOn(api.ai, 'explain').mockResolvedValue(explained())
+    await store.explain('draft')
+    await store.preview('draft')
+    await store.explain('rule', 'r1')
+    expect(store.outcome('draft')).not.toBeNull()
+    expect(store.previewOf('draft')).not.toBeNull()
+
+    // A confirmed apply makes the draft the saved configuration.
+    const generation = store.generation
+    const draftGeneration = store.draftGeneration
+    config.saved = { ...emptyConfig(), rules: [] }
+    await nextTick()
+    expect(store.outcome('draft')).toBeNull()
+    expect(store.previewOf('draft')).toBeNull()
+    expect(store.outcome('rule', 'r1')).not.toBeNull()
+    expect(store.draftGeneration).toBeGreaterThan(draftGeneration)
+    // Only the draft's explanation depends on what is saved: nothing else is told to let go.
+    expect(store.generation).toBe(generation)
+  })
+
+  it('lets an explanation or a preview of a rule, an alias or the system rules finish when what is saved changes', async () => {
+    const { config, store } = setup()
+    const finish: Record<string, (r: AiExplainReply) => void> = {}
+    vi.spyOn(api.ai, 'explain').mockImplementation(
+      (body) =>
+        new Promise<AiExplainReply>((resolve) => {
+          finish[body.kind] = resolve
+        }),
+    )
+    let shown: (r: AiPreviewReply) => void = () => {}
+    vi.spyOn(api.ai, 'explainPreview').mockImplementation(
+      () => new Promise<AiPreviewReply>((resolve) => (shown = resolve)),
+    )
+    const rule = store.explain('rule', 'r1')
+    const system = store.explain('system')
+    const draft = store.explain('draft')
+    const previewing = store.preview('rule', 'r1')
+
+    config.saved = { ...emptyConfig(), rules: [] }
+    await nextTick()
+    finish.rule?.(explained())
+    finish.system?.(explained({ summary: 'The system rules.' }))
+    finish.draft?.(explained({ summary: 'The draft.' }))
+    shown(preview())
+    await Promise.all([rule, system, draft, previewing])
+
+    expect(store.outcome('rule', 'r1')).toMatchObject({ status: 'explained' })
+    expect(store.outcome('system')).toMatchObject({ summary: 'The system rules.' })
+    expect(store.previewOf('rule', 'r1')).toEqual(preview())
+    // The one that compared against the old saved configuration is dropped.
+    expect(store.outcome('draft')).toBeNull()
+  })
+
+  it('leaves a draft call that was in flight with nothing to keep', async () => {
+    const { config, store } = setup()
+    let finish: (r: AiExplainReply) => void = () => {}
+    vi.spyOn(api.ai, 'explain').mockReturnValue(
+      new Promise<AiExplainReply>((resolve) => (finish = resolve)),
+    )
+    const asked = store.explain('draft')
+    config.saved = { ...emptyConfig(), rules: [] }
+    await nextTick()
+    finish(explained())
+    await asked
+    expect(store.outcome('draft')).toBeNull()
   })
 })
