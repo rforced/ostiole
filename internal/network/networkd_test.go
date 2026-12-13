@@ -893,3 +893,62 @@ func TestRenderSendsNoHostnameOverDHCPv6Unasked(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderWritesParsedIPs(t *testing.T) {
+	t.Parallel()
+	cfg := model.Starter(model.StarterOptions{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	cfg.Gateways = nil
+	wan, _ := cfg.Interface("eth0")
+	wan.IPv4 = model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.2/25", Gateway: " 198.51.100.1\n"}
+	wan.IPv6 = model.IPv6{Mode: model.AddrStatic, Address: "2001:db8::2/64", Gateway: " 2001:db8::1\n"}
+	cfg.Routes = []model.StaticRoute{
+		{ID: "r1", Enabled: true, Destination: " 198.51.100.129/25\n", Gateway: " 192.0.2.254\n", Interface: "eth1"},
+	}
+
+	files, err := (&Networkd{}).Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wanUnit := files["00-ostiole-eth0.network"]
+	for _, want := range []string{"\nGateway=198.51.100.1\n", "\nGateway=2001:db8::1\n"} {
+		if !strings.Contains(wanUnit, want) {
+			t.Errorf("eth0 unit missing %q:\n%s", want, wanUnit)
+		}
+	}
+	lanUnit := files["00-ostiole-eth1.network"]
+	if !strings.Contains(lanUnit, "\n[Route]\nDestination=198.51.100.128/25\nGateway=192.0.2.254\n") {
+		t.Errorf("eth1 unit missing cleaned static route:\n%s", lanUnit)
+	}
+
+	wan.IPv4 = model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.2/32", Gateway: " 198.51.100.1\n"}
+	files, err = (&Networkd{}).Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wanUnit = files["00-ostiole-eth0.network"]
+	if !strings.Contains(wanUnit, "\n[Route]\nGateway=198.51.100.1\nGatewayOnLink=yes\n") {
+		t.Errorf("on-link gateway missing or uncleaned:\n%s", wanUnit)
+	}
+
+	cfg.Gateways = []model.Gateway{
+		{Name: "wan4", Enabled: true, Interface: "eth0", Address: " 198.51.100.1\n"},
+		{Name: "wan6", Enabled: true, Interface: "eth0", Address: " 2001:db8::1\n"},
+	}
+	files, err = (&Networkd{}).Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wanUnit = files["00-ostiole-eth0.network"]
+	for _, want := range []string{
+		"\n[Route]\nDestination=0.0.0.0/0\nGateway=198.51.100.1\nMetric=10\nGatewayOnLink=yes\n",
+		"\n[Route]\nDestination=::/0\nGateway=2001:db8::1\nMetric=10\n",
+	} {
+		if !strings.Contains(wanUnit, want) {
+			t.Errorf("gateway unit missing %q:\n%s", want, wanUnit)
+		}
+	}
+	networkSection, _, _ := strings.Cut(wanUnit, "\n[Route]")
+	if strings.Contains(networkSection, "Gateway=") {
+		t.Errorf("[Network] should omit own Gateway= when gateways are configured:\n%s", wanUnit)
+	}
+}

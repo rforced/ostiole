@@ -438,7 +438,7 @@ func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRout
 	// gateway is used, and the kernel's default metric is fine.
 	own4 := ""
 	if !hasGateway(gateways, 4) {
-		own4 = in.IPv4.Gateway
+		own4 = model.FormatIP(in.IPv4.Gateway)
 	}
 	// The option that lets a gateway outside the address's network through
 	// exists only in a [Route] section.
@@ -446,8 +446,10 @@ func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRout
 	if own4 != "" && !own4OnLink {
 		fmt.Fprintf(&b, "Gateway=%s\n", own4)
 	}
-	if !hasGateway(gateways, 6) && in.IPv6.Gateway != "" {
-		fmt.Fprintf(&b, "Gateway=%s\n", in.IPv6.Gateway)
+	if !hasGateway(gateways, 6) {
+		if own6 := model.FormatIP(in.IPv6.Gateway); own6 != "" {
+			fmt.Fprintf(&b, "Gateway=%s\n", own6)
+		}
 	}
 	// Every plain key belongs to [Network], so the VLANs have to be written
 	// before the first sub-section opens.
@@ -463,12 +465,13 @@ func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRout
 		if g.Address == "" {
 			continue
 		}
+		gw := model.FormatIP(g.Address)
 		dst := "0.0.0.0/0"
 		if a, err := model.ParseIP(g.Address); err == nil && !a.Is4() {
 			dst = "::/0"
 		}
-		fmt.Fprintf(&b, "\n[Route]\nDestination=%s\nGateway=%s\nMetric=%d\n", dst, g.Address, g.GatewayMetric())
-		if outsideNetwork(in, g.Address) {
+		fmt.Fprintf(&b, "\n[Route]\nDestination=%s\nGateway=%s\nMetric=%d\n", dst, gw, g.GatewayMetric())
+		if outsideNetwork(in, gw) {
 			b.WriteString("GatewayOnLink=yes\n")
 		}
 	}
@@ -486,8 +489,10 @@ func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRout
 		fmt.Fprintf(&b, "\n[Route]\nDestination=%s\nScope=link\n", p)
 	}
 	for _, r := range routes {
-		fmt.Fprintf(&b, "\n[Route]\nDestination=%s\nGateway=%s\n", r.Destination, r.Gateway)
-		if outsideNetwork(in, r.Gateway) {
+		dst := parsedPrefix(r.Destination)
+		gw := model.FormatIP(r.Gateway)
+		fmt.Fprintf(&b, "\n[Route]\nDestination=%s\nGateway=%s\n", dst, gw)
+		if outsideNetwork(in, gw) {
 			b.WriteString("GatewayOnLink=yes\n")
 		}
 	}
@@ -679,6 +684,14 @@ func interfaceForGateway(cfg *model.Config, gw netip.Addr) string {
 
 func sanitizeValue(s string) string {
 	return strings.NewReplacer("\n", " ", "\r", " ").Replace(s)
+}
+
+func parsedPrefix(s string) string {
+	p, err := model.ParseAddress(s)
+	if err != nil {
+		return strings.TrimSpace(s)
+	}
+	return p.String()
 }
 
 // Snapshot implements Backend.

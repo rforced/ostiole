@@ -201,7 +201,7 @@ func (u *Unbound) render(cfg *model.Config) string {
 		b.WriteString("    name: \".\"\n")
 		b.WriteString("    forward-tls-upstream: yes\n")
 		for _, up := range dns.TLSUpstreams {
-			fmt.Fprintf(&b, "    forward-addr: %s@853#%s\n", up.Address, up.Hostname)
+			fmt.Fprintf(&b, "    forward-addr: %s@853#%s\n", model.FormatIP(up.Address), up.Hostname)
 		}
 	}
 	return b.String()
@@ -357,14 +357,13 @@ func UnreachableTLS(ctx context.Context, ups []model.TLSUpstream, dial Dialer) (
 		dial = (&net.Dialer{Timeout: 3 * time.Second}).DialContext
 	}
 	failed := make([]error, len(ups))
+	addrs := make([]string, len(ups))
 	var wg sync.WaitGroup
 	for i, up := range ups {
+		addr := model.FormatIP(up.Address)
+		addrs[i] = addr
 		wg.Go(func() {
-			addr := up.Address
-			if _, _, err := net.SplitHostPort(addr); err != nil {
-				addr = net.JoinHostPort(addr, "853")
-			}
-			c, err := dial(ctx, "tcp", addr)
+			c, err := dial(ctx, "tcp", net.JoinHostPort(addr, "853"))
 			if err != nil {
 				failed[i] = err
 				return
@@ -379,9 +378,9 @@ func UnreachableTLS(ctx context.Context, ups []model.TLSUpstream, dial Dialer) (
 		if err == nil {
 			continue
 		}
-		all = append(all, ups[i].Address)
+		all = append(all, addrs[i])
 		if !errors.Is(err, syscall.ENETUNREACH) {
-			bad = append(bad, ups[i].Address)
+			bad = append(bad, addrs[i])
 		}
 	}
 	if len(ups) > 0 && len(all) == len(ups) {

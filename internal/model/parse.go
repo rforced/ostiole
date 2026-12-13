@@ -118,6 +118,15 @@ func ParseIP(s string) (netip.Addr, error) {
 	return a, nil
 }
 
+// FormatIP returns s as ParseIP reads it, or s trimmed when it does not parse.
+func FormatIP(s string) string {
+	a, err := ParseIP(s)
+	if err != nil {
+		return strings.TrimSpace(s)
+	}
+	return a.String()
+}
+
 // ParseDialIP accepts a bare IP address, optionally with an interface zone.
 func ParseDialIP(s string) (netip.Addr, error) {
 	s = strings.TrimSpace(s)

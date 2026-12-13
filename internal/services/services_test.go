@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -1234,5 +1235,121 @@ func TestPlainNTPResolversKeepsZonedUpstream(t *testing.T) {
 	}
 	if !strings.Contains(files[confName], "\nserver=/2.pool.ntp.org/fe80::1%eth0\n") {
 		t.Errorf("recursive render dropped zoned NTP resolver:\n%s", files[confName])
+	}
+}
+
+func TestRenderWritesParsedIPs(t *testing.T) {
+	t.Parallel()
+	cfg := model.Starter(model.StarterOptions{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0", Services: true})
+	lan, _ := cfg.Interface("eth1")
+	lan.IPv6 = model.IPv6{Mode: model.AddrStatic, Address: "2001:db8:1::1/64"}
+
+	cfg.Services.DNS.Resolver = model.ResolverTLS
+	cfg.Services.DNS.TLSUpstreams = []model.TLSUpstream{
+		{Address: " 192.0.2.53\n", Hostname: "dns.example.com"},
+	}
+	cfg.Services.DNS.HostOverrides = []model.HostOverride{
+		{Hostname: "srv", IP: " 192.0.2.40\n"},
+	}
+
+	sc := &cfg.Services.DHCP.Servers[0]
+	sc.RangeStart = " 192.0.2.10\n"
+	sc.RangeEnd = "192.0.2.20\n"
+	sc.LeaseTime = "24h"
+	sc.Gateway = " 192.0.2.1\n"
+	sc.DNS = []string{" 192.0.2.53\n"}
+	cfg.Services.DHCP.StaticLeases = []model.StaticLease{
+		{MAC: "02:00:00:00:00:01", IP: " 192.0.2.30\n", IPv6: " 2001:db8:1::30\n", Hostname: "host1"},
+	}
+	cfg.Services.DHCP.V6 = []model.DHCPv6Server{
+		{
+			Interface:  "eth1",
+			Enabled:    true,
+			Mode:       model.RAManaged,
+			RangeStart: " ::100\n",
+			RangeEnd:   "::200\n",
+			DNS:        []string{" 2001:db8:1::53\n"},
+		},
+	}
+
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate(): %v", err)
+	}
+
+	uFiles, err := (&Unbound{Dir: UnboundDir, Anchor: UnboundAnchor, CertBundle: "/etc/ssl/certs/ca-certificates.crt"}).Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(uFiles[unboundConfName], "\n    forward-addr: 192.0.2.53@853#dns.example.com\n") {
+		t.Errorf("unbound forward-addr not cleaned:\n%s", uFiles[unboundConfName])
+	}
+
+	dFiles, err := (&Dnsmasq{Dir: DefaultDir, Leases: LeaseFile}).Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := dFiles[confName]
+	for _, want := range []string{
+		"\ndhcp-range=set:s_eth1,192.0.2.10,192.0.2.20,255.255.255.0,24h\n",
+		"\ndhcp-option=tag:s_eth1,option:router,192.0.2.1\n",
+		"\ndhcp-option=tag:s_eth1,option:dns-server,192.0.2.53\n",
+		"\ndhcp-range=set:s6_eth1,::100,::200,constructor:eth1,64,24h\n",
+		"\ndhcp-option=tag:s6_eth1,option6:dns-server,[2001:db8:1::53]\n",
+		"\ndhcp-host=02:00:00:00:00:01,192.0.2.30,[2001:db8:1::30],host1\n",
+	} {
+		if !strings.Contains(conf, want) {
+			t.Errorf("dnsmasq conf missing %q:\n%s", want, conf)
+		}
+	}
+	hosts := dFiles[hostsName]
+	for _, want := range []string{
+		"\n192.0.2.40 srv\n",
+		"\n192.0.2.30 host1\n",
+		"\n2001:db8:1::30 host1\n",
+	} {
+		if !strings.Contains(hosts, want) {
+			t.Errorf("hosts file missing %q:\n%s", want, hosts)
+		}
+	}
+	wantSys := []SystemHost{
+		{Hostname: "host1", IP: "192.0.2.30", MAC: "02:00:00:00:00:01"},
+		{Hostname: "host1", IP: "2001:db8:1::30", MAC: "02:00:00:00:00:01"},
+	}
+	if got := SystemHosts(cfg); !reflect.DeepEqual(got, wantSys) {
+		t.Errorf("SystemHosts = %+v, want %+v", got, wantSys)
+	}
+}
+
+func TestUnreachableTLSDialsAndReportsParsedIP(t *testing.T) {
+	t.Parallel()
+	var (
+		mu     sync.Mutex
+		dialed []string
+	)
+	dial := func(_ context.Context, _, address string) (net.Conn, error) {
+		mu.Lock()
+		dialed = append(dialed, address)
+		mu.Unlock()
+		if address == "192.0.2.53:853" {
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		}
+		return nil, errors.New("connection refused")
+	}
+	ups := []model.TLSUpstream{
+		{Address: " 192.0.2.53\n", Hostname: "dns1.example.com"},
+		{Address: " 2001:db8::53\n", Hostname: "dns2.example.com"},
+	}
+	bad, none := UnreachableTLS(context.Background(), ups, dial)
+	if none {
+		t.Error("none = true, want false")
+	}
+	if !slices.Equal(bad, []string{"2001:db8::53"}) {
+		t.Errorf("bad = %q, want [2001:db8::53]", bad)
+	}
+	slices.Sort(dialed)
+	if want := []string{"192.0.2.53:853", "[2001:db8::53]:853"}; !slices.Equal(dialed, want) {
+		t.Errorf("dialed = %q, want %q", dialed, want)
 	}
 }

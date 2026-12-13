@@ -265,14 +265,19 @@ func (d *Dnsmasq) render(cfg *model.Config) (conf, hosts string, err error) {
 				lease = model.DefaultLeaseTime
 			}
 			tag := "s_" + sanitizeTag(sc.Interface)
-			fmt.Fprintf(&b, "dhcp-range=set:%s,%s,%s,%s,%s\n", tag, sc.RangeStart, sc.RangeEnd, maskStr, lease)
-			gw := sc.Gateway
+			fmt.Fprintf(&b, "dhcp-range=set:%s,%s,%s,%s,%s\n", tag, model.FormatIP(sc.RangeStart), model.FormatIP(sc.RangeEnd), maskStr, lease)
+			gw := model.FormatIP(sc.Gateway)
 			if gw == "" {
 				gw = prefix.Addr().String()
 			}
 			fmt.Fprintf(&b, "dhcp-option=tag:%s,option:router,%s\n", tag, gw)
-			dns := sc.DNS
-			if len(dns) == 0 {
+			var dns []string
+			if len(sc.DNS) > 0 {
+				dns = make([]string, len(sc.DNS))
+				for i, a := range sc.DNS {
+					dns[i] = model.FormatIP(a)
+				}
+			} else {
 				switch {
 				case svc.DNS.Enabled:
 					dns = []string{prefix.Addr().String()}
@@ -337,10 +342,10 @@ func (d *Dnsmasq) render(cfg *model.Config) (conf, hosts string, err error) {
 		for _, l := range svc.DHCP.StaticLeases {
 			parts := []string{strings.ToLower(l.MAC)}
 			if l.IP != "" {
-				parts = append(parts, l.IP)
+				parts = append(parts, model.FormatIP(l.IP))
 			}
 			if l.IPv6 != "" {
-				parts = append(parts, "["+l.IPv6+"]")
+				parts = append(parts, "["+model.FormatIP(l.IPv6)+"]")
 			}
 			if l.Hostname != "" {
 				parts = append(parts, l.Hostname)
@@ -368,7 +373,7 @@ func (d *Dnsmasq) render(cfg *model.Config) (conf, hosts string, err error) {
 				names = append(names, label+"."+model.NormalizeDomain(o.Domain))
 			}
 		}
-		fmt.Fprintf(&h, "%s %s\n", o.IP, strings.Join(names, " "))
+		fmt.Fprintf(&h, "%s %s\n", model.FormatIP(o.IP), strings.Join(names, " "))
 	}
 	for _, sh := range SystemHosts(cfg) {
 		fmt.Fprintf(&h, "%s %s\n", sh.IP, sh.Hostname)
@@ -405,9 +410,9 @@ func SystemHosts(cfg *model.Config) []SystemHost {
 			out = append(out, SystemHost{Hostname: l.Hostname, IP: ip, MAC: strings.ToLower(l.MAC), Description: l.Description})
 		}
 		if l.IP != "" {
-			add(l.IP)
+			add(model.FormatIP(l.IP))
 		}
-		if ip, err := netip.ParseAddr(l.IPv6); err == nil && !hostPartOnly(ip) {
+		if ip, err := model.ParseIP(l.IPv6); err == nil && !hostPartOnly(ip) {
 			add(ip.String())
 		}
 	}
@@ -507,7 +512,7 @@ func renderV6(b *strings.Builder, cfg *model.Config) {
 			fmt.Fprintf(b, "dhcp-range=set:%s,::,constructor:%s,ra-stateless,%s64,%s\n", tag, sc.Interface, names, lease)
 		case model.RAManaged:
 			fmt.Fprintf(b, "dhcp-range=set:%s,%s,%s,constructor:%s,%s64,%s\n",
-				tag, sc.RangeStart, sc.RangeEnd, sc.Interface, names, lease)
+				tag, model.FormatIP(sc.RangeStart), model.FormatIP(sc.RangeEnd), sc.Interface, names, lease)
 			// Only a managed server hands out leases, so only its clients
 			// can send a name over DHCPv6. dnsmasq sets the range's tag
 			// after it has put the name on the lease, so it cannot stop it;
@@ -529,7 +534,7 @@ func renderV6(b *strings.Builder, cfg *model.Config) {
 		if len(dns) > 0 {
 			addrs := make([]string, 0, len(dns))
 			for _, d := range dns {
-				addrs = append(addrs, "["+d+"]")
+				addrs = append(addrs, "["+model.FormatIP(d)+"]")
 			}
 			fmt.Fprintf(b, "dhcp-option=tag:%s,option6:dns-server,%s\n", tag, strings.Join(addrs, ","))
 		}

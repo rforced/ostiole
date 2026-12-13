@@ -3065,3 +3065,21 @@ func TestAliasURLLines(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatIP(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{" 192.0.2.1\n", "192.0.2.1"},
+		{" 2001:0db8:0000::0001\n", "2001:db8::1"},
+		{"", ""},
+		{" \t\n", ""},
+		{" fe80::1%eth0\n", "fe80::1%eth0"},
+		{" not-an-ip ", "not-an-ip"},
+	} {
+		if got := FormatIP(tc.in); got != tc.want {
+			t.Errorf("FormatIP(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
