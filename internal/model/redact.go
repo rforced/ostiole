@@ -87,6 +87,12 @@ func (c *Config) Redacted() *Config {
 	for i := range out.Blocking.Lists {
 		out.Blocking.Lists[i].URL = RedactURL(out.Blocking.Lists[i].URL)
 	}
+	for i := range out.Services.DHCP.Servers {
+		out.Services.DHCP.Servers[i].BootFile = RedactURL(out.Services.DHCP.Servers[i].BootFile)
+	}
+	for i := range out.Services.Proxy.Pools {
+		out.Services.Proxy.Pools[i].HealthPath = redactPath(out.Services.Proxy.Pools[i].HealthPath)
+	}
 	s := &out.System
 	s.MaxMindLicenceKey = ""
 	for _, u := range []*string{&s.GeoIPv4URL, &s.GeoIPv6URL, &s.ASNURL, &s.ASNNamesURL, &s.BogonV4URL, &s.BogonV6URL} {

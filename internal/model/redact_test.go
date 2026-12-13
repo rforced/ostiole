@@ -26,6 +26,7 @@ var urlFields = []string{
 	"Backup.Remote.Endpoint",
 	"ACME.Accounts[].Directory",
 	"Interfaces[].Tailscale.LoginServer",
+	"Services.DHCP.Servers[].BootFile",
 }
 
 func TestRedactedBlanksEverySecret(t *testing.T) {
@@ -80,7 +81,7 @@ func TestRedactedHidesCredentialsInURLs(t *testing.T) {
 	const credentialed = "https://alice:hunter2@lists.example.com/{country}.txt?licence_key=abc123&api-token=def456&edition=lite"
 	cfg := &Config{Aliases: []Alias{{Name: "feed", Type: AliasHosts, Entries: []string{"192.0.2.1", credentialed}}}}
 	filled := walkURLs(reflect.ValueOf(cfg).Elem(), "", nil, credentialed)
-	if len(filled) < 11 {
+	if len(filled) < 12 {
 		t.Fatalf("filled %v; the walk is broken", filled)
 	}
 	for _, path := range urlFields {
@@ -101,6 +102,7 @@ func TestRedactedHidesCredentialsInURLs(t *testing.T) {
 		"Backup.Remote.Endpoint":              redacted.Backup.Remote.Endpoint,
 		"ACME.Accounts[0].Directory":          redacted.ACME.Accounts[0].Directory,
 		"Interfaces[0].Tailscale.LoginServer": redacted.Interfaces[0].Tailscale.LoginServer,
+		"Services.DHCP.Servers[0].BootFile":   redacted.Services.DHCP.Servers[0].BootFile,
 	} {
 		if got != wantURL {
 			t.Errorf("%s = %q, want %q", name, got, wantURL)
@@ -108,6 +110,20 @@ func TestRedactedHidesCredentialsInURLs(t *testing.T) {
 	}
 	if cfg.Aliases[0].Entries[1] != credentialed {
 		t.Error("redacting changed the configuration it copied")
+	}
+}
+
+func TestRedactedScrubsProxyHealthPath(t *testing.T) {
+	t.Parallel()
+	cfg := &Config{}
+	cfg.Services.Proxy.Pools = []ProxyPool{{
+		ID:         "app",
+		HealthPath: "/healthz?token=abc&x=1#sig=def",
+	}}
+	got := cfg.Redacted().Services.Proxy.Pools[0].HealthPath
+	const want = "/healthz?token=&x=1#sig="
+	if got != want {
+		t.Errorf("healthPath = %q, want %q", got, want)
 	}
 }
 
