@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -72,6 +73,24 @@ type tsCLI struct {
 
 	mu    sync.Mutex
 	calls [][]string
+	upCtx context.Context
+}
+
+// loginEnded waits for the context of tailscale up to end. The handler ends it
+// last, once it has pushed the preferences or decided not to.
+func (c *tsCLI) loginEnded(t *testing.T) {
+	t.Helper()
+	c.mu.Lock()
+	ctx := c.upCtx
+	c.mu.Unlock()
+	if ctx == nil {
+		t.Fatal("up was never run")
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the login never ended")
+	}
 }
 
 func (c *tsCLI) note(name string, args []string) {
@@ -99,8 +118,11 @@ func (c *tsCLI) Run(_ context.Context, name string, args ...string) ([]byte, err
 	return nil, nil
 }
 
-func (c *tsCLI) Stream(_ context.Context, name string, args ...string) (io.ReadCloser, func() error, error) {
+func (c *tsCLI) Stream(ctx context.Context, name string, args ...string) (io.ReadCloser, func() error, error) {
 	c.note(name, args)
+	c.mu.Lock()
+	c.upCtx = ctx
+	c.mu.Unlock()
 	return io.NopCloser(strings.NewReader(c.stream)), func() error {
 		if c.hold != nil {
 			<-c.hold
@@ -113,6 +135,18 @@ const tsRunningStatus = `{"BackendState":"Running","TailscaleIPs":["100.101.102.
 "Self":{"HostName":"fw","DNSName":"fw.tail1.ts.net."},
 "CurrentTailnet":{"Name":"example.com","MagicDNSSuffix":"tail1.ts.net"},
 "Peer":{"a":{"HostName":"phone","Online":false},"b":{"HostName":"laptop","Online":true}}}`
+
+// markApplied leaves what an apply that turned Tailscale on leaves: the
+// environment file the daemon's unit reads.
+func markApplied(t *testing.T, ts *services.Tailscale) {
+	t.Helper()
+	if err := os.MkdirAll(ts.Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ts.EnvPath(), []byte(tailscale.DaemonEnv(model.Tailscale{})), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func newTailscaleServer(t *testing.T, unit tsUnit, cli *tsCLI, cfg *model.Config) (*httptest.Server, *auth.Service) {
 	t.Helper()
@@ -128,11 +162,11 @@ func newTailscaleServer(t *testing.T, unit tsUnit, cli *tsCLI, cfg *model.Config
 	if err != nil {
 		t.Fatal(err)
 	}
-	deps := Deps{
-		Engine: eng, Auth: as,
-		Tailscale: &services.Tailscale{Dir: dir, Cmd: unit, LookPath: func(string) string { return "/usr/sbin/tailscaled" }},
-		Units:     unit.systemd(),
+	ts := &services.Tailscale{Dir: dir, Cmd: unit, LookPath: func(string) string { return "/usr/sbin/tailscaled" }}
+	if cfg != nil && cfg.TailscaleEnabled() {
+		markApplied(t, ts)
 	}
+	deps := Deps{Engine: eng, Auth: as, Tailscale: ts, Units: unit.systemd()}
 	if cli != nil {
 		deps.TSClient = &tailscale.Client{Bin: "tailscale", Run: cli}
 	}

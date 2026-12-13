@@ -264,8 +264,13 @@ func loginDetail(err error, authKey string) string {
 // restoreTailscalePrefs pushes the preferences `up --reset` put back to their
 // defaults, one of which phones home for updates. It runs however the login
 // ended, since the reset lands before the login can fail, and with a time of
-// its own, since the login's may be spent.
+// its own, since the login's may be spent. It does nothing once an apply has
+// turned Tailscale off: that apply has put the shields up, and a push now
+// would lower them.
 func (a *api) restoreTailscalePrefs(ctx context.Context, prefs []string) {
+	if a.tailscale == nil || !a.tailscale.Applied() {
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := a.tsClient.Set(ctx, prefs); err != nil {

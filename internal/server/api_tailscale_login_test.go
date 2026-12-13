@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -11,12 +12,14 @@ import (
 	"ostiole/internal/audit"
 )
 
-// loginRig is a router whose Tailscale is installed and running, with the
-// interface in the saved configuration, so a login gets as far as tailscale up.
-func loginRig(t *testing.T, stream string) (*pkgRig, *tsCLI) {
+// loginRig is a router whose Tailscale is installed, running and applied on,
+// with the interface in the saved configuration, so a login gets as far as
+// tailscale up.
+func loginRig(t *testing.T, cli *tsCLI) *pkgRig {
 	t.Helper()
-	cli := &tsCLI{status: tsRunningStatus, stream: stream}
-	return newPkgRig(t, pkgOptions{cfg: tailscaleConfig(), cli: cli, unit: tsUnit{installed: true, active: true}}), cli
+	rig := newPkgRig(t, pkgOptions{cfg: tailscaleConfig(), cli: cli, unit: tsUnit{installed: true, active: true}})
+	markApplied(t, rig.backend)
+	return rig
 }
 
 func logins(t *testing.T, rig *pkgRig) []audit.Event {
@@ -40,7 +43,7 @@ func TestTailscaleLoginIsAuditedWhateverItsOutcome(t *testing.T) {
 	t.Parallel()
 	t.Run("started", func(t *testing.T) {
 		t.Parallel()
-		rig, _ := loginRig(t, `{"AuthURL":"https://login.tailscale.com/a/abc"}`+"\n")
+		rig := loginRig(t, &tsCLI{status: tsRunningStatus, stream: `{"AuthURL":"https://login.tailscale.com/a/abc"}` + "\n"})
 		rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
 		if rec.Code != http.StatusOK {
 			t.Fatalf("login: %d %s", rec.Code, rec.Body)
@@ -52,7 +55,7 @@ func TestTailscaleLoginIsAuditedWhateverItsOutcome(t *testing.T) {
 	})
 	t.Run("refused by tailscale", func(t *testing.T) {
 		t.Parallel()
-		rig, _ := loginRig(t, "{\n\t\"Error\": \"invalid key: not found\"\n}\n")
+		rig := loginRig(t, &tsCLI{status: tsRunningStatus, stream: "{\n\t\"Error\": \"invalid key: not found\"\n}\n"})
 		rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{"authKey": "tskey-wrong"})
 		if rec.Code == http.StatusOK {
 			t.Fatalf("login with a refused key: %d %s", rec.Code, rec.Body)
@@ -64,7 +67,7 @@ func TestTailscaleLoginIsAuditedWhateverItsOutcome(t *testing.T) {
 	})
 	t.Run("the key stays out of the detail", func(t *testing.T) {
 		t.Parallel()
-		rig, _ := loginRig(t, `{"Error":"invalid key tskey-wrong: not found"}`+"\n")
+		rig := loginRig(t, &tsCLI{status: tsRunningStatus, stream: `{"Error":"invalid key tskey-wrong: not found"}` + "\n"})
 		rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{"authKey": "tskey-wrong"})
 		got := logins(t, rig)
 		if len(got) != 1 || strings.Contains(got[0].Detail, "tskey-wrong") || !strings.HasPrefix(got[0].Detail, "error: invalid key ") {
@@ -98,7 +101,7 @@ func TestTailscaleLoginPushesOnlyOnceUpHasExited(t *testing.T) {
 		hold:   hold,
 		upErr:  errors.New("exit status 1"),
 	}
-	rig := newPkgRig(t, pkgOptions{cfg: tailscaleConfig(), cli: cli, unit: tsUnit{installed: true, active: true}})
+	rig := loginRig(t, cli)
 	rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{"authKey": "tskey-wrong"})
 	if rec.Code == http.StatusOK {
 		t.Fatalf("login with a refused key: %d %s", rec.Code, rec.Body)
@@ -112,4 +115,38 @@ func TestTailscaleLoginPushesOnlyOnceUpHasExited(t *testing.T) {
 		argv, ok := cli.ran("set")
 		return ok && strings.Contains(argv, "--update-check=false")
 	}, "the preferences were not pushed once up had exited")
+}
+
+// An apply that turned Tailscale off has put the shields up and is taking the
+// daemon down; a push after it would lower them again.
+func TestTailscaleLoginPushesNothingOnceTailscaleIsOff(t *testing.T) {
+	t.Parallel()
+	for name, upErr := range map[string]error{
+		"up worked": nil,
+		"up failed": errors.New("timeout"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			hold := make(chan struct{})
+			cli := &tsCLI{
+				status: tsRunningStatus,
+				stream: `{"AuthURL":"https://login.tailscale.com/a/abc"}` + "\n",
+				hold:   hold,
+				upErr:  upErr,
+			}
+			rig := loginRig(t, cli)
+			rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("login: %d %s", rec.Code, rec.Body)
+			}
+			if err := os.Remove(rig.backend.EnvPath()); err != nil {
+				t.Fatal(err)
+			}
+			close(hold)
+			cli.loginEnded(t)
+			if argv, ok := cli.ran("set"); ok {
+				t.Errorf("preferences pushed after Tailscale was turned off: %s", argv)
+			}
+		})
+	}
 }
