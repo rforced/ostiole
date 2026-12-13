@@ -1,6 +1,7 @@
 package sysupdate
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -175,8 +176,8 @@ func TestWithoutTheLockNothingRuns(t *testing.T) {
 	check("CheckNow with no state directory", err)
 }
 
-// An update that outlived the daemon is collected whether or not the lock can
-// be had, and where it can, it is held until the re-check is in.
+// An update that outlived the daemon holds the lock until it is collected and
+// the re-check is in.
 func TestAReattachedUpdateHoldsTheLockUntilItIsDone(t *testing.T) {
 	m, run := jobManager(t, jobGuard...)
 	s := shellManager(t, m, run)
@@ -196,13 +197,91 @@ func TestAReattachedUpdateHoldsTheLockUntilItIsDone(t *testing.T) {
 		t.Fatalf("the lock was kept after the update was collected: %v", err)
 	}
 	unlock()
+}
 
-	// A lock somebody else holds does not keep the update from being collected.
-	hold, err := s.lockPackageManager()
-	if err != nil {
+// The process that holds the lock beside a running update unit started it: it
+// collects it and runs the hook, and the daemon that comes up meanwhile leaves
+// both alone, or the two record one result over the other.
+func TestReattachLeavesARunningUpdateToTheProcessThatHoldsTheLock(t *testing.T) {
+	m, run := jobManager(t, jobGuard...)
+	hook := 0
+	m.afterInstall = func(context.Context) { hook++ }
+	s := shellManager(t, m, run)
+	if err := s.begin(false); err != nil {
 		t.Fatal(err)
 	}
-	defer hold()
+	run.say(showOf(TransientUnit), unitRunning)
+
+	m.Reattach(t.Context())
+	if m.Status().Running {
+		t.Error("the daemon took over an update that a process holding the lock owns")
+	}
+	run.say(showOf(TransientUnit), unitExited)
+	run.say(journalOf, "upgraded")
+	if run.ranMatching("journalctl") || run.ranMatching("systemctl stop") || run.ranMatching("check-update") || hook != 0 || !m.Status().LastRun.IsZero() {
+		t.Errorf("the daemon collected an update that is not its own, %d hook calls:\n%s", hook, run.transcript())
+	}
+
+	// Once the owner lets go with the unit still running, nothing starts
+	// beside it.
+	run.say(showOf(TransientUnit), unitRunning)
+	s.end()
+	if _, err := m.CheckNow(t.Context()); !errors.Is(err, ErrBusy) {
+		t.Errorf("CheckNow beside the unit = %v, want ErrBusy", err)
+	}
+	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); !errors.Is(err, ErrBusy) {
+		t.Errorf("StartJob beside the unit = %v, want ErrBusy", err)
+	}
+}
+
+// A unit that has ended and waits to be collected is also its owner's while the
+// lock is held, and where it is not, it is collected with the lock held, so
+// that the hook runs alone.
+func TestReattachLeavesAFinishedUpdateToTheProcessThatHoldsTheLock(t *testing.T) {
+	m, run := jobManager(t, jobGuard...)
+	s := shellManager(t, m, run)
+	var duringHook error
+	hook := 0
+	m.afterInstall = func(context.Context) {
+		hook++
+		var unlock func()
+		if unlock, duringHook = s.lockPackageManager(); unlock != nil {
+			unlock()
+		}
+	}
+	if err := s.begin(false); err != nil {
+		t.Fatal(err)
+	}
+	run.say(showOf(TransientUnit), unitExited)
+	run.say(journalOf, "upgraded")
+
+	m.Reattach(t.Context())
+	if run.ranMatching("journalctl") || run.ranMatching("systemctl stop") || hook != 0 || !m.Status().LastRun.IsZero() {
+		t.Errorf("the daemon collected an update that is not its own, %d hook calls:\n%s", hook, run.transcript())
+	}
+
+	s.end()
+	m.Reattach(t.Context())
+	if hook != 1 || m.Status().LastRun.IsZero() || !run.ranMatching("systemctl stop") {
+		t.Errorf("the finished update was not collected once the lock was free, %d hook calls:\n%s", hook, run.transcript())
+	}
+	if !errors.Is(duringHook, errLockHeld) {
+		t.Errorf("the lock during the hook = %v, want it held", duringHook)
+	}
+	unlock, err := s.lockPackageManager()
+	if err != nil {
+		t.Fatalf("the lock was kept after a finished update was collected: %v", err)
+	}
+	unlock()
+}
+
+// A lock that cannot be had for any other reason says nothing about who owns
+// the update, which is collected as it was before the lock.
+func TestReattachCollectsWithoutALockThatCannotBeHad(t *testing.T) {
+	m, run := jobManager(t, jobGuard...)
+	if err := os.Mkdir(filepath.Join(m.State.Dir, lockFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	run.say(showOf(TransientUnit), unitRunning)
 	m.Reattach(t.Context())
 	if !m.Status().Running {
@@ -210,4 +289,7 @@ func TestAReattachedUpdateHoldsTheLockUntilItIsDone(t *testing.T) {
 	}
 	run.say(showOf(TransientUnit), unitExited)
 	waitUntil(t, func() bool { return !m.Status().Running })
+	if m.Status().LastRun.IsZero() {
+		t.Error("the update was not recorded")
+	}
 }

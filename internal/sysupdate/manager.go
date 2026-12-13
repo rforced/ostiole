@@ -517,7 +517,8 @@ func (m *Manager) collect(ctx context.Context) (string, error) {
 
 // Reattach picks up a transaction that outlived the daemon, so an update
 // that restarted Ostiole still reports how it ended. It returns without
-// doing anything when no unit is running.
+// doing anything when no unit is there, or when another process holds the
+// package manager lock and so owns the update.
 func (m *Manager) Reattach(ctx context.Context) {
 	if !m.unit.supported() {
 		return
@@ -528,20 +529,30 @@ func (m *Manager) Reattach(ctx context.Context) {
 	if !st.Known {
 		return
 	}
+	// The lock says who owns the unit: a process that holds it while the unit
+	// is there started it, and collects it and runs the hook itself. Any other
+	// lock error is not that, and the unit is collected without the lock.
+	unlock, err := m.lockPackageManager()
+	switch {
+	case errors.Is(err, errLockHeld):
+		m.Log.Info("another process holds the package manager lock and owns the update; leaving it", "unit", m.unit.unit)
+		return
+	case err != nil:
+		m.Log.Debug("could not take the package manager lock to collect an update", "err", err)
+	}
 	if !st.Active {
 		// It finished while we were away: keep the result and tidy up.
+		if unlock != nil {
+			defer unlock()
+		}
 		out := m.unit.output(ctx, st.Invocation)
 		m.unit.clear(ctx)
 		m.record("", out, st.err())
 		m.installed(ctx)
 		return
 	}
-	// The unit is collected whether or not the lock can be had; where it can,
-	// it is held until the re-check is in, as an update's is.
-	unlock, err := m.lockPackageManager()
-	if err != nil {
-		m.Log.Debug("could not take the package manager lock to collect an update", "err", err)
-	}
+	// Where the lock was had, it is held until the re-check is in, as an
+	// update's is.
 	m.mu.Lock()
 	m.running, m.release = true, unlock
 	m.mu.Unlock()
