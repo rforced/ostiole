@@ -27,6 +27,7 @@ const (
 type tsFixture struct {
 	t      *testing.T
 	p      *tsPackage
+	ts     *services.Tailscale // the backend whose shields record the removal drops
 	tmp    string
 	events []string
 
@@ -54,6 +55,7 @@ func newTSFixture(t *testing.T) *tsFixture {
 	t.Helper()
 	tmp := t.TempDir()
 	f := &tsFixture{t: t, tmp: tmp, unit: true, states: []string{"Running"}, haveTailsc: true, haveTailscd: true}
+	f.ts = services.NewTailscale(filepath.Join(tmp, "etc"))
 	f.p = &tsPackage{
 		configDir: filepath.Join(tmp, "etc"),
 		stdout:    io.Discard, stderr: io.Discard,
@@ -77,9 +79,10 @@ func newTSFixture(t *testing.T) *tsFixture {
 			f.log("remove-unit")
 			return f.removeErr
 		},
-		spawn:     f.spawn,
-		shieldsUp: func() bool { return !f.shieldsDown },
-		now:       func() time.Time { return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC) },
+		spawn:         f.spawn,
+		shieldsUp:     func() bool { return !f.shieldsDown },
+		forgetShields: f.ts.ForgetShields,
+		now:           func() time.Time { return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC) },
 
 		stateDir: filepath.Join(tmp, "lib"), cacheDir: filepath.Join(tmp, "cache"), runDir: filepath.Join(tmp, "run"),
 		socketWait: 30 * time.Millisecond, settleWait: 30 * time.Millisecond, poll: time.Millisecond,
@@ -245,6 +248,55 @@ func TestTailscalePackageRemoveStepsInOrder(t *testing.T) {
 	if doc.LastRemoval == nil || doc.LastRemoval.Logout != "ok" || !doc.LastRemoval.At.Equal(f.p.now()) {
 		t.Errorf("lastRemoval = %+v", doc.LastRemoval)
 	}
+}
+
+// The record that the shields went up describes the state the removal deletes,
+// so it goes with it, and a retry that finds no state clears one that is left.
+func TestTailscalePackageRemoveDropsTheShieldsRecord(t *testing.T) {
+	record := func(t *testing.T, f *tsFixture) {
+		t.Helper()
+		if err := os.MkdirAll(f.ts.Dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.ts.Dir, "shields-up"), []byte("up\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !f.ts.ShieldsUp() {
+			t.Fatal("the record was not written")
+		}
+	}
+	t.Run("with the state", func(t *testing.T) {
+		f := newTSFixture(t)
+		f.writeState()
+		record(t, f)
+		if err := f.p.remove(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if f.ts.ShieldsUp() {
+			t.Error("the record outlived the state it described")
+		}
+	})
+	t.Run("on a retry with no state", func(t *testing.T) {
+		f := newTSFixture(t)
+		record(t, f)
+		if err := f.p.remove(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if f.ts.ShieldsUp() {
+			t.Error("a stale record survived a removal")
+		}
+	})
+	t.Run("a record that cannot be dropped stops the removal before the package", func(t *testing.T) {
+		f := newTSFixture(t)
+		f.writeState()
+		f.p.forgetShields = func() error { return errors.New("read-only file system") }
+		if err := f.p.remove(t.Context()); err == nil || !strings.Contains(err.Error(), "read-only") {
+			t.Fatalf("remove = %v", err)
+		}
+		if slices.Contains(f.events, "script remove") || slices.Contains(f.events, "remove-unit") {
+			t.Errorf("the package was touched: %v", f.events)
+		}
+	})
 }
 
 func TestTailscalePackageRemoveWithoutTheUnitDoesNotStopIt(t *testing.T) {

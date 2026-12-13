@@ -83,9 +83,11 @@ type tsPackage struct {
 	setup      func(ctx context.Context, o services.SetupOptions) error
 	removeUnit func(ctx context.Context) error
 	spawn      func(ctx context.Context, stderr io.Writer, bin string, args ...string) (tsChild, error)
-	// shieldsUp says the turn-off put the node's shields up.
-	shieldsUp func() bool
-	now       func() time.Time
+	// shieldsUp says the turn-off put the node's shields up; forgetShields
+	// drops that record.
+	shieldsUp     func() bool
+	forgetShields func() error
+	now           func() time.Time
 
 	stateDir, cacheDir, runDir string
 
@@ -94,6 +96,7 @@ type tsPackage struct {
 
 func newTSPackage(g *globals, cmd *cobra.Command) *tsPackage {
 	run := install.ExecRunner{}
+	ts := services.NewTailscale(g.configDir)
 	return &tsPackage{
 		configDir: g.configDir,
 		stdout:    cmd.OutOrStdout(), stderr: cmd.ErrOrStderr(),
@@ -106,10 +109,11 @@ func newTSPackage(g *globals, cmd *cobra.Command) *tsPackage {
 		removeUnit: func(ctx context.Context) error {
 			return services.RemoveTailscale(ctx, run, "/etc/systemd/system")
 		},
-		spawn:     spawnTailscaled,
-		shieldsUp: services.NewTailscale(g.configDir).ShieldsUp,
-		now:       time.Now,
-		stateDir:  tailscaleStateDir, cacheDir: tailscaleCacheDir, runDir: tailscaleLogoutDir,
+		spawn:         spawnTailscaled,
+		shieldsUp:     ts.ShieldsUp,
+		forgetShields: ts.ForgetShields,
+		now:           time.Now,
+		stateDir:      tailscaleStateDir, cacheDir: tailscaleCacheDir, runDir: tailscaleLogoutDir,
 		socketWait: 10 * time.Second, settleWait: 10 * time.Second, poll: 250 * time.Millisecond,
 		callLimit: 20 * time.Second, stopGrace: 5 * time.Second,
 	}
@@ -218,10 +222,15 @@ func (p *tsPackage) remove(ctx context.Context) error {
 	if logout == logoutNotAttempted {
 		fmt.Fprintf(p.stderr, "the tailnet was not told: %s\n", reason)
 	}
-	for _, dir := range []string{p.stateDir, p.cacheDir} {
-		if err := os.RemoveAll(dir); err != nil {
-			return err
-		}
+	if err := os.RemoveAll(p.stateDir); err != nil {
+		return err
+	}
+	// The record says the shields of this state went up; it ends with it.
+	if err := p.forgetShields(); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(p.cacheDir); err != nil {
+		return err
 	}
 	if err := p.update(func(doc *tsPackageFile) {
 		// A retry that finds no state keeps what the try that deleted it said.

@@ -271,7 +271,16 @@ func (t *Tailscale) ShieldsUp() bool {
 // forgetShields drops the record: a daemon about to be told its preferences
 // brings the shields down, and a turn-off that cannot put them up says so by
 // leaving none.
-func (t *Tailscale) forgetShields() { _ = os.Remove(t.path(tailscaleShieldsName)) }
+func (t *Tailscale) forgetShields() { _ = t.ForgetShields() }
+
+// ForgetShields drops the record of the shields for the removal job, which
+// deletes the node state the record describes.
+func (t *Tailscale) ForgetShields() error {
+	if err := os.Remove(t.path(tailscaleShieldsName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
 
 // prefLines reads back the file Render wrote: one flag per line, so a value
 // with a space in it stays one argument.

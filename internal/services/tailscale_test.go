@@ -689,6 +689,20 @@ func TestTailscaleShieldsRecordFollowsTheLatestChange(t *testing.T) {
 	})
 }
 
+func TestTailscaleForgetShields(t *testing.T) {
+	t.Parallel()
+	ts, _, _ := tailscaleBackend(t)
+	if err := ts.ForgetShields(); err != nil {
+		t.Errorf("no record: %v", err)
+	}
+	if err := os.WriteFile(ts.path(tailscaleShieldsName), []byte("up\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.ForgetShields(); err != nil || ts.ShieldsUp() {
+		t.Errorf("ForgetShields = %v, record still there: %v", err, ts.ShieldsUp())
+	}
+}
+
 // Not parallel: it swaps where the package's own unit file is looked for.
 func TestRemoveTailscale(t *testing.T) {
 	stock := filepath.Join(t.TempDir(), "tailscaled.service")
