@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -55,6 +56,38 @@ func writeBackup(t *testing.T, cfg *model.Config, users []auth.User) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+// A hand edit to config.json is not what runs, so restore judges the backup
+// against no configuration, as apply does.
+func TestRestoreAfterAHandEditRefusesAListThatLeavesOutTheSSHClient(t *testing.T) {
+	dir, _ := accountWithToken(t)
+	g, fake := pathsRouter(t, dir)
+	svc, err := auth.OpenAccounts(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.store().Save(singleWith(t, "203.0.113.9"), "", store.Author{}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.MarshalIndent(singleWith(t, "203.0.113.7"), "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, store.ConfigFile), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file := writeBackup(t, singleWith(t, "203.0.113.7"), svc.Users())
+	t.Setenv("SSH_CONNECTION", sshSession)
+
+	out, err := runCmd(t, newRestoreCmd(g), file, "--apply", "--yes")
+
+	if err == nil || !strings.Contains(err.Error(), "your SSH session comes from 203.0.113.9") {
+		t.Fatalf("err = %v, want a refusal\n%s", err, out)
+	}
+	if len(fake.Applied()) != 0 {
+		t.Errorf("a refused restore applied %d rulesets", len(fake.Applied()))
+	}
 }
 
 func TestRestoreRefusesSourcesThatLeaveOutTheSSHClient(t *testing.T) {

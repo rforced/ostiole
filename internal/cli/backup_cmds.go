@@ -202,7 +202,7 @@ on anyway.`,
 			if err := archive.Config.Validate(); err != nil {
 				return err
 			}
-			err = guardSSHSource(current, archive.Config, allowLockout, func(c netip.Addr) string {
+			err = guardSSHSource(savedConfig(g.store()), archive.Config, allowLockout, func(c netip.Addr) string {
 				return "add " + c.String() + " to the zone's management sources in the backup"
 			})
 			if err != nil {
