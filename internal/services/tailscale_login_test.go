@@ -219,6 +219,43 @@ func TestTailscaleLoginLetsItsLockGoBesideACopyOfTheFile(t *testing.T) {
 	}
 }
 
+// up's --reset turns the update check back on whatever came of the login, so
+// the push after a login always turns it off again: with the list an apply
+// wrote missing, or written before it carried the flags up does not take.
+func TestTailscaleLoginPushAlwaysTurnsTheUpdateCheckOff(t *testing.T) {
+	t.Parallel()
+	const notForUp = "--auto-update=false --update-check=false --webclient=false"
+	for _, list := range []string{"", "--hostname=fw\n--accept-routes=false\n"} {
+		for _, full := range []bool{true, false} {
+			t.Run(fmt.Sprintf("list %q, full %v", list, full), func(t *testing.T) {
+				t.Parallel()
+				_, server, log := turnOffRig(t)
+				path := server.path(tailscalePrefsName)
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if list != "" {
+					if err := os.WriteFile(path, []byte(list), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if ran, err := server.PushIfApplied(t.Context(), nil, full); !ran || err != nil {
+					t.Fatalf("PushIfApplied = %v, %v", ran, err)
+				}
+				want := "tailscale set " + notForUp
+				if full && list != "" {
+					want = "tailscale set --hostname=fw --accept-routes=false " + notForUp
+				}
+				log.mu.Lock()
+				defer log.mu.Unlock()
+				if !slices.Equal(log.lines, []string{want}) {
+					t.Errorf("pushed %q, want %q", log.lines, want)
+				}
+			})
+		}
+	}
+}
+
 // dupOpen copies this process's open descriptor of path, as a fork does.
 func dupOpen(t *testing.T, path string) int {
 	t.Helper()

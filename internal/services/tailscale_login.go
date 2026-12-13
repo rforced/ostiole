@@ -89,11 +89,13 @@ func (t *Tailscale) BeginLogin(ctx context.Context, stop func()) (exited func(),
 
 // PushIfApplied pushes the preferences the last apply wrote through client,
 // nil for the backend's own: all of them, or with full false only those
-// `tailscale up` does not take. It reads them and pushes under the prefs lock,
-// and only while Tailscale is applied, so it never lowers shields a turn-off
-// put up and never lands an older list after an apply's push. It reports
-// whether it ran. Nothing under the lock takes the engine's: a turn-off and an
-// apply hold that one while they wait for this one.
+// `tailscale up` does not take. Those go every time, from the file or without
+// it: up's --reset turned them back on, and one of them phones home for
+// updates. It reads the file and pushes under the prefs lock, and only while
+// Tailscale is applied, so it never lowers shields a turn-off put up and never
+// lands an older list after an apply's push. It reports whether it ran.
+// Nothing under the lock takes the engine's: a turn-off and an apply hold that
+// one while they wait for this one.
 func (t *Tailscale) PushIfApplied(ctx context.Context, client *tailscale.Client, full bool) (bool, error) {
 	unlock, err := t.lockPrefs(ctx)
 	if errors.Is(err, os.ErrNotExist) {
@@ -106,40 +108,35 @@ func (t *Tailscale) PushIfApplied(ctx context.Context, client *tailscale.Client,
 	if !t.Applied() {
 		return false, nil
 	}
-	raw, err := os.ReadFile(t.path(tailscalePrefsName))
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+	var args []string
+	if full {
+		raw, err := os.ReadFile(t.path(tailscalePrefsName))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		args = prefLines(string(raw))
 	}
-	if err != nil {
-		return false, err
-	}
-	args := prefLines(string(raw))
-	if !full {
-		args = notForUp(args)
-	}
-	if len(args) == 0 {
-		return false, nil
-	}
+	args = withNotForUp(args)
 	if client == nil {
 		client = t.client()
 	}
 	return true, client.Set(ctx, args)
 }
 
-// notForUp keeps the flags `tailscale up` does not define.
-func notForUp(args []string) []string {
-	names := map[string]bool{}
-	for _, arg := range tailscale.NonUpArgs(model.Tailscale{}, "") {
-		name, _, _ := strings.Cut(arg, "=")
-		names[name] = true
-	}
-	var out []string
+// withNotForUp is args with each flag `tailscale up` does not define added
+// where args lacks it, as a list written before it carried them does.
+func withNotForUp(args []string) []string {
+	have := map[string]bool{}
 	for _, arg := range args {
-		if name, _, _ := strings.Cut(arg, "="); names[name] {
-			out = append(out, arg)
+		name, _, _ := strings.Cut(arg, "=")
+		have[name] = true
+	}
+	for _, arg := range tailscale.NonUpArgs(model.Tailscale{}, "") {
+		if name, _, _ := strings.Cut(arg, "="); !have[name] {
+			args = append(args, arg)
 		}
 	}
-	return out
+	return args
 }
 
 // endLogins stops this process's logins in flight and waits for their `up` to
