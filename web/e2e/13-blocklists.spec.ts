@@ -138,6 +138,24 @@ test('a blocklist alias fetches, lands in the ruleset, and refreshes', async ({ 
   await expect(listed).toContainText('3 fetched')
   expect(served).toBeGreaterThan(0)
   await page.screenshot({ path: shot('99-blocklist-fetched'), fullPage: true })
+
+  // An apply after the fetch carries the list rather than emptying its sets:
+  // the render reads the cache the fetch saved into.
+  const { config: cfg, baseRevision } = await readConfig(page.request)
+  const alias = cfg.aliases?.find((a) => a.name === 'blocklist')
+  if (!alias) throw new Error('the alias is not in the configuration')
+  alias.description = 'A list from somewhere else'
+  const headers = { 'X-Requested-With': 'ostiole' }
+  const applied = await page.request.post('/api/v1/apply', {
+    data: { config: cfg, confirmTimeoutSeconds: 60, baseRevision },
+    headers,
+  })
+  expect(applied.ok()).toBe(true)
+  expect((await page.request.post('/api/v1/apply/confirm', { headers })).ok()).toBe(true)
+  await page.goto('/diagnostics/ruleset')
+  await page.getByRole('button', { name: 'Show confirmed ruleset' }).click()
+  await expect(page.locator('pre')).toContainText('198.51.100.7')
+  await expect(page.locator('pre')).toContainText('set alias_blocklist_ready')
 })
 
 // Two URL lines in one alias are fetched together, a JSON list and a text
