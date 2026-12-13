@@ -129,6 +129,29 @@ func TestRedactURLLeavesAPlainURLAsWritten(t *testing.T) {
 	}
 }
 
+func TestRedactURLScrubsCredentials(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "credential parameter names",
+			in:   "https://example.com/x?jwt=a&psk=b&bearer=c&hmac=d&cred=e&cookie=f&credential=g",
+			want: "https://example.com/x?jwt=&psk=&bearer=&hmac=&cred=&cookie=&credential=",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := RedactURL(tc.in); got != tc.want {
+				t.Errorf("RedactURL(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
 // walkURLs sets every URL string field to set, or with set empty returns
 // the paths of those still holding a credential. A URL field whose name
 // does not end in "URL" has to be listed in urlFields.

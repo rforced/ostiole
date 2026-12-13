@@ -138,7 +138,10 @@ func secretParam(name string) bool {
 		}
 		return -1
 	}, name)
-	for _, part := range []string{"key", "token", "secret", "pass", "pwd", "auth", "sig", "credential", "licen", "session"} {
+	for _, part := range []string{
+		"key", "token", "secret", "pass", "pwd", "auth", "sig", "cred",
+		"licen", "session", "cookie", "bearer", "hmac", "jwt", "psk",
+	} {
 		if strings.Contains(n, part) {
 			return true
 		}
