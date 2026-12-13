@@ -949,6 +949,13 @@ func confirmHandover(cmd *cobra.Command, g *globals) error {
 		fmt.Fprintf(out, "the switch to networkd is still running, so nothing was confirmed; once it ends, `ostiole host` says whether a handover is waiting (journalctl -u %s)\n", install.TakeoverUnit)
 		return nil
 	}
+	// Disarming the timer over a stopped networkd would leave the router with
+	// no network manager at all.
+	if !install.RevertRunning(ctx, handoverSystemctl) && install.RevertArmed(ctx, handoverSystemctl) && !host.NetworkdRuns(ctx, handoverSystemctl) {
+		fmt.Fprintln(out, "the network service is stopped, so nothing was confirmed; the revert timer stays armed and puts the previous network manager back when it fires")
+		fmt.Fprintf(out, "to keep the handover instead, run `systemctl start %s`, then `ostiole takeover --network --confirm` again\n", install.NetworkdUnit)
+		return nil
+	}
 	armed, reverting := settleRevert(ctx)
 	switch {
 	// The revert's first step stops its own timer, so a revert that is

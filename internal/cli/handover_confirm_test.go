@@ -183,6 +183,61 @@ func TestAConfirmClosesNothingWithAnAccountOrWithoutAConfirm(t *testing.T) {
 	}
 }
 
+// A confirm with the revert timer armed and networkd not running keeps
+// nothing: it would disarm the only thing that puts a network manager back.
+// It says so, leaves the timer, and is not an error.
+func TestAConfirmWithNetworkdStoppedLeavesTheTimerArmed(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		active map[string]bool
+	}{
+		{"networkd is stopped", map[string]bool{revertTimer: true}},
+		{"the old manager is back and networkd is stopped", map[string]bool{revertTimer: true, "NetworkManager.service": true}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := &handoverWorld{active: c.active}
+			g := handoverRouter(t, w)
+			cmd, out := handoverCmd()
+			if err := confirmHandover(cmd, g); err != nil {
+				t.Fatal(err)
+			}
+			text := out.String()
+			for _, want := range []string{
+				"the network service is stopped, so nothing was confirmed",
+				"puts the previous network manager back when it fires",
+				"`systemctl start systemd-networkd.service`, then `ostiole takeover --network --confirm` again",
+			} {
+				if !strings.Contains(text, want) {
+					t.Errorf("output = %q, want it to say %q", text, want)
+				}
+			}
+			if strings.Contains(text, "confirmed:") || strings.Contains(text, "web UI") {
+				t.Errorf("output = %q, said the handover was confirmed", text)
+			}
+			if !w.active[revertTimer] {
+				t.Error("the revert timer was disarmed over a stopped networkd")
+			}
+			if len(w.started) != 0 {
+				t.Errorf("started %v", w.started)
+			}
+		})
+	}
+}
+
+// A revert that has begun is not a stopped networkd to wait out: it says so,
+// as before.
+func TestAConfirmDuringARevertSaysTheRevertStartedWithNetworkdStopped(t *testing.T) {
+	w := &handoverWorld{active: map[string]bool{revertTimer: true, install.RevertTimerUnit + ".service": true}}
+	g := handoverRouter(t, w)
+	cmd, out := handoverCmd()
+	if err := confirmHandover(cmd, g); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "the revert had already started") || strings.Contains(out.String(), "nothing was confirmed") {
+		t.Errorf("output = %q", out)
+	}
+}
+
 // A confirm that finds the switch still running changes nothing: it does not
 // disarm the timer under it, say the handover is confirmed and then that it
 // is waiting, or start the removal.
