@@ -802,6 +802,8 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 		env         []string
 		events      []string
 		err         error
+		// scriptCancelled is whether the script's context was cancelled while it ran.
+		scriptCancelled bool
 	}
 	do := func(t *testing.T, r run) result {
 		t.Helper()
@@ -814,15 +816,16 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 		var res result
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		purgeRun = &purgeSystemctl{busy: r.busy, unread: r.unread, hang: r.hang, immortal: r.immortal,
-			log: func(e string) {
-				res.events = append(res.events, e)
-				if e == r.cancelOn {
-					cancel()
-				}
-			}}
-		purgeScript = func(_ context.Context, stdout, _ io.Writer, e []string, args ...string) error {
-			res.events = append(res.events, "script")
+		note := func(e string) {
+			res.events = append(res.events, e)
+			if e == r.cancelOn {
+				cancel()
+			}
+		}
+		purgeRun = &purgeSystemctl{busy: r.busy, unread: r.unread, hang: r.hang, immortal: r.immortal, log: note}
+		purgeScript = func(sctx context.Context, stdout, _ io.Writer, e []string, args ...string) error {
+			note("script")
+			res.scriptCancelled = sctx.Err() != nil
 			res.env = e
 			if len(args) != 0 {
 				t.Errorf("the script was given arguments: %v", args)
@@ -1014,10 +1017,35 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 			t.Errorf("went on to the removal: %v", res.events)
 		}
 	})
-	t.Run("a cancelled script is no warning of its own", func(t *testing.T) {
-		res := do(t, run{printed: "repo=removed\n", err: context.Canceled, daemon: fakeTailscaled, cancelOn: "stop ostiole-tailscale-repo"})
-		if res.err == nil || res.errOut != "" {
-			t.Errorf("err = %v, stderr = %q", res.err, res.errOut)
+	t.Run("a cancel before the removal says nothing was removed", func(t *testing.T) {
+		res := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled, cancelOn: "show ostiole-tailscale-repo"})
+		if res.err == nil || !strings.HasPrefix(res.err.Error(), "purge cancelled before it removed anything: ") || !errors.Is(res.err, context.Canceled) {
+			t.Errorf("err = %v", res.err)
+		}
+	})
+	// The removal that has started is let finish: stopped halfway it leaves the
+	// key behind. What it did is said, whichever way it ended.
+	t.Run("a cancel once the removal started lets it finish and says it ran", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, printed string
+			err           error
+			out, errOut   string
+		}{
+			{"removed", "repo=removed\n", nil, sentence, ""},
+			{"nothing to remove", "", nil, "", ""},
+			{"failed", "", errors.New("the install script failed: exit status 1"), "", "warning: could not remove Ostiole's Tailscale repository: the install script failed: exit status 1\n"},
+		} {
+			res := do(t, run{printed: tc.printed, err: tc.err, daemon: fakeTailscaled, cancelOn: "script"})
+			if res.scriptCancelled {
+				t.Errorf("%s: the script ran on the cancelled context", tc.name)
+			}
+			if res.err == nil || !strings.HasPrefix(res.err.Error(), "purge cancelled once the Tailscale repository removal had run; nothing else was removed: ") ||
+				!errors.Is(res.err, context.Canceled) {
+				t.Errorf("%s: err = %v", tc.name, res.err)
+			}
+			if !strings.HasSuffix(res.out, tc.out) || res.errOut != tc.errOut {
+				t.Errorf("%s: out = %q, err = %q", tc.name, res.out, res.errOut)
+			}
 		}
 	})
 	t.Run("a repository removed and no daemon", func(t *testing.T) {

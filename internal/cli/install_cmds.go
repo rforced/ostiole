@@ -1143,7 +1143,7 @@ masked are not restored; run for example
 				return nil
 			}
 			if err := purgeTailscaleRepo(cmd.Context(), out, cmd.ErrOrStderr()); err != nil {
-				return fmt.Errorf("purge cancelled before it removed anything: %w", err)
+				return err
 			}
 			// Undo a network takeover first, detached, so the router keeps its
 			// addressing even if this session drops during the switch.

@@ -400,8 +400,10 @@ var purgeWaits = struct{ install, remove, stop, gone, poll time.Duration }{
 // router, by running the script's own removal. It touches no network. A
 // failure is a warning and the purge goes on. The package stays, so when a
 // repository was removed and tailscaled is still here the router is told it
-// gets no more updates from Tailscale. A purge that is cancelled returns the
-// context's error before the removal, and leaves a job that runs to finish.
+// gets no more updates from Tailscale. A purge that is cancelled returns an
+// error that wraps the context's, and leaves a job that runs to finish. The
+// removal is not cut off once it has started, since half of it would leave the
+// key behind; the error says which side of it the cancel fell on.
 //
 // The daemon stops first, so it starts no job. The jobs outlive it: one
 // still running, or one the daemon started a moment before, would write the
@@ -417,26 +419,24 @@ func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) error {
 	purgeEndJob(ctx, out, errOut, services.TailscaleInstallUnit, purgeWaits.install)
 	purgeEndJob(ctx, out, errOut, services.TailscaleRemoveUnit, purgeWaits.remove)
 	if err := ctx.Err(); err != nil {
-		return err
+		return fmt.Errorf("purge cancelled before it removed anything: %w", err)
 	}
 	purgeStopJob(ctx, errOut, services.TailscaleRepoUnit)
 	if err := ctx.Err(); err != nil {
-		return err
+		return fmt.Errorf("purge cancelled before it removed anything: %w", err)
 	}
 
 	var printed bytes.Buffer
 	env := []string{"OSTIOLE_TAILSCALE=repo-remove", "OSTIOLE_IGNORE_KERNEL=1"}
-	if err := purgeScript(ctx, &printed, errOut, env); err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
-		}
+	if err := purgeScript(context.WithoutCancel(ctx), &printed, errOut, env); err != nil {
 		fmt.Fprintf(errOut, "warning: could not remove Ostiole's Tailscale repository: %v\n", err)
-		return nil
-	}
-	if scriptValue(printed.String(), "repo") == "removed" && purgeFindTailscaled("tailscaled") != "" {
+	} else if scriptValue(printed.String(), "repo") == "removed" && purgeFindTailscaled("tailscaled") != "" {
 		fmt.Fprintln(out, "Tailscale's package stays. Its repository and key are gone, so it gets no more updates from Tailscale.")
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("purge cancelled once the Tailscale repository removal had run; nothing else was removed: %w", err)
+	}
+	return nil
 }
 
 // purgeEndJob waits up to limit for the job unit to end, and stops it, with a
