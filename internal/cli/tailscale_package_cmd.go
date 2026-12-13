@@ -401,7 +401,7 @@ var purgeWaits = struct{ install, remove, stop, gone, poll time.Duration }{
 // failure is a warning and the purge goes on. The package stays, so when a
 // repository was removed and tailscaled is still here the router is told it
 // gets no more updates from Tailscale. A purge that is cancelled returns the
-// context's error once the jobs are stopped, and removes nothing.
+// context's error before the removal, and leaves a job that runs to finish.
 //
 // The daemon stops first, so it starts no job. The jobs outlive it: one
 // still running, or one the daemon started a moment before, would write the
@@ -416,6 +416,9 @@ func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) error {
 	_, _ = purgeRun.Run(ctx, "systemctl", "stop", install.DaemonUnit)
 	purgeEndJob(ctx, out, errOut, services.TailscaleInstallUnit, purgeWaits.install)
 	purgeEndJob(ctx, out, errOut, services.TailscaleRemoveUnit, purgeWaits.remove)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	purgeStopJob(ctx, errOut, services.TailscaleRepoUnit)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -437,14 +440,22 @@ func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) error {
 }
 
 // purgeEndJob waits up to limit for the job unit to end, and stops it, with a
-// warning, only when that runs out or the purge is cancelled. A read that
-// fails does not say the job ended: it is read again until it answers or the
-// wait is up.
+// warning, only when that runs out. A read that fails does not say the job
+// ended: it is read again until it answers or the wait is up. A purge that is
+// cancelled returns at once and leaves the job as it is: nothing is about to
+// touch the repository, so cutting a package manager off would gain nothing.
 func purgeEndJob(ctx context.Context, out, errOut io.Writer, unit string, limit time.Duration) {
 	deadline := time.Now().Add(limit)
 	announced := false
-	for ctx.Err() == nil {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
 		if running, err := services.JobUnitRunning(ctx, purgeRun, unit); err == nil && !running {
+			return
+		}
+		// A read the cancel cut short says nothing of the job.
+		if ctx.Err() != nil {
 			return
 		}
 		if !announced {
@@ -456,14 +467,11 @@ func purgeEndJob(ctx context.Context, out, errOut io.Writer, unit string, limit 
 		}
 		select {
 		case <-ctx.Done():
+			return
 		case <-time.After(purgeWaits.poll):
 		}
 	}
-	if ctx.Err() != nil {
-		fmt.Fprintf(errOut, "warning: cancelled before %s was seen to end, so it was stopped; a package manager cut off mid-transaction may need repairing by hand\n", unit)
-	} else {
-		fmt.Fprintf(errOut, "warning: %s did not end within %s and was stopped; a package manager cut off mid-transaction may need repairing by hand\n", unit, limit)
-	}
+	fmt.Fprintf(errOut, "warning: %s did not end within %s and was stopped; a package manager cut off mid-transaction may need repairing by hand\n", unit, limit)
 	purgeStopJob(ctx, errOut, unit)
 }
 

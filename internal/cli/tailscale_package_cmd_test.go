@@ -981,22 +981,37 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 		}
 	})
 	// A Ctrl-C leaves the repository where it is and ends the purge, before
-	// anything else of it is removed.
-	t.Run("a purge cancelled while it waits stops the jobs and returns the error", func(t *testing.T) {
-		for _, on := range []string{"stop ostiole.service", "show ostiole-tailscale-remove"} {
-			res := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled,
-				busy: map[string]int{"ostiole-tailscale-remove": -1}, cancelOn: on})
+	// anything else of it is removed. A package job that runs is not cut off
+	// for it, and a job nobody saw running is not warned of.
+	t.Run("a purge cancelled while it waits leaves the jobs as they are and returns the error", func(t *testing.T) {
+		for _, tc := range []struct {
+			on   string
+			busy map[string]int
+		}{
+			{"stop ostiole.service", map[string]int{"ostiole-tailscale-remove": -1}},
+			{"show ostiole-tailscale-install", map[string]int{"ostiole-tailscale-install": -1}},
+			{"show ostiole-tailscale-remove", map[string]int{"ostiole-tailscale-remove": -1}},
+		} {
+			res := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled, busy: tc.busy, cancelOn: tc.on})
 			if !errors.Is(res.err, context.Canceled) {
-				t.Errorf("cancelled on %q: err = %v", on, res.err)
+				t.Errorf("cancelled on %q: err = %v", tc.on, res.err)
 			}
 			if slices.Contains(res.events, "script") || strings.Contains(res.out, sentence) {
-				t.Errorf("cancelled on %q: the script ran: steps %v, out %q", on, res.events, res.out)
+				t.Errorf("cancelled on %q: the script ran: steps %v, out %q", tc.on, res.events, res.out)
 			}
-			for _, job := range []string{"ostiole-tailscale-remove", "ostiole-tailscale-repo"} {
-				if !slices.Contains(res.events, "stop "+job) {
-					t.Errorf("cancelled on %q: %s was not stopped: %v", on, job, res.events)
+			for _, e := range res.events {
+				if strings.HasPrefix(e, "stop ostiole-tailscale") || strings.HasPrefix(e, "kill ") {
+					t.Errorf("cancelled on %q: %q, a job was cut off: %v", tc.on, e, res.events)
 				}
 			}
+			if res.errOut != "" {
+				t.Errorf("cancelled on %q: err = %q, want nothing", tc.on, res.errOut)
+			}
+		}
+		// Cancelled while the install job runs, the removal is not even looked at.
+		res := do(t, run{daemon: fakeTailscaled, busy: map[string]int{"ostiole-tailscale-install": -1}, cancelOn: "show ostiole-tailscale-install"})
+		if slices.Contains(res.events, "show ostiole-tailscale-remove") {
+			t.Errorf("went on to the removal: %v", res.events)
 		}
 	})
 	t.Run("a cancelled script is no warning of its own", func(t *testing.T) {
@@ -1125,9 +1140,8 @@ func (p *purgeProbe) Run(ctx context.Context, _ string, args ...string) ([]byte,
 	return nil, nil
 }
 
-// A purge that is cancelled has not seen the job end, so it stops the job, and
-// with a context that is not the cancelled one. Not parallel: it swaps what
-// the purge runs.
+// A purge that is cancelled leaves a job that runs to finish, and says nothing
+// of a job it did not see running. Not parallel: it swaps what the purge runs.
 func TestPurgeEndJobWhenCancelled(t *testing.T) {
 	prevRun, prevWaits := purgeRun, purgeWaits
 	t.Cleanup(func() { purgeRun, purgeWaits = prevRun, prevWaits })
@@ -1158,14 +1172,11 @@ func TestPurgeEndJobWhenCancelled(t *testing.T) {
 			if probe.reads != tc.reads {
 				t.Errorf("the unit was read %d times, want %d", probe.reads, tc.reads)
 			}
-			if len(probe.stops) != 1 {
-				t.Fatalf("the job was stopped %d times, want once", len(probe.stops))
+			if len(probe.stops) != 0 {
+				t.Errorf("the job was stopped %d times, want never", len(probe.stops))
 			}
-			if st := probe.stops[0]; st.cancelled || !st.deadline || st.left <= 0 || st.left > purgeWaits.stop {
-				t.Errorf("the stop ran on %+v, want a live context bounded by %v", st, purgeWaits.stop)
-			}
-			if !strings.Contains(errOut.String(), "cancelled before ostiole-tailscale-install was seen to end") {
-				t.Errorf("err = %q", errOut.String())
+			if errOut.Len() != 0 {
+				t.Errorf("err = %q, want nothing", errOut.String())
 			}
 		})
 	}
