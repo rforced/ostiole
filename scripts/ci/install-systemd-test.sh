@@ -772,15 +772,23 @@ pacman) ;;
 esac
 
 # TS_UNREADABLE is what the Updates page says beside Tailscale's repository
-# when a check could not read it. os_check runs the scheduled check of the
-# operating system's updates, with no daemon, and the note it left is in the
-# state file.
+# when a check could not read it. os_check runs the cron's own check of the
+# operating system's updates, as `ostiole crons run` does, against a
+# configuration directory of its own: this router has no config.json, and the
+# daemon that is running keeps its state and its package manager lock in
+# /etc/ostiole, which the check leaves alone. What it reads from the router is
+# the registry of the repositories the installer added, at its fixed path. The
+# note it leaves is in that directory's state file.
 TS_UNREADABLE="Tailscale's repository could not be read at the last check, so its updates are not listed."
+OS_CHECK_DIR=/var/tmp/ostiole-os-check
 os_check() {
-	ostiole crons run system:os-update-check >/tmp/os-check.log 2>&1 ||
+	rm -rf "$OS_CHECK_DIR"
+	mkdir -m 0700 "$OS_CHECK_DIR"
+	echo '{}' >"$OS_CHECK_DIR/config.json"
+	ostiole --config-dir "$OS_CHECK_DIR" crons run system:os-update-check >/tmp/os-check.log 2>&1 ||
 		{ cat /tmp/os-check.log; fail "the check of the system's updates failed"; }
 }
-unreadable_note_set() { grep -qF "$TS_UNREADABLE" /etc/ostiole/updates/state.json 2>/dev/null; }
+unreadable_note_set() { grep -qF "$TS_UNREADABLE" "$OS_CHECK_DIR/updates/state.json" 2>/dev/null; }
 
 # Another repository's cache, which only Tailscale's own may be taken from:
 # dnf's `clean all --repo=` empties every one.
@@ -903,7 +911,7 @@ dnf)
 	printf '127.0.0.1 pkgs.tailscale.com\n::1 pkgs.tailscale.com\n' >>/tmp/hosts.clean
 	cat /tmp/hosts.clean >/etc/hosts
 	os_check
-	unreadable_note_set || fail "a check that could not reach Tailscale's repository left no note: $(cat /etc/ostiole/updates/state.json)"
+	unreadable_note_set || fail "a check that could not reach Tailscale's repository left no note: $(cat "$OS_CHECK_DIR/updates/state.json")"
 	grep -v 'pkgs.tailscale.com' /etc/hosts >/tmp/hosts.clean
 	cat /tmp/hosts.clean >/etc/hosts
 	[ ! -e /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale ] ||
@@ -979,7 +987,7 @@ apt-get)
 	grep -qE '^(W|E): .*pkgs\.tailscale\.com' /tmp/ts-apt-swapped.log ||
 		{ cat /tmp/ts-apt-swapped.log; fail "a key that does not verify went unnoticed by apt"; }
 	os_check
-	unreadable_note_set || fail "a check that could not verify Tailscale's repository left no note: $(cat /etc/ostiole/updates/state.json)"
+	unreadable_note_set || fail "a check that could not verify Tailscale's repository left no note: $(cat "$OS_CHECK_DIR/updates/state.json")"
 	ostiole tailscale-package repo >/tmp/ts-repo.log 2>&1 ||
 		{ cat /tmp/ts-repo.log; fail "ostiole tailscale-package repo failed"; }
 	[ "$(cat /usr/share/keyrings/ostiole-tailscale.asc)" = "$(script_key TAILSCALE_KEY)" ] ||
