@@ -117,6 +117,53 @@ func TestFlagsOnRules(t *testing.T) {
 	}
 }
 
+// The ruleset matches addresses not in a hand-written alias with no entries
+// as every address, so a rule on them is as wide as one with no address.
+func TestFlagsAnyToAnyThroughAnInvertedEmptyAlias(t *testing.T) {
+	cfg, devs := fixture(t)
+	cfg.Aliases = append(cfg.Aliases,
+		model.Alias{Name: "nobody", Type: model.AliasHosts},
+		model.Alias{Name: "feed", Type: model.AliasHosts, Entries: []string{"https://lists.example.com/x.txt"}},
+		model.Alias{Name: "nowhere", Type: model.AliasGeoIP},
+		model.Alias{Name: "no_ports", Type: model.AliasPorts})
+	for _, c := range []struct {
+		alias string
+		not   bool
+		want  []string
+	}{
+		{"nobody", true, []string{FlagAnyToAny}},
+		{"nobody", false, nil},
+		{"printers", true, nil},
+		{"feed", true, nil},
+		{"nowhere", true, nil},
+		{"no_ports", true, nil},
+		{"missing", true, nil},
+	} {
+		p := &Proposal{Items: []Item{ruleItem("guest", func(r *model.Rule) {
+			r.Source = model.Endpoint{Alias: c.alias, NotAddresses: c.not}
+		})}}
+		flagsOf(cfg, devs, "", p)
+		if got := codesWithout(p.Items[0], FlagInventedLiteral); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s, inverted %v: flags = %v, want %v", c.alias, c.not, got, c.want)
+		}
+	}
+	toNobody := &Proposal{Items: []Item{ruleItem("guest", func(r *model.Rule) {
+		r.Destination = model.Endpoint{Alias: "nobody", NotAddresses: true}
+	})}}
+	flagsOf(cfg, devs, "", toNobody)
+	if got := codesWithout(toNobody.Items[0], FlagInventedLiteral); !reflect.DeepEqual(got, []string{FlagAnyToAny}) {
+		t.Errorf("to anything not in nobody: flags = %v", got)
+	}
+	proposed := &Proposal{Items: []Item{
+		aliasItem("fresh", model.AliasHosts),
+		ruleItem("guest", func(r *model.Rule) { r.Source = model.Endpoint{Alias: "fresh", NotAddresses: true} }),
+	}}
+	flagsOf(cfg, devs, "", proposed)
+	if got := codesWithout(proposed.Items[1], FlagInventedLiteral); !reflect.DeepEqual(got, []string{FlagAnyToAny}) {
+		t.Errorf("not in a proposed empty alias: flags = %v", got)
+	}
+}
+
 func TestFlagsAZonedDraftEntryStillNamesTheRouter(t *testing.T) {
 	cfg, devs := fixture(t)
 	for i := range cfg.Interfaces {

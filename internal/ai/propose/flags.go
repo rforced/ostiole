@@ -155,7 +155,8 @@ func ruleFlags(draft *model.Config, p *Proposal, r *model.Rule, add func(code, t
 }
 
 // anyEndpoint is an endpoint with no address constraint, which includes a
-// /0 prefix, listed directly or in its alias.
+// /0 prefix, listed directly or in its alias, and addresses not in a
+// hand-written alias with no entries, which the ruleset matches as any.
 func anyEndpoint(draft *model.Config, p *Proposal, e model.Endpoint) bool {
 	if e.Self || e.Peer != "" {
 		return false
@@ -163,7 +164,11 @@ func anyEndpoint(draft *model.Config, p *Proposal, e model.Endpoint) bool {
 	if len(e.Addresses) == 0 && e.Alias == "" {
 		return true
 	}
-	return !e.NotAddresses && slices.ContainsFunc(destEntries(draft, p, e), zeroPrefix)
+	if e.NotAddresses {
+		a := aliasOf(draft, p, e.Alias)
+		return a != nil && a.Type == model.AliasHosts && !a.Fetched() && len(a.Entries) == 0
+	}
+	return slices.ContainsFunc(destEntries(draft, p, e), zeroPrefix)
 }
 
 func zeroPrefix(s string) bool {
