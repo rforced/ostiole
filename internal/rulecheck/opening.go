@@ -31,7 +31,7 @@ func openingHits(saved, draft *model.Config) []hit {
 	for i := range draft.Zones {
 		z := &draft.Zones[i]
 		for k, sources := range doorsOf(draft, dl, z) {
-			if before, open := was[k]; !open || wider(before, sources) {
+			if before, open := covers(was, k); !open || wider(before, sources) {
 				out = append(out, hit{KindZone, z.Name, z.Name, CodeOpensWAN, textAntiLockoutOutside(z.Name, web, ssh)})
 				break
 			}
@@ -73,10 +73,13 @@ func zoneExternal(cfg *model.Config, name string) bool {
 	return ok && z.External
 }
 
-// openKey is a management door: the link traffic arrives on and the port's
-// role, "web" or "ssh", since a port that moves to another number is still the
-// same door.
-type openKey struct{ link, role string }
+// openKey is a management door: the link traffic arrives on, with its VLAN tags,
+// and the port's role, "web" or "ssh", since a port that moves to another number
+// is still the same door.
+type openKey struct {
+	at   arrival
+	role string
+}
 
 // doorsOf are the doors a zone opens from outside, as the renderer writes its
 // anti-lockout accepts: on an external zone with anti-lockout, for each link
@@ -116,6 +119,32 @@ func exposure(cfg *model.Config, l links) map[openKey][]string {
 		}
 	}
 	return out
+}
+
+// covers is what the saved exposure opens to a door of the draft: the sources of
+// the same door when the saved side has it, else those of every door on the same
+// link whose tag stack is nested with the draft's (nested), any source winning.
+// A sibling VLAN at any depth is not the same door, and a door whose arrivals
+// the walk gave up on is covered by none.
+func covers(was map[openKey][]string, k openKey) (sources []string, open bool) {
+	if k.at.tags == overflowTags {
+		return nil, false
+	}
+	if ws, ok := was[k]; ok {
+		return ws, true
+	}
+	for wk, ws := range was {
+		if wk.role != k.role || wk.at.link != k.at.link || wk.at.tags == overflowTags || !nested(wk.at.tags, k.at.tags) {
+			continue
+		}
+		if open && len(sources) == 0 || len(ws) == 0 {
+			sources = nil
+		} else {
+			sources = append(sources, ws...)
+		}
+		open = true
+	}
+	return sources, open
 }
 
 // wider reports whether a list of anti-lockout sources lets in more than before:

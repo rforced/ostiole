@@ -2,6 +2,8 @@ package rulecheck
 
 import (
 	"slices"
+	"strconv"
+	"strings"
 
 	"ostiole/internal/model"
 )
@@ -12,6 +14,7 @@ import (
 type links struct {
 	cfg     *model.Config
 	masters map[string]string
+	byName  map[string]*model.Interface
 }
 
 func newLinks(cfg *model.Config) links {
@@ -21,7 +24,19 @@ func newLinks(cfg *model.Config) links {
 			masters[port] = session
 		}
 	}
-	return links{cfg, masters}
+	byName := make(map[string]*model.Interface, len(cfg.Interfaces))
+	for i := range cfg.Interfaces {
+		if _, dup := byName[cfg.Interfaces[i].Name]; !dup {
+			byName[cfg.Interfaces[i].Name] = &cfg.Interfaces[i]
+		}
+	}
+	return links{cfg, masters, byName}
+}
+
+// iface is the listed interface of that name, as Config.Interface finds it.
+func (l links) iface(name string) (*model.Interface, bool) {
+	in, ok := l.byName[name]
+	return in, ok
 }
 
 // names are the interfaces the configuration lists and the ports it names under
@@ -33,7 +48,7 @@ func (l links) names() []string {
 	}
 	var unlisted []string
 	for port := range l.masters {
-		if _, listed := l.cfg.Interface(port); !listed {
+		if _, listed := l.iface(port); !listed {
 			unlisted = append(unlisted, port)
 		}
 	}
@@ -44,7 +59,7 @@ func (l links) names() []string {
 // up reports whether the interface is not switched off. One the configuration
 // does not list is a port, whose owner decides.
 func (l links) up(name string) bool {
-	in, listed := l.cfg.Interface(name)
+	in, listed := l.iface(name)
 	return !listed || in.Enabled
 }
 
@@ -56,14 +71,14 @@ func (l links) zoneOf(name string) string {
 	seen := map[string]bool{}
 	for !seen[name] {
 		seen[name] = true
-		if in, listed := l.cfg.Interface(name); listed && in.Zone != "" {
+		if in, listed := l.iface(name); listed && in.Zone != "" {
 			return in.Zone
 		}
 		master, owned := l.masters[name]
 		if !owned {
 			return ""
 		}
-		if in, listed := l.cfg.Interface(master); !listed || !in.Enabled {
+		if in, listed := l.iface(master); !listed || !in.Enabled {
 			return ""
 		}
 		name = master
@@ -87,39 +102,80 @@ func (l links) owners(name string) []string {
 	}
 }
 
+// arrival is a link traffic comes in on and the 802.1Q tags it carries, the
+// IDs of the VLANs it passes outermost first and joined by dots, empty for none.
+type arrival struct {
+	link string
+	tags string
+}
+
+// maxArrivalStates bounds the walk of arrivals, whose states multiply with the
+// VLANs in a nest of bridges. overflowTags marks the arrival a walk that hit the
+// bound ends with, which no door covers.
+const (
+	maxArrivalStates = 4096
+	overflowTags     = "?"
+)
+
 // arrivals are the links an interface's traffic comes in on: the interface
 // itself when it runs over nothing, else the arrivals of each of its ports. A
-// link that is switched off brings in nothing.
+// link that is switched off brings in nothing. Each way down to a link with a
+// different tag stack is its own arrival, and one that ends in a loop is not.
 //
-// A VLAN arrives on its parent, so a VLAN added beside any interface that
-// already opens a door on that parent (the parent or a sibling VLAN) reads as
-// that door, though its tagged traffic was dropped before. That is accepted,
-// to keep a switch of an uplink to a VLAN quiet.
-func (l links) arrivals(name string) []string {
-	var out []string
-	seen := map[string]bool{}
-	var walk func(string)
-	walk = func(name string) {
-		if seen[name] || !l.up(name) {
+// A VLAN arrives on the link under it with its tag. A door covers another on
+// the same link when one tag stack is a prefix of the other (covers), so a
+// switch of an uplink to or from a VLAN, or from a VLAN to one nested in it,
+// stays quiet; a sibling VLAN at any depth is new. An untagged door added to a
+// link whose VLAN had one reads as that door, and is accepted.
+func (l links) arrivals(name string) []arrival {
+	var out []arrival
+	seen := map[arrival]bool{}
+	onPath := map[string]bool{}
+	over := false
+	var walk func(string, string)
+	walk = func(name, tags string) {
+		at := arrival{name, tags}
+		if over || seen[at] || onPath[name] || !l.up(name) {
 			return
 		}
-		seen[name] = true
+		if len(seen) >= maxArrivalStates {
+			over = true
+			return
+		}
+		seen[at] = true
+		onPath[name] = true
+		defer delete(onPath, name)
+		if in, _ := l.iface(name); in != nil && in.VLAN != nil {
+			tags = strings.TrimSuffix(strconv.Itoa(int(in.VLAN.ID))+"."+tags, ".")
+		}
 		ports := l.ports(name)
 		if len(ports) == 0 {
-			out = append(out, name)
+			out = append(out, arrival{name, tags})
 		}
 		for _, port := range ports {
-			walk(port)
+			walk(port, tags)
 		}
 	}
-	walk(name)
+	walk(name, "")
+	if over {
+		out = append(out, arrival{name, overflowTags})
+	}
 	return out
+}
+
+// nested reports whether one tag stack is the other, or starts with it: the
+// empty stack is nested in all.
+func nested(a, b string) bool {
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	return a == "" || a == b || strings.HasPrefix(b, a+".")
 }
 
 // ports are the links an interface runs over: the members of a bridge or a
 // bond, the link a PPPoE session is dialled over, the parent of a VLAN.
 func (l links) ports(name string) []string {
-	in, ok := l.cfg.Interface(name)
+	in, ok := l.iface(name)
 	if !ok {
 		return nil
 	}

@@ -1,6 +1,7 @@
 package rulecheck
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -506,6 +507,184 @@ func TestOpeningAVLANReadsAsItsParent(t *testing.T) {
 	if codes := codesOf(got, KindZone, "wan"); len(codes) != 0 {
 		t.Errorf("the parent's zone kept its terms: wan has %v", codes)
 	}
+}
+
+// vlanTagged is vlanOf with another ID.
+func vlanTagged(name, zone, parent string, id uint16) model.Interface {
+	in := vlanOf(name, zone, parent)
+	in.VLAN.ID = id
+	return in
+}
+
+// vlanTrunk is the wizard's router with eth0 in no zone and its VLAN 7 in wan,
+// which holds the door.
+func vlanTrunk() *model.Config {
+	cfg := wizardSaved()
+	portless(cfg)
+	cfg.Interfaces = append(cfg.Interfaces, vlanTagged("eth0.7", "wan", "eth0", 7))
+	return cfg
+}
+
+// wantZoneOpened checks that a zone has opens_wan among its codes, or has not.
+func wantZoneOpened(t *testing.T, name string, risks []Risk, zone string, want bool) {
+	t.Helper()
+	if codes := codesOf(risks, KindZone, zone); slices.Contains(codes, CodeOpensWAN) != want {
+		t.Errorf("%s: zone %s has %v, want opens_wan = %v (%v)", name, zone, codes, want, summary(risks))
+	}
+}
+
+func TestOpeningASiblingVLANIsANewDoor(t *testing.T) {
+	t.Parallel()
+	wan2 := model.Zone{Name: "wan2", External: true, AntiLockout: model.AntiLockout{Enabled: true}}
+	trunk := vlanTrunk()
+
+	for _, tc := range []struct {
+		name string
+		edit func(*model.Config)
+		zone string
+		want bool
+	}{
+		{"another VLAN in a new outside zone that takes any source", func(c *model.Config) {
+			c.Zones = append(c.Zones, wan2)
+			c.Interfaces = append(c.Interfaces, vlanTagged("eth0.8", "wan2", "eth0", 8))
+		}, "wan2", true},
+		{"another VLAN in the same zone", func(c *model.Config) {
+			c.Interfaces = append(c.Interfaces, vlanTagged("eth0.8", "wan", "eth0", 8))
+		}, "wan", true},
+		{"the VLAN with another ID", func(c *model.Config) { c.Interfaces[len(c.Interfaces)-1].VLAN.ID = 8 }, "wan", true},
+		{"the same VLAN renamed", func(c *model.Config) { c.Interfaces[len(c.Interfaces)-1].Name = "vl7" }, "wan", false},
+		{"the same VLAN in a new outside zone that takes any source", func(c *model.Config) {
+			c.Zones = append(c.Zones, wan2)
+			c.Interfaces = append(c.Interfaces, vlanTagged("vl7", "wan2", "eth0", 7))
+		}, "wan2", false},
+		{"the parent itself in the zone", func(c *model.Config) {
+			c.Interfaces[1].Zone = "wan"
+			c.Interfaces[1].IPv4 = model.IPv4{Mode: model.AddrDHCP}
+		}, "wan", false},
+		{"the VLAN over a bridge of its parent", func(c *model.Config) {
+			c.Interfaces = append(c.Interfaces, bridgeOf("brw", "", "eth0"))
+			c.Interfaces[len(c.Interfaces)-2].VLAN.Parent = "brw"
+		}, "wan", false},
+	} {
+		wantZoneOpened(t, tc.name, DraftRisks(trunk, draftOf(t, trunk, tc.edit)), tc.zone, tc.want)
+	}
+}
+
+func TestOpeningVLANsUnderOneBridgeAreEachADoor(t *testing.T) {
+	t.Parallel()
+	under := func(c *model.Config, members ...string) {
+		in, _ := c.Interface("eth0.7")
+		in.Zone = ""
+		if _, ok := c.Interface("eth0.8"); !ok {
+			c.Interfaces = append(c.Interfaces, vlanTagged("eth0.8", "", "eth0", 8))
+		}
+		if br, ok := c.Interface("brw"); ok {
+			br.Bridge.Members = members
+			return
+		}
+		c.Interfaces = append(c.Interfaces, bridgeOf("brw", "wan", members...))
+	}
+
+	saved := vlanTrunk()
+	got := DraftRisks(saved, draftOf(t, saved, func(c *model.Config) { under(c, "eth0.7", "eth0.8") }))
+	wantZoneOpened(t, "VLAN 8 joined to the bridge that holds VLAN 7", got, "wan", true)
+	got = DraftRisks(saved, draftOf(t, saved, func(c *model.Config) { under(c, "eth0.7") }))
+	wantNothing(t, "VLAN 7 alone under a bridge", got)
+
+	both := draftOf(t, saved, func(c *model.Config) { under(c, "eth0.7", "eth0.8") })
+	wantNothing(t, "the members reordered", DraftRisks(both, draftOf(t, both, func(c *model.Config) { under(c, "eth0.8", "eth0.7") })))
+	wantNothing(t, "a member removed", DraftRisks(both, draftOf(t, both, func(c *model.Config) { under(c, "eth0.8") })))
+}
+
+func TestOpeningNestedVLANsAreReadOuterToInner(t *testing.T) {
+	t.Parallel()
+	wan2 := model.Zone{Name: "wan2", External: true, AntiLockout: model.AntiLockout{Enabled: true}}
+	nested := func(wanOn string) *model.Config {
+		cfg := wizardSaved()
+		portless(cfg)
+		zone := func(name string) string {
+			if name == wanOn {
+				return "wan"
+			}
+			return ""
+		}
+		cfg.Interfaces = append(cfg.Interfaces,
+			vlanTagged("eth0.10", zone("eth0.10"), "eth0", 10),
+			vlanTagged("eth0.10.20", zone("eth0.10.20"), "eth0.10", 20))
+		return cfg
+	}
+
+	inner := nested("eth0.10.20")
+	got := DraftRisks(inner, draftOf(t, inner, func(c *model.Config) {
+		c.Zones = append(c.Zones, wan2)
+		c.Interfaces = append(c.Interfaces, vlanTagged("eth0.10.30", "wan2", "eth0.10", 30))
+	}))
+	wantZoneOpened(t, "a sibling of the inner VLAN in a new zone", got, "wan2", true)
+	got = DraftRisks(inner, draftOf(t, inner, func(c *model.Config) {
+		c.Zones = append(c.Zones, wan2)
+		c.Interfaces = append(c.Interfaces, vlanTagged("eth0.20", "wan2", "eth0", 20))
+	}))
+	wantZoneOpened(t, "the inner ID as an outer VLAN", got, "wan2", true)
+
+	outer := nested("eth0.10")
+	wantNothing(t, "the door moved from the VLAN to the one nested in it", DraftRisks(outer, draftOf(t, outer, func(c *model.Config) {
+		in, _ := c.Interface("eth0.10")
+		in.Zone = ""
+		in, _ = c.Interface("eth0.10.20")
+		in.Zone = "wan"
+	})))
+	wantNothing(t, "the door moved back", DraftRisks(inner, draftOf(t, inner, func(c *model.Config) {
+		in, _ := c.Interface("eth0.10.20")
+		in.Zone = ""
+		in, _ = c.Interface("eth0.10")
+		in.Zone = "wan"
+	})))
+}
+
+func TestOpeningAVLANWalkPastItsBoundRaises(t *testing.T) {
+	t.Parallel()
+	// Each level holds two VLANs over the next one, so the tag stacks double.
+	tower := func(levels int) *model.Config {
+		cfg := wizardSaved()
+		portless(cfg)
+		for i := 0; i < levels; i++ {
+			zone, next := "", fmt.Sprintf("b%d", i+1)
+			if i == 0 {
+				zone = "wan"
+			}
+			a, b := fmt.Sprintf("v%da", i), fmt.Sprintf("v%db", i)
+			cfg.Interfaces = append(cfg.Interfaces, bridgeOf(fmt.Sprintf("b%d", i), zone, a, b),
+				vlanTagged(a, "", next, uint16(2*i+1)), vlanTagged(b, "", next, uint16(2*i+2)))
+		}
+		cfg.Interfaces = append(cfg.Interfaces, bridgeOf(fmt.Sprintf("b%d", levels), "", "eth0"))
+		return cfg
+	}
+	small, deep := tower(6), tower(16)
+	wantNothing(t, "a tower within the bound, unchanged", DraftRisks(small, draftOf(t, small, nil)))
+	wantZoneOpened(t, "a tower past the bound, unchanged", DraftRisks(deep, draftOf(t, deep, nil)), "wan", true)
+
+	loop := wizardSaved()
+	portless(loop)
+	loop.Interfaces = append(loop.Interfaces, bridgeOf("brw", "wan", "brw.7"), vlanTagged("brw.7", "", "brw", 7))
+	if got := newLinks(loop).arrivals("brw"); len(got) != 0 {
+		t.Errorf("a bridge whose member is a VLAN over it has arrivals %v, want none", got)
+	}
+}
+
+func TestOpeningTheWiderSourcesOfAVLANAreNotHiddenByItsParent(t *testing.T) {
+	t.Parallel()
+	listed := []string{"198.51.100.0/24"}
+	saved := wizardSaved()
+	saved.Zones = append(saved.Zones, model.Zone{Name: "wan2", External: true, AntiLockout: model.AntiLockout{Enabled: true, Sources: listed}})
+	saved.Interfaces = append(saved.Interfaces, vlanTagged("eth0.7", "wan2", "eth0", 7))
+
+	got := DraftRisks(saved, draftOf(t, saved, func(c *model.Config) { c.Zones[len(c.Zones)-1].AntiLockout.Sources = nil }))
+	wantZoneOpened(t, "the VLAN's list emptied beside an any-source parent", got, "wan2", true)
+	wantZoneOpened(t, "the VLAN's list emptied beside an any-source parent", got, "wan", false)
+
+	got = DraftRisks(saved, draftOf(t, saved, func(c *model.Config) { c.Zones[len(c.Zones)-1].AntiLockout.Sources = []string{"192.0.2.0/24"} }))
+	wantZoneOpened(t, "the VLAN's list swapped", got, "wan2", true)
+	wantNothing(t, "the same VLAN, unchanged", DraftRisks(saved, draftOf(t, saved, nil)))
 }
 
 func TestOpeningAPortFromAnotherOutsideZoneIsItsOwnRisk(t *testing.T) {
