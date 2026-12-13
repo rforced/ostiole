@@ -207,20 +207,22 @@ func (t *Tailscale) Apply(ctx context.Context, files network.Files) error {
 // a revert replays the whole preference list and the routes the admin console
 // approved stay as they are. Whether that call worked is left in a file, for
 // the removal job to read: the commit that orders the removal can be another
-// process, and long after.
+// process, and long after. The file is written once the daemon is stopped, so
+// it never stands beside one that can still take the shields down.
 func (t *Tailscale) withdraw(ctx context.Context) error {
 	t.forgetShields()
 	if t.unitExists(ctx) {
+		shieldsUp := false
 		if t.Active(ctx) {
 			sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err := t.client().Set(sctx, []string{"--shields-up=true"})
+			shieldsUp = t.client().Set(sctx, []string{"--shields-up=true"}) == nil
 			cancel()
-			if err == nil {
-				_ = writeFile(t.path(tailscaleShieldsName), "up\n")
-			}
 		}
 		if err := systemctl(ctx, t.cmd(), "stop "+TailscaleUnit, "disable", "--now", TailscaleUnit); err != nil {
 			return err
+		}
+		if shieldsUp {
+			_ = writeFile(t.path(tailscaleShieldsName), "up\n")
 		}
 	}
 	for _, name := range []string{tailscaleEnvName, tailscalePrefsName} {

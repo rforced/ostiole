@@ -611,6 +611,65 @@ func TestTailscaleTurnOffPutsShieldsUpFirst(t *testing.T) {
 	}
 }
 
+// disableFailsCmd is a systemctl that cannot stop the unit.
+type disableFailsCmd struct{ *fakeCmd }
+
+func (d disableFailsCmd) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if name == "systemctl" && len(args) > 0 && args[0] == "disable" {
+		d.calls = append(d.calls, append([]string{name}, args...))
+		return []byte("Failed to disable unit\n"), errors.New("exit status 1")
+	}
+	return d.fakeCmd.Run(ctx, name, args...)
+}
+
+// The record says the daemon is stopped with its shields up, so it is written
+// after the stop worked: a stop that fails, or one a login races, leaves none.
+func TestTailscaleShieldsRecordFollowsTheStop(t *testing.T) {
+	t.Parallel()
+	t.Run("written after the unit is stopped", func(t *testing.T) {
+		t.Parallel()
+		ts, cmd, _ := tailscaleBackend(t)
+		if err := ts.Apply(t.Context(), mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))); err != nil {
+			t.Fatal(err)
+		}
+		cmd.active = true
+		sawRecord := false
+		cmd.onRun = func(_ string, args []string) {
+			if slices.Equal(args, []string{"disable", "--now", TailscaleUnit}) {
+				sawRecord = ts.ShieldsUp()
+			}
+		}
+		if err := ts.Apply(t.Context(), network.Files{}); err != nil {
+			t.Fatal(err)
+		}
+		if sawRecord {
+			t.Error("the record was there before the unit was stopped")
+		}
+		if !ts.ShieldsUp() {
+			t.Error("no record after the stop")
+		}
+	})
+	t.Run("not written when the stop fails", func(t *testing.T) {
+		t.Parallel()
+		ts, cmd, run := tailscaleBackend(t)
+		if err := ts.Apply(t.Context(), mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))); err != nil {
+			t.Fatal(err)
+		}
+		cmd.active, run.calls = true, nil
+		ts.Cmd = disableFailsCmd{cmd}
+		err := ts.Apply(t.Context(), network.Files{})
+		if err == nil || !strings.Contains(err.Error(), "disable") {
+			t.Fatalf("Apply = %v, want the failed stop", err)
+		}
+		if want := []string{"set", "--shields-up=true"}; len(run.calls) != 1 || !slices.Equal(run.calls[0], want) {
+			t.Errorf("tailscale calls = %v, want %v", run.calls, want)
+		}
+		if ts.ShieldsUp() {
+			t.Error("a record says the shields are up beside a daemon that was not stopped")
+		}
+	})
+}
+
 // The record is of the latest turn-off: a failed call or a stopped daemon
 // wipes what an earlier one left, and an apply that starts the daemon, which
 // sets its shields down, wipes it too.
