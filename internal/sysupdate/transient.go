@@ -23,6 +23,10 @@ type transient struct {
 	run  Runner
 	// poll is how often the unit's state is read while it works.
 	poll time.Duration
+	// slow is how often a transaction that must be collected is read once
+	// systemd has stopped answering, and patience how long that goes on:
+	// zero is slowPoll and UpgradeTimeout.
+	slow, patience time.Duration
 }
 
 // result is how a transient run ended.
@@ -166,15 +170,41 @@ func (t transient) state(ctx context.Context) result {
 	return st
 }
 
+// slowPoll is the step of a wait that systemd has stopped answering.
+const slowPoll = 30 * time.Second
+
 // wait blocks until the unit stops running. It returns ctx's error when ctx
 // ends, and ErrUnitUnreadable when systemd fails to answer readRetries times
 // in a row; it never takes a failed read for the unit having ended.
 func (t transient) wait(ctx context.Context) (result, error) {
-	poll := t.poll
+	return t.waitFor(ctx, 0)
+}
+
+// waitCollected is wait for a transaction nobody else will collect. After
+// readRetries failed reads it asks at a slower step until patience has
+// passed: systemd ends the unit at its TimeoutStartSec whether it is asked
+// about it or not, so the answer comes back.
+func (t transient) waitCollected(ctx context.Context) (result, error) {
+	patience := t.patience
+	if patience <= 0 {
+		patience = UpgradeTimeout
+	}
+	return t.waitFor(ctx, patience)
+}
+
+// waitFor is wait that keeps asking for patience after readRetries failed
+// reads.
+func (t transient) waitFor(ctx context.Context, patience time.Duration) (result, error) {
+	poll, slow := t.poll, t.slow
 	if poll <= 0 {
 		poll = 2 * time.Second
 	}
+	if slow <= 0 {
+		slow = slowPoll
+	}
+	delay := poll
 	failed := 0
+	var giveUp time.Time
 	for {
 		st, err := t.read(ctx)
 		switch {
@@ -182,17 +212,23 @@ func (t transient) wait(ctx context.Context) (result, error) {
 			return result{}, ctx.Err()
 		case err != nil:
 			if failed++; failed >= readRetries {
-				return result{}, fmt.Errorf("%w: %s: %w", ErrUnitUnreadable, t.unit, err)
+				if giveUp.IsZero() {
+					giveUp = time.Now().Add(patience)
+				}
+				if !time.Now().Before(giveUp) {
+					return result{}, fmt.Errorf("%w: %s: %w", ErrUnitUnreadable, t.unit, err)
+				}
+				delay = slow
 			}
 		case !st.Known || !st.Active:
 			return st, nil
 		default:
-			failed = 0
+			failed, giveUp, delay = 0, time.Time{}, poll
 		}
 		select {
 		case <-ctx.Done():
 			return result{}, ctx.Err()
-		case <-time.After(poll):
+		case <-time.After(delay):
 		}
 	}
 }

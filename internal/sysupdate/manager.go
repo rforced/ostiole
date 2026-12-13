@@ -364,6 +364,12 @@ func (m *Manager) install(ctx context.Context, security bool, exclude []string, 
 
 	out, err := m.runAll(ctx, cmds)
 	m.record(mode, out, err)
+	if errors.Is(err, ErrUnitUnreadable) {
+		// Whether the transaction ended is not known, so nothing runs
+		// after it: not the hook, which would restart a service in the
+		// middle of it, and not a re-check, which reads its database.
+		return out, err
+	}
 	m.installed(ctx)
 	// What is waiting and whether the router wants a reboot have both
 	// changed, and the page should not have to be told twice.
@@ -387,8 +393,10 @@ func (m *Manager) installed(ctx context.Context) {
 	m.afterInstall(ctx)
 }
 
-// runAll runs each command in turn, whatever became of the one before. With
-// more than one, each output is headed by the command that made it.
+// runAll runs each command in turn, whatever became of the one before, except
+// that it stops where systemd cannot be asked about a unit, since the next
+// command would meet that one still running. With more than one command, each
+// output is headed by the command that made it.
 func (m *Manager) runAll(ctx context.Context, cmds [][]string) (string, error) {
 	var outs []string
 	var errs []error
@@ -400,6 +408,9 @@ func (m *Manager) runAll(ctx context.Context, cmds [][]string) (string, error) {
 		outs = append(outs, out)
 		if err != nil {
 			errs = append(errs, err)
+		}
+		if errors.Is(err, ErrUnitUnreadable) {
+			break
 		}
 	}
 	return strings.Join(outs, "\n\n"), errors.Join(errs...)
@@ -468,9 +479,10 @@ func (m *Manager) run(ctx context.Context, argv []string) (string, error) {
 }
 
 // collect waits for the transient unit, reads its output and clears it. When
-// ctx ends first, or systemd cannot be asked, the unit is left as it is.
+// ctx ends first, or systemd cannot be asked for as long as an upgrade may
+// take, the unit is left as it is.
 func (m *Manager) collect(ctx context.Context) (string, error) {
-	res, err := m.unit.wait(ctx)
+	res, err := m.unit.waitCollected(ctx)
 	if err != nil {
 		return "", err
 	}

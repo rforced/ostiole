@@ -620,6 +620,124 @@ func TestAfterInstallRunsOnceForAnInstallOfSeveralCommands(t *testing.T) {
 	}
 }
 
+// An update whose unit cannot be read may still be going. The next command
+// would meet it, the hook would restart a service in the middle of it, and the
+// re-check would read the package database under it: none of them runs, and
+// the failure is on record.
+func TestAnUpdateWhoseUnitCannotBeReadRunsNothingAfterIt(t *testing.T) {
+	withSystemd(t, true)
+	registry(t, "ostiole-tailscale\nelrepo\n")
+	run := dnfOwn(fixture(t, "dnf-check-update-own.txt"), fixture(t, "dnf-check-update-own-security.txt"))
+	h := &hookLog{}
+	var m *Manager
+	m = New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true, Log: discard(),
+		AfterInstall: h.hook(func() *Manager { return m })})
+	// Systemd is silent for as many reads as the wait makes before it gives
+	// up, and then says the unit still runs: a second command that was tried
+	// would be told so.
+	m.unit.poll, m.unit.slow, m.unit.patience = time.Millisecond, time.Millisecond, time.Nanosecond
+	started, reads := false, 0
+	m.unit.run = &failingRunner{inner: run, fail: func(line string) bool {
+		if strings.HasPrefix(line, "systemd-run --unit="+TransientUnit+" ") {
+			started = true
+		}
+		if !started || line != showUnit {
+			return false
+		}
+		if reads++; reads > readRetries {
+			run.say(showUnit, unitRunning)
+			return false
+		}
+		return true
+	}}
+
+	out, err := m.Apply(t.Context(), true, nil)
+	if !errors.Is(err, ErrUnitUnreadable) || strings.Contains(err.Error(), "still running") {
+		t.Fatalf("Apply = %v, want ErrUnitUnreadable and nothing else", err)
+	}
+	if got := len(upgrades(run)); got != 1 || strings.Count(out, "$ dnf") != 1 {
+		t.Errorf("%d commands were started, and %d have output, want the first only:\n%s", got, strings.Count(out, "$ dnf"), run.transcript())
+	}
+	if h.count() != 0 {
+		t.Errorf("the hook ran %d times for a transaction that may still be going", h.count())
+	}
+	if got := strings.Count(run.transcript(), "--refresh check-update"); got != 1 {
+		t.Errorf("%d checks ran, want the one before the update", got)
+	}
+	if run.ranMatching("systemctl stop") {
+		t.Errorf("a unit that could not be read was stopped:\n%s", run.transcript())
+	}
+	if st := m.Status(); st.Running || !strings.Contains(st.LastError, "did not answer") {
+		t.Errorf("status = running %v, %+v", st.Running, st.Snapshot)
+	}
+}
+
+// Systemd can be silent for longer than a job's few reads: a scriptlet that
+// restarts it, or a bus that takes a while to come back. The update waits for
+// it, and what follows an update still follows.
+func TestAnUpdateWaitsOutALongSilenceFromSystemd(t *testing.T) {
+	withSystemd(t, true)
+	run := dnfRunner(t)
+	run.say("journalctl --no-pager -o cat _SYSTEMD_INVOCATION_ID=abc123", "Upgraded: openssl-libs")
+	h := &hookLog{}
+	var m *Manager
+	m = New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true, Log: discard(),
+		AfterInstall: h.hook(func() *Manager { return m })})
+	m.unit.poll, m.unit.slow, m.unit.patience = time.Millisecond, time.Millisecond, time.Minute
+	started, reads := false, 0
+	m.unit.run = &failingRunner{inner: run, fail: func(line string) bool {
+		if strings.HasPrefix(line, "systemd-run --unit="+TransientUnit+" ") {
+			started = true
+		}
+		if !started || line != showUnit {
+			return false
+		}
+		if reads++; reads == 5*readRetries {
+			run.say(showUnit, "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=abc123\n")
+		}
+		return reads < 5*readRetries
+	}}
+
+	out, err := m.Apply(t.Context(), false, nil)
+	if err != nil || !strings.Contains(out, "openssl-libs") {
+		t.Errorf("Apply = %q, %v", out, err)
+	}
+	if h.count() != 1 {
+		t.Errorf("the hook ran %d times", h.count())
+	}
+}
+
+// A reattached update that cannot be read for as long as an upgrade may take
+// is on record as a failure, and nothing runs after it either.
+func TestAReattachedUpdateThatCannotBeReadRunsNothingAfterIt(t *testing.T) {
+	withSystemd(t, true)
+	run := dnfRunner(t)
+	run.say(showUnit, "LoadState=loaded\nActiveState=activating\nSubState=start\nResult=success\nExecMainStatus=0\nInvocationID=ghi789\n")
+	h := &hookLog{}
+	var m *Manager
+	m = New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true, Log: discard(),
+		AfterInstall: h.hook(func() *Manager { return m })})
+	m.unit.poll, m.unit.slow, m.unit.patience = time.Millisecond, time.Millisecond, 20*time.Millisecond
+	reads := 0
+	m.unit.run = &failingRunner{inner: run, fail: func(line string) bool {
+		// The first read is Reattach's own.
+		if line == showUnit {
+			reads++
+			return reads > 1
+		}
+		return false
+	}}
+
+	m.Reattach(t.Context())
+	waitUntil(t, func() bool { return !m.Status().Running })
+	if st := m.Status(); !strings.Contains(st.LastError, "did not answer") {
+		t.Errorf("no failure on record: %+v", st.Snapshot)
+	}
+	if h.count() != 0 || run.ranMatching("check-update") || run.ranMatching("systemctl stop") {
+		t.Errorf("something ran after an update that cannot be read, %d hook calls:\n%s", h.count(), run.transcript())
+	}
+}
+
 func TestAfterInstallRunsForEveryManager(t *testing.T) {
 	aptRun := &fakeRunner{out: map[string]string{
 		"apt-get -q -s upgrade --with-new-pkgs": fixture(t, "apt-simulate.txt"),

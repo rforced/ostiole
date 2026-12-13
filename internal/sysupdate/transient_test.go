@@ -303,6 +303,53 @@ func TestWaitNeverTakesAFailedReadForTheEnd(t *testing.T) {
 	}
 }
 
+// A transaction nobody else collects is asked about for as long as an upgrade
+// may take, at a slower step once systemd stops answering. The first fast
+// reads are the same as a job's.
+func TestWaitCollectedKeepsAskingAtASlowerStepUntilItsPatienceEnds(t *testing.T) {
+	t.Parallel()
+	show := showOf(TransientUnit)
+	const running = "LoadState=loaded\nActiveState=activating\nSubState=start\nResult=success\nExecMainStatus=0\nInvocationID=abc\n"
+	const exited = "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=abc\n"
+
+	// Systemd comes back after many more failed reads than a job's wait takes.
+	run := &fakeRunner{out: map[string]string{show: running}}
+	reads := 0
+	tr := transient{unit: TransientUnit, poll: time.Millisecond, slow: time.Millisecond, patience: time.Minute,
+		run: &failingRunner{inner: run, fail: func(line string) bool {
+			if line != show {
+				return false
+			}
+			if reads++; reads == 4*readRetries {
+				run.say(show, exited)
+			}
+			return reads < 4*readRetries
+		}}}
+	if st, err := tr.waitCollected(t.Context()); err != nil || !st.Known || st.Active {
+		t.Errorf("after a long silence: %+v, %v", st, err)
+	}
+	if reads != 4*readRetries {
+		t.Errorf("asked %d times, want %d", reads, 4*readRetries)
+	}
+
+	// It never does: the wait gives up once its patience has passed, and at
+	// the slow step that takes far fewer reads than at the fast one.
+	reads = 0
+	tr = transient{unit: TransientUnit, poll: time.Millisecond, slow: 20 * time.Millisecond, patience: 100 * time.Millisecond,
+		run: &failingRunner{inner: run, fail: func(line string) bool {
+			if line == show {
+				reads++
+			}
+			return line == show
+		}}}
+	if _, err := tr.waitCollected(t.Context()); !errors.Is(err, ErrUnitUnreadable) {
+		t.Errorf("no answer at all: %v", err)
+	}
+	if reads < readRetries || reads > 40 {
+		t.Errorf("asked %d times", reads)
+	}
+}
+
 func TestLocateReturnsNothingForAnUnknownCommand(t *testing.T) {
 	t.Parallel()
 	if got := Locate("definitely-not-a-command-anywhere"); got != "" {
