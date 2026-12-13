@@ -174,6 +174,28 @@ func TestStartDoesNotTakeAnOldUnitForTheNewCommandWhenTheClearFailed(t *testing.
 		t.Errorf("start over an old unit that could not be stopped = %v, want ErrUnitUnreadable", err)
 	}
 
+	// Nor is the old unit still stopping, or with its stop job queued, after
+	// a stop that lost the bus.
+	for name, after := range map[string]string{
+		"stopping":    "LoadState=loaded\nActiveState=deactivating\nSubState=stop\nResult=success\nExecMainStatus=0\nInvocationID=old1\n",
+		"stop queued": "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=old1\nJob=4712\n",
+	} {
+		run = &fakeRunner{out: map[string]string{show: old}}
+		reads := 0
+		tr = transient{unit: TransientUnit, run: &failingRunner{inner: &sequencedRunner{inner: run, before: func(line string) {
+			if line == show {
+				if reads++; reads == 2 {
+					run.say(show, after)
+				}
+			}
+		}}, fail: func(line string) bool {
+			return line == "systemctl stop "+TransientUnit || strings.HasPrefix(line, "systemd-run")
+		}}}
+		if err := tr.start(t.Context(), argv, time.Minute); !errors.Is(err, ErrUnitUnreadable) || errors.Is(err, errUnitStart) {
+			t.Errorf("start over the old unit (%s) after systemd-run failed = %v, want ErrUnitUnreadable", name, err)
+		}
+	}
+
 	// A unit with a run of its own after the failed systemd-run, finished or
 	// still queued, is the new command.
 	for name, after := range map[string]string{"finished": fresh, "queued": queued} {
