@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { PropType } from 'vue'
-import { computed } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 
 /** A change as the list reads it: the kind only picks a mark and a tone. */
 interface ChangeLine {
@@ -22,10 +22,25 @@ const props = defineProps({
   more: { type: Number, default: 0 },
 })
 
-const shown = computed(() =>
-  props.limit > 0 ? props.changes.slice(0, props.limit) : props.changes,
+const expanded = ref(false)
+watch(
+  () => props.changes,
+  () => {
+    expanded.value = false
+  },
 )
-const hidden = computed(() => props.changes.length - shown.value.length + props.more)
+
+const shown = computed(() =>
+  props.limit > 0 && !expanded.value ? props.changes.slice(0, props.limit) : props.changes,
+)
+const cut = computed(() => props.changes.length - shown.value.length)
+
+const list = ref<HTMLUListElement>()
+async function showRest() {
+  expanded.value = true
+  await nextTick()
+  ;(list.value?.children[props.limit] as HTMLElement | undefined)?.focus()
+}
 
 const marks: Record<string, string> = { added: '+', removed: '−', changed: '~' }
 const tones: Record<string, string> = {
@@ -61,8 +76,13 @@ function pieces(v: unknown) {
 
 <template>
   <p v-if="!changes.length" class="text-sm text-ink-muted">{{ emptyLabel }}</p>
-  <ul v-else class="space-y-1 font-mono text-code">
-    <li v-for="(c, i) in shown" :key="`${c.path}-${i}`" class="flex gap-2">
+  <ul v-else ref="list" class="space-y-1 font-mono text-code">
+    <li
+      v-for="(c, i) in shown"
+      :key="`${c.path}-${i}`"
+      :tabindex="expanded && i === limit ? -1 : undefined"
+      class="flex gap-2"
+    >
       <span :class="tones[c.kind]" aria-hidden="true">{{ marks[c.kind] }}</span>
       <span class="min-w-0 wrap-break-word">
         <span class="font-medium">{{ c.path }}</span>
@@ -91,6 +111,11 @@ function pieces(v: unknown) {
         </template>
       </span>
     </li>
-    <li v-if="hidden > 0" class="text-ink-muted">and {{ hidden }} more</li>
+    <li v-if="cut > 0">
+      <button type="button" class="link text-code max-sm:-my-3 max-sm:py-3" @click="showRest">
+        Show {{ cut }} more
+      </button>
+    </li>
+    <li v-if="more > 0" class="text-ink-muted">and {{ more }} more</li>
   </ul>
 </template>
