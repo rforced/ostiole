@@ -12,6 +12,10 @@ table inet ostiole {
 		flags interval
 		auto-merge
 	}
+	set alias_home_country_ready {
+		type mark
+		flags interval
+	}
 	set alias_office_v4 {
 		type ipv4_addr
 		flags interval
@@ -61,8 +65,8 @@ table inet ostiole {
 		type filter hook output priority filter; policy accept;
 	}
 	chain zone_wan {
-		ip saddr != @alias_home_country_v4 counter drop comment "id:drop-foreign"
-		ip6 saddr != @alias_home_country_v6 counter drop comment "id:drop-foreign"
+		meta mark @alias_home_country_ready ip saddr != @alias_home_country_v4 counter drop comment "id:drop-foreign"
+		meta mark @alias_home_country_ready ip6 saddr != @alias_home_country_v6 counter drop comment "id:drop-foreign"
 		ip saddr != @alias_office_v4 fib daddr type local tcp dport 22 counter drop comment "id:drop-not-office"
 		meta nfproto ipv6 fib daddr type local tcp dport 22 counter drop comment "id:drop-not-office"
 		ip saddr != 198.51.100.0/24 counter drop comment "id:drop-literal-not"

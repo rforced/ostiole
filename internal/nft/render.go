@@ -121,6 +121,30 @@ func aliasPortSet(name string) string {
 	return "alias_" + name + "_ports"
 }
 
+func aliasGateSet(name string) string {
+	return "alias_" + name + "_ready"
+}
+
+// gateElement is the one element a gate holds: every mark, so a lookup of
+// any packet's mark finds it.
+const gateElement = "0x0-0xffffffff"
+
+// AliasGate is the set a rule that inverts a fetched alias looks up first.
+// It holds its element only while the alias's list is known, so until then
+// "not in the list" matches nothing instead of everything. The fragment
+// fills it in the transaction that fills the list. It reports false for an
+// alias that is not fetched.
+func AliasGate(a model.Alias, known bool) (Set, bool) {
+	if !a.Fetched() {
+		return Set{}, false
+	}
+	s := Set{Name: aliasGateSet(a.Name), Type: "mark"}
+	if known {
+		s.Elements = []string{gateElement}
+	}
+	return s, true
+}
+
 // Sets Ostiole defines itself rather than from an alias.
 const (
 	privateSetV4 = "private_v4"
@@ -219,8 +243,24 @@ func (r *renderer) sets() {
 		for _, set := range AliasSets(a, r.entriesOf(a)) {
 			r.set(set.Name, set.Type, set.Elements, a.Description)
 		}
+		_, known := r.feeds[a.Name]
+		if g, ok := AliasGate(a, known); ok {
+			r.gate(g)
+		}
 	}
 	r.blockSets()
+}
+
+// gate writes a gate with no auto-merge and no comment, so the fragment's
+// "add set" names it exactly as the ruleset does.
+func (r *renderer) gate(g Set) {
+	r.block("set "+g.Name, func() {
+		r.line("type " + g.Type)
+		r.line("flags interval")
+		if len(g.Elements) > 0 {
+			r.line("elements = { " + strings.Join(g.Elements, ", ") + " }")
+		}
+	})
 }
 
 // blockSets defines the address sets the per-interface blocks match
@@ -1606,9 +1646,37 @@ func coverBothFamilies(f famExpr, inverted bool) famExpr {
 // verdict so the filter chains and the policy routing chains can act on
 // the same conditions.
 type match struct {
+	// gate holds a lookup of the gate of each fetched alias the rule
+	// inverts, so the rule matches nothing until that list is loaded.
+	gate     []string
 	prefix   []string
 	src, dst famExpr
 	l4       string
+}
+
+// head is what every line written from the match starts with.
+func (m match) head() []string {
+	return append(slices.Clone(m.gate), m.prefix...)
+}
+
+// gates lists the lookups for the fetched aliases an endpoint inverts.
+func (r *renderer) gates(m *match, e model.Endpoint) {
+	add := func(name string) {
+		a, ok := r.cfg.Alias(name)
+		if !ok || !a.Fetched() {
+			return
+		}
+		g := "meta mark @" + aliasGateSet(a.Name)
+		if !slices.Contains(m.gate, g) {
+			m.gate = append(m.gate, g)
+		}
+	}
+	if e.Alias != "" && e.NotAddresses && !e.Self {
+		add(e.Alias)
+	}
+	if e.PortAlias != "" && e.NotPorts {
+		add(e.PortAlias)
+	}
 }
 
 // buildMatch renders a rule's conditions. It reports false when the rule
@@ -1638,6 +1706,8 @@ func (r *renderer) buildMatch(rule *model.Rule, withDestZone bool) (match, bool)
 			return m, false
 		}
 	}
+	r.gates(&m, rule.Source)
+	r.gates(&m, rule.Destination)
 	m.src = r.endpointAddr("saddr", rule.Source)
 	m.dst = r.endpointAddr("daddr", rule.Destination)
 	m.l4 = r.l4(rule)
@@ -1659,7 +1729,7 @@ func (r *renderer) emptyPortAlias(e model.Endpoint) bool {
 // need different expressions.
 func (r *renderer) emit(id string, m match, verdict []string) {
 	one := func(addr ...string) {
-		parts := append([]string{}, m.prefix...)
+		parts := m.head()
 		for _, a := range addr {
 			if a != "" {
 				parts = append(parts, a)
@@ -1882,6 +1952,10 @@ func (r *renderer) policyZoneRules(zone string) {
 			r.line(fmt.Sprintf("# rule %s: gateway %q is disabled, so its traffic follows the default route", rule.ID, rule.Gateway))
 			r.emit(rule.ID, m, []string{"counter", "accept", fmt.Sprintf("comment %q", "no-policy:"+rule.ID)})
 		default:
+			// Ungated: while an inverted list is unknown every packet the
+			// rule otherwise matches goes through the gateway, never out the
+			// default route unmarked, where the kill switch cannot see it.
+			m.gate = nil
 			// Only this feature's byte is written, on the packet and on the
 			// connection: the rest of both belongs to whoever else marks.
 			r.emit(rule.ID, m, []string{

@@ -189,6 +189,29 @@ func TestARefreshedListIsNotADifference(t *testing.T) {
 	}
 }
 
+// A first fetch after the apply fills the list and its gate, neither of
+// which an apply put there.
+func TestAFirstFetchIsNotADifference(t *testing.T) {
+	t.Parallel()
+	st := store.New(t.TempDir())
+	feeds := &fakeFeeds{entries: map[string][]string{}}
+	e := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler)).WithFeeds(feeds)
+	c := cfg("a")
+	c.Aliases = append(c.Aliases, model.Alias{Name: "drop", Type: model.AliasHosts, Entries: []string{"https://lists.example.com/drop.txt"}})
+	if _, err := e.Apply(context.Background(), c, ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := st.LoadRuleset()
+	if err != nil || !strings.Contains(saved, "set alias_drop_ready {") || strings.Contains(saved, "0xffffffff") {
+		t.Fatalf("the saved ruleset should hold an empty gate (%v):\n%s", err, saved)
+	}
+	feeds.set(map[string][]string{"drop": {"198.51.100.0/24"}})
+	e.drifted = nil
+	if d := mustDrift(t, e); d != nil {
+		t.Errorf("drift = %+v", d)
+	}
+}
+
 // While an apply awaits confirmation the router runs it, not the confirmed
 // configuration, so nothing is set against the confirmed one; a revert
 // brings back what differed before it.

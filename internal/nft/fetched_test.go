@@ -56,3 +56,24 @@ func TestWithoutFetchedTakesTheBogons(t *testing.T) {
 		t.Errorf("the bogons are left:\n%s", WithoutFetched(cfg, with))
 	}
 }
+
+// A first fetch fills a gate as well as its list, and neither is a change
+// the configuration made.
+func TestWithoutFetchedTakesAFirstFetchsGate(t *testing.T) {
+	t.Parallel()
+	cfg := loadConfig(t, "testdata/feeds.json")
+	before, err := Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := RenderWithFeeds(cfg, map[string][]string{"drop": {"192.0.2.0/24"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(after, "elements = { "+gateElement+" }") {
+		t.Fatalf("the fetch filled no gate:\n%s", after)
+	}
+	if WithoutFetched(cfg, before) != WithoutFetched(cfg, after) {
+		t.Errorf("a first fetch reads as a change:\n%s", WithoutFetched(cfg, after))
+	}
+}

@@ -427,7 +427,7 @@ func (r *renderer) ruleLimit(rule *model.Rule, m match) {
 			// limit.
 			continue
 		}
-		parts := append([]string{}, m.prefix...)
+		parts := m.head()
 		for _, a := range []string{src, dst} {
 			if a != "" {
 				parts = append(parts, a)

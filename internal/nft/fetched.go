@@ -8,7 +8,7 @@ import (
 
 // WithoutFetched is a ruleset rendered from cfg less the elements of the
 // sets whose contents are fetched: aliases read from a URL or a country or
-// AS list, and the bogon list. A refresh puts those in the kernel without
+// AS list, their gates, and the bogon list. A refresh puts those in the kernel without
 // an apply, so two renders of one configuration a refresh apart differ in
 // them alone.
 func WithoutFetched(cfg *model.Config, ruleset string) string {
@@ -19,6 +19,9 @@ func WithoutFetched(cfg *model.Config, ruleset string) string {
 		}
 		for _, s := range AliasSets(a, nil) {
 			fetched[s.Name] = true
+		}
+		if g, ok := AliasGate(a, false); ok {
+			fetched[g.Name] = true
 		}
 	}
 	var b strings.Builder

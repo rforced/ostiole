@@ -15,6 +15,10 @@ table inet ostiole {
 		auto-merge
 		comment "Spamhaus DROP"
 	}
+	set alias_drop_ready {
+		type mark
+		flags interval
+	}
 	set alias_countries_v4 {
 		type ipv4_addr
 		flags interval
@@ -24,6 +28,10 @@ table inet ostiole {
 		type ipv6_addr
 		flags interval
 		auto-merge
+	}
+	set alias_countries_ready {
+		type mark
+		flags interval
 	}
 	set alias_google_v4 {
 		type ipv4_addr
@@ -36,6 +44,10 @@ table inet ostiole {
 		flags interval
 		auto-merge
 		comment "everything Google announces"
+	}
+	set alias_google_ready {
+		type mark
+		flags interval
 	}
 	set alias_admins_v4 {
 		type ipv4_addr
