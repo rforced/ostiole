@@ -10,6 +10,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -67,9 +68,11 @@ type tsCLI struct {
 	statErr error
 	stream  string
 	// hold, when set, keeps tailscale up running until it is closed; upErr
-	// is how it then ends.
-	hold  chan struct{}
-	upErr error
+	// is how it then ends. With endOnCancel, up also ends, as "up-ended", when
+	// its context does, as the real one is killed.
+	hold        chan struct{}
+	upErr       error
+	endOnCancel bool
 
 	mu    sync.Mutex
 	calls [][]string
@@ -124,11 +127,26 @@ func (c *tsCLI) Stream(ctx context.Context, name string, args ...string) (io.Rea
 	c.upCtx = ctx
 	c.mu.Unlock()
 	return io.NopCloser(strings.NewReader(c.stream)), func() error {
-		if c.hold != nil {
+		if c.hold != nil && c.endOnCancel {
+			select {
+			case <-c.hold:
+			case <-ctx.Done():
+				c.note(name, []string{"up-ended"})
+				return ctx.Err()
+			}
+		} else if c.hold != nil {
 			<-c.hold
 		}
 		return c.upErr
 	}, nil
+}
+
+// at is where the first call of verb is in the order of the calls, -1 when
+// there is none.
+func (c *tsCLI) at(verb string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.IndexFunc(c.calls, func(call []string) bool { return len(call) > 1 && call[1] == verb })
 }
 
 const tsRunningStatus = `{"BackendState":"Running","TailscaleIPs":["100.101.102.103"],

@@ -10,7 +10,10 @@ import (
 	"time"
 
 	"ostiole/internal/audit"
+	"ostiole/internal/network"
+	"ostiole/internal/services"
 	"ostiole/internal/store"
+	"ostiole/internal/tailscale"
 )
 
 // loginRig is a router whose Tailscale is installed, running and applied on,
@@ -135,6 +138,62 @@ func TestTailscaleBrowserLoginIsAuditedWhenItEnds(t *testing.T) {
 				t.Errorf("audit = %+v, want one entry by alice with detail %q", got, tc.detail)
 			}
 		})
+	}
+}
+
+// A turn-off ends a login that waits on its link before it puts the shields up,
+// and the log says why the login did not finish.
+func TestTailscaleTurnOffEndsALoginInFlight(t *testing.T) {
+	t.Parallel()
+	hold := make(chan struct{})
+	t.Cleanup(sync.OnceFunc(func() { close(hold) }))
+	cli := &tsCLI{
+		status:      tsRunningStatus,
+		stream:      `{"AuthURL":"https://login.tailscale.com/a/abc"}` + "\n",
+		hold:        hold,
+		endOnCancel: true,
+	}
+	rig := loginRig(t, cli)
+	rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", rec.Code, rec.Body)
+	}
+	// The engine's backend is another value over the same directory.
+	off := &services.Tailscale{
+		Dir: rig.backend.Dir, Cmd: tsUnit{installed: true, active: true},
+		Client:   &tailscale.Client{Bin: "tailscale", Run: cli},
+		LookPath: func(string) string { return "/usr/sbin/tailscaled" },
+	}
+	if err := off.Apply(t.Context(), network.Files{}); err != nil {
+		t.Fatal(err)
+	}
+	if ended, set := cli.at("up-ended"), cli.at("set"); ended < 0 || set < ended {
+		t.Errorf("up ended at %d and the shields went up at %d, want up ended first", ended, set)
+	}
+	if !off.ShieldsUp() {
+		t.Error("no record that the shields went up")
+	}
+	waitFor(t, func() bool {
+		got := logins(t, rig)
+		return len(got) == 1 && got[0].Detail == "error: Tailscale was turned off"
+	}, "the login was not recorded as ended by the turn-off")
+}
+
+// Once Tailscale is off a login does not start, whatever the configuration
+// still says while the turn-off waits for its confirm.
+func TestTailscaleLoginNeedsTailscaleApplied(t *testing.T) {
+	t.Parallel()
+	cli := &tsCLI{status: tsRunningStatus, stream: `{"AuthURL":"https://login.tailscale.com/a/abc"}` + "\n"}
+	rig := loginRig(t, cli)
+	if err := os.Remove(rig.backend.EnvPath()); err != nil {
+		t.Fatal(err)
+	}
+	rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "apply the Tailscale interface first") {
+		t.Errorf("login with Tailscale off: %d %s", rec.Code, rec.Body)
+	}
+	if _, ok := cli.ran("up"); ok {
+		t.Error("a login with Tailscale off reached tailscale up")
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"ostiole/internal/audit"
@@ -217,8 +218,17 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	// The login is the operator's, not the request's: a browser that gives
-	// up must not take the attempt with it.
+	// up must not take the attempt with it. A turn-off ends it.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Minute)
+	var turnedOff atomic.Bool
+	exited, err := a.tailscale.BeginLogin(r.Context(), func() { turnedOff.Store(true); cancel() })
+	if err != nil {
+		cancel()
+		if errors.Is(err, services.ErrTailscaleOff) {
+			return &badRequest{errors.New("apply the Tailscale interface first")}
+		}
+		return err
+	}
 	url, done, err := a.tsClient.Login(ctx, tailscale.UpArgs(settings, exitNode), settings.LoginServer, authKey)
 	// A login that needs a browser has only begun; it is recorded once up has
 	// exited, signed in or not.
@@ -228,14 +238,20 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 		a.audit.Add(audit.Event{Action: audit.TailscaleLogin, By: by, Detail: loginDetail(err)})
 	}
 	if done == nil {
+		exited()
 		cancel()
 		return err
 	}
 	go func() {
 		defer cancel()
 		upErr := <-done
+		exited()
 		if browser {
-			a.audit.Add(audit.Event{Action: audit.TailscaleLogin, By: by, Detail: loginDetail(upErr)})
+			detail := loginDetail(upErr)
+			if upErr != nil && turnedOff.Load() {
+				detail = "error: Tailscale was turned off"
+			}
+			a.audit.Add(audit.Event{Action: audit.TailscaleLogin, By: by, Detail: detail})
 		}
 		if err == nil && upErr != nil {
 			slog.Warn("tailscale login", "err", upErr)
@@ -284,10 +300,11 @@ func (a *api) tailscaleSettings() (settings model.Tailscale, exitNode string, ok
 // ended, since the reset lands before the login can fail, and with a time of
 // its own, since the login's may be spent. It does nothing once an apply has
 // turned Tailscale off: that apply has put the shields up, and a push now
-// would lower them. The settings are the configuration's as it stands now,
-// since an apply may have changed them meanwhile. After a login that worked
-// the whole list goes; after one that did not, only what up does not take,
-// and the rest waits for the next apply, which writes the whole list.
+// would lower them, so the push is made under the turn-off's lock. The settings
+// are the configuration's as it stands now, since an apply may have changed
+// them meanwhile. After a login that worked the whole list goes; after one that
+// did not, only what up does not take, and the rest waits for the next apply,
+// which writes the whole list.
 func (a *api) restoreTailscalePrefs(ctx context.Context, worked bool) {
 	if a.tailscale == nil || !a.tailscale.Applied() {
 		return
@@ -302,7 +319,7 @@ func (a *api) restoreTailscalePrefs(ctx context.Context, worked bool) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err := a.tsClient.Set(ctx, prefs); err != nil {
+	if _, err := a.tailscale.PushIfApplied(ctx, a.tsClient, prefs); err != nil {
 		slog.Warn("tailscale preferences after login", "err", err)
 	}
 }

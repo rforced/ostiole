@@ -59,6 +59,9 @@ type Tailscale struct {
 	// readPause is the wait between a failed question about a job unit and
 	// the next; zero is the default.
 	readPause time.Duration
+	// loginWait bounds a turn-off's wait for a login it stopped; zero is the
+	// default.
+	loginWait time.Duration
 }
 
 var (
@@ -259,8 +262,18 @@ func (t *Tailscale) clearPushOwed() error {
 // the removal job to read: the commit that orders the removal can be another
 // process, and long after. The file is written once the daemon is stopped, so
 // it never stands beside one that can still take the shields down.
+//
+// The prefs lock keeps a login's push out from the set to the stop, and a
+// login that is running is ended before the set. Without the lock, or with a
+// login still running, the turn-off goes on and writes no file.
 func (t *Tailscale) withdraw(ctx context.Context) error {
 	t.forgetShields()
+	unlock, err := t.lockPrefs(ctx)
+	sure := err == nil
+	if sure {
+		defer unlock()
+		sure = t.endLogins(ctx)
+	}
 	if t.unitExists(ctx) {
 		shieldsUp := false
 		if t.Active(ctx) {
@@ -271,7 +284,7 @@ func (t *Tailscale) withdraw(ctx context.Context) error {
 		if err := systemctl(ctx, t.cmd(), "stop "+TailscaleUnit, "disable", "--now", TailscaleUnit); err != nil {
 			return err
 		}
-		if shieldsUp {
+		if shieldsUp && sure {
 			_ = writeFile(t.path(tailscaleShieldsName), "up\n")
 		}
 	}
