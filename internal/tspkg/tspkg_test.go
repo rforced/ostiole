@@ -583,9 +583,24 @@ func TestAWaitingRemovalIsDroppedWhileTailscaleIsApplied(t *testing.T) {
 	if o := g.orders(); !o.Empty() {
 		t.Errorf("orders = %+v, want none", o)
 	}
-	if got := g.events(); len(got) != 0 {
-		t.Errorf("audit = %+v, want nothing", got)
+	dropped := func(g *rig, by string) {
+		t.Helper()
+		got := g.events()
+		if len(got) == 0 {
+			t.Fatal("the dropped removal was not audited")
+		}
+		last := got[len(got)-1]
+		if last.Action != audit.TailscaleRemove || last.Target != by || !strings.HasPrefix(last.Detail, "error: ") {
+			t.Errorf("audit = %+v, want the removal ordered by %s as not started", last, by)
+		}
+		if !strings.Contains(last.Sentence(), "Could not remove Tailscale's package") {
+			t.Errorf("audit says %q", last.Sentence())
+		}
 	}
+	if got := g.events(); len(got) != 1 {
+		t.Errorf("audit = %+v, want the one event of the dropped removal", got)
+	}
+	dropped(g, "alice")
 
 	g.be.with(func() { g.be.applied, g.be.installed = true, false })
 	g.write(services.TailscaleOrders{Remove: g.order("alice"), Install: g.order("bob")})
@@ -595,6 +610,9 @@ func TestAWaitingRemovalIsDroppedWhileTailscaleIsApplied(t *testing.T) {
 	}
 	if o := g.orders(); o.Remove != nil || o.Install == nil {
 		t.Errorf("orders = %+v, want the install only", o)
+	}
+	if got := g.events(); len(got) != 2 {
+		t.Errorf("audit = %+v, want one event for each removal dropped", got)
 	}
 
 	// With env gone the same order runs.

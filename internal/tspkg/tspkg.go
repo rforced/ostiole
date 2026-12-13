@@ -440,10 +440,17 @@ func (r *Runner) act(ctx context.Context) error {
 		// Dropping it creates nothing.
 		r.log().Warn("dropped a waiting Tailscale removal, since the last apply left Tailscale on",
 			"by", orders.Remove.By)
+		by := orders.Remove.By
 		orders.Remove = nil
 		if err := orders.Save(r.dir()); err != nil {
 			return err
 		}
+		// The commit that ordered it was audited, and this is why the router
+		// was not signed out.
+		r.Audit.Add(audit.Event{
+			Action: audit.TailscaleRemove, Target: by,
+			Detail: "error: not started, as Tailscale was turned on again",
+		})
 		r.mu.Lock()
 		delete(r.holds, kindRemove.name)
 		r.mu.Unlock()
