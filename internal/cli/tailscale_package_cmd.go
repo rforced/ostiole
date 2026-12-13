@@ -400,7 +400,8 @@ var purgeWaits = struct{ install, remove, stop, gone, poll time.Duration }{
 // router, by running the script's own removal. It touches no network. A
 // failure is a warning and the purge goes on. The package stays, so when a
 // repository was removed and tailscaled is still here the router is told it
-// gets no more updates from Tailscale.
+// gets no more updates from Tailscale. A purge that is cancelled returns the
+// context's error once the jobs are stopped, and removes nothing.
 //
 // The daemon stops first, so it starts no job. The jobs outlive it: one
 // still running, or one the daemon started a moment before, would write the
@@ -411,21 +412,28 @@ var purgeWaits = struct{ install, remove, stop, gone, poll time.Duration }{
 // point, and the repo-remove that follows takes out whatever was half
 // written. Errors from systemctl are ignored: a unit that is not loaded is
 // not running.
-func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) {
+func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) error {
 	_, _ = purgeRun.Run(ctx, "systemctl", "stop", install.DaemonUnit)
 	purgeEndJob(ctx, out, errOut, services.TailscaleInstallUnit, purgeWaits.install)
 	purgeEndJob(ctx, out, errOut, services.TailscaleRemoveUnit, purgeWaits.remove)
 	purgeStopJob(ctx, errOut, services.TailscaleRepoUnit)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	var printed bytes.Buffer
 	env := []string{"OSTIOLE_TAILSCALE=repo-remove", "OSTIOLE_IGNORE_KERNEL=1"}
 	if err := purgeScript(ctx, &printed, errOut, env); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		fmt.Fprintf(errOut, "warning: could not remove Ostiole's Tailscale repository: %v\n", err)
-		return
+		return nil
 	}
 	if scriptValue(printed.String(), "repo") == "removed" && purgeFindTailscaled("tailscaled") != "" {
 		fmt.Fprintln(out, "Tailscale's package stays. Its repository and key are gone, so it gets no more updates from Tailscale.")
 	}
+	return ctx.Err()
 }
 
 // purgeEndJob waits up to limit for the job unit to end, and stops it, with a

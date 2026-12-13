@@ -794,11 +794,14 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 		unread map[string]int
 		// hang and immortal are the units a stop does not end, and a kill does not.
 		hang, immortal map[string]bool
+		// cancelOn is the step after which the purge is cancelled, "" for never.
+		cancelOn string
 	}
 	type result struct {
 		out, errOut string
 		env         []string
 		events      []string
+		err         error
 	}
 	do := func(t *testing.T, r run) result {
 		t.Helper()
@@ -809,8 +812,15 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 		purgeWaits.install, purgeWaits.remove, purgeWaits.poll = 5*time.Second, 30*time.Millisecond, time.Millisecond
 		purgeWaits.stop, purgeWaits.gone = 20*time.Millisecond, 40*time.Millisecond
 		var res result
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 		purgeRun = &purgeSystemctl{busy: r.busy, unread: r.unread, hang: r.hang, immortal: r.immortal,
-			log: func(e string) { res.events = append(res.events, e) }}
+			log: func(e string) {
+				res.events = append(res.events, e)
+				if e == r.cancelOn {
+					cancel()
+				}
+			}}
 		purgeScript = func(_ context.Context, stdout, _ io.Writer, e []string, args ...string) error {
 			res.events = append(res.events, "script")
 			res.env = e
@@ -827,8 +837,11 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 			return r.daemon
 		}
 		var o, e bytes.Buffer
-		purgeTailscaleRepo(t.Context(), &o, &e)
+		res.err = purgeTailscaleRepo(ctx, &o, &e)
 		res.out, res.errOut = o.String(), e.String()
+		if res.err != nil && r.cancelOn == "" {
+			t.Errorf("an uncancelled purge returned %v", res.err)
+		}
 		return res
 	}
 	const sentence = "Tailscale's package stays. Its repository and key are gone, so it gets no more updates from Tailscale.\n"
@@ -965,6 +978,31 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 		}
 		if !strings.Contains(res.errOut, "warning: "+unit+" was not seen to end after it was killed") {
 			t.Errorf("err = %q", res.errOut)
+		}
+	})
+	// A Ctrl-C leaves the repository where it is and ends the purge, before
+	// anything else of it is removed.
+	t.Run("a purge cancelled while it waits stops the jobs and returns the error", func(t *testing.T) {
+		for _, on := range []string{"stop ostiole.service", "show ostiole-tailscale-remove"} {
+			res := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled,
+				busy: map[string]int{"ostiole-tailscale-remove": -1}, cancelOn: on})
+			if !errors.Is(res.err, context.Canceled) {
+				t.Errorf("cancelled on %q: err = %v", on, res.err)
+			}
+			if slices.Contains(res.events, "script") || strings.Contains(res.out, sentence) {
+				t.Errorf("cancelled on %q: the script ran: steps %v, out %q", on, res.events, res.out)
+			}
+			for _, job := range []string{"ostiole-tailscale-remove", "ostiole-tailscale-repo"} {
+				if !slices.Contains(res.events, "stop "+job) {
+					t.Errorf("cancelled on %q: %s was not stopped: %v", on, job, res.events)
+				}
+			}
+		}
+	})
+	t.Run("a cancelled script is no warning of its own", func(t *testing.T) {
+		res := do(t, run{printed: "repo=removed\n", err: context.Canceled, daemon: fakeTailscaled, cancelOn: "stop ostiole-tailscale-repo"})
+		if res.err == nil || res.errOut != "" {
+			t.Errorf("err = %v, stderr = %q", res.err, res.errOut)
 		}
 	})
 	t.Run("a repository removed and no daemon", func(t *testing.T) {
