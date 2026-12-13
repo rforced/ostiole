@@ -29,7 +29,8 @@ var seedSkip = map[string]bool{"loopback": true, "wireguard": true, "ppp": true,
 // SeedNetwork builds a configuration from the router's live addressing,
 // one interface per link that carries a global address. It is never
 // stored: it exists to be rendered into networkd units so the first apply
-// replaces it.
+// replaces it. It is an error when a link has a static address and a default
+// route with no gateway.
 func SeedNetwork() (*model.Config, error) {
 	links, err := network.Discover()
 	if err != nil {
@@ -39,12 +40,19 @@ func SeedNetwork() (*model.Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	return seedConfig(links, v4gw, v6gw)
+}
+
+func seedConfig(links []network.Link, v4gw, v6gw map[string]netip.Addr) (*model.Config, error) {
 	cfg := model.Starter(model.StarterOptions{})
 	for _, l := range links {
 		if seedSkipped(l) != "" {
 			continue
 		}
-		in, gws := seedInterface(l, v4gw[l.Name], v6gw[l.Name])
+		in, gws, err := seedRouted(l, v4gw, v6gw)
+		if err != nil {
+			return nil, err
+		}
 		if in == nil {
 			continue
 		}
@@ -73,7 +81,8 @@ func seedSkipped(l network.Link) string {
 // SeedNetwork gives each interface, with the gateways its default routes
 // make, and says in which families it has a default route, from the same
 // reading of the routes. It is an error when the link does not exist, is one
-// SeedNetwork skips, or carries no global address.
+// SeedNetwork skips, carries no global address, or has a static address and a
+// default route with no gateway.
 func SeedInterface(name string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error) {
 	links, err := network.Discover()
 	if err != nil {
@@ -94,7 +103,10 @@ func seedLink(links []network.Link, v4gw, v6gw map[string]netip.Addr, name strin
 		if why := seedSkipped(l); why != "" {
 			return nil, nil, model.RoutedFamilies{}, fmt.Errorf("%s is %s", name, why)
 		}
-		in, gws := seedInterface(l, v4gw[name], v6gw[name])
+		in, gws, err := seedRouted(l, v4gw, v6gw)
+		if err != nil {
+			return nil, nil, model.RoutedFamilies{}, err
+		}
 		if in == nil {
 			return nil, nil, model.RoutedFamilies{}, fmt.Errorf("%s carries no global address", name)
 		}
@@ -105,6 +117,31 @@ func seedLink(links []network.Link, v4gw, v6gw map[string]netip.Addr, name strin
 		return in, gws, model.RoutedFamilies{IPv4: routed4, IPv6: routed6}, nil
 	}
 	return nil, nil, model.RoutedFamilies{}, fmt.Errorf("no interface named %s", name)
+}
+
+// seedRouted is seedInterface with the routes of the router, and refuses a
+// link the seed cannot give its default route back. A static address takes
+// its default route from a gateway, and the model has no default route
+// through a device alone, so a configuration seeded from a link whose default
+// route names no gateway would lose that route when networkd takes over.
+func seedRouted(l network.Link, v4gw, v6gw map[string]netip.Addr) (*model.Interface, []model.Gateway, error) {
+	in, gws := seedInterface(l, v4gw[l.Name], v6gw[l.Name])
+	if in == nil {
+		return nil, nil, nil
+	}
+	for _, f := range []struct {
+		family string
+		mode   model.AddrMode
+		routes map[string]netip.Addr
+	}{
+		{"IPv4", in.IPv4.Mode, v4gw},
+		{"IPv6", in.IPv6.Mode, v6gw},
+	} {
+		if gw, routed := f.routes[l.Name]; routed && !gw.IsValid() && f.mode == model.AddrStatic {
+			return nil, nil, fmt.Errorf("%s has a static %s address and a default route with no gateway, which a seeded configuration cannot keep", l.Name, f.family)
+		}
+	}
+	return in, gws, nil
 }
 
 // seedInterface describes one link the way it is addressed now, with a

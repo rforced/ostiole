@@ -261,14 +261,16 @@ func TestSeedLinkSaysWhichFamiliesAreRouted(t *testing.T) {
 	}
 }
 
-// A default route that names no gateway is a way out all the same: the link
-// is routed in its family, and there is no gateway to seed, so the
+// A default route that names no gateway is a way out all the same for a
+// link that takes its addresses from a lease or an advertisement: it is
+// routed in its family, and there is no gateway to seed, so the
 // configuration is never given the zero address as one.
 func TestSeedLinkCountsADefaultRouteWithNoGateway(t *testing.T) {
 	t.Parallel()
 	links := []network.Link{{
 		Name: "eth0", Kind: "ethernet", MTU: 1500,
-		Addresses: []string{"203.0.113.10/24", "2001:db8::10/64"},
+		Addresses:        []string{"203.0.113.10/24", "2001:db8::10/64"},
+		DynamicAddresses: []string{"203.0.113.10/24", "2001:db8::10/64"},
 	}}
 	onLink := map[string]netip.Addr{"eth0": {}}
 	in, gws, routed, err := seedLink(links, onLink, onLink, "eth0")
@@ -277,6 +279,50 @@ func TestSeedLinkCountsADefaultRouteWithNoGateway(t *testing.T) {
 	}
 	if len(gws) != 0 {
 		t.Errorf("gateways = %+v, want none", gws)
+	}
+}
+
+// A static address takes its default route from a gateway, and the model has
+// no route through a device alone, so a seed whose default route names no
+// gateway would lose it: both seeds refuse the link, naming the family.
+func TestSeedRefusesAStaticAddressWithADefaultRouteThatNamesNoGateway(t *testing.T) {
+	t.Parallel()
+	static4 := network.Link{Name: "eth0", Kind: "ethernet", MTU: 1500, Addresses: []string{"203.0.113.10/24"}}
+	static6 := network.Link{Name: "eth0", Kind: "ethernet", MTU: 1500, Addresses: []string{"2001:db8::10/64"}}
+	onLink := map[string]netip.Addr{"eth0": {}}
+	named := map[string]netip.Addr{"eth0": netip.MustParseAddr("203.0.113.1")}
+	for _, c := range []struct {
+		name   string
+		link   network.Link
+		v4, v6 map[string]netip.Addr
+		want   string
+	}{
+		{"IPv4", static4, onLink, nil, "eth0 has a static IPv4 address and a default route with no gateway"},
+		{"IPv6", static6, nil, onLink, "eth0 has a static IPv6 address and a default route with no gateway"},
+		{"IPv4 with IPv6 routed through a router", static4, onLink, map[string]netip.Addr{"eth0": netip.MustParseAddr("fe80::1")},
+			"eth0 has a static IPv4 address and a default route with no gateway"},
+		{"IPv4 with its gateway", static4, named, nil, ""},
+		{"IPv4 with no default route at all", static4, nil, nil, ""},
+		{"a default route on another link", static4, map[string]netip.Addr{"eth1": {}}, nil, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			links := []network.Link{c.link}
+			_, _, _, errLink := seedLink(links, c.v4, c.v6, "eth0")
+			cfg, errConfig := seedConfig(links, c.v4, c.v6)
+			if c.want == "" {
+				if errLink != nil || errConfig != nil {
+					t.Errorf("seedLink: %v, seedConfig: %v; want both to seed it", errLink, errConfig)
+				}
+				return
+			}
+			if errLink == nil || !strings.Contains(errLink.Error(), c.want) {
+				t.Errorf("seedLink: %v, want it to refuse with %q", errLink, c.want)
+			}
+			if errConfig == nil || !strings.Contains(errConfig.Error(), c.want) || cfg != nil {
+				t.Errorf("seedConfig: %+v, %v, want it to refuse with %q", cfg, errConfig, c.want)
+			}
+		})
 	}
 }
 
