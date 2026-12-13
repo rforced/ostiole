@@ -53,7 +53,9 @@ type probeFake struct {
 	gates map[string]bool
 	sets  map[string]bool
 	err   error
-	asked []string
+	// errFor fails the read of one alias's gate.
+	errFor map[string]error
+	asked  []string
 }
 
 func (p *probeFake) GateLoaded(_ context.Context, alias string) (bool, error) {
@@ -62,6 +64,9 @@ func (p *probeFake) GateLoaded(_ context.Context, alias string) (bool, error) {
 	p.asked = append(p.asked, alias)
 	if p.err != nil {
 		return false, p.err
+	}
+	if err := p.errFor[alias]; err != nil {
+		return false, err
 	}
 	return p.gates[alias], nil
 }
@@ -534,6 +539,26 @@ func TestAFailedPushMarksOnlyGatesThatAreThere(t *testing.T) {
 		saveLists(t, r.Cache, x, map[string][]string{x.Entries[0]: {"192.0.2.0/24"}})
 	}
 	r.Probe = &probeFake{sets: map[string]bool{"alias_a_ready": false}}
+	sets.errs = []error{errors.New("nft: Error: refused")}
+	r.Push(context.Background())
+	for _, st := range r.Cache.Statuses(cfg) {
+		if want := st.Alias == "b"; st.NotLoaded != want {
+			t.Errorf("%s: notLoaded %v, want %v", st.Alias, st.NotLoaded, want)
+		}
+	}
+}
+
+// A gate that cannot be read says nothing of its list, and the look goes on
+// to the next.
+func TestAFailedPushLooksPastAGateItCannotRead(t *testing.T) {
+	t.Parallel()
+	a, b := urlAlias("a", "http://example.invalid/a"), urlAlias("b", "http://example.invalid/b")
+	cfg := config(a, b)
+	r, sets := passRefresher(t, cfg)
+	for _, x := range []model.Alias{a, b} {
+		saveLists(t, r.Cache, x, map[string][]string{x.Entries[0]: {"192.0.2.0/24"}})
+	}
+	r.Probe = &probeFake{errFor: map[string]error{"a": errors.New("nft: Error: busy")}}
 	sets.errs = []error{errors.New("nft: Error: refused")}
 	r.Push(context.Background())
 	for _, st := range r.Cache.Statuses(cfg) {
