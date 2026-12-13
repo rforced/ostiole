@@ -326,11 +326,20 @@ func TestAConfirmWithoutATimerFinishesOnlyWhenNoManagerWasReplaced(t *testing.T)
 			want:   "no revert timer was armed; nothing to confirm",
 		},
 		{
-			name:   "a manager was replaced, networkd active",
-			active: map[string]bool{install.NetworkdUnit: true},
+			name:     "a manager was replaced, networkd active",
+			active:   map[string]bool{install.NetworkdUnit: true},
+			record:   &install.TakeoverRecord{Managers: []string{"NetworkManager"}, Remove: []string{"network-manager", "nm-tools"}},
+			tty:      true,
+			want:     "so the handover is kept",
+			finishes: true,
+			closes:   true,
+		},
+		{
+			name:   "a manager was replaced and runs again",
+			active: map[string]bool{install.NetworkdUnit: true, "NetworkManager.service": true},
 			record: &install.TakeoverRecord{Managers: []string{"NetworkManager"}, Remove: []string{"network-manager", "nm-tools"}},
 			tty:    true,
-			want:   "no revert timer was armed; nothing to confirm",
+			want:   "NetworkManager is running again, so network-manager nm-tools stays",
 		},
 		{
 			name:   "no takeover record, networkd active",

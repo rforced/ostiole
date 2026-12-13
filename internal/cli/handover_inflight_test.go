@@ -265,3 +265,81 @@ func TestFinishInstallRemovesWhenTheHandoverHolds(t *testing.T) {
 		t.Errorf("record = %+v, want the list cleared", rec)
 	}
 }
+
+func TestConfirmHandoverAfterDroppedTimer(t *testing.T) {
+	t.Run("networkd holds the network", func(t *testing.T) {
+		asTerminal(t, false)
+		w := &handoverWorld{active: map[string]bool{install.NetworkdUnit: true}}
+		g := handoverRouter(t, w)
+		cmd, out := handoverCmd()
+		if err := confirmHandover(cmd, g); err != nil {
+			t.Fatal(err)
+		}
+		text := out.String()
+		if !strings.Contains(text, "no revert timer was armed") || !strings.Contains(text, "handover is kept") {
+			t.Errorf("output = %q, want kept-handover line", text)
+		}
+		if !strings.Contains(text, "web UI") {
+			t.Errorf("output = %q, want setup closing", text)
+		}
+		if len(w.started) != 1 || w.started[0] != install.FinishUnit {
+			t.Errorf("started %v, want %s", w.started, install.FinishUnit)
+		}
+	})
+
+	t.Run("old manager running again", func(t *testing.T) {
+		asTerminal(t, false)
+		w := &handoverWorld{active: map[string]bool{install.NetworkdUnit: true, "NetworkManager.service": true}}
+		g := handoverRouter(t, w)
+		cmd, out := handoverCmd()
+		if err := confirmHandover(cmd, g); err != nil {
+			t.Fatal(err)
+		}
+		text := out.String()
+		if !strings.Contains(text, "NetworkManager") || !strings.Contains(text, "network-manager nm-tools stays") {
+			t.Errorf("output = %q, want stays message", text)
+		}
+		if strings.Contains(text, "web UI") {
+			t.Errorf("output = %q, must not print setup closing", text)
+		}
+		if len(w.started) != 0 {
+			t.Errorf("started %v, want nothing started", w.started)
+		}
+	})
+
+	t.Run("networkd stopped", func(t *testing.T) {
+		asTerminal(t, false)
+		w := &handoverWorld{active: map[string]bool{}}
+		g := handoverRouter(t, w)
+		cmd, out := handoverCmd()
+		if err := confirmHandover(cmd, g); err != nil {
+			t.Fatal(err)
+		}
+		text := out.String()
+		if !strings.Contains(text, "systemd-networkd does not have the network, so network-manager nm-tools stays") {
+			t.Errorf("output = %q, want stays message", text)
+		}
+		if len(w.started) != 0 {
+			t.Errorf("started %v, want nothing started", w.started)
+		}
+	})
+
+	t.Run("empty remove list", func(t *testing.T) {
+		asTerminal(t, false)
+		w := &handoverWorld{active: map[string]bool{install.NetworkdUnit: true}}
+		g := handoverRouter(t, w)
+		if err := install.SaveTakeoverRecord(g.configDir, install.TakeoverRecord{Managers: []string{"NetworkManager"}}); err != nil {
+			t.Fatal(err)
+		}
+		cmd, out := handoverCmd()
+		if err := confirmHandover(cmd, g); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "no revert timer was armed; nothing to confirm") {
+			t.Errorf("output = %q, want nothing to confirm", out)
+		}
+		if len(w.started) != 0 {
+			t.Errorf("started %v, want nothing started", w.started)
+		}
+	})
+}

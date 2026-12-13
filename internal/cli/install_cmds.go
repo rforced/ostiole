@@ -1088,15 +1088,26 @@ func confirmHandover(cmd *cobra.Command, g *globals) error {
 		if err != nil {
 			return err
 		}
-		if rec == nil || restoresAddressing(rec.Managers) || len(rec.Remove) == 0 {
+		switch {
+		case rec == nil || len(rec.Remove) == 0:
 			fmt.Fprintln(out, "no revert timer was armed; nothing to confirm")
 			return nil
-		}
-		if !host.NetworkdRuns(ctx, handoverSystemctl) {
+		case !restoresAddressing(rec.Managers):
+			if !host.NetworkdRuns(ctx, handoverSystemctl) {
+				fmt.Fprintf(out, "systemd-networkd does not have the network, so %s stays\n", strings.Join(rec.Remove, " "))
+				return nil
+			}
+			fmt.Fprintln(out, "no revert timer was armed: no other network manager was replaced")
+		case !install.HandoverHolds(ctx, handoverSystemctl, addressingManagers(rec.Managers)):
+			if back := install.RunningManagers(ctx, handoverSystemctl, addressingManagers(rec.Managers)); len(back) > 0 {
+				fmt.Fprintf(out, "%s is running again, so %s stays\n", strings.Join(back, ", "), strings.Join(rec.Remove, " "))
+				return nil
+			}
 			fmt.Fprintf(out, "systemd-networkd does not have the network, so %s stays\n", strings.Join(rec.Remove, " "))
 			return nil
+		default:
+			fmt.Fprintln(out, "no revert timer was armed (a reboot or a stop dropped it); systemd-networkd holds the network, so the handover is kept")
 		}
-		fmt.Fprintln(out, "no revert timer was armed: no other network manager was replaced")
 	default:
 		fmt.Fprintln(out, "confirmed: systemd-networkd stays in charge; revert timer disarmed")
 	}
