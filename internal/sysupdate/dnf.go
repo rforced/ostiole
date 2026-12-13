@@ -87,9 +87,26 @@ func (dnf) markOwn(pkgs []Package, ids []string) []Package {
 // the skip turned off. Neither runner gives dnf a terminal, so a key it would
 // ask to import fails at once: one a check cannot import is a repository it
 // cannot read.
+//
+// Only a repository that is enabled is asked: --repo turns on one the owner
+// turned off, and one whose file is gone always fails.
 func (d dnf) unreadable(ctx context.Context, run Runner, ids []string) ([]string, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	enabled, err := d.enabled(ctx, run)
+	switch {
+	case ctx.Err() != nil:
+		return nil, fmt.Errorf("dnf repolist: %w", ctx.Err())
+	case err != nil:
+		slog.Warn("dnf could not list its enabled repositories, so the ones Ostiole added are not asked whether they can be read", "err", err)
+		return nil, nil
+	}
 	var bad []string
 	for _, id := range ids {
+		if !enabled[id] {
+			continue
+		}
 		_, err := run.Run(ctx, d.Name(), "-q", noCountme, "--repo="+id, "--setopt="+id+".skip_if_unavailable=0", "--refresh", "makecache")
 		switch {
 		case ctx.Err() != nil:
@@ -99,6 +116,23 @@ func (d dnf) unreadable(ctx context.Context, run Runner, ids []string) ([]string
 		}
 	}
 	return bad, nil
+}
+
+// enabled is the set of repository ids dnf has turned on. repolist reads the
+// repository files only, never their metadata. The header's first word is
+// "repo", which names no repository Ostiole adds.
+func (d dnf) enabled(ctx context.Context, run Runner) (map[string]bool, error) {
+	out, err := run.Run(ctx, d.Name(), "-q", noCountme, "repolist", "--enabled")
+	if err != nil {
+		return nil, err
+	}
+	ids := map[string]bool{}
+	for line := range strings.Lines(string(out)) {
+		if f := strings.Fields(line); len(f) > 0 {
+			ids[f[0]] = true
+		}
+	}
+	return ids, nil
 }
 
 func (dnf) ownExcludes(ids []string) []string {

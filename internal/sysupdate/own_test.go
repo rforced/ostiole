@@ -127,13 +127,20 @@ func TestStatusNamesTheOwnRepositoriesAndNeverNull(t *testing.T) {
 const (
 	dnfRefresh  = "dnf -q --setopt=*.countme=0 --refresh check-update"
 	dnfSecurity = "dnf -q --setopt=*.countme=0 --cacheonly check-update --security"
+	dnfRepolist = "dnf -q --setopt=*.countme=0 repolist --enabled"
 )
+
+// bothEnabled is repolist on a router with both repositories turned on.
+const bothEnabled = "repo id                    repo name\n" +
+	"baseos                     Rocky Linux 10 - BaseOS\n" +
+	"elrepo                     ELRepo.org Community Enterprise Linux Repository - el10\n" +
+	"ostiole-tailscale          Tailscale stable\n"
 
 // The dnf listings behind these are made up from the shapes the plan
 // describes. Every probe works unless a test makes it fail.
 func dnfOwn(refresh, security string) *fakeRunner {
 	run := &fakeRunner{
-		out:  map[string]string{dnfRefresh: refresh, dnfSecurity: security},
+		out:  map[string]string{dnfRefresh: refresh, dnfSecurity: security, dnfRepolist: bothEnabled},
 		code: map[string]int{},
 	}
 	if refresh != "" {
@@ -253,6 +260,46 @@ func TestDNFNotesARepositoryWhoseProbeFails(t *testing.T) {
 		}
 		if run.ranMatching("makecache", "-y") {
 			t.Errorf("%s: a probe would import a key unasked:\n%s", tc.name, run.transcript())
+		}
+	}
+}
+
+// --repo turns on a repository the owner turned off, and one whose file is
+// gone always fails, so only what repolist calls enabled is asked. A repolist
+// that fails asks nothing rather than everything.
+func TestDNFAsksOnlyAnEnabledRepository(t *testing.T) {
+	t.Parallel()
+	both := []string{"ostiole-tailscale", "elrepo"}
+	for _, tc := range []struct {
+		name     string
+		repolist string
+		failed   bool
+		asked    []string
+	}{
+		{"both enabled", bothEnabled, false, both},
+		{"ELRepo turned off or gone", "repo id   repo name\nbaseos    BaseOS\nostiole-tailscale Tailscale stable\n", false, []string{"ostiole-tailscale"}},
+		{"neither enabled", "repo id   repo name\nbaseos    BaseOS\n", false, nil},
+		{"repolist fails", "", true, nil},
+	} {
+		run := dnfOwn(fixture(t, "dnf-check-update-own.txt"), fixture(t, "dnf-check-update-own-security.txt"))
+		run.out[dnfRepolist] = tc.repolist
+		if tc.failed {
+			run.code[dnfRepolist] = 1
+		}
+		for _, id := range both {
+			run.code[dnfProbe(id)] = 1
+		}
+		got, err := (dnf{}).checkOwn(t.Context(), run, both)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		for _, id := range both {
+			if asked := slices.Contains(run.calls, dnfProbe(id)); asked != slices.Contains(tc.asked, id) {
+				t.Errorf("%s: %s asked = %v:\n%s", tc.name, id, asked, run.transcript())
+			}
+		}
+		if wantNote := len(tc.asked) > 0; (got.Note != "") != wantNote {
+			t.Errorf("%s: note %q", tc.name, got.Note)
 		}
 	}
 }
