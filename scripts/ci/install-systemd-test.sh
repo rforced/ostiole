@@ -984,6 +984,76 @@ apt-get)
 	cp -p /tmp/tailscale.postinst /var/lib/dpkg/info/tailscale.postinst
 	tailscale_script install || { cat /tmp/tailscale-script.log; fail "the install did not recover once the package could configure"; }
 	[ "$(dpkg-query -W -f '${db:Status-Status}' tailscale)" = installed ] || fail "tailscale is not configured after the recovery"
+
+	# dpkg_cut kills dpkg while a maintainer script of tailscale runs, as a
+	# reboot does. dpkg then holds the package in a state it was cut short
+	# in, with its journal not applied, and apt refuses to work at all.
+	dpkg_cut() {
+		cut_script=/var/lib/dpkg/info/tailscale.$1
+		shift
+		cp -p "$cut_script" /tmp/tailscale.maint
+		printf '#!/bin/sh\nsleep 600\n' >"$cut_script"
+		setsid dpkg "$@" >/dev/null 2>&1 &
+		cut_pid=$!
+		n=0
+		while [ -z "$(ls -A /var/lib/dpkg/updates)" ] && [ "$n" -lt 30 ]; do
+			sleep 1
+			n=$((n + 1))
+		done
+		sleep 2
+		kill -s KILL -- "-$cut_pid"
+		wait "$cut_pid" 2>/dev/null || true
+		cp -p /tmp/tailscale.maint "$cut_script"
+		[ -n "$(ls -A /var/lib/dpkg/updates)" ] || fail "dpkg left no journal behind, so it was not cut short"
+	}
+	tailscale_state() { dpkg-query -W -f '${db:Status-Status}' tailscale 2>/dev/null || echo none; }
+
+	step "an install waits for dpkg's lock, then finishes a package a reboot cut short"
+	command -v perl >/dev/null 2>&1 || pkg_install perl-base
+	half_configured
+	dpkg_cut postinst --configure tailscale
+	[ "$(tailscale_state)" = half-configured ] || fail "tailscale is $(tailscale_state), want half-configured"
+	# Another run of dpkg's, as a held fcntl lock: dpkg does not wait for it,
+	# and flock(1) cannot take one. It lets go after 15 seconds.
+	rm -f /tmp/dpkg-lock-held
+	perl -e 'use Fcntl; sysopen(F, "/var/lib/dpkg/lock-frontend", O_RDWR | O_CREAT) or die "open: $!";
+		my $l = pack("s s x4 q q l x4", F_WRLCK, 0, 0, 0, 0);
+		fcntl(F, F_SETLK, $l) or die "lock: $!";
+		print "held\n"; $| = 1; sleep 15' >/tmp/dpkg-lock-held &
+	lock_pid=$!
+	n=0
+	while [ ! -s /tmp/dpkg-lock-held ] && [ "$n" -lt 10 ]; do
+		sleep 1
+		n=$((n + 1))
+	done
+	[ -s /tmp/dpkg-lock-held ] || fail "could not hold dpkg's lock"
+	tailscale_script install || { cat /tmp/tailscale-script.log; fail "the install did not wait for dpkg's lock"; }
+	wait "$lock_pid" || true
+	[ "$(tailscale_state)" = installed ] || fail "tailscale is $(tailscale_state) after the install, want installed"
+
+	step "an install and a removal finish a package whose removal a reboot cut short"
+	dpkg_cut postrm --remove tailscale
+	[ "$(tailscale_state)" = half-installed ] || fail "tailscale is $(tailscale_state), want half-installed"
+	hash -r
+	! PATH="$PATH:/usr/sbin:/sbin" command -v tailscaled >/dev/null 2>&1 || fail "tailscaled is still on the router after a cut removal"
+	tailscale_script install || { cat /tmp/tailscale-script.log; fail "the install did not finish a package that was half removed"; }
+	[ "$(tailscale_state)" = installed ] || fail "tailscale is $(tailscale_state) after the install, want installed"
+	dpkg_cut postrm --remove tailscale
+	tailscale_script remove || { cat /tmp/tailscale-script.log; fail "the removal did not finish a package that was half removed"; }
+	[ "$(tailscale_state)" = none ] || fail "tailscale is $(tailscale_state) after the removal, want none"
+	tailscale_script install || { cat /tmp/tailscale-script.log; fail "the install after a finished removal failed"; }
+
+	step "a removed package that kept its files does not stop an install beside a tailscaled put there by hand"
+	DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq tailscale >/dev/null 2>&1 || fail "could not remove tailscale and keep its configuration"
+	[ "$(tailscale_state)" = config-files ] || fail "tailscale is $(tailscale_state), want config-files"
+	printf '#!/bin/sh\nexit 0\n' >/usr/local/bin/tailscaled
+	chmod +x /usr/local/bin/tailscaled
+	hash -r
+	tailscale_script install || { cat /tmp/tailscale-script.log; fail "the install refused a tailscaled put there by hand because dpkg kept the old configuration"; }
+	rm -f /usr/local/bin/tailscaled
+	hash -r
+	tailscale_script install || { cat /tmp/tailscale-script.log; fail "the install after the hand-made tailscaled went failed"; }
+	[ "$(tailscale_state)" = installed ] || fail "tailscale is $(tailscale_state) after the install, want installed"
 	;;
 esac
 

@@ -980,16 +980,44 @@ tailscale_from_own_repo() {
 	esac
 }
 
-# tailscale_apt_settle finishes a dpkg run a reboot cut short, so that a
-# repeated install does not report success over a half-configured package.
-# The dpkg lock is waited for through apt, which dpkg itself does not do.
+# tailscale_dpkg_pending says dpkg holds tailscale in a state a run was cut
+# short in. A package in config-files is gone and has nothing to configure.
+tailscale_dpkg_pending() {
+	ts_state="$(dpkg-query -W -f '${db:Status-Status}' tailscale 2>/dev/null)" || ts_state=""
+	case "$ts_state" in '' | not-installed | installed | config-files) return 1 ;; esac
+	return 0
+}
+
+# tailscale_dpkg_clear runs `dpkg --configure -a` while the package is held
+# in such a state: until it has run, apt refuses everything with "dpkg was
+# interrupted". dpkg does not wait for its lock, and its lock is an fcntl
+# one that flock(1) cannot wait for, so a held lock is tried again for about
+# two minutes. A run that fails otherwise is left to what follows.
+tailscale_dpkg_clear() {
+	tailscale_dpkg_pending || return 0
+	ts_waited=0
+	while :; do
+		ts_rc=0
+		DEBIAN_FRONTEND=noninteractive LC_ALL=C dpkg --configure -a >&2 2>"$TMP/dpkg.err" || ts_rc=$?
+		cat "$TMP/dpkg.err" >&2
+		[ "$ts_rc" -ne 0 ] || return 0
+		grep -q ' locked by ' "$TMP/dpkg.err" && [ "$ts_waited" -lt 120 ] || return 1
+		sleep 5
+		ts_waited=$((ts_waited + 5))
+	done
+}
+
+# tailscale_apt_settle finishes a dpkg run a reboot cut short, so that
+# apt can work again and a repeated install does not report success over a
+# half-configured package. A package that is not on the router (a removal
+# or an unpack that was cut short) is left to the install or removal that
+# follows, which dpkg can now do; one that is here must end up configured.
 tailscale_apt_settle() {
-	ts_state="$(dpkg-query -W -f '${db:Status-Status}' tailscale 2>/dev/null)" || ts_state=""
-	case "$ts_state" in '' | not-installed | installed) return 0 ;; esac
-	DEBIAN_FRONTEND=noninteractive dpkg --configure -a >&2 || true
+	tailscale_dpkg_clear || true
+	tailscale_dpkg_pending || return 0
+	tailscale_here || return 0
 	tailscale_apt install -f -y -q >&2 || true
-	ts_state="$(dpkg-query -W -f '${db:Status-Status}' tailscale 2>/dev/null)" || ts_state=""
-	[ "$ts_state" != installed ] || return 0
+	tailscale_dpkg_pending || return 0
 	echo "tailscale is $ts_state, and dpkg could not finish configuring it" >&2
 	return 1
 }
@@ -1002,10 +1030,10 @@ tailscale_apt_settle() {
 # the key=value lines the daemon reads.
 tailscale_install() {
 	tailscale_mask || { echo "could not mask tailscaled.service" >&2; return 1; }
+	if [ "$MANAGER" = apt-get ]; then
+		tailscale_apt_settle || { tailscale_unmask; return 1; }
+	fi
 	if tailscale_here; then
-		if [ "$MANAGER" = apt-get ]; then
-			tailscale_apt_settle || return 1
-		fi
 		pkg_explicit tailscale
 		tailscale_report
 		return 0
@@ -1022,7 +1050,11 @@ tailscale_install() {
 	tailscale_repo_write || { tailscale_install_failed; return 1; }
 	case "$MANAGER" in
 	apt-get)
-		{ tailscale_apt update -qq && tailscale_apt install -y -q tailscale; } >&2 ||
+		# A package dpkg knows with no tailscaled on the router is one an unpack
+		# or a removal was cut short on, which apt calls installed and leaves.
+		set -- install -y -q
+		! tailscale_known tailscale || set -- "$@" --reinstall
+		{ tailscale_apt update -qq && tailscale_apt "$@" tailscale; } >&2 ||
 			{ tailscale_install_failed; return 1; }
 		;;
 	dnf)
@@ -1057,9 +1089,17 @@ tailscale_install() {
 # repository. The mask stays: the caller deletes the node's unit and lifts
 # it.
 tailscale_remove() {
+	[ "$MANAGER" != apt-get ] || tailscale_dpkg_clear || true
 	if tailscale_known tailscale; then
 		case "$MANAGER" in
-		apt-get) tailscale_apt remove --purge -y -q tailscale >&2 || return 1 ;;
+		apt-get)
+			tailscale_apt remove --purge -y -q tailscale >&2 || return 1
+			# A removal that was cut short takes two passes: apt removes the
+			# package, and only the next purges what it left.
+			if [ "$(dpkg-query -W -f '${db:Status-Status}' tailscale 2>/dev/null)" = config-files ]; then
+				tailscale_apt remove --purge -y -q tailscale >&2 || return 1
+			fi
+			;;
 		dnf) pkg_dnf -y remove tailscale >&2 || return 1 ;;
 		pacman) pacman -Rns --noconfirm tailscale >&2 || return 1 ;;
 		esac
