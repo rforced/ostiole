@@ -1208,7 +1208,7 @@ func (a *api) starter(w http.ResponseWriter, r *http.Request) error {
 	}
 	// How sshd lets people in now is what the first configuration keeps:
 	// the wizard is not the place to discover that SSH stopped working.
-	passwords, _ := sshd.System{}.State(r.Context())
+	ssh := sshd.System{}.Read(r.Context())
 	cfg := model.Starter(model.StarterOptions{
 		Hostname:          req.Hostname,
 		LAN:               req.LAN,
@@ -1216,7 +1216,8 @@ func (a *api) starter(w http.ResponseWriter, r *http.Request) error {
 		WAN:               req.WAN,
 		ManagementFromWAN: req.ManagementFromWAN,
 		Services:          req.Services,
-		SSHPasswords:      passwords,
+		SSHPort:           ssh.Port(),
+		SSHPasswords:      ssh.Passwords,
 		WebPort:           uiPort(r),
 	})
 	if err := cfg.Validate(); err != nil {
@@ -1246,14 +1247,15 @@ func (a *api) starterSingle(w http.ResponseWriter, r *http.Request, req starterR
 	if err != nil {
 		return &badRequest{err}
 	}
-	passwords, _ := sshd.System{}.State(r.Context())
+	ssh := sshd.System{}.Read(r.Context())
 	cfg, err := model.StarterSingle(model.SingleOptions{
 		Hostname:          req.Hostname,
 		Interface:         *link.Interface,
 		Gateways:          link.Gateways,
 		Routed:            &link.Routed,
 		WebPort:           uiPort(r),
-		SSHPasswords:      passwords,
+		SSHPort:           ssh.Port(),
+		SSHPasswords:      ssh.Passwords,
 		DNSServers:        req.DNSServers,
 		ManagementSources: req.ManagementSources,
 	})

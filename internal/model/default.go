@@ -14,6 +14,9 @@ import (
 // leaves 443 to the reverse proxy.
 const DefaultWebPort = 9443
 
+// DefaultSSHPort is where SSH listens unless told otherwise.
+const DefaultSSHPort = 22
+
 // StarterOptions parameterise Starter.
 type StarterOptions struct {
 	Hostname   string
@@ -23,6 +26,9 @@ type StarterOptions struct {
 	// WebPort is where the web UI listens, which the anti-lockout rule
 	// opens; zero means DefaultWebPort.
 	WebPort uint16
+	// SSHPort is where SSH listens, which the anti-lockout rule opens;
+	// zero means DefaultSSHPort.
+	SSHPort uint16
 	// ManagementFromWAN turns the wan zone's anti-lockout on, for a router
 	// administered over its public side. It is the same switch the zone
 	// carries, so it is taken back the same way: untick anti-lockout on
@@ -41,20 +47,24 @@ type StarterOptions struct {
 
 // Starter returns a sane first configuration: a lan zone with anti-lockout
 // and an allow-all rule, an external wan zone with DHCP, automatic outbound
-// NAT, and management on the web UI's port and 22. With management from the
-// WAN it also holds new connections to those ports to the connection flood
+// NAT, and management on the web UI's and SSH's ports. With management from
+// the WAN it also holds new connections to those ports to the connection flood
 // limit. It is what `ostiole init` writes.
 func Starter(o StarterOptions) *Config {
 	web := o.WebPort
 	if web == 0 {
 		web = DefaultWebPort
 	}
+	ssh := o.SSHPort
+	if ssh == 0 {
+		ssh = DefaultSSHPort
+	}
 	cfg := &Config{
 		Version: SchemaVersion,
 		System: System{
 			Hostname:   o.Hostname,
 			Timezone:   timezone.Default,
-			Management: Management{WebPort: web, SSHPort: 22, SSHPasswords: o.SSHPasswords},
+			Management: Management{WebPort: web, SSHPort: ssh, SSHPasswords: o.SSHPasswords},
 		},
 		Zones: []Zone{
 			{Name: "wan", Description: "Internet", External: true, AntiLockout: AntiLockout{Enabled: o.ManagementFromWAN}},
@@ -138,6 +148,8 @@ type SingleOptions struct {
 	Gateways []Gateway
 	// WebPort is where the web UI listens; zero means DefaultWebPort.
 	WebPort uint16
+	// SSHPort is where SSH listens; zero means DefaultSSHPort.
+	SSHPort uint16
 	// SSHPasswords allows a password at the SSH prompt, as Starter's does.
 	SSHPasswords bool
 	// Routed says in which families the link has a default route, as the
@@ -172,6 +184,10 @@ func StarterSingle(o SingleOptions) (*Config, error) {
 	if web == 0 {
 		web = DefaultWebPort
 	}
+	ssh := o.SSHPort
+	if ssh == 0 {
+		ssh = DefaultSSHPort
+	}
 	in.Zone, in.Description, in.Enabled, in.BlockPrivate = "wan", "", true, false
 	gateways := slices.Clone(o.Gateways)
 	if len(gateways) == 0 {
@@ -198,7 +214,7 @@ func StarterSingle(o SingleOptions) (*Config, error) {
 		System: System{
 			Hostname:   o.Hostname,
 			Timezone:   timezone.Default,
-			Management: Management{WebPort: web, SSHPort: 22, SSHPasswords: o.SSHPasswords},
+			Management: Management{WebPort: web, SSHPort: ssh, SSHPasswords: o.SSHPasswords},
 			DNSServers: servers,
 		},
 		Zones: []Zone{{

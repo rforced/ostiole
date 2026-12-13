@@ -147,6 +147,8 @@ Options:
 - `--fresh` starts without the configuration a previous uninstall kept and leaves its `.bak` files
   alone.
 - `--listen :8443` serves the web UI on another port. The default is 9443.
+- `--ssh-port 2222` opens SSH on that port until the first apply. By default it opens the ports
+  sshd listens on and the port of the SSH session you install from.
 - `--timezone Europe/Berlin` sets the time zone. The default is UTC. `--timezone -` leaves it as
   it is.
 - `OSTIOLE_VERSION=v1.6.1` pins a release: `curl -fsSL … | sudo OSTIOLE_VERSION=v1.6.1 sh`

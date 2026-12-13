@@ -7,7 +7,7 @@
 #
 # Flags: --yes, --dry-run, --with-openvpn, --with-wireless, --with-proxy,
 #        --keep <package> (repeatable), --no-verify, --fresh.
-# Anything else is passed to `ostiole install` (--listen, --timezone).
+# Anything else is passed to `ostiole install` (--listen, --ssh-port, --timezone).
 #
 # Environment: OSTIOLE_VERSION pins a version; OSTIOLE_BASE_URL downloads
 # from somewhere other than the GitHub release; OSTIOLE_NO_INSTALL=1 only

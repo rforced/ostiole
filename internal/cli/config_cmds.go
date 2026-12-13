@@ -89,6 +89,9 @@ func readConfigFile(path string) (*model.Config, error) {
 // replace it.
 var singleSeed = server.SeedSingleLink
 
+// hostSSHD reads the router's sshd configuration. Tests replace it.
+var hostSSHD = sshd.System{}
+
 // allowLockoutHelp is what --allow-lockout says on each command that has it.
 const allowLockoutHelp = "go on when the management sources may cut off your SSH session, or when this shell cannot tell where the session comes from"
 
@@ -221,30 +224,34 @@ func environValue(raw []byte, name string, truncated bool) string {
 	return ""
 }
 
-// parseSSHConnection reads the client and server addresses from the four
-// fields of $SSH_CONNECTION: the client's address and port, the server's
-// address and port. A link-local address keeps the zone sshd wrote, the
-// interface the session came in on.
-func parseSSHConnection(v string) (client, server netip.Addr, ok bool) {
+// parseSSHConnection reads the client address, server address, and server port
+// from the four fields of $SSH_CONNECTION: the client's address and port, the
+// server's address and port. A link-local address keeps the zone sshd wrote,
+// the interface the session came in on.
+func parseSSHConnection(v string) (client, server netip.Addr, port uint16, ok bool) {
 	f := strings.Fields(v)
 	if len(f) != 4 {
-		return netip.Addr{}, netip.Addr{}, false
+		return netip.Addr{}, netip.Addr{}, 0, false
 	}
 	c, err := netip.ParseAddr(f[0])
 	if err != nil {
-		return netip.Addr{}, netip.Addr{}, false
+		return netip.Addr{}, netip.Addr{}, 0, false
 	}
 	s, err := netip.ParseAddr(f[2])
 	if err != nil {
-		return netip.Addr{}, netip.Addr{}, false
+		return netip.Addr{}, netip.Addr{}, 0, false
 	}
-	return c.Unmap(), s.Unmap(), true
+	if n, err := strconv.ParseUint(f[3], 10, 16); err == nil && n > 0 {
+		port = uint16(n)
+	}
+	return c.Unmap(), s.Unmap(), port, true
 }
 
 // sshFinding is what the shell can tell of the SSH session it runs in.
 type sshFinding struct {
-	// client and server are the session's addresses when found.
+	// client, server and port are the session's addresses and server port when found.
 	client, server netip.Addr
+	port           uint16
 	found          bool
 	// unsure is why the shell cannot tell, when it may be in a session it
 	// cannot name.
@@ -267,14 +274,14 @@ type sshFinding struct {
 // sudo, which runs the command on a pseudo-terminal of its own.
 func findSSHSession() sshFinding {
 	holder := os.Getpid()
-	client, server, ok := parseSSHConnection(os.Getenv("SSH_CONNECTION"))
+	client, server, port, ok := parseSSHConnection(os.Getenv("SSH_CONNECTION"))
 	if !ok {
 		pid := procParent(os.Getpid())
 		for range sshAncestors {
 			if pid <= 1 {
 				break
 			}
-			if client, server, ok = parseSSHConnection(procVar(pid, "SSH_CONNECTION")); ok {
+			if client, server, port, ok = parseSSHConnection(procVar(pid, "SSH_CONNECTION")); ok {
 				holder = pid
 				break
 			}
@@ -283,7 +290,7 @@ func findSSHSession() sshFinding {
 	}
 	switch {
 	case ok && underSSHD(holder):
-		return sshFinding{client: client, server: server, found: true}
+		return sshFinding{client: client, server: server, port: port, found: true}
 	case ok:
 		return sshFinding{unsure: "the SSH_CONNECTION it can see has no SSH login above it, as in tmux, screen or mosh"}
 	case pseudoTerminal(procTerminal(os.Getpid())) && !atConsole():
@@ -434,13 +441,38 @@ session comes from (tmux, screen, mosh, run0), unless --allow-lockout is given.`
 			if st.Exists() && !force {
 				return fmt.Errorf("%s already has a configuration (use --force to overwrite)", st.Dir)
 			}
-			// How sshd lets people in now is what a first configuration
-			// keeps, unless the flag says otherwise.
-			if !cmd.Flags().Changed("ssh-passwords") {
-				opts.SSHPasswords, _ = sshd.System{}.State(cmd.Context())
-			}
 			// The anti-lockout rule opens the port the UI really listens on.
 			opts.WebPort = listenPortOf(installedListen())
+			// How sshd lets people in now is what a first configuration
+			// keeps, unless the flags say otherwise.
+			var closedSSHPorts []uint16
+			var sshPortNote string
+			readPass, readPort := !cmd.Flags().Changed("ssh-passwords"), !cmd.Flags().Changed("ssh-port")
+			if readPass || readPort {
+				info := hostSSHD.Read(cmd.Context())
+				if readPass {
+					opts.SSHPasswords = info.Passwords
+				}
+				if readPort {
+					var session uint16
+					if s := findSSHSession(); s.found {
+						session = s.port
+					}
+					switch {
+					case !info.Readable && session != 0:
+						opts.SSHPort = session
+						sshPortNote = fmt.Sprintf("could not read sshd's ports; keeping SSH on %d, the port this session came in on", session)
+					case !info.Readable:
+						opts.SSHPort = model.DefaultSSHPort
+						sshPortNote = fmt.Sprintf("could not read sshd's ports; assuming %d (use --ssh-port to set it)", model.DefaultSSHPort)
+					default:
+						opts.SSHPort, closedSSHPorts = pickSSHPort(info.Ports, session)
+						if session != 0 && !slices.Contains(info.Ports, session) {
+							sshPortNote = fmt.Sprintf("this session came in on port %d, which sshd's configuration does not list; keeping %d (pass --ssh-port %d to keep the session's port)", session, opts.SSHPort, session)
+						}
+					}
+				}
+			}
 			var cfg *model.Config
 			if single {
 				if cfg, err = initSingleConfig(opts, dnsServers, sources); err != nil {
@@ -463,6 +495,13 @@ session comes from (tmux, screen, mosh, run0), unless --allow-lockout is given.`
 			}
 			g.audit().Add(audit.Event{Action: audit.Init, By: by})
 			fmt.Fprintf(cmd.OutOrStdout(), "wrote %s\n", st.Dir)
+			if sshPortNote != "" {
+				fmt.Fprintln(cmd.ErrOrStderr(), sshPortNote)
+			}
+			if len(closedSSHPorts) > 0 {
+				fmt.Fprintf(cmd.OutOrStdout(), "SSH stays open on %d only; the next apply or a reboot closes sshd's other ports (%s)\n",
+					opts.SSHPort, joinPorts(closedSSHPorts))
+			}
 			if single {
 				fmt.Fprint(cmd.OutOrStdout(), singleKept(cfg, len(dnsServers) > 0))
 			}
@@ -478,6 +517,7 @@ session comes from (tmux, screen, mosh, run0), unless --allow-lockout is given.`
 	f.BoolVar(&opts.ManagementFromWAN, "management-from-wan", false, "turn anti-lockout on for the wan zone, so the web UI and SSH answer on the public side (always on without --lan)")
 	f.BoolVar(&opts.Services, "services", false, "enable DHCP and DNS on the LAN (pool derived from the LAN address; needs --lan)")
 	f.BoolVar(&opts.SSHPasswords, "ssh-passwords", true, "allow password logins over SSH (default: as this router is set now)")
+	f.Uint16Var(&opts.SSHPort, "ssh-port", 0, "TCP port SSH listens on (default: sshd's port this session came in on, else 22, else sshd's first)")
 	f.StringSliceVar(&opts.DNSUpstreams, "dns-upstream", nil, "upstream resolvers for the DNS service (default Quad9, 9.9.9.9 and 149.112.112.112)")
 	f.StringSliceVar(&dnsServers, "dns-server", nil, "where the router's own lookups go, repeatable; without --lan only (default Quad9 in the family the link has, unencrypted)")
 	f.StringSliceVar(&sources, "management-source", nil, "limit the web UI and SSH to this address or network, repeatable; without --lan only (default any address; a list needs an address of yours that does not change)")
@@ -486,9 +526,39 @@ session comes from (tmux, screen, mosh, run0), unless --allow-lockout is given.`
 	return cmd
 }
 
+// pickSSHPort keeps, of the ports sshd listens on, the one this session
+// came in on, then 22, then the first.
+func pickSSHPort(ports []uint16, sessionPort uint16) (kept uint16, closed []uint16) {
+	switch {
+	case sessionPort != 0 && slices.Contains(ports, sessionPort):
+		kept = sessionPort
+	case len(ports) == 0 || slices.Contains(ports, model.DefaultSSHPort):
+		kept = model.DefaultSSHPort
+	default:
+		kept = ports[0]
+	}
+	for _, p := range ports {
+		if p != kept {
+			closed = append(closed, p)
+		}
+	}
+	return kept, closed
+}
+
+func joinPorts(ports []uint16) string {
+	s := make([]string, len(ports))
+	for i, p := range ports {
+		s[i] = strconv.Itoa(int(p))
+	}
+	return strings.Join(s, ", ")
+}
+
 // initIsSingle checks the flags of init against each other and says whether
 // they ask for a router with one interface.
 func initIsSingle(cmd *cobra.Command, o model.StarterOptions, dnsServers, sources []string) (bool, error) {
+	if cmd.Flags().Changed("ssh-port") && o.SSHPort == 0 {
+		return false, errors.New("--ssh-port must be 1-65535")
+	}
 	switch {
 	case o.LAN == "" && o.WAN == "":
 		return false, errors.New("--lan or --wan is required")
@@ -524,6 +594,7 @@ func initSingleConfig(o model.StarterOptions, dnsServers, sources []string) (*mo
 		Gateways:          seed.Gateways,
 		Routed:            &seed.Routed,
 		WebPort:           o.WebPort,
+		SSHPort:           o.SSHPort,
 		SSHPasswords:      o.SSHPasswords,
 		DNSServers:        dnsServers,
 		ManagementSources: sources,

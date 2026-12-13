@@ -19,12 +19,16 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 
 	"ostiole/internal/atomicfile"
+	"ostiole/internal/model"
 	"ostiole/internal/procgroup"
 )
 
@@ -226,21 +230,108 @@ func (s System) unit(ctx context.Context) string {
 // could be read at all. Unreadable — no sshd, or not root — answers true,
 // which is the value whose apply changes nothing.
 func (s System) State(ctx context.Context) (passwords, readable bool) {
+	out, ok := s.effective(ctx)
+	if !ok {
+		return true, false
+	}
+	return parsePasswords(out)
+}
+
+// Effective is what sshd reported about its password setting and ports.
+type Effective struct {
+	Passwords bool
+	Ports     []uint16
+	// Readable says the ports were read; without it Ports holds only 22.
+	Readable bool
+}
+
+// Port returns model.DefaultSSHPort when sshd listens on it among others,
+// otherwise the first port sshd listens on.
+func (e Effective) Port() uint16 {
+	if slices.Contains(e.Ports, model.DefaultSSHPort) || len(e.Ports) == 0 {
+		return model.DefaultSSHPort
+	}
+	return e.Ports[0]
+}
+
+// Read takes sshd's effective password setting and listening ports from one
+// dump of its configuration.
+func (s System) Read(ctx context.Context) Effective {
+	out, ok := s.effective(ctx)
+	if !ok {
+		return Effective{Passwords: true, Ports: []uint16{model.DefaultSSHPort}}
+	}
+	passwords, _ := parsePasswords(out)
+	ports, readable := parsePorts(out)
+	return Effective{Passwords: passwords, Ports: ports, Readable: readable}
+}
+
+func (s System) effective(ctx context.Context) ([]byte, bool) {
 	bin := s.binary()
 	if bin == "" {
-		return true, false
+		return nil, false
 	}
-	out, err := s.run(ctx, bin, "-T")
-	if err != nil {
-		return true, false
+	if out, err := s.run(ctx, bin, "-T"); err == nil {
+		return out, true
 	}
+	// Ubuntu's idle socket-activated sshd lacks /run/sshd and fails -T; -G
+	// (OpenSSH 9.3+) prints the same dump without host keys or privsep.
+	if out, err := s.run(ctx, bin, "-G"); err == nil {
+		return out, true
+	}
+	return nil, false
+}
+
+func parsePasswords(out []byte) (passwords, ok bool) {
 	for line := range strings.SplitSeq(string(out), "\n") {
-		key, value, ok := strings.Cut(strings.TrimSpace(line), " ")
-		if ok && strings.EqualFold(key, "passwordauthentication") {
+		key, value, cut := strings.Cut(strings.TrimSpace(line), " ")
+		if cut && strings.EqualFold(key, "passwordauthentication") {
 			return strings.TrimSpace(value) == "yes", true
 		}
 	}
 	return true, false
+}
+
+func parsePorts(out []byte) ([]uint16, bool) {
+	var listen, ports []uint16
+	add := func(dst *[]uint16, p uint16) {
+		if !slices.Contains(*dst, p) {
+			*dst = append(*dst, p)
+		}
+	}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		switch {
+		case strings.EqualFold(fields[0], "listenaddress"):
+			if _, raw, err := net.SplitHostPort(fields[1]); err == nil {
+				if p, ok := parsePort(raw); ok {
+					add(&listen, p)
+				}
+			}
+		case strings.EqualFold(fields[0], "port"):
+			if p, ok := parsePort(fields[1]); ok {
+				add(&ports, p)
+			}
+		}
+	}
+	if len(listen) > 0 {
+		return listen, true
+	}
+	if len(ports) > 0 {
+		return ports, true
+	}
+	return []uint16{model.DefaultSSHPort}, false
+}
+
+func parsePort(s string) (uint16, bool) {
+	n, err := strconv.ParseUint(s, 10, 16)
+	if err != nil || n == 0 {
+		return 0, false
+	}
+	return uint16(n), true
 }
 
 // same reports whether the file already holds exactly this content.

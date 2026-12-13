@@ -185,16 +185,22 @@ func TestStateReadsTheEffectiveConfiguration(t *testing.T) {
 	run := &fakeRun{out: map[string]string{
 		filepath.Join(root, "usr/sbin/sshd") + " -T": "port 22\npasswordauthentication yes\npermitrootlogin yes\n",
 	}}
-	passwords, readable := System{Run: run, FS: root}.State(context.Background())
+	passwords, readable := System{Run: run, FS: root}.State(t.Context())
 	if !passwords || !readable {
 		t.Errorf("passwords = %v, readable = %v", passwords, readable)
 	}
 	run.out[filepath.Join(root, "usr/sbin/sshd")+" -T"] = "port 22\npasswordauthentication no\n"
-	if passwords, _ := (System{Run: run, FS: root}).State(context.Background()); passwords {
+	if passwords, _ := (System{Run: run, FS: root}).State(t.Context()); passwords {
 		t.Error("passwords are reported as allowed")
 	}
+	// When -T fails (idle socket-activated sshd), State falls back to -G.
+	run.fail = map[string]bool{filepath.Join(root, "usr/sbin/sshd") + " -T": true}
+	run.out[filepath.Join(root, "usr/sbin/sshd")+" -G"] = "port 2222\npasswordauthentication no\n"
+	if passwords, readable := (System{Run: run, FS: root}).State(t.Context()); passwords || !readable {
+		t.Errorf("with -G fallback: passwords = %v, readable = %v", passwords, readable)
+	}
 
-	passwords, readable = System{Run: run, FS: t.TempDir()}.State(context.Background())
+	passwords, readable = System{Run: run, FS: t.TempDir()}.State(t.Context())
 	if !passwords || readable {
 		t.Errorf("a router with no sshd: passwords = %v, readable = %v", passwords, readable)
 	}
@@ -205,5 +211,122 @@ func TestApplyWithoutSSHDIsFine(t *testing.T) {
 	t.Parallel()
 	if err := (System{Run: &fakeRun{}, FS: t.TempDir()}).Apply(context.Background(), false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPortsReadsTheEffectiveConfiguration(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		outT         string
+		outG         string
+		failT        bool
+		failG        bool
+		noSSHD       bool
+		wantPorts    []uint16
+		wantPort     uint16
+		wantReadable bool
+	}{
+		{
+			name:         "default port 22",
+			outT:         "port 22\nlistenaddress [::]:22\nlistenaddress 0.0.0.0:22\n",
+			wantPorts:    []uint16{22},
+			wantPort:     22,
+			wantReadable: true,
+		},
+		{
+			name:         "custom single port",
+			outT:         "port 2222\nlistenaddress [::]:2222\nlistenaddress 0.0.0.0:2222\n",
+			wantPorts:    []uint16{2222},
+			wantPort:     2222,
+			wantReadable: true,
+		},
+		{
+			name:         "multiple Port lines without ListenAddress",
+			outT:         "port 2222\nport 2200\n",
+			wantPorts:    []uint16{2222, 2200},
+			wantPort:     2222,
+			wantReadable: true,
+		},
+		{
+			name:         "multiple Port lines including 22",
+			outT:         "port 2222\nport 22\n",
+			wantPorts:    []uint16{2222, 22},
+			wantPort:     22,
+			wantReadable: true,
+		},
+		{
+			name:         "ListenAddress overrides Port",
+			outT:         "port 22\nlistenaddress 192.0.2.10:2222\nlistenaddress [2001:db8::1]:2222\n",
+			wantPorts:    []uint16{2222},
+			wantPort:     2222,
+			wantReadable: true,
+		},
+		{
+			name:         "ListenAddress IPv4, IPv6 and rdomain",
+			outT:         "port 22\nlistenaddress 192.0.2.10:2222\nlistenaddress [2001:db8::1]:2200 rdomain vrf0\nlistenaddress 192.0.2.11:2222\n",
+			wantPorts:    []uint16{2222, 2200},
+			wantPort:     2222,
+			wantReadable: true,
+		},
+		{
+			name:         "ListenAddress with 22 among others",
+			outT:         "port 2222\nlistenaddress 192.0.2.10:2222\nlistenaddress [2001:db8::1]:22\n",
+			wantPorts:    []uint16{2222, 22},
+			wantPort:     22,
+			wantReadable: true,
+		},
+		{
+			name:         "ListenAddress without port falls back to Port",
+			outT:         "port 2222\nlistenaddress 0.0.0.0\nlistenaddress ::\n",
+			wantPorts:    []uint16{2222},
+			wantPort:     2222,
+			wantReadable: true,
+		},
+		{
+			name:         "sshd -T fails and -G succeeds",
+			failT:        true,
+			outG:         "port 2222\nlistenaddress [::]:2222\n",
+			wantPorts:    []uint16{2222},
+			wantPort:     2222,
+			wantReadable: true,
+		},
+		{
+			name:      "invalid ports fall back to 22",
+			outT:      "port 0\nport 70000\nlistenaddress 0.0.0.0:0\n",
+			wantPorts: []uint16{22},
+			wantPort:  22,
+		},
+		{
+			name:      "sshd -T and -G error falls back to 22",
+			failT:     true,
+			failG:     true,
+			wantPorts: []uint16{22},
+			wantPort:  22,
+		},
+		{
+			name:      "no sshd binary falls back to 22",
+			noSSHD:    true,
+			wantPorts: []uint16{22},
+			wantPort:  22,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			if !tc.noSSHD {
+				root = router(t)
+			}
+			bin := filepath.Join(root, "usr/sbin/sshd")
+			run := &fakeRun{
+				out:  map[string]string{bin + " -T": tc.outT, bin + " -G": tc.outG},
+				fail: map[string]bool{bin + " -T": tc.failT, bin + " -G": tc.failG},
+			}
+			s := System{Run: run, FS: root}
+			eff := s.Read(t.Context())
+			if !slices.Equal(eff.Ports, tc.wantPorts) || eff.Port() != tc.wantPort || eff.Readable != tc.wantReadable {
+				t.Errorf("Read() = %+v, want ports %v port %d readable %v", eff, tc.wantPorts, tc.wantPort, tc.wantReadable)
+			}
+		})
 	}
 }

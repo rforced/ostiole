@@ -68,3 +68,44 @@ func TestGatewayNameFor(t *testing.T) {
 		}
 	}
 }
+
+func TestStartersSSHPort(t *testing.T) {
+	t.Parallel()
+	in := Interface{
+		Name: "eth0",
+		IPv4: IPv4{Mode: AddrStatic, Address: "192.0.2.10/24"},
+		IPv6: IPv6{Mode: AddrNone},
+	}
+	gws := []Gateway{{Name: "gw_eth0", Enabled: true, Interface: "eth0", Address: "192.0.2.1"}}
+	for _, tc := range []struct {
+		name    string
+		webPort uint16
+		sshPort uint16
+		wantSSH uint16
+	}{
+		{"default", 0, 0, DefaultSSHPort},
+		{"custom", 0, 2222, 2222},
+		{"same as web port", 9443, 9443, 9443},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := Starter(StarterOptions{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0", WebPort: tc.webPort, SSHPort: tc.sshPort})
+			if cfg.System.Management.SSHPort != tc.wantSSH {
+				t.Errorf("Starter SSHPort = %d, want %d", cfg.System.Management.SSHPort, tc.wantSSH)
+			}
+			if err := cfg.Validate(); err != nil {
+				t.Errorf("Starter Validate: %v", err)
+			}
+			single, err := StarterSingle(SingleOptions{Interface: in, Gateways: gws, WebPort: tc.webPort, SSHPort: tc.sshPort})
+			if err != nil {
+				t.Fatalf("StarterSingle: %v", err)
+			}
+			if single.System.Management.SSHPort != tc.wantSSH {
+				t.Errorf("StarterSingle SSHPort = %d, want %d", single.System.Management.SSHPort, tc.wantSSH)
+			}
+			if err := single.Validate(); err != nil {
+				t.Errorf("StarterSingle Validate: %v", err)
+			}
+		})
+	}
+}

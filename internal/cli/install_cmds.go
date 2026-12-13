@@ -47,6 +47,7 @@ func requireRoot() error {
 func newInstallCmd(g *globals) *cobra.Command {
 	opts := install.Options{}
 	var ignoreKernel, yes, dryRun, unitsOnly, networkLater bool
+	var sshPort uint16
 	cmd := &cobra.Command{
 		Use:   "install",
 		Short: "Write Ostiole's units, load a ruleset, and take the network over",
@@ -73,6 +74,9 @@ want of --yes.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := requireRoot(); err != nil {
 				return err
+			}
+			if cmd.Flags().Changed("ssh-port") && sshPort == 0 {
+				return errors.New("--ssh-port must be 1-65535")
 			}
 			units := func() error {
 				return writeUnitsOnly(cmd.Context(), cmd.OutOrStdout(), install.ExecSystemctl{}, unitsLayout(g.configDir), opts, dryRun,
@@ -119,6 +123,19 @@ want of --yes.`,
 				opts.Listen = install.DefaultListen
 			}
 
+			var bootPorts []uint16
+			sshAssumed := false
+			if bootstrap {
+				bootPorts = []uint16{model.DefaultWebPort}
+				if port := listenPortOf(opts.Listen); port != 0 {
+					bootPorts = []uint16{port}
+				}
+				ssh, assumed := bootstrapSSHPorts(ctx, cmd.Flags().Changed("ssh-port"), sshPort)
+				bootPorts, sshAssumed = append(bootPorts, ssh...), assumed
+			} else if cmd.Flags().Changed("ssh-port") {
+				fmt.Fprintln(cmd.ErrOrStderr(), "warning: --ssh-port is ignored: a ruleset is already in place, and the configuration's SSH port decides what it opens")
+			}
+
 			fmt.Fprintln(out, "Ostiole will:")
 			fmt.Fprintf(out, "  write and enable:     %s, %s\n", install.FirewallUnit, install.DaemonUnit)
 			fmt.Fprintf(out, "  serve the web UI on:  %s\n", opts.Listen)
@@ -132,7 +149,10 @@ want of --yes.`,
 			}
 			fmt.Fprintf(out, "  bound the journal to: %dG, %d days\n", maxUse, retention)
 			if bootstrap {
-				fmt.Fprintln(out, "  write:                a bootstrap ruleset that forwards nothing")
+				fmt.Fprintf(out, "  write:                a bootstrap ruleset that forwards nothing and opens %s\n", joinPorts(bootPorts))
+				if sshAssumed {
+					fmt.Fprintf(out, "                        (sshd could not be read, so SSH is assumed on %d; pass --ssh-port, or `ostiole init --ssh-port` before the first apply)\n", model.DefaultSSHPort)
+				}
 			}
 			if len(firewalls) > 0 {
 				fmt.Fprintf(out, "  stop and mask:        %s\n", strings.Join(firewalls, ", "))
@@ -154,15 +174,10 @@ want of --yes.`,
 			// Before Install: starting the daemon starts the firewall unit,
 			// which loads the fallback and fails when there is no ruleset.
 			if bootstrap {
-				ports := []uint16{model.DefaultWebPort}
-				if port := listenPortOf(opts.Listen); port != 0 {
-					ports = []uint16{port}
-				}
-				ports = append(ports, 22)
 				if err := os.MkdirAll(g.configDir, 0o700); err != nil {
 					return fmt.Errorf("create %s: %w", g.configDir, err)
 				}
-				if err := atomicfile.Write(filepath.Join(g.configDir, store.RulesetFile), []byte(nft.Bootstrap(ports)), 0o600); err != nil {
+				if err := atomicfile.Write(filepath.Join(g.configDir, store.RulesetFile), []byte(nft.Bootstrap(bootPorts)), 0o600); err != nil {
 					return fmt.Errorf("write the bootstrap ruleset: %w", err)
 				}
 				fmt.Fprintln(out, "wrote the bootstrap ruleset")
@@ -222,6 +237,7 @@ want of --yes.`,
 		},
 	}
 	cmd.Flags().StringVar(&opts.Listen, "listen", "", "address the web UI listens on (default: what the installed unit has, else "+install.DefaultListen+")")
+	cmd.Flags().Uint16Var(&sshPort, "ssh-port", 0, "TCP port SSH listens on for the bootstrap ruleset (default: the ports sshd listens on, else 22, and this SSH session's port)")
 	cmd.Flags().StringVar(&opts.Timezone, "timezone", "", `timezone to set, UTC by default; "-" leaves the clock alone`)
 	cmd.Flags().BoolVar(&ignoreKernel, "ignore-kernel-version", false,
 		fmt.Sprintf("install even if the kernel is older than %s", kernel.Minimum))
@@ -442,6 +458,23 @@ func installedListen() string {
 		return l
 	}
 	return install.DefaultListen
+}
+
+// bootstrapSSHPorts is where the bootstrap ruleset opens SSH: the flag's
+// port or every port sshd listens on (22 when it cannot be read), plus the
+// one this session came in on. assumed is set when 22 is a guess.
+func bootstrapSSHPorts(ctx context.Context, flagged bool, flag uint16) (ports []uint16, assumed bool) {
+	switch {
+	case flagged:
+		ports = []uint16{flag}
+	default:
+		info := hostSSHD.Read(ctx)
+		ports, assumed = info.Ports, !info.Readable
+	}
+	if s := findSSHSession(); s.found && s.port != 0 && !slices.Contains(ports, s.port) {
+		ports = append(ports, s.port)
+	}
+	return ports, assumed
 }
 
 // listenPortOf reads the port of a listen address, 0 when it has none.
