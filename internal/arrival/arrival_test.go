@@ -247,14 +247,15 @@ func TestResolveReadsTheZoneOfALinkLocalAddress(t *testing.T) {
 		{"the client's zone, among links that share an address", shared, nil, "fe80::5%eth0.10", "fe80::1", "eth0.10", false},
 		{"the opened address's zone", shared, nil, "fe80::5", "fe80::1%eth0.10", "eth0.10", false},
 		{"a zone written as the link's index", shared, nil, "fe80::5%3", "fe80::1", "eth0.10", false},
-		{"no zone falls back to the link that holds the address", shared, nil, "fe80::5", "fe80::1", "eth0", false},
+		{"no zone, and an address several links hold", shared, nil, "fe80::5", "fe80::1", "", false},
 		// The router's fe80::1 is on eth0, and a neighbour on eth1 uses it too.
 		{"a neighbour that uses an address the router holds on another link", router()[1:], nil, "fe80::1%eth1", "fe80::2%eth1", "eth1", false},
 		{"the router itself over a link-local address, on the link", shared, nil, "fe80::1%eth0", "fe80::1%eth0", "", true},
-		{"a link-local client equal to a router address with no zone is not taken for the router", shared, nil, "fe80::1", "fe80::1", "eth0", false},
+		{"a link-local client equal to a router address with no zone is not taken for the router", router(), nil, "fe80::1", "fe80::1", "eth0", false},
 		{"the zone is a name the links cannot confirm when they cannot be read", nil, errors.New("no netlink"), "fe80::5%eth1", "fe80::1", "eth1", false},
 		{"an index is not a name when the links cannot be read", nil, errors.New("no netlink"), "fe80::5%3", "fe80::1", "", false},
-		{"a zone the links do not hold", shared, nil, "fe80::5%eth9", "fe80::1", "eth0", false},
+		{"a zone the links do not hold", shared, nil, "fe80::5%eth9", "fe80::1", "", false},
+		{"a zone the links do not hold, and an address one link holds", router(), nil, "fe80::5%eth9", "fe80::1", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

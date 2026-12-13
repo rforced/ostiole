@@ -63,7 +63,9 @@ type Result struct {
 
 // Resolve names the interface a connection came in on. In order:
 //  1. A link-local address carries the interface it came in on, as the zone
-//     of either end of the connection.
+//     of either end of the connection. Without one, the link that holds the
+//     address the client opened names it. A zone no link has, or an address
+//     several links hold, as a VLAN and its parent do, names none.
 //  2. A client inside the network of a link's address is on that link,
 //     whichever of the router's addresses it opened.
 //  3. A client outside every network came through a gateway. The kernel's
@@ -93,25 +95,33 @@ func Resolve(k Kernel, c Conn) Result {
 	}
 	local := c.Local.Unmap().WithZone("")
 	owner, onLink := "", ""
-	bits := -1
+	owners, bits := 0, -1
 	for _, l := range links {
+		held := false
 		for _, s := range l.Addresses {
 			p, err := netip.ParsePrefix(s)
 			if err != nil {
 				continue
 			}
-			if p.Addr() == local && owner == "" {
-				owner = l.Name
-			}
+			held = held || p.Addr() == local
 			if p.Addr().IsGlobalUnicast() && p.Masked().Contains(ip) && p.Bits() > bits {
 				onLink, bits = l.Name, p.Bits()
 			}
+		}
+		if held {
+			if owner == "" {
+				owner = l.Name
+			}
+			owners++
 		}
 	}
 	if onLink != "" {
 		return Result{Link: onLink}
 	}
 	if ip.IsLinkLocalUnicast() {
+		if scope != "" || owners > 1 {
+			return Result{}
+		}
 		return Result{Link: owner}
 	}
 	route, err := k.Route(ip)
