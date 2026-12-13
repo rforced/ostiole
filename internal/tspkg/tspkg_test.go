@@ -206,6 +206,8 @@ type fakeJobs struct {
 	startErr map[string]error
 	jobs     map[string]*fakeJob
 	attach   map[string]*fakeJob
+	// asked counts the AttachJob calls per unit.
+	asked map[string]int
 }
 
 func (f *fakeJobs) StartJob(_ context.Context, unit string, argv []string, timeout time.Duration) (Job, error) {
@@ -223,10 +225,17 @@ func (f *fakeJobs) StartJob(_ context.Context, unit string, argv []string, timeo
 func (f *fakeJobs) AttachJob(_ context.Context, unit string) (Job, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.asked == nil {
+		f.asked = map[string]int{}
+	}
+	f.asked[unit]++
 	j, ok := f.attach[unit]
 	if !ok {
 		return nil, false
 	}
+	// The manager holds a unit it has handed over, and clears it once it is
+	// collected, so it is not handed over twice.
+	delete(f.attach, unit)
 	return j, true
 }
 
@@ -959,6 +968,71 @@ func TestTheThreeUnitsAttachedAreFinishedEachAsItsOwnAction(t *testing.T) {
 	if len(got) != 2 || got[audit.TailscaleRemove] != want[audit.TailscaleRemove] || got[audit.TailscaleInstall] != want[audit.TailscaleInstall] {
 		t.Errorf("audit = %v, want %v", got, want)
 	}
+}
+
+// A job unit that was nobody's at the daemon's start is taken on a later pass,
+// before anything is started beside it: its result is collected and audited
+// once, and the order is not carried out again over it.
+func TestAUnitNobodyHeldIsAttachedOnALaterPass(t *testing.T) {
+	t.Parallel()
+	t.Run("one whose read failed at the start", func(t *testing.T) {
+		t.Parallel()
+		g := newRig(t)
+		o := g.order("alice")
+		started := o.At.Add(time.Second)
+		o.Started = &started
+		g.write(services.TailscaleOrders{Install: o})
+		g.r.init()
+		g.r.attach(g.ctx)
+		if g.r.tracking() {
+			t.Fatal("a unit that could not be read was attached")
+		}
+		job := newJob()
+		g.jobs.attach[InstallUnit] = job
+		g.pass()
+		g.tracked(InstallUnit)
+		if got := g.jobs.calls(); len(got) != 0 {
+			t.Errorf("jobs started beside the unit that was found: %v", got)
+		}
+		g.pass()
+		g.jobs.mu.Lock()
+		asked := g.jobs.asked[InstallUnit]
+		g.jobs.mu.Unlock()
+		if asked != 2 {
+			t.Errorf("a unit this daemon holds was asked for %d times, want the 2 before it was held", asked)
+		}
+		job.end("", nil)
+		g.ended(InstallUnit)
+		if o := g.orders(); !o.Empty() {
+			t.Errorf("orders = %+v, want the finished one dropped", o)
+		}
+		if ev := g.events(); len(ev) != 1 || ev[0].Action != audit.TailscaleInstall || ev[0].Target != "alice" {
+			t.Errorf("events = %+v", ev)
+		}
+	})
+	t.Run("one a start queued though the read after it failed", func(t *testing.T) {
+		t.Parallel()
+		g := newRig(t)
+		g.write(services.TailscaleOrders{Remove: g.order("alice")})
+		g.jobs.startErr[RemoveUnit] = fmt.Errorf("%w: %w", sysupdate.ErrManagerBusy, sysupdate.ErrUnitUnreadable)
+		g.pass()
+		if got := g.jobs.units(); !slices.Equal(got, []string{RemoveUnit}) {
+			t.Fatalf("units started = %v, want the one that was refused", got)
+		}
+		job := newJob()
+		g.jobs.attach[RemoveUnit] = job
+		g.advance(busyRetry)
+		g.pass()
+		g.tracked(RemoveUnit)
+		if got := g.jobs.units(); !slices.Equal(got, []string{RemoveUnit}) {
+			t.Errorf("units started = %v, want no second start beside the queued one", got)
+		}
+		job.end("", nil)
+		g.ended(RemoveUnit)
+		if ev := g.events(); len(ev) != 1 || ev[0].Action != audit.TailscaleRemove || ev[0].Target != "alice" {
+			t.Errorf("events = %+v, want the queued job's result", ev)
+		}
+	})
 }
 
 func TestAnInstallOrderForAnInstalledDaemonOnlyStartsIt(t *testing.T) {

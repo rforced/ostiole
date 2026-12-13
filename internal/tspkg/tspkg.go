@@ -336,9 +336,15 @@ func (r *Runner) holdsPackages(ctx context.Context) bool {
 }
 
 // attach takes over the job units a previous daemon left running, or
-// finished and uncollected, and finishes them as its own.
+// finished and uncollected, and finishes them as its own. Every pass asks
+// again for the kinds it does not track: a unit whose read failed at the
+// daemon's start, or one a start queued although the read after it failed,
+// is nobody's until then.
 func (r *Runner) attach(ctx context.Context) {
 	for _, k := range kinds {
+		if r.tracks(k) {
+			continue
+		}
 		job, ok := r.Jobs.AttachJob(ctx, k.unit)
 		if !ok {
 			continue
@@ -393,6 +399,7 @@ func (r *Runner) pass(ctx context.Context) {
 		return
 	}
 	r.rewatch(ctx)
+	r.attach(ctx)
 	_, err := r.Engine.WhileIdle(func() error { return r.act(ctx) })
 	r.warn(err)
 }
@@ -524,6 +531,13 @@ func startBackoff(fails int) time.Duration {
 		return time.Minute
 	}
 	return 5 * time.Minute
+}
+
+// tracks says whether the job of k is one this daemon waits for.
+func (r *Runner) tracks(k kind) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.running[k.unit] != nil
 }
 
 // tracking says whether a job of this daemon's is still going.
