@@ -125,29 +125,60 @@ var procComm = func(pid int) string {
 	return strings.TrimSpace(string(raw))
 }
 
-// onPseudoTerminal says whether this process's controlling terminal is a
-// pseudo-terminal: what an SSH login, a tmux pane or a run0 shell has, and a
-// console on a tty or a serial line does not. Tests replace it.
-var onPseudoTerminal = func() bool {
-	raw, err := os.ReadFile("/proc/self/stat")
-	return err == nil && ptyInStat(string(raw))
+// procTerminal is the controlling terminal of a process, as the device number
+// /proc/<pid>/stat gives, or 0 when it has none or cannot be read. Tests
+// replace it.
+var procTerminal = func(pid int) int {
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0
+	}
+	return terminalInStat(string(raw))
 }
 
-// ptyInStat reads the controlling terminal out of a /proc/<pid>/stat line:
-// the fifth field after the process name, which may itself hold spaces and
-// brackets. Its major number is 136 to 143 for a Unix98 pseudo-terminal.
-func ptyInStat(stat string) bool {
+// terminalInStat reads the controlling terminal out of a /proc/<pid>/stat
+// line: the fifth field after the process name, which may itself hold spaces
+// and brackets. It is 0 for none.
+func terminalInStat(stat string) int {
 	i := strings.LastIndexByte(stat, ')')
 	if i < 0 {
-		return false
+		return 0
 	}
 	f := strings.Fields(stat[i+1:])
 	if len(f) < 5 {
-		return false
+		return 0
 	}
 	dev, err := strconv.Atoi(f[4])
+	if err != nil {
+		return 0
+	}
+	return dev
+}
+
+// pseudoTerminal says whether a terminal is a Unix98 pseudo-terminal, major
+// 136 to 143: what an SSH login, a tmux pane, a run0 shell and the terminal
+// sudo makes for its command have, and a console on a tty or a serial line
+// does not.
+func pseudoTerminal(dev int) bool {
 	major := dev >> 8 & 0xfff
-	return err == nil && major >= 136 && major <= 143
+	return major >= 136 && major <= 143
+}
+
+// atConsole says whether an ancestor of this process has a terminal that is
+// not a pseudo-terminal: a console on a tty or a serial line, above the
+// pseudo-terminal sudo has run its command on since 1.9.14, as sudo-rs does.
+// A tmux server has no terminal, and run0 and machinectl start under PID 1.
+func atConsole() bool {
+	pid := os.Getpid()
+	for range sshAncestors {
+		if pid = procParent(pid); pid <= 1 {
+			return false
+		}
+		if dev := procTerminal(pid); dev != 0 && !pseudoTerminal(dev) {
+			return true
+		}
+	}
+	return false
 }
 
 // sshdNames are the processes that hold an SSH login open, as the kernel
@@ -232,7 +263,8 @@ type sshFinding struct {
 // went away keep a variable whose session is gone or is not the one the shell
 // is in, and are unsure. So is a shell on a pseudo-terminal that has no value
 // at all: tmux started at the console and attached over SSH, run0 and
-// machinectl shell. A console on a tty or a serial line is not.
+// machinectl shell. A console on a tty or a serial line is not, even through
+// sudo, which runs the command on a pseudo-terminal of its own.
 func findSSHSession() sshFinding {
 	holder := os.Getpid()
 	client, server, ok := parseSSHConnection(os.Getenv("SSH_CONNECTION"))
@@ -254,7 +286,7 @@ func findSSHSession() sshFinding {
 		return sshFinding{client: client, server: server, found: true}
 	case ok:
 		return sshFinding{unsure: "the SSH_CONNECTION it can see has no SSH login above it, as in tmux, screen or mosh"}
-	case onPseudoTerminal():
+	case pseudoTerminal(procTerminal(os.Getpid())) && !atConsole():
 		return sshFinding{unsure: "it is on a pseudo-terminal and sees no SSH_CONNECTION, as in tmux, run0 or machinectl shell"}
 	}
 	return sshFinding{}

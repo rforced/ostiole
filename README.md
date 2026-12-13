@@ -223,6 +223,10 @@ Over SSH, `ostiole init`, `apply` and `restore --apply` check a change to the ma
 against the address you are connected from, and refuse one that would cut you off. The check finds
 your session through `sudo` and `su`. When it cannot tell where the session comes from, as in tmux,
 screen, mosh or run0, it refuses a change to the lists instead. `--allow-lockout` goes on anyway.
+A console on a tty or a serial line is not checked, with or without `sudo`. Two cases pass
+unchecked: a command run over SSH with no terminal and no `SSH_CONNECTION`, such as
+`ssh router 'run0 --pipe ostiole apply --yes'`, and a screen session shared with `screen -x`,
+which is judged by the login that started it.
 
 `ostiole --help` lists the rest.
 

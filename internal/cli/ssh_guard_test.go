@@ -39,15 +39,23 @@ func linksWith(t *testing.T, links []network.Link, err error) {
 }
 
 // fakeProc is a process table for the SSH source check: each process's
-// parent, the SSH_CONNECTION its environment holds, and its name. A pid with
-// no parent is the end of the walk. pty is whether the shell's controlling
-// terminal is a pseudo-terminal.
+// parent, the SSH_CONNECTION its environment holds, its name and its
+// controlling terminal. A pid with no parent is the end of the walk. pty is
+// whether the shell's own terminal is a pseudo-terminal.
 type fakeProc struct {
 	parent map[int]int
 	conn   map[int]string
 	comm   map[int]string
+	tty    map[int]int
 	pty    bool
 }
+
+// The device numbers of a pseudo-terminal, a console and a serial line.
+const (
+	pts0  = 136 << 8
+	tty1  = 4<<8 | 1
+	ttyS0 = 4<<8 | 64
+)
 
 // loginAbove is a shell started by an SSH login, a process of the test's own
 // under it: the test, then sshd-session, then sshd, then PID 1.
@@ -63,7 +71,7 @@ func loginAbove() fakeProc {
 func procWith(t *testing.T, p fakeProc) *[]int {
 	t.Helper()
 	read := new([]int)
-	oldParent, oldVar, oldComm, oldPTY := procParent, procVar, procComm, onPseudoTerminal
+	oldParent, oldVar, oldComm, oldTerminal := procParent, procVar, procComm, procTerminal
 	procParent = func(pid int) int { return p.parent[pid] }
 	procVar = func(pid int, name string) string {
 		if name != "SSH_CONNECTION" {
@@ -73,8 +81,13 @@ func procWith(t *testing.T, p fakeProc) *[]int {
 		return p.conn[pid]
 	}
 	procComm = func(pid int) string { return p.comm[pid] }
-	onPseudoTerminal = func() bool { return p.pty }
-	t.Cleanup(func() { procParent, procVar, procComm, onPseudoTerminal = oldParent, oldVar, oldComm, oldPTY })
+	procTerminal = func(pid int) int {
+		if pid == os.Getpid() && p.pty {
+			return pts0
+		}
+		return p.tty[pid]
+	}
+	t.Cleanup(func() { procParent, procVar, procComm, procTerminal = oldParent, oldVar, oldComm, oldTerminal })
 	return read
 }
 
@@ -579,6 +592,22 @@ func TestFindSSHSession(t *testing.T) {
 		{"a pseudo-terminal and a value that does not read", "garbage", fakeProc{parent: map[int]int{self: 500, 500: 1}, pty: true}, "", pane, []int{500}},
 		{"a tty or a serial line and no value", "", fakeProc{parent: map[int]int{self: 500, 500: 1}}, "", "", []int{500}},
 		{"a pseudo-terminal under an SSH login", sshSession, fakeProc{parent: chain, comm: sshd, pty: true}, own, "", nil},
+		// sudo runs the command on a pseudo-terminal of its own, below the
+		// console it was started on.
+		{"sudo at a console", "", fakeProc{
+			parent: map[int]int{self: 500, 500: 400, 400: 300, 300: 1}, comm: map[int]string{500: "sudo", 400: "sudo", 300: "bash"},
+			tty: map[int]int{500: pts0, 400: tty1, 300: tty1}, pty: true,
+		}, "", "", []int{500, 400, 300}},
+		{"sudo at a serial console", "", fakeProc{
+			parent: map[int]int{self: 500, 500: 400, 400: 1}, tty: map[int]int{500: pts0, 400: ttyS0}, pty: true,
+		}, "", "", []int{500, 400}},
+		{"tmux started at the console", "", fakeProc{
+			parent: map[int]int{self: 500, 500: 400, 400: 1}, comm: map[int]string{500: "bash", 400: "tmux: server"},
+			tty: map[int]int{500: pts0}, pty: true,
+		}, "", pane, []int{500, 400}},
+		{"a console terminal on PID 1 is not read", "", fakeProc{
+			parent: map[int]int{self: 500, 500: 1}, tty: map[int]int{1: tty1}, pty: true,
+		}, "", pane, []int{500}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("SSH_CONNECTION", tc.env)
@@ -612,7 +641,7 @@ func TestFindSSHSession(t *testing.T) {
 
 // The controlling terminal is read from the fifth field after the name, which
 // may hold spaces and brackets itself.
-func TestPtyInStat(t *testing.T) {
+func TestTerminalInStat(t *testing.T) {
 	for _, tc := range []struct {
 		name, stat string
 		want       bool
@@ -634,9 +663,15 @@ func TestPtyInStat(t *testing.T) {
 		{"a field that is no number", "812 (bash) S 811 812 812 pts 812", false},
 		{"nothing", "", false},
 	} {
-		if got := ptyInStat(tc.stat); got != tc.want {
+		if got := pseudoTerminal(terminalInStat(tc.stat)); got != tc.want {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
+	}
+	if got := terminalInStat("1 (login) S 0 1 1 " + strconv.Itoa(tty1) + " 1"); got != tty1 {
+		t.Errorf("tty1 reads as %d, want %d", got, tty1)
+	}
+	if got := terminalInStat("1 (systemd) S 0 1 1 0 -1"); got != 0 {
+		t.Errorf("no terminal reads as %d", got)
 	}
 }
 
@@ -716,8 +751,8 @@ func TestProcessReadersSeeAChild(t *testing.T) {
 		t.Errorf("parent of this test = %d, want %d", got, os.Getppid())
 	}
 	const gone = 1 << 30
-	if procParent(gone) != 0 || procVar(gone, "SSH_CONNECTION") != "" || procComm(gone) != "" {
-		t.Error("a process that does not exist has a parent or an environment")
+	if procParent(gone) != 0 || procVar(gone, "SSH_CONNECTION") != "" || procComm(gone) != "" || procTerminal(gone) != 0 {
+		t.Error("a process that does not exist has a parent, an environment or a terminal")
 	}
 }
 
