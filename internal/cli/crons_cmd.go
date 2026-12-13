@@ -14,7 +14,6 @@ import (
 	"ostiole/internal/engine"
 	"ostiole/internal/feeds"
 	"ostiole/internal/model"
-
 	"ostiole/internal/services"
 	"ostiole/internal/sysupdate"
 	"ostiole/internal/tspkg"
@@ -87,15 +86,11 @@ it works whether or not the daemon is up.`,
 				Version:   version.Version,
 				BackupDir: g.backupDir,
 				Refresh: func(ctx context.Context) error {
-					eng, err := g.engine()
-					if err != nil {
-						return err
-					}
 					r := &feeds.Refresher{
 						Cache:    g.feeds(),
 						Fetcher:  g.fetcher(),
 						Source:   source,
-						Sets:     engineSets{eng},
+						Sets:     g.loaderSets(),
 						CanPrune: neverPrune,
 					}
 					r.Tick(ctx, true)

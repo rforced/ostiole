@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"os"
 	"strconv"
 	"text/tabwriter"
 	"time"
@@ -56,14 +55,8 @@ them on a schedule; this shows what it has and refreshes on demand.`,
 					}
 					return cfg
 				},
+				Sets:     g.loaderSets(),
 				CanPrune: neverPrune,
-			}
-			if os.Geteuid() == 0 {
-				eng, err := g.engine()
-				if err != nil {
-					return err
-				}
-				r.Sets = engineSets{eng}
 			}
 			if len(args) == 1 {
 				count, err := r.RefreshOne(cmd.Context(), args[0])

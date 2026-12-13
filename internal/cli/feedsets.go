@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"os"
 
 	"ostiole/internal/engine"
 	"ostiole/internal/feeds"
@@ -29,3 +31,18 @@ func (s engineSets) LoadSets(ctx context.Context, build func(cfg *model.Config) 
 // files: it reads the saved configuration, which a pending apply's new
 // alias is not in yet.
 func neverPrune() bool { return false }
+
+// loaderSets is the push for a refresher run from the shell or a cron:
+// none without root, where nft answers nothing, and none when the engine
+// cannot be built, which leaves the lists for the daemon's next pass.
+func (g *globals) loaderSets() feeds.SetLoader {
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	eng, err := g.engine()
+	if err != nil {
+		slog.Warn("the fetched lists are saved but not pushed", "err", err)
+		return nil
+	}
+	return engineSets{eng}
+}
