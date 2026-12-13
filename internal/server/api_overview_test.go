@@ -37,6 +37,7 @@ import (
 	"ostiole/internal/nft"
 	"ostiole/internal/nft/nfttest"
 	"ostiole/internal/notify"
+	"ostiole/internal/report"
 	"ostiole/internal/services"
 	"ostiole/internal/smart"
 	"ostiole/internal/store"
@@ -1388,5 +1389,69 @@ func TestWarnsWhenTheRouterWantsAReboot(t *testing.T) {
 	}
 	if w, ok := (&api{}).rebootWarning(nil); ok {
 		t.Errorf("warned with no package manager: %+v", w)
+	}
+}
+
+func TestWarnsOnApplyUndoneAndApplyUndoFailed(t *testing.T) {
+	t.Parallel()
+	a := &api{}
+	cfg := starter()
+	t1 := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	t2 := t1.Add(10 * time.Minute)
+
+	ws := a.warnings(context.Background(), cfg, engine.Status{
+		Recovered:   &engine.Recovered{Since: t1, At: t1.Add(time.Minute)},
+		Unrecovered: &engine.Unrecovered{ID: "rec-42", Since: t1, Error: "firewall: nft failed"},
+	}, nil, nil, install.UnitStates{})
+
+	undone := warning(Overview{Warnings: ws}, "apply-undone")
+	if undone == nil || undone.Level != "warn" || undone.Key != t1.Format(time.RFC3339) ||
+		undone.Title != "An unconfirmed apply was undone" ||
+		undone.Detail != "The apply from "+t1.Local().Format("2006-01-02 15:04")+" was not confirmed and saved, so it was undone." {
+		t.Fatalf("apply-undone warning = %+v", undone)
+	}
+
+	failed := warning(Overview{Warnings: ws}, "apply-undo-failed")
+	if failed == nil || failed.Level != "warn" || failed.Key != "rec-42" ||
+		failed.Title != "An unconfirmed apply could not be undone" ||
+		failed.Detail != "The apply from "+t1.Local().Format("2006-01-02 15:04")+" was never confirmed, and putting the configuration before it back failed: firewall: nft failed. The router may still run it. Ostiole tries again." {
+		t.Fatalf("apply-undo-failed warning = %+v", failed)
+	}
+
+	conds := warningConditions([]Warning{*undone, *failed})
+	if len(conds) != 2 {
+		t.Fatalf("warningConditions = %+v, want 2", conds)
+	}
+	if conds[0].Kind != "apply-undone" || conds[0].Key != t1.Format(time.RFC3339) || !conds[0].Once {
+		t.Errorf("apply-undone condition = %+v", conds[0])
+	}
+	if conds[1].Kind != "apply-undo-failed" || conds[1].Key != "rec-42" || conds[1].Once {
+		t.Errorf("apply-undo-failed condition = %+v", conds[1])
+	}
+
+	// A second undo before the next commit carries a new key, so the tracker
+	// treats it as a new condition.
+	tracker := &notify.Tracker{}
+	for range 2 {
+		tracker.Observe([]notify.Condition{conds[0]}, t1)
+	}
+	ws2 := a.warnings(context.Background(), cfg, engine.Status{
+		Recovered: &engine.Recovered{Since: t2, At: t2.Add(time.Minute)},
+	}, nil, nil, install.UnitStates{})
+	conds2 := warningConditions([]Warning{*warning(Overview{Warnings: ws2}, "apply-undone")})
+	var notified []notify.Event
+	for range 2 {
+		notified = append(notified, tracker.Observe(conds2, t2)...)
+	}
+	if len(notified) != 1 || notified[0].Kind != "apply-undone" {
+		t.Errorf("second undo events = %+v, want one new apply-undone notice", notified)
+	}
+
+	// The report digest recognises apply-undo-failed rather than mapping it to other.
+	rep := report.Build(report.Input{
+		Warnings: []report.Warning{{Kind: "apply-undo-failed", Level: "warn", Title: failed.Title}},
+	}, t1, t1.Add(24*time.Hour))
+	if got := rep.Digest().Text; !strings.Contains(got, "warning of kind apply-undo-failed") {
+		t.Errorf("report digest did not recognise apply-undo-failed:\n%s", got)
 	}
 }

@@ -859,9 +859,16 @@ func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status,
 	}
 	if r := st.Recovered; r != nil {
 		out = append(out, Warning{
-			Kind: "apply-undone", Level: "warn",
+			Kind: "apply-undone", Level: "warn", Key: r.Since.Format(time.RFC3339),
 			Title:  "An unconfirmed apply was undone",
-			Detail: "Ostiole stopped or the router restarted before the apply from " + r.Since.Local().Format("2006-01-02 15:04") + " was confirmed. The configuration before it is back.",
+			Detail: "The apply from " + r.Since.Local().Format("2006-01-02 15:04") + " was not confirmed and saved, so it was undone.",
+		})
+	}
+	if u := st.Unrecovered; u != nil {
+		out = append(out, Warning{
+			Kind: "apply-undo-failed", Level: "warn", Key: u.ID,
+			Title:  "An unconfirmed apply could not be undone",
+			Detail: "The apply from " + u.Since.Local().Format("2006-01-02 15:04") + " was never confirmed, and putting the configuration before it back failed: " + u.Error + ". The router may still run it. Ostiole tries again.",
 		})
 	}
 	if a.readBackSkipped {

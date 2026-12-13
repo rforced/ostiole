@@ -106,35 +106,65 @@ func apiFor(t *testing.T, box *outbox) (*api, *engine.Engine) {
 	return a, eng
 }
 
-// The fallback ruleset and an apply undone at the start are the dashboard's
-// warnings, so they are conditions like any other; the undo has no end to
-// report.
+// The fallback ruleset and an unconfirmed apply that was undone (or could not
+// be) are the dashboard's warnings, so they are conditions like any other; the
+// undo has no end to report.
 func TestTheWatcherSeesTheDashboardsWarnings(t *testing.T) {
 	t.Parallel()
-	a, eng := apiFor(t, &outbox{})
+	fake := &nfttest.Fake{}
+	eng := engine.New(store.New(t.TempDir()), fake, nil, slog.New(slog.DiscardHandler))
+	_, a := build(Deps{Engine: eng, Notify: &notify.Notifier{Sender: &outbox{}, Config: eng.Effective}})
 	cfg := notifying()
-	if _, err := eng.Apply(context.Background(), cfg, engine.ApplyOptions{}); err != nil {
+	ctx := context.Background()
+	if _, err := eng.Apply(ctx, cfg, engine.ApplyOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := json.Marshal(engine.FallbackStatus{Since: time.Now(), Reason: "nft refused it"})
 	if err := eng.Store().WriteState(store.FallbackFile, raw); err != nil {
 		t.Fatal(err)
 	}
-	now, ok := a.conditions(context.Background(), cfg)
+	// Trigger an apply-undone warning (earlier boot record undone by Recover).
+	const undoneSince = "2026-01-02T03:04:05Z"
+	if err := eng.Store().WriteState(store.PendingFile, []byte(`{"id":"u1","pid":1,"boot":"old","since":"`+undoneSince+`","config":"other"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if undone, err := eng.Recover(ctx); err != nil || !undone {
+		t.Fatalf("Recover(undone) = %v, %v", undone, err)
+	}
+	// Trigger an apply-undo-failed warning (record stays on disk after failed undo).
+	fake.ApplyErr = errors.New("nft failed")
+	if err := eng.Store().WriteState(store.PendingFile, []byte(`{"id":"f1","pid":1,"boot":"old","since":"2026-01-02T04:05:06Z","config":"other"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if undone, err := eng.Recover(ctx); err == nil || undone {
+		t.Fatalf("Recover(failed) = %v, %v; want error", undone, err)
+	}
+
+	now, ok := a.conditions(ctx, cfg)
 	if !ok {
 		t.Fatal("no conditions")
 	}
-	var fallback *notify.Condition
+	var fallback, undoneCond, failedCond *notify.Condition
 	for i, c := range now {
-		if c.Kind == "fallback-ruleset" {
+		switch c.Kind {
+		case "fallback-ruleset":
 			fallback = &now[i]
-		}
-		if c.Kind == "dhcp-interface-off" {
+		case "apply-undone":
+			undoneCond = &now[i]
+		case "apply-undo-failed":
+			failedCond = &now[i]
+		case "dhcp-interface-off":
 			t.Errorf("an info warning became a condition: %+v", c)
 		}
 	}
 	if fallback == nil || !strings.Contains(fallback.Detail, "nft refused it") || fallback.Once {
-		t.Errorf("conditions = %+v", now)
+		t.Errorf("fallback condition = %+v in %+v", fallback, now)
+	}
+	if undoneCond == nil || undoneCond.Key != undoneSince || !undoneCond.Once {
+		t.Errorf("apply-undone condition = %+v in %+v", undoneCond, now)
+	}
+	if failedCond == nil || failedCond.Key != "f1" || !strings.Contains(failedCond.Detail, "nft failed") || failedCond.Once {
+		t.Errorf("apply-undo-failed condition = %+v in %+v", failedCond, now)
 	}
 }
 
