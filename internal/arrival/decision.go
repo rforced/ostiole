@@ -28,7 +28,9 @@ type Refusal struct {
 //
 // The zone is the one the arrival interface is in under each configuration,
 // through a bridge, a bond or a dialled session. When the interface is not
-// known every zone with an interface under both is a candidate. A nil running
+// known, each enabled interface of the next configuration is a candidate,
+// judged by the zone it is in under each, so a zone renamed or interfaces
+// moved into another one are judged as if the name had stayed. A nil running
 // configuration is a router that has none, whose bootstrap ruleset lets
 // everybody in, or one whose running configuration is not known. Nothing is
 // refused for the router itself.
@@ -37,27 +39,28 @@ func Judge(running, next *model.Config, res Result, client netip.Addr) []Refusal
 		return nil
 	}
 	client = client.Unmap().WithZone("")
-	if res.Link != "" {
-		zone := Zone(next, res.Link)
-		zi := slices.IndexFunc(next.Zones, func(z model.Zone) bool { return z.Name == zone })
-		if zi < 0 || !excludes(next, zone, client) {
-			return nil
-		}
-		if running != nil && !running.ManagementAdmitsOn(Zone(running, res.Link), client) {
-			return nil
-		}
-		return []Refusal{{Index: zi, Zone: zone, Known: true}}
+	admitted := func(link string) bool {
+		return running == nil || running.ManagementAdmitsOn(Zone(running, link), client)
 	}
 	var out []Refusal
-	for zi, z := range next.Zones {
-		if len(next.ZoneInterfaces(z.Name)) == 0 || !excludes(next, z.Name, client) {
-			continue
+	refuse := func(zone string, known bool) {
+		zi := slices.IndexFunc(next.Zones, func(z model.Zone) bool { return z.Name == zone })
+		if zi >= 0 && excludes(next, zone, client) && !slices.ContainsFunc(out, func(r Refusal) bool { return r.Index == zi }) {
+			out = append(out, Refusal{Index: zi, Zone: zone, Known: known})
 		}
-		if running != nil && (len(running.ZoneInterfaces(z.Name)) == 0 || !running.ManagementAdmitsOn(z.Name, client)) {
-			continue
-		}
-		out = append(out, Refusal{Index: zi, Zone: z.Name})
 	}
+	if res.Link != "" {
+		if admitted(res.Link) {
+			refuse(Zone(next, res.Link), true)
+		}
+		return out
+	}
+	for _, in := range next.Interfaces {
+		if in.Enabled && admitted(in.Name) {
+			refuse(Zone(next, in.Name), false)
+		}
+	}
+	slices.SortFunc(out, func(a, b Refusal) int { return a.Index - b.Index })
 	return out
 }
 

@@ -27,6 +27,36 @@ func lanWAN(wan, lan model.AntiLockout) *model.Config {
 	return cfg
 }
 
+// renamed is the configuration with its zone wan called name.
+func renamed(c *model.Config, name string) *model.Config {
+	for i := range c.Zones {
+		if c.Zones[i].Name == "wan" {
+			c.Zones[i].Name = name
+		}
+	}
+	for i := range c.Interfaces {
+		if c.Interfaces[i].Zone == "wan" {
+			c.Interfaces[i].Zone = name
+		}
+	}
+	return c
+}
+
+// withZone is the configuration with a zone called name like wan, with the
+// anti-lockout given, and eth0 moved into it when move is set.
+func withZone(c *model.Config, name string, al model.AntiLockout, move bool) *model.Config {
+	wan, _ := c.Zone("wan")
+	z := *wan
+	z.Name, z.AntiLockout = name, al
+	c.Zones = append(c.Zones, z)
+	for i := range c.Interfaces {
+		if move && c.Interfaces[i].Name == "eth0" {
+			c.Interfaces[i].Zone = name
+		}
+	}
+	return c
+}
+
 func zones(rs []arrival.Refusal) []string {
 	var out []string
 	for _, r := range rs {
@@ -67,6 +97,12 @@ func TestJudge(t *testing.T) {
 			return c
 		}(), arrival.Result{Link: "eth0"}, []string{"lan"}, true},
 
+		{"a zone renamed, with a list", lanWAN(open, open), renamed(lanWAN(lockout("203.0.113.0/28"), open), "internet"), arrival.Result{Link: "eth0"}, []string{"internet"}, true},
+
+		{"unknown: a zone renamed, with a list", lanWAN(open, open), renamed(lanWAN(lockout("203.0.113.0/28"), open), "internet"), arrival.Result{}, []string{"internet"}, false},
+		{"unknown: interfaces moved into a new zone with a list", lanWAN(open, open), withZone(lanWAN(open, open), "edge", lockout("203.0.113.0/28"), true), arrival.Result{}, []string{"edge"}, false},
+		{"unknown: interfaces moved into a zone that had none, with a list", withZone(lanWAN(open, open), "dmz", open, false), withZone(lanWAN(open, open), "dmz", lockout("203.0.113.0/28"), true), arrival.Result{}, []string{"dmz"}, false},
+		{"unknown: interfaces moved out of a zone that kept them out", lanWAN(lockout("203.0.113.0/28"), open), withZone(lanWAN(lockout("203.0.113.0/28"), open), "edge", lockout("203.0.113.0/28"), true), arrival.Result{}, nil, false},
 		{"unknown: every zone the list is new in", lanWAN(open, open), lanWAN(lockout("203.0.113.0/28"), lockout("192.0.2.0/30")), arrival.Result{}, []string{"wan", "lan"}, false},
 		{"unknown: only the zone that changed", lanWAN(lockout("203.0.113.0/28"), open), lanWAN(lockout("203.0.113.0/28"), lockout("192.0.2.0/30")), arrival.Result{}, []string{"lan"}, false},
 		{"unknown: an unrelated edit", lanWAN(lockout("203.0.113.0/28"), lockout("192.0.2.0/30")), lanWAN(lockout("203.0.113.0/28"), lockout("192.0.2.0/30")), arrival.Result{}, nil, false},
