@@ -210,6 +210,33 @@ grep -qxF ostiole-tailscale "$registry.link" ||
 [ ! -e "$registry.new" ] || fail "repo-remove left $registry.new"
 rm -f "$registry" "$registry.link"
 
+step "install.sh reads where the installed tailscale came from by the shape of apt's lines"
+# The function out of the script, over a stand-in for apt-cache that prints
+# the lines it is given. apt lays a source line out as a priority and then a
+# URI, with one space less once the priority has four digits.
+policy_dir=$(mktemp -d)
+printf '#!/bin/sh\ncat "%s/policy"\n' "$policy_dir" >"$policy_dir/apt-cache"
+chmod +x "$policy_dir/apt-cache"
+sed -n '/^tailscale_from_own_repo() {$/,/^}$/p' /tmp/install.sh >"$policy_dir/function.sh"
+[ -s "$policy_dir/function.sh" ] || fail "install.sh has no tailscale_from_own_repo"
+policy_says() {
+	printf 'tailscale:\n  Installed: 1.2\n  Candidate: 1.2\n  Version table:\n *** 1.2 500\n%s\n' "$1" >"$policy_dir/policy"
+	MANAGER=apt-get PATH="$policy_dir:$PATH" sh -c '. "$1" && tailscale_from_own_repo' sh "$policy_dir/function.sh"
+}
+policy_says '        500 https://pkgs.tailscale.com/stable/debian trixie/main amd64 Packages' || fail "Tailscale's own source is not seen"
+policy_says '       1000 https://pkgs.tailscale.com/stable/debian trixie/main amd64 Packages' || fail "a source with a priority of 1000 is not seen"
+policy_says '        500 HTTPS://PKGS.TAILSCALE.COM/stable/debian trixie/main amd64 Packages' || fail "the host is compared with its case"
+! policy_says '        500 http://pkgs.tailscale.com/stable/debian trixie/main amd64 Packages' || fail "http is taken for Tailscale's repository"
+! policy_says '        500 https://pkgs.tailscale.com.example.com/stable/debian trixie/main amd64 Packages' ||
+	fail "a host that only starts with pkgs.tailscale.com is taken for Tailscale's"
+! policy_says '        500 https://mirror.example.com/pkgs.tailscale.com/stable/debian trixie/main amd64 Packages' ||
+	fail "a path that names pkgs.tailscale.com is taken for Tailscale's"
+# Another version of the package comes from Tailscale's repository; the installed one does not.
+printf 'tailscale:\n  Installed: 1.0\n  Candidate: 1.2\n  Version table:\n     1.2 990\n        500 https://pkgs.tailscale.com/stable/debian trixie/main amd64 Packages\n *** 1.0 100\n        100 /var/lib/dpkg/status\n' >"$policy_dir/policy"
+! MANAGER=apt-get PATH="$policy_dir:$PATH" sh -c '. "$1" && tailscale_from_own_repo' sh "$policy_dir/function.sh" ||
+	fail "a version that is not the installed one is taken for the installed one"
+rm -rf "$policy_dir"
+
 step "an unknown OSTIOLE_TAILSCALE mode is refused without running the installer"
 if ts_mode bogus >/tmp/ts-bogus.out 2>/tmp/ts-bogus.err; then
 	cat /tmp/ts-bogus.out /tmp/ts-bogus.err

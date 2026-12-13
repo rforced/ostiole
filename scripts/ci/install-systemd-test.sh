@@ -701,38 +701,17 @@ apt-get)
 	rm -rf "$fake" /etc/apt/sources.list.d/fake-tailscale.list
 	apt-get update -qq >/dev/null 2>&1 || fail "apt-get update failed after the stand-in source went"
 
-	step "the source of the installed tailscale is read by the shape of apt's line, not its indent or an unanchored host"
-	# A priority of 1000 or more takes one space less than the three digits
-	# the line is laid out for. Here a pin on the origin gives the source one,
-	# and the install that follows asks where the package came from.
+	step "an install sees a source with a priority of 1000, which apt lays out with one space less, as Tailscale's"
+	# A pin on the origin gives the source line that priority, whatever the
+	# package's own pin says of its versions; the install that follows asks
+	# where the package came from. How the function reads other lines is
+	# install-script-test.sh's.
 	printf 'Package: *\nPin: origin "pkgs.tailscale.com"\nPin-Priority: 1000\n' >/etc/apt/preferences.d/zz-ostiole-test
 	DEBIAN_FRONTEND=noninteractive apt-get remove --purge -y -qq tailscale >/dev/null 2>&1 || fail "could not remove tailscale"
 	tailscale_script install || { cat /tmp/tailscale-script.log; fail "the install did not see a source with a priority of 1000 as Tailscale's"; }
 	apt-cache policy tailscale | grep -q '^ \{7\}1000 https://pkgs\.tailscale\.com/' ||
 		{ apt-cache policy tailscale | head -12; fail "apt did not give the source a priority of 1000, so nothing was tested"; }
 	rm -f /etc/apt/preferences.d/zz-ostiole-test
-	# The same helper over lines no source of Tailscale's has.
-	policy_dir=$(mktemp -d)
-	printf '#!/bin/sh\ncat "%s/policy"\n' "$policy_dir" >"$policy_dir/apt-cache"
-	chmod +x "$policy_dir/apt-cache"
-	policy_says() {
-		printf 'tailscale:\n  Installed: 1.2\n  Candidate: 1.2\n  Version table:\n *** 1.2 500\n%s\n' "$1" >"$policy_dir/policy"
-		saved_path=$PATH
-		PATH="$policy_dir:$PATH"
-		policy_rc=0
-		apt_installed_from_tailscale || policy_rc=$?
-		PATH=$saved_path
-		return "$policy_rc"
-	}
-	policy_says '        500 https://pkgs.tailscale.com/stable/debian trixie/main amd64 Packages' || fail "the helper misses Tailscale's own source"
-	policy_says '       1000 https://pkgs.tailscale.com/stable/debian trixie/main amd64 Packages' || fail "the helper misses a source with a priority of 1000"
-	policy_says '        500 HTTPS://PKGS.TAILSCALE.COM/stable/debian trixie/main amd64 Packages' || fail "the helper is case sensitive about the host"
-	! policy_says '        500 http://pkgs.tailscale.com/stable/debian trixie/main amd64 Packages' || fail "the helper takes http for Tailscale's repository"
-	! policy_says '        500 https://pkgs.tailscale.com.example.com/stable/debian trixie/main amd64 Packages' ||
-		fail "the helper takes a host that only starts with pkgs.tailscale.com"
-	! policy_says '        500 https://mirror.example.com/pkgs.tailscale.com/stable/debian trixie/main amd64 Packages' ||
-		fail "the helper takes a path that names pkgs.tailscale.com"
-	rm -rf "$policy_dir"
 	;;
 esac
 
