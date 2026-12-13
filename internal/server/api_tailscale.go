@@ -361,15 +361,15 @@ func (a *api) tailscalePackageRetry(w http.ResponseWriter, r *http.Request) erro
 	if p, ok := a.caller(r); ok {
 		by = p.Name
 	}
-	if err := a.tsPackage.Retry(by); err != nil {
+	ordered, err := a.tsPackage.Retry(by)
+	if err != nil {
 		if errors.Is(err, tspkg.ErrNotIdle) {
 			return &badRequest{err}
 		}
 		return err
 	}
 	var detail string
-	if was == tspkg.StateMissing {
-		// The retry orders the install of a package that went missing.
+	if ordered {
 		detail = "install"
 	}
 	a.record(r, audit.TailscaleRetry, "", detail)

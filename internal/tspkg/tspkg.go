@@ -785,9 +785,9 @@ func (r *Runner) record(run *running, why string) {
 }
 
 // Retry clears the backoff and wakes the loop. On a router whose package went
-// missing it first writes an install order in the administrator's name.
-// ErrNotIdle while an apply is pending or unfinished.
-func (r *Runner) Retry(by string) error {
+// missing it first writes an install order in the administrator's name, and
+// says so. ErrNotIdle while an apply is pending or unfinished.
+func (r *Runner) Retry(by string) (ordered bool, err error) {
 	r.init()
 	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
 	defer cancel()
@@ -800,16 +800,19 @@ func (r *Runner) Retry(by string) error {
 			return err
 		}
 		if orders.Remove == nil && orders.Install == nil && r.Backend.Applied() && !r.Backend.Installed(ctx) {
-			return r.Backend.OrderInstall(by)
+			if err := r.Backend.OrderInstall(by); err != nil {
+				return err
+			}
+			ordered = true
 		}
 		return nil
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if idle != engine.IdleRan {
-		return ErrNotIdle
+		return false, ErrNotIdle
 	}
 	r.Wake()
-	return nil
+	return ordered, nil
 }

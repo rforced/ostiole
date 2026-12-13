@@ -780,7 +780,7 @@ func TestBackoffStepsAndANewOrderOrARetryStartsOver(t *testing.T) {
 	if len(g.jobs.calls()) != before+1 {
 		t.Fatal("started during a backoff")
 	}
-	if err := g.r.Retry("carol"); err != nil {
+	if _, err := g.r.Retry("carol"); err != nil {
 		t.Fatal(err)
 	}
 	g.pass()
@@ -1149,35 +1149,39 @@ func TestRetryOrdersAnInstallOnlyForAMissingPackageWhenIdle(t *testing.T) {
 		t.Fatalf("state = %s, want missing", st.State)
 	}
 	g.eng.set(engine.IdlePending)
-	if err := g.r.Retry("alice"); !errors.Is(err, ErrNotIdle) {
-		t.Errorf("Retry under a pending apply = %v", err)
+	if ordered, err := g.r.Retry("alice"); !errors.Is(err, ErrNotIdle) || ordered {
+		t.Errorf("Retry under a pending apply = %v, %v", ordered, err)
 	}
 	g.eng.set(engine.IdleUnfinished)
-	if err := g.r.Retry("alice"); !errors.Is(err, ErrNotIdle) {
-		t.Errorf("Retry under an unfinished apply = %v", err)
+	if ordered, err := g.r.Retry("alice"); !errors.Is(err, ErrNotIdle) || ordered {
+		t.Errorf("Retry under an unfinished apply = %v, %v", ordered, err)
 	}
 	g.eng.set(engine.IdleRan)
 
 	g.be.with(func() { g.be.applied = false })
-	if err := g.r.Retry("alice"); err != nil {
-		t.Fatal(err)
+	if ordered, err := g.r.Retry("alice"); err != nil || ordered {
+		t.Fatalf("Retry with Tailscale not applied = %v, %v", ordered, err)
 	}
 	g.be.with(func() { g.be.applied, g.be.installed = true, true })
-	if err := g.r.Retry("alice"); err != nil {
-		t.Fatal(err)
+	if ordered, err := g.r.Retry("alice"); err != nil || ordered {
+		t.Fatalf("Retry with the package here = %v, %v", ordered, err)
 	}
 	missing()
 	g.write(services.TailscaleOrders{Remove: g.order("bob")})
-	if err := g.r.Retry("alice"); err != nil {
-		t.Fatal(err)
+	if ordered, err := g.r.Retry("alice"); err != nil || ordered {
+		t.Fatalf("Retry with a removal waiting = %v, %v", ordered, err)
+	}
+	g.write(services.TailscaleOrders{Install: g.order("bob")})
+	if ordered, err := g.r.Retry("alice"); err != nil || ordered {
+		t.Fatalf("Retry with an install already ordered = %v, %v", ordered, err)
 	}
 	if len(g.be.ordered) != 0 {
 		t.Fatalf("an install was ordered %v when env was gone, the daemon was here or a removal waited", g.be.ordered)
 	}
 
 	g.write(services.TailscaleOrders{})
-	if err := g.r.Retry("alice"); err != nil {
-		t.Fatal(err)
+	if ordered, err := g.r.Retry("alice"); err != nil || !ordered {
+		t.Fatalf("Retry of a missing package = %v, %v, want the install ordered", ordered, err)
 	}
 	if o := g.orders(); o.Install == nil || o.Install.By != "alice" || o.Remove != nil {
 		t.Errorf("orders = %+v, want alice's install", o)

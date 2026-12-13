@@ -319,6 +319,18 @@ func TestTailscaleLoginRefusals(t *testing.T) {
 	})
 }
 
+// landingEngine runs before first, as a commit that lands while the retry
+// waits for the engine to be idle.
+type landingEngine struct {
+	*engine.Engine
+	before func()
+}
+
+func (l landingEngine) WhileIdle(fn func() error) (engine.Idle, error) {
+	l.before()
+	return l.Engine.WhileIdle(fn)
+}
+
 func TestTailscalePackageRetry(t *testing.T) {
 	t.Parallel()
 	jobs := pkgJobs{err: errors.New("the repository could not be read")}
@@ -395,6 +407,37 @@ func TestTailscalePackageRetry(t *testing.T) {
 				seen = true
 				if e.Detail != "install" {
 					t.Errorf("retry detail = %q, want install", e.Detail)
+				}
+			}
+		}
+		if !seen {
+			t.Errorf("no %s event in %+v", audit.TailscaleRetry, events)
+		}
+	})
+	t.Run("a package that went missing but was ordered meanwhile is audited as a retry only", func(t *testing.T) {
+		t.Parallel()
+		rig := newPkgRig(t, pkgOptions{cfg: tailscaleConfig(), jobs: jobs})
+		if err := writeTSEnv(rig.dir); err != nil {
+			t.Fatal(err)
+		}
+		// A commit's install order lands between the page's look and the retry.
+		rig.runner.Engine = landingEngine{Engine: rig.eng, before: func() {
+			rig.order(t, services.TailscaleOrders{Install: &services.TailscaleOrder{Sum: "abc", At: time.Now(), By: "bob"}})
+		}}
+		if rec := retry(rig, "alice"); rec.Code != http.StatusOK {
+			t.Fatalf("retry: %d %s", rec.Code, rec.Body)
+		}
+		orders, err := services.LoadTailscaleOrders(services.TailscaleDir(rig.dir))
+		if err != nil || orders.Install == nil || orders.Install.By != "bob" {
+			t.Errorf("orders = %+v, %v, want bob's install left as it was", orders, err)
+		}
+		events, _ := rig.log.Events()
+		var seen bool
+		for _, e := range events {
+			if e.Action == audit.TailscaleRetry {
+				seen = true
+				if e.Detail != "" {
+					t.Errorf("retry detail = %q, want none: no install was ordered", e.Detail)
 				}
 			}
 		}
