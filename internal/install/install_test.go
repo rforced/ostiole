@@ -309,16 +309,21 @@ func TestPurgeRemovesTheRegistryOutsideTheConfigDir(t *testing.T) {
 
 // A purge leaves the packages, and the deb of Tailscale enables its own unit
 // when it installs, so a purge that lifted the mask would let the next boot
-// run a stock tailscaled. The mask stays while the unit file is on the host.
+// run a stock tailscaled. The mask stays while the unit file is on the host,
+// and only a mask that is there: a unit nobody masked is not said to stay.
 func TestPurgeKeepsAPackagesUnitMasked(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		stock string // the unit file that is on the host, "" for none
+		link  string // what the unit's name in the unit directory links to, "" for no link
+		kept  bool
 	}{
-		{"a unit file in the first place", "usr-lib"},
-		{"a unit file in the second place", "lib"},
-		{"no unit file", ""},
+		{"a unit file in the first place", "usr-lib", "/dev/null", true},
+		{"a unit file in the second place", "lib", "/dev/null", true},
+		{"no unit file", "", "/dev/null", false},
+		{"a unit file and nobody masked it", "usr-lib", "", false},
+		{"a unit file and a link that is no mask", "usr-lib", "/usr/lib/systemd/system/alias.service", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -330,6 +335,14 @@ func TestPurgeKeepsAPackagesUnitMasked(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := os.WriteFile(place, []byte("[Unit]\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.link != "" {
+				if err := os.MkdirAll(lay.UnitDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(tc.link, filepath.Join(lay.UnitDir, "quokkad.service")); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -346,22 +359,21 @@ func TestPurgeKeepsAPackagesUnitMasked(t *testing.T) {
 			if !sc.has("unmask", "numbat.service") {
 				t.Errorf("a unit with no package was not unmasked: %v", sc.calls)
 			}
-			kept := tc.stock != ""
-			if got := sc.has("unmask", "quokkad.service"); got == kept {
-				t.Errorf("unmasked = %v with the unit file kept = %v: %v", got, kept, sc.calls)
+			if got := sc.has("unmask", "quokkad.service"); got == tc.kept {
+				t.Errorf("unmasked = %v with the unit kept = %v: %v", got, tc.kept, sc.calls)
 			}
 			var want []string
-			if kept {
+			if tc.kept {
 				want = []string{"quokkad.service"}
 			}
-			if got := lay.Leftovers.StaysMasked(); !slices.Equal(got, want) {
+			if got := lay.Leftovers.StaysMasked(lay.UnitDir); !slices.Equal(got, want) {
 				t.Errorf("StaysMasked() = %v, want %v", got, want)
 			}
-			if got := strings.Contains(logged.String(), "stay masked"); got != kept {
-				t.Errorf("the log says they stay masked: %v, want %v:\n%s", got, kept, logged.String())
+			if got := strings.Contains(logged.String(), "stay masked"); got != tc.kept {
+				t.Errorf("the log says they stay masked: %v, want %v:\n%s", got, tc.kept, logged.String())
 			}
 			// The line that lists what was unmasked leaves out the unit that stays.
-			if unmasked := strings.Contains(logged.String(), `units="quokkad.service numbat.service"`); unmasked == kept {
+			if unmasked := strings.Contains(logged.String(), `units="quokkad.service numbat.service"`); unmasked == tc.kept {
 				t.Errorf("the log lists quokkad.service as unmasked: %v\n%s", unmasked, logged.String())
 			}
 		})

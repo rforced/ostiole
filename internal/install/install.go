@@ -88,12 +88,14 @@ type Leftovers struct {
 	User       string
 }
 
-// StaysMasked lists the units of Unmask that a purge leaves masked, those
-// whose package still has their unit file on the host.
-func (l Leftovers) StaysMasked() []string {
+// StaysMasked lists the units of Unmask that a purge leaves masked: those
+// that are masked in unitDir, a link to /dev/null, and whose package still
+// has their unit file on the host. A unit nobody masked is not one.
+func (l Leftovers) StaysMasked(unitDir string) []string {
 	var out []string
 	for _, unit := range l.Unmask {
-		if slices.ContainsFunc(l.StockUnits[unit], exists) {
+		if target, err := os.Readlink(filepath.Join(unitDir, unit)); err == nil && target == "/dev/null" &&
+			slices.ContainsFunc(l.StockUnits[unit], exists) {
 			out = append(out, unit)
 		}
 	}
@@ -830,7 +832,7 @@ func purge(ctx context.Context, sc Systemctl, run Runner, lay Layout, log *slog.
 		return fmt.Errorf("systemctl daemon-reload: %w", err)
 	}
 	log.Info("units removed")
-	stays := left.StaysMasked()
+	stays := left.StaysMasked(lay.UnitDir)
 	var unmasked []string
 	for _, unit := range left.Unmask {
 		if slices.Contains(stays, unit) {

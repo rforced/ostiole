@@ -1154,7 +1154,7 @@ masked are not restored; run for example
 				}
 				_ = os.Remove(filepath.Join(g.configDir, install.TakeoverRecordFile))
 			}
-			stays := lay.Leftovers.StaysMasked()
+			stays := lay.Leftovers.StaysMasked(lay.UnitDir)
 			if err := install.Uninstall(cmd.Context(), install.ExecSystemctl{}, install.ExecRunner{}, lay, opts, slog.Default()); err != nil {
 				return err
 			}
