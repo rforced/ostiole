@@ -125,13 +125,14 @@ var ErrUnitUnreadable = errors.New("systemd did not answer about the unit")
 const readRetries = 5
 
 // read asks systemd about the unit. A unit that does not exist or is inactive
-// is an answer, which systemctl show gives with status 0 and Known false. A
+// is an answer, which systemctl show gives with status 0 and Known false, unless
+// a job is queued for it, which is a unit that is about to run. A
 // command that fails, or whose context ended, is an error, and says nothing
 // about the unit.
 func (t transient) read(ctx context.Context) (result, error) {
 	out, err := t.systemctl(ctx, "show", t.unit,
 		"-p", "LoadState", "-p", "ActiveState", "-p", "SubState",
-		"-p", "Result", "-p", "ExecMainStatus", "-p", "InvocationID")
+		"-p", "Result", "-p", "ExecMainStatus", "-p", "InvocationID", "-p", "Job")
 	if err != nil {
 		return result{}, err
 	}
@@ -141,13 +142,16 @@ func (t transient) read(ctx context.Context) (result, error) {
 			fields[k] = v
 		}
 	}
-	if fields["LoadState"] == "not-found" || fields["ActiveState"] == "" || fields["ActiveState"] == "inactive" {
+	// systemd-run --no-block returns with the start job queued, and until it
+	// runs the unit reads inactive: a queued job is a unit about to run.
+	queued := fields["Job"] != ""
+	if !queued && (fields["LoadState"] == "not-found" || fields["ActiveState"] == "" || fields["ActiveState"] == "inactive") {
 		return result{}, nil
 	}
 	status, _ := strconv.Atoi(fields["ExecMainStatus"])
 	return result{
 		Known:      true,
-		Active:     fields["ActiveState"] == "activating" || fields["ActiveState"] == "deactivating" || fields["SubState"] == "start" || fields["SubState"] == "running",
+		Active:     queued || fields["ActiveState"] == "activating" || fields["ActiveState"] == "deactivating" || fields["SubState"] == "start" || fields["SubState"] == "running",
 		Result:     fields["Result"],
 		Status:     status,
 		Invocation: fields["InvocationID"],

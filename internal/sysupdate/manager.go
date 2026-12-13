@@ -476,6 +476,10 @@ func (m *Manager) collect(ctx context.Context) (string, error) {
 	}
 	ctx = context.WithoutCancel(ctx)
 	out := m.unit.output(ctx, res.Invocation)
+	if !res.Known {
+		// Somebody stopped the unit, or cleared it, before it was done.
+		return out, fmt.Errorf("%s ended without a result", m.unit.unit)
+	}
 	m.unit.clear(ctx)
 	return out, res.err()
 }

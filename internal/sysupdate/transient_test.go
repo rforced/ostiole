@@ -14,7 +14,7 @@ import (
 // that is still running is somebody else's transaction and refused.
 func TestStartClearsAFinishedUnitAndRefusesARunningOne(t *testing.T) {
 	t.Parallel()
-	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID"
+	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID -p Job"
 	run := &fakeRunner{out: map[string]string{
 		show: "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=abc",
 	}}
@@ -55,7 +55,7 @@ func TestStartClearsAFinishedUnitAndRefusesARunningOne(t *testing.T) {
 // and a new one must not start over it.
 func TestStateCountsAStoppingUnitAsActive(t *testing.T) {
 	t.Parallel()
-	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID"
+	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID -p Job"
 	for _, tc := range []struct {
 		name, out string
 		active    bool
@@ -92,7 +92,7 @@ func TestStateCountsAStoppingUnitAsActive(t *testing.T) {
 // takes it from here.
 func TestStartSurvivesABusDropAfterQueueing(t *testing.T) {
 	t.Parallel()
-	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID"
+	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID -p Job"
 	run := &fakeRunner{
 		out: map[string]string{
 			show: "LoadState=loaded\nActiveState=activating\nSubState=start\nResult=\nExecMainStatus=0\nInvocationID=abc",
@@ -125,7 +125,7 @@ func TestStartSurvivesABusDropAfterQueueing(t *testing.T) {
 // name; the read after that refusal would then take it for the new command.
 func TestStartFailsClosedWhenTheUnitCannotBeRead(t *testing.T) {
 	t.Parallel()
-	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID"
+	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID -p Job"
 	argv := []string{"apt-get", "-s", "remove", "ufw"}
 
 	run := &fakeRunner{}
@@ -149,6 +149,41 @@ func TestStartFailsClosedWhenTheUnitCannotBeRead(t *testing.T) {
 	}}}
 	if err := tr.start(t.Context(), argv, time.Minute); !errors.Is(err, ErrUnitUnreadable) || errors.Is(err, errUnitStart) {
 		t.Errorf("start whose unit cannot be read after systemd-run failed = %v, want ErrUnitUnreadable", err)
+	}
+}
+
+// A start job that is queued leaves the unit inactive, which a read must not
+// take for a unit that does not exist or has ended.
+func TestAQueuedStartJobReadsAsRunning(t *testing.T) {
+	t.Parallel()
+	show := showOf(TransientUnit)
+	const (
+		queued = "LoadState=loaded\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nInvocationID=\nJob=4711\n"
+		exited = "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=abc\n"
+	)
+	run := &fakeRunner{out: map[string]string{show: queued}}
+	tr := transient{unit: TransientUnit, run: run, poll: time.Millisecond}
+	if st, err := tr.read(t.Context()); err != nil || !st.Known || !st.Active {
+		t.Errorf("a queued start: %+v, %v", st, err)
+	}
+	// The same is true of a unit that systemd has not loaded yet.
+	run.say(show, "LoadState=not-found\nActiveState=inactive\nSubState=dead\nJob=4711\n")
+	if st := tr.state(t.Context()); !st.Known || !st.Active {
+		t.Errorf("a queued job on an unloaded unit: %+v", st)
+	}
+
+	// A wait that meets it goes on until the job has run and the unit ended.
+	run.say(show, queued)
+	reads := 0
+	tr.run = &sequencedRunner{inner: run, before: func(line string) {
+		if line == show {
+			if reads++; reads == 3 {
+				run.say(show, exited)
+			}
+		}
+	}}
+	if st, err := tr.wait(t.Context()); err != nil || !st.Known || st.Active || reads < 3 {
+		t.Errorf("wait on a queued unit: %+v, %v after %d reads", st, err, reads)
 	}
 }
 
@@ -184,7 +219,7 @@ func (f *failingRunner) Run(ctx context.Context, name string, args ...string) ([
 // as a unit that is gone.
 func TestAFailedReadIsNotAUnitThatIsGone(t *testing.T) {
 	t.Parallel()
-	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID"
+	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID -p Job"
 	run := &fakeRunner{out: map[string]string{show: "LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nInvocationID=\n"}}
 	tr := transient{unit: TransientUnit, run: run}
 	if st, err := tr.read(t.Context()); err != nil || st.Known || st.Active {
@@ -211,7 +246,7 @@ func TestAFailedReadIsNotAUnitThatIsGone(t *testing.T) {
 // stops a transaction in the middle: the unit is cleared, which stops it.
 func TestWaitNeverTakesAFailedReadForTheEnd(t *testing.T) {
 	t.Parallel()
-	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID"
+	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID -p Job"
 	const running = "LoadState=loaded\nActiveState=activating\nSubState=start\nResult=success\nExecMainStatus=0\nInvocationID=abc\n"
 	const exited = "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=abc\n"
 

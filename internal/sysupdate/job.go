@@ -186,11 +186,12 @@ func (j *Job) Wait(ctx context.Context) (string, error) {
 	ctx = context.WithoutCancel(ctx)
 	j.out = j.t.output(ctx, res.Invocation)
 	j.err = res.err()
-	if !res.Known {
+	if res.Known {
+		j.t.clear(ctx)
+	} else {
 		// Somebody stopped the unit, or cleared it, before it was done.
 		j.err = fmt.Errorf("%s ended without a result", j.unit)
 	}
-	j.t.clear(ctx)
 	j.done = true
 	j.m.releaseJob(j.unit)
 	return j.out, j.err

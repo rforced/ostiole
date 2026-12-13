@@ -17,7 +17,7 @@ import (
 // discard keeps a failing update out of the test output.
 func discard() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
-const showUnit = "systemctl show ostiole-sysupdate -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID"
+const showUnit = "systemctl show ostiole-sysupdate -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID -p Job"
 
 // dnfRunner answers the commands a dnf check makes, so a manager test can
 // concentrate on what the manager does with the answers.
@@ -113,6 +113,60 @@ func TestManagerApplyRunsInATransientUnit(t *testing.T) {
 	st := m.Status()
 	if st.LastMode != "security" || st.LastError != "" || st.Running {
 		t.Errorf("status = %+v", st)
+	}
+}
+
+// A unit that is still waiting for its start job reads inactive. The update
+// waits for it, and the unit is cleared only once it has ended.
+func TestAnUpdateWhoseStartJobIsQueuedIsWaitedFor(t *testing.T) {
+	withSystemd(t, true)
+	run := dnfRunner(t)
+	run.say(showUnit, unitAbsent)
+	run.say("journalctl --no-pager -o cat _SYSTEMD_INVOCATION_ID=abc123", "Upgraded: openssl-libs")
+	started, reads := false, 0
+	m := New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true, Log: discard()})
+	m.unit.poll = time.Millisecond
+	m.unit.run = &sequencedRunner{inner: run, before: func(line string) {
+		switch {
+		case strings.HasPrefix(line, "systemd-run --unit="+TransientUnit+" "):
+			started = true
+			run.say(showUnit, unitQueued)
+		case started && line == showUnit:
+			if reads++; reads > 3 {
+				run.say(showUnit, unitExited)
+			}
+		}
+	}}
+
+	out, err := m.Apply(t.Context(), false, nil)
+	if err != nil || !strings.Contains(out, "openssl-libs") {
+		t.Errorf("Apply = %q, %v", out, err)
+	}
+	if reads <= 3 {
+		t.Errorf("the update was collected after %d reads of a queued unit", reads)
+	}
+	if stops := strings.Count(run.transcript(), "systemctl stop "+TransientUnit); stops != 1 {
+		t.Errorf("the unit was stopped %d times, want once after it ended:\n%s", stops, run.transcript())
+	}
+}
+
+// A unit that is not there when the wait looks has left no result, which is
+// not a success, and there is nothing to stop.
+func TestAnUpdateWhoseUnitVanishedIsAnError(t *testing.T) {
+	withSystemd(t, true)
+	run := dnfRunner(t)
+	run.say(showUnit, unitAbsent)
+	m := New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true, Log: discard()})
+	m.unit.poll = time.Millisecond
+
+	if _, err := m.Apply(t.Context(), false, nil); err == nil || !strings.Contains(err.Error(), "without a result") {
+		t.Errorf("Apply = %v, want an error that the unit ended without a result", err)
+	}
+	if st := m.Status(); !strings.Contains(st.LastError, "without a result") {
+		t.Errorf("status = %+v", st.Snapshot)
+	}
+	if run.ranMatching("systemctl stop") {
+		t.Errorf("a unit that is not there was stopped:\n%s", run.transcript())
 	}
 }
 

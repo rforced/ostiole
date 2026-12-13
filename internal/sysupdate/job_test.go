@@ -14,9 +14,12 @@ const (
 	repoUnit    = "ostiole-tailscale-repo"
 	finishUnit  = "ostiole-finish"
 
-	unitAbsent   = "LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nInvocationID=\n"
-	unitRunning  = "LoadState=loaded\nActiveState=activating\nSubState=start\nResult=success\nExecMainStatus=0\nInvocationID=abc123\n"
-	unitServing  = "LoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\nInvocationID=abc123\n"
+	unitAbsent  = "LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nInvocationID=\n"
+	unitRunning = "LoadState=loaded\nActiveState=activating\nSubState=start\nResult=success\nExecMainStatus=0\nInvocationID=abc123\n"
+	unitServing = "LoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\nInvocationID=abc123\n"
+	// unitQueued is a unit whose start job systemd has not run yet.
+	unitQueued = "LoadState=loaded\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nInvocationID=\nJob=4711\n"
+
 	unitStopping = "LoadState=loaded\nActiveState=deactivating\nSubState=stop-sigterm\nResult=timeout\nExecMainStatus=0\nInvocationID=abc123\n"
 	unitExited   = "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=abc123\n"
 	unitFailed   = "LoadState=loaded\nActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainStatus=3\nInvocationID=abc123\n"
@@ -25,7 +28,7 @@ const (
 )
 
 func showOf(unit string) string {
-	return "systemctl show " + unit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID"
+	return "systemctl show " + unit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID -p Job"
 }
 
 // jobManager is a dnf router with systemd, where no unit exists yet.
@@ -149,6 +152,9 @@ func TestAJobThatFailedOrVanishedIsAnError(t *testing.T) {
 	run.say(showOf(removeUnit), unitAbsent)
 	if _, err := job.Wait(t.Context()); err == nil || !strings.Contains(err.Error(), "without a result") {
 		t.Errorf("vanished job: %v", err)
+	}
+	if run.ran("systemctl stop " + removeUnit) {
+		t.Error("a unit that is not there was stopped")
 	}
 	if m.Busy(t.Context()) {
 		t.Error("a vanished job kept the claim")
@@ -633,5 +639,43 @@ func TestAJobWhoseUnitCannotBeReadAtStartIsRefusedAsBusy(t *testing.T) {
 	broken = false
 	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); err != nil {
 		t.Errorf("StartJob once systemd answers: %v", err)
+	}
+}
+
+// systemd-run --no-block returns with the start job queued, and until the job
+// runs the unit reads inactive. That is a unit about to run, not one that
+// ended: the wait goes on, and nothing stops it.
+func TestAJobWhoseStartIsStillQueuedIsNotOneThatEnded(t *testing.T) {
+	m, run := jobManager(t)
+	started, queuedReads := false, 0
+	m.unit.run = &sequencedRunner{inner: run, before: func(line string) {
+		switch {
+		case strings.HasPrefix(line, "systemd-run --unit="+installUnit+" "):
+			started = true
+			run.say(showOf(installUnit), unitQueued)
+		case started && line == showOf(installUnit):
+			if queuedReads++; queuedReads > 3 {
+				run.say(showOf(installUnit), unitExited)
+			}
+		}
+	}}
+	run.say(journalOf, "installed tailscale 1.80.2")
+
+	job, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.JobActive(t.Context(), installUnit) || !m.Busy(t.Context()) {
+		t.Error("a unit with its start queued is not running")
+	}
+	out, err := job.Wait(t.Context())
+	if err != nil || out != "installed tailscale 1.80.2" {
+		t.Errorf("Wait = %q, %v", out, err)
+	}
+	if queuedReads <= 3 {
+		t.Errorf("Wait stopped asking after %d reads of a queued unit", queuedReads)
+	}
+	if stops := strings.Count(run.transcript(), "systemctl stop "+installUnit); stops != 1 {
+		t.Errorf("the unit was stopped %d times, want once after it ended:\n%s", stops, run.transcript())
 	}
 }
