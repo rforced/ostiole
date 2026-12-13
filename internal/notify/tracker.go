@@ -23,8 +23,8 @@ type Condition struct {
 	Detail string
 	// Level is LevelWarn when empty.
 	Level string
-	// Once is a condition whose end says nothing new: an apply undone at
-	// start, a release that has since been installed.
+	// Once is a condition whose end says nothing new: an unconfirmed apply
+	// that was undone, a release that has since been installed.
 	Once bool
 }
 

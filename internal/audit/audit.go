@@ -241,9 +241,9 @@ func (e *Event) Sentence() string {
 		return s
 	case Recover:
 		if t == "" {
-			return "Undid an unfinished apply at start"
+			return "Undid an unfinished apply"
 		}
-		return "Undid " + t + "'s unfinished apply at start"
+		return "Undid " + t + "'s unfinished apply"
 	case Init:
 		return "Wrote a starter configuration"
 	case SignIn:

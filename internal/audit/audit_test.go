@@ -392,3 +392,18 @@ func TestTailscalePackageSentences(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoverSentenceDropsAtStart(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		ev   Event
+		want string
+	}{
+		{Event{Action: Recover}, "Undid an unfinished apply"},
+		{Event{Action: Recover, Target: "alice"}, "Undid alice's unfinished apply"},
+	} {
+		if got := c.ev.Sentence(); got != c.want {
+			t.Errorf("%+v: %q, want %q", c.ev, got, c.want)
+		}
+	}
+}
