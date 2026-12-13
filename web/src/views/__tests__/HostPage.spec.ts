@@ -100,6 +100,18 @@ describe('HostPage', () => {
     expect(waiting.text()).not.toContain('owned by NetworkManager')
   })
 
+  // The notice and the console say the same: no confirm, since networkd is not running.
+  it('says the network service is stopped while a revert timer is armed', async () => {
+    const stalled = await page({
+      network: { backend: 'networkd', networkd: 'inactive', owned: false, pending: true },
+    })
+    expect(stalled.text()).toContain('the network service is stopped, with a revert timer armed')
+    expect(stalled.text()).toContain('the revert puts the previous network manager back')
+    expect(stalled.text()).not.toContain('waiting to be confirmed')
+    expect(stalled.text()).not.toContain('owned by something Ostiole does not drive')
+    expect(stalled.text()).not.toContain('--confirm')
+  })
+
   it('says the old manager is coming back while a revert runs', async () => {
     const reverting = await page({
       network: {

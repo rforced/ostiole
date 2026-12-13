@@ -123,6 +123,29 @@ func TestInstallHandoverLeavesPackagesWhileARevertIsArmed(t *testing.T) {
 	}
 }
 
+// With networkd stopped under an armed revert there is nothing to confirm, so
+// the install says the timer puts the previous manager back and points at no
+// confirm.
+func TestInstallHandoverSaysNothingIsToConfirmWhileNetworkdIsStopped(t *testing.T) {
+	w := &handoverWorld{active: map[string]bool{revertTimer: true}}
+	g := handoverRouter(t, w)
+	cmd, out := handoverCmd()
+	if err := installHandover(cmd, g, nil); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	if !strings.Contains(text, "a revert timer is armed while systemd-networkd is stopped; nothing was removed") ||
+		!strings.Contains(text, "the previous network manager comes back when the timer fires") {
+		t.Errorf("output = %q", text)
+	}
+	if strings.Contains(text, "--confirm") || strings.Contains(text, waitingLine) {
+		t.Errorf("output = %q, which points at a confirm", text)
+	}
+	if len(w.started) != 0 || len(w.scripts) != 0 {
+		t.Errorf("started %v and ran %d scripts while a revert was armed", w.started, len(w.scripts))
+	}
+}
+
 func TestInstallHandoverKeepsWhatItWasToldToRemoveWhileWaiting(t *testing.T) {
 	w := &handoverWorld{active: map[string]bool{install.NetworkdUnit: true, revertTimer: true}}
 	g := handoverRouter(t, w)

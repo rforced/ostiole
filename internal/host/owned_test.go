@@ -139,6 +139,41 @@ func TestStatusNamesWhoHasTheAddresses(t *testing.T) {
 	}
 }
 
+// A revert timer armed while networkd is not running is pending, but there is
+// nothing to confirm: it is not Waiting, so no prompt rests on it, and it is
+// Stalled until the timer fires.
+func TestStatusSaysARevertIsArmedOverAStoppedNetworkd(t *testing.T) {
+	t.Parallel()
+	const timer = install.RevertTimerUnit + ".timer"
+	for _, c := range []struct {
+		name   string
+		active map[string]string
+	}{
+		{"networkd is stopped", map[string]string{timer: "active"}},
+		{"networkd failed", map[string]string{install.NetworkdUnit: "failed", timer: "active"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			units := &fakeUnits{
+				enabled: map[string]string{"NetworkManager.service": "masked"},
+				active:  c.active,
+				known:   map[string]bool{install.NetworkdUnit: true},
+			}
+			d := testDeps(t, units)
+			if err := install.SaveTakeoverRecord(d.Dir, install.TakeoverRecord{Managers: []string{"NetworkManager"}}); err != nil {
+				t.Fatal(err)
+			}
+			n := Status(context.Background(), d).Network
+			if n.Networkd != "inactive" || !n.Pending || n.Owned || n.Reverting || n.Switching {
+				t.Errorf("network = %+v, want a revert armed with networkd inactive", n)
+			}
+			if n.Waiting() || !n.Stalled() {
+				t.Errorf("waiting = %v, stalled = %v with network %+v", n.Waiting(), n.Stalled(), n)
+			}
+		})
+	}
+}
+
 // The revert and the switch show without a record too: a record that cannot
 // be read does not turn a running revert into a handover waiting for a
 // confirm, and the managers still to retire stand in for its names.

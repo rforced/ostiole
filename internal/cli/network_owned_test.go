@@ -44,7 +44,8 @@ func TestAddressingPlan(t *testing.T) {
 		{"a manual revert is running", true, activeUnits{install.NetworkdUnit: true, install.RevertNowUnit + ".service": true}, "while a revert gives it back to NetworkManager"},
 		{"the switch is running", true, activeUnits{install.NetworkdUnit: true, install.TakeoverUnit + ".service": true}, "while the switch to networkd is still running"},
 		{"the switch is running under an armed revert", true, activeUnits{install.NetworkdUnit: true, timer: true, install.TakeoverUnit + ".service": true}, "while the switch to networkd is still running"},
-		{"the revert and the manager are both back", true, activeUnits{"NetworkManager.service": true, timer: true}, "waiting to be confirmed"},
+		{"the revert is armed over a stopped networkd", true, activeUnits{timer: true}, "with systemd-networkd stopped while a revert timer is armed (the previous manager comes back when it fires)"},
+		{"the revert and the manager are both back", true, activeUnits{"NetworkManager.service": true, timer: true}, "with systemd-networkd stopped while a revert timer is armed"},
 	} {
 		t.Run(strings.ReplaceAll(c.name, " ", "_"), func(t *testing.T) {
 			t.Parallel()
@@ -61,6 +62,9 @@ func TestAddressingPlan(t *testing.T) {
 			}
 			if c.active[install.RevertTimerUnit+".service"] && strings.Contains(got, "waiting to be confirmed") {
 				t.Errorf("plan line = %q, a running revert is not waiting", got)
+			}
+			if !c.active[install.NetworkdUnit] && c.active[timer] && strings.Contains(got, "--confirm") {
+				t.Errorf("plan line = %q, a stopped networkd has nothing to confirm", got)
 			}
 		})
 	}

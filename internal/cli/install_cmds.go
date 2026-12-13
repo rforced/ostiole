@@ -359,6 +359,8 @@ func addressingPlan(ctx context.Context, g *globals, sc install.Systemctl) strin
 		return fmt.Sprintf("  leave alone:          addressing, while a revert gives it back to %s", previousManagers(rec))
 	case install.TakeoverRunning(ctx, sc):
 		return "  leave alone:          addressing, while the switch to networkd is still running (ostiole takeover --network --confirm once it ends)"
+	case install.RevertInFlight(ctx, sc) && !host.NetworkdRuns(ctx, sc):
+		return "  leave alone:          addressing, with systemd-networkd stopped while a revert timer is armed (the previous manager comes back when it fires)"
 	case install.RevertInFlight(ctx, sc):
 		return "  leave alone:          addressing, with a handover waiting to be confirmed (ostiole takeover --network --confirm)"
 	case !install.HandoverHolds(ctx, sc, rec.Managers):
@@ -974,7 +976,8 @@ func confirmHandover(cmd *cobra.Command, g *globals) error {
 
 // handoverWaiting says why nothing was removed while a revert can still
 // run, is running, or has not stopped moving the addresses, when a confirm
-// has nothing left to keep.
+// has nothing left to keep. A revert timer armed over a stopped networkd
+// has nothing to confirm either.
 func handoverWaiting(ctx context.Context, out io.Writer) {
 	if install.RevertRunning(ctx, handoverSystemctl) {
 		fmt.Fprintln(out, "a revert is under way: the previous network manager is coming back; nothing was removed")
@@ -983,6 +986,11 @@ func handoverWaiting(ctx context.Context, out io.Writer) {
 	if install.TakeoverRunning(ctx, handoverSystemctl) {
 		fmt.Fprintln(out, "the switch to networkd is still running; nothing was removed")
 		fmt.Fprintln(out, "`ostiole takeover --network --confirm` keeps it and finishes the install, once the switch ends")
+		return
+	}
+	if !host.NetworkdRuns(ctx, handoverSystemctl) {
+		fmt.Fprintln(out, "a revert timer is armed while systemd-networkd is stopped; nothing was removed")
+		fmt.Fprintln(out, "the previous network manager comes back when the timer fires")
 		return
 	}
 	fmt.Fprintln(out, "a handover is waiting to be confirmed; nothing was removed")

@@ -103,8 +103,11 @@ func printHost(cmd *cobra.Command, rep host.Report) {
 		}
 		fmt.Fprintf(out, "            %s: %s\n", verb, strings.Join(rep.Network.Managers, ", "))
 	}
-	if rep.Network.Pending {
+	switch {
+	case rep.Network.Waiting():
 		fmt.Fprintln(out, "            a handover is waiting: ostiole takeover --network --confirm")
+	case rep.Network.Stalled():
+		fmt.Fprintln(out, "            the network service is stopped while a revert timer is armed: the revert puts the previous manager back when it fires")
 	}
 	if rep.Network.Switching {
 		fmt.Fprintln(out, "            the switch is still running: ostiole takeover --network --confirm once it ends")
@@ -129,6 +132,9 @@ func addressOwner(net host.NetworkState) string {
 	}
 	if net.Waiting() {
 		return "owned by the network service, waiting to be confirmed"
+	}
+	if net.Stalled() {
+		return "the network service is stopped, with a revert timer armed"
 	}
 	if net.Reverting {
 		return "being returned to " + or(strings.Join(net.Managers, ", "), "the previous network manager")

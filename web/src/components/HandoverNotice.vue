@@ -16,7 +16,13 @@ const props = defineProps({
 
 const network = computed(() => props.report?.network)
 const managers = computed(() => network.value?.managers?.join(', ') ?? '')
-const pending = computed(() => network.value?.pending === true)
+// A handover waits to be confirmed when networkd runs: NetworkState.Waiting in
+// internal/host, the one test a prompt to confirm rests on. A timer armed over
+// a stopped networkd has nothing to confirm, and the revert puts the old
+// manager back when it fires.
+const pending = computed(() => network.value?.pending === true && network.value.owned !== true)
+const waiting = computed(() => pending.value && network.value?.networkd === 'active')
+const stalled = computed(() => pending.value && !waiting.value)
 const reverting = computed(() => network.value?.reverting === true)
 const switching = computed(() => network.value?.switching === true)
 const notOurs = computed(
@@ -42,10 +48,14 @@ const nobodyApplying = computed(
     on the console:
     <code class="font-mono text-code">ostiole takeover --network --confirm</code> keeps it.
   </AppNotice>
-  <AppNotice v-else-if="pending">
+  <AppNotice v-else-if="waiting">
     A handover is waiting. On the console:
     <code class="font-mono text-code">ostiole takeover --network --confirm</code> keeps it, or the
     previous manager comes back on its own.
+  </AppNotice>
+  <AppNotice v-else-if="stalled">
+    The network service is stopped while a revert timer is armed. When the timer fires, the revert
+    puts the previous network manager back.
   </AppNotice>
   <AppNotice v-else-if="stillWithManager || nobodyApplying">
     <template v-if="stillWithManager">

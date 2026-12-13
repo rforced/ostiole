@@ -220,8 +220,21 @@ func present(d Deps) map[string]bool {
 }
 
 // Waiting reports a handover that networkd holds until it is confirmed or
-// the old manager comes back: the addresses are not Ostiole's yet.
+// the old manager comes back: the addresses are not Ostiole's yet. It is the
+// one test a prompt to confirm rests on.
 func (n NetworkState) Waiting() bool { return n.Pending && !n.Owned && n.Networkd == "active" }
+
+// Stalled reports a revert timer armed while networkd is not running. There
+// is nothing to confirm: the revert puts the previous manager back when the
+// timer fires.
+func (n NetworkState) Stalled() bool { return n.Pending && !n.Owned && !n.Waiting() }
+
+// NetworkdRuns reports whether networkd is up. A reload leaves it in charge,
+// as HandoverHolds counts it.
+func NetworkdRuns(ctx context.Context, sc install.Systemctl) bool {
+	state := install.ActiveState(ctx, sc, install.NetworkdUnit)
+	return state == "active" || state == "reloading"
+}
 
 // networkState reports who owns the addressing.
 func networkState(ctx context.Context, d Deps) NetworkState {
@@ -235,8 +248,7 @@ func networkState(ctx context.Context, d Deps) NetworkState {
 			st.Networkd = "missing"
 		default:
 			st.Networkd = "inactive"
-			// A reload leaves it in charge, as HandoverHolds counts it.
-			if state := install.ActiveState(ctx, d.Units, install.NetworkdUnit); state == "active" || state == "reloading" {
+			if NetworkdRuns(ctx, d.Units) {
 				st.Networkd = "active"
 			}
 		}

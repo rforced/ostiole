@@ -50,7 +50,7 @@ describe('HandoverNotice', () => {
   })
 
   it('points a waiting handover at the confirm command', () => {
-    const text = shown(report({ pending: true, managers: [] })).text()
+    const text = shown(report({ pending: true, networkd: 'active', managers: [] })).text()
     expect(text).toContain('A handover is waiting.')
     expect(text).toContain('ostiole takeover --network --confirm')
     expect(text).toContain('previous manager comes back on its own')
@@ -58,10 +58,29 @@ describe('HandoverNotice', () => {
 
   // The old manager is listed while a handover waits, so both rows hold.
   it('says only the waiting handover while one is armed', () => {
-    const text = shown(report({ pending: true })).text()
+    const text = shown(report({ pending: true, networkd: 'active' })).text()
     expect(text).toContain('A handover is waiting.')
     expect(text).not.toContain('Addressing is still with')
   })
+
+  // With the network service stopped there is nothing to confirm: the timer's
+  // revert is what puts the old manager back.
+  it.each([
+    ['inactive', ['NetworkManager']],
+    ['inactive', []],
+    ['missing', []],
+  ])(
+    'does not ask for a confirm when the network service is %s and a revert is armed',
+    (networkd, managers) => {
+      const text = shown(report({ pending: true, networkd, managers })).text()
+      expect(text).toContain('The network service is stopped while a revert timer is armed.')
+      expect(text).toContain('the revert puts the previous network manager back')
+      expect(text).not.toContain('--confirm')
+      expect(text).not.toContain('A handover is waiting.')
+      expect(text).not.toContain('Addressing is still with')
+      expect(text).not.toContain('systemd-networkd')
+    },
+  )
 
   // The revert stops the timer first, so a running one is never also pending.
   it('says the revert is under way, not that the old manager still has the addresses', () => {

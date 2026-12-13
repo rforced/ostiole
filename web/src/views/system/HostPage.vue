@@ -30,13 +30,16 @@ const units = computed(() => report.value?.units ?? [])
 const network = computed(() => report.value?.network)
 // A handover networkd holds until it is confirmed is not Ostiole's yet, and the
 // managers listed are the ones it replaced. Once the revert runs they are the
-// ones coming back.
+// ones coming back. A revert timer armed while networkd is stopped has nothing
+// to confirm: pending with networkd active is NetworkState.Waiting in
+// internal/host, the one test a prompt to confirm rests on.
 const owner = computed(() => {
   const n = network.value
   if (n?.owned) return 'owned by Ostiole'
   if (n?.switching) return 'being handed to the network service'
   if (n?.pending && n.networkd === 'active')
     return 'owned by the network service, waiting to be confirmed'
+  if (n?.pending) return 'the network service is stopped, with a revert timer armed'
   if (n?.reverting)
     return 'being returned to ' + (n.managers?.join(', ') || 'the previous network manager')
   return 'owned by ' + (n?.managers?.join(', ') || 'something Ostiole does not drive')
