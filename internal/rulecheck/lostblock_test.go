@@ -393,6 +393,21 @@ func TestLostBlockAnAliasRespelledOrWithTwinURLs(t *testing.T) {
 	wantNothing(t, "the credentials swapped", DraftRisks(saved, same))
 }
 
+func TestLostBlockADuplicateEntryRemovedHoldsTheSameBack(t *testing.T) {
+	t.Parallel()
+	saved := aliasBlockSaved()
+	saved.Aliases[0].Entries = []string{"198.51.100.7", "198.51.100.7/32", "203.0.113.0/24", "203.0.113.0/24"}
+	saved.Aliases[2].Entries = []string{"22", "22", "80"}
+	wantNothing(t, "a duplicate address and a duplicate port removed", DraftRisks(saved, draftOf(t, saved, func(c *model.Config) {
+		c.Aliases[0].Entries = []string{"198.51.100.7", "203.0.113.0/24"}
+		c.Aliases[2].Entries = []string{"22", "80"}
+	})))
+	got := DraftRisks(saved, draftOf(t, saved, func(c *model.Config) {
+		c.Aliases[0].Entries = []string{"203.0.113.0/24", "203.0.113.0/24"}
+	}))
+	wantCodes(t, "both spellings of an address removed", got, KindRule, "plain", CodeOpensWAN)
+}
+
 func TestEndpointFamiliesOfAPeerThatIsGoneOrHasNoAddresses(t *testing.T) {
 	t.Parallel()
 	cfg := router()

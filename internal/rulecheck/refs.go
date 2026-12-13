@@ -75,10 +75,11 @@ func aliasWeakened(saved, draft *model.Config, name string, inverted bool) bool 
 }
 
 // entriesMissing reports whether an entry of from is not in to, comparing
-// addresses, port ranges, country codes and AS numbers by their canonical form
-// and counting an entry once for each time it is written: two list URLs that
-// differ only in a credential are one string once redacted, and one of them
-// removed must still show.
+// addresses, port ranges, country codes and AS numbers by their canonical form.
+// A URL entry counts once for each time it is written: validation refuses a
+// URL twice, so two that are one string here differ only in a credential the
+// redaction blanked, and one of them removed must still show. Any other entry
+// is a set member, as a duplicate removed loses nothing.
 func entriesMissing(from, to *model.Alias) bool {
 	have := map[string]int{}
 	for _, e := range to.Entries {
@@ -89,7 +90,9 @@ func entriesMissing(from, to *model.Alias) bool {
 		if have[key] == 0 {
 			return true
 		}
-		have[key]--
+		if model.IsURLEntry(e) {
+			have[key]--
+		}
 	}
 	return false
 }
