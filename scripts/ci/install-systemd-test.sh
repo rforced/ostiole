@@ -771,6 +771,17 @@ pacman) ;;
 	;;
 esac
 
+# TS_UNREADABLE is what the Updates page says beside Tailscale's repository
+# when a check could not read it. os_check runs the scheduled check of the
+# operating system's updates, with no daemon, and the note it left is in the
+# state file.
+TS_UNREADABLE="Tailscale's repository could not be read at the last check, so its updates are not listed."
+os_check() {
+	ostiole crons run system:os-update-check >/tmp/os-check.log 2>&1 ||
+		{ cat /tmp/os-check.log; fail "the check of the system's updates failed"; }
+}
+unreadable_note_set() { grep -qF "$TS_UNREADABLE" /etc/ostiole/updates/state.json 2>/dev/null; }
+
 # Another repository's cache, which only Tailscale's own may be taken from:
 # dnf's `clean all --repo=` empties every one.
 case "$(manager)" in
@@ -885,6 +896,14 @@ dnf)
 		cat /tmp/ts-repo2.log
 		fail "a repo job that could not reach Tailscale succeeded"
 	fi
+	# A check now cannot read the repository and says so. A refused
+	# connection stands for the outage here: one that is silently dropped holds
+	# a check for the whole of its three minutes.
+	grep -v 'pkgs.tailscale.com' /etc/hosts >/tmp/hosts.clean
+	printf '127.0.0.1 pkgs.tailscale.com\n::1 pkgs.tailscale.com\n' >>/tmp/hosts.clean
+	cat /tmp/hosts.clean >/etc/hosts
+	os_check
+	unreadable_note_set || fail "a check that could not reach Tailscale's repository left no note: $(cat /etc/ostiole/updates/state.json)"
 	grep -v 'pkgs.tailscale.com' /etc/hosts >/tmp/hosts.clean
 	cat /tmp/hosts.clean >/etc/hosts
 	[ ! -e /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale ] ||
@@ -897,6 +916,8 @@ dnf)
 		{ cat /tmp/ts-repo3.log; fail "the repo job did not recover once the network was back"; }
 	[ "$(cat /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale)" = "$(script_key TAILSCALE_KEY)" ] ||
 		fail "the key file is not the one the release carries after the retry"
+	os_check
+	! unreadable_note_set || fail "the note about Tailscale's repository stayed after a check could read it"
 
 	step "a repo job killed while dnf fetches the repository leaves a key file that is not the release's, so the next one runs"
 	# A reboot or the job's timeout kills it with no cleanup. A stand-in for
@@ -957,6 +978,8 @@ apt-get)
 	apt-get update >/tmp/ts-apt-swapped.log 2>&1 || true
 	grep -qE '^(W|E): .*pkgs\.tailscale\.com' /tmp/ts-apt-swapped.log ||
 		{ cat /tmp/ts-apt-swapped.log; fail "a key that does not verify went unnoticed by apt"; }
+	os_check
+	unreadable_note_set || fail "a check that could not verify Tailscale's repository left no note: $(cat /etc/ostiole/updates/state.json)"
 	ostiole tailscale-package repo >/tmp/ts-repo.log 2>&1 ||
 		{ cat /tmp/ts-repo.log; fail "ostiole tailscale-package repo failed"; }
 	[ "$(cat /usr/share/keyrings/ostiole-tailscale.asc)" = "$(script_key TAILSCALE_KEY)" ] ||
@@ -964,6 +987,8 @@ apt-get)
 	apt-get update >/tmp/ts-apt-fixed.log 2>&1 || { cat /tmp/ts-apt-fixed.log; fail "apt-get update failed after the key was replaced"; }
 	! grep -qE '^(W|E): .*pkgs\.tailscale\.com' /tmp/ts-apt-fixed.log ||
 		{ cat /tmp/ts-apt-fixed.log; fail "apt still complains about the repository after the key was replaced"; }
+	os_check
+	! unreadable_note_set || fail "the note about Tailscale's repository stayed after a check could read it"
 	;;
 esac
 
