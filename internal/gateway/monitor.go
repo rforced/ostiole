@@ -400,6 +400,8 @@ func (m *Monitor) Configure(cfg *model.Config) {
 		if !g.Enabled {
 			continue
 		}
+		g.Address = model.FormatIP(g.Address)
+		g.Monitor = model.FormatIP(g.Monitor)
 		tunnel := cfg.TunnelGateway(g)
 		st, ok := m.states[g.Name]
 		if ok && st.gw.Monitor != g.Monitor {

@@ -992,3 +992,107 @@ func TestExitNodeGatewayResolvesSetsAndProbes(t *testing.T) {
 		t.Errorf("demoted %v, restored %v; exit-node gateway must never move default routes", demoted, restored)
 	}
 }
+
+type strictProber struct {
+	mu     sync.Mutex
+	probed []string
+	rtt    time.Duration
+}
+
+func (p *strictProber) Probe(_ context.Context, address, _ string, _ time.Duration) (time.Duration, error) {
+	if net.ParseIP(address) == nil {
+		return 0, fmt.Errorf("invalid monitor address %q", address)
+	}
+	p.mu.Lock()
+	p.probed = append(p.probed, address)
+	rtt := p.rtt
+	p.mu.Unlock()
+	if rtt == 0 {
+		rtt = 2 * time.Millisecond
+	}
+	return rtt, nil
+}
+
+func TestTargetsParsePaddedAddresses(t *testing.T) {
+	t.Parallel()
+	prober := &strictProber{rtt: 50 * time.Millisecond}
+	router := &fakeRouter{
+		resolveTo: map[string]string{"learned": "192.0.2.1"},
+		resolve6:  map[string]string{"learned": "2001:db8::1"},
+	}
+	pol := &fakePolicy{}
+	hist := NewHistory()
+	var logBuf bytes.Buffer
+	clock := time.Now().UTC().Truncate(time.Minute)
+	cfg := &model.Config{
+		Version: model.SchemaVersion,
+		Gateways: []model.Gateway{
+			{Name: "gw1", Enabled: true, Interface: "eth0", Address: " 198.51.100.1\n", Priority: 0},
+			{Name: "gw2", Enabled: true, Interface: "eth1", Address: " 198.51.100.2\n", Monitor: " 192.0.2.53\n", Priority: 1},
+			{Name: "learned", Enabled: true, Interface: "eth2", Monitor: " 2001:db8::53\n", Priority: 2},
+		},
+	}
+	m := &Monitor{
+		Prober: prober, Router: router, Policy: pol, History: hist,
+		Now:    func() time.Time { return clock },
+		Log:    slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})),
+		Source: func() *model.Config { return cfg },
+	}
+	tick(m, RiseAfter)
+
+	for _, want := range []struct {
+		name, addr, monitor string
+	}{
+		{"gw1", "198.51.100.1", "198.51.100.1"},
+		{"gw2", "198.51.100.2", "192.0.2.53"},
+		{"learned", "192.0.2.1", "2001:db8::53"},
+	} {
+		st := statusOf(t, m, want.name)
+		if !st.Online || st.Address != want.addr || st.Monitor != want.monitor {
+			t.Errorf("%s = %+v, want online addr=%q monitor=%q", want.name, st, want.addr, want.monitor)
+		}
+	}
+	targets := pol.last(t)
+	if hop := targetOf(t, targets, "gw1").Tiers[0][0].Address; hop != "198.51.100.1" {
+		t.Errorf("gw1 policy hop = %q, want 198.51.100.1", hop)
+	}
+	if hop := targetOf(t, targets, "gw2").Tiers[0][0].Address; hop != "198.51.100.2" {
+		t.Errorf("gw2 policy hop = %q, want 198.51.100.2", hop)
+	}
+	prober.mu.Lock()
+	probed := slices.Clone(prober.probed)
+	prober.mu.Unlock()
+	for _, want := range []string{"198.51.100.1", "192.0.2.53", "2001:db8::53"} {
+		if !slices.Contains(probed, want) {
+			t.Errorf("probed %v missing %q", probed, want)
+		}
+	}
+
+	clock = clock.Add(time.Minute)
+	tick(m, 1)
+	clock = clock.Add(time.Minute)
+	tick(m, 1)
+	strip := hist.Strip("gw2", clock, 10, 10, 1)
+	sawSlow := false
+	for _, c := range strip.Cells {
+		if c.Kind == CellSlow {
+			sawSlow = true
+			break
+		}
+	}
+	if !sawSlow {
+		t.Errorf("strip for gw2 did not paint slow for padded monitor: %+v", strip.Cells)
+	}
+
+	eventsBefore := hist.Events.Newest()
+	logBuf.Reset()
+	cfg.Gateways[1].Address = "\t198.51.100.2 "
+	cfg.Gateways[1].Monitor = "  192.0.2.53  "
+	m.Configure(cfg)
+	if st := statusOf(t, m, "gw2"); !st.Online || st.Unknown {
+		t.Errorf("whitespace-only edit reset gw2 state: %+v", st)
+	}
+	if hist.Events.Newest() != eventsBefore || strings.Contains(logBuf.String(), "gateway monitor changed") {
+		t.Errorf("whitespace-only edit logged monitor change: events=%d->%d log=%s", eventsBefore, hist.Events.Newest(), logBuf.String())
+	}
+}
