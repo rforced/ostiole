@@ -679,3 +679,36 @@ func TestAJobWhoseStartIsStillQueuedIsNotOneThatEnded(t *testing.T) {
 		t.Errorf("the unit was stopped %d times, want once after it ended:\n%s", stops, run.transcript())
 	}
 }
+
+// begin looks at the guarded units, and then the check refreshes the
+// repositories for minutes before the update's unit starts. A job that began in
+// between holds the package manager, and the update does not start over it.
+func TestAnUpdateDoesNotStartBesideAGuardedUnitThatBeganDuringItsCheck(t *testing.T) {
+	m, run := jobManager(t, finishUnit)
+	m.Run = &sequencedRunner{inner: run, before: func(line string) {
+		if strings.Contains(line, "--refresh check-update") {
+			run.say(showOf(finishUnit), unitRunning)
+		}
+	}}
+
+	if _, err := m.Apply(t.Context(), false, nil); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("Apply = %v, want ErrManagerBusy", err)
+	}
+	if run.ranMatching("systemd-run") {
+		t.Errorf("the update started beside a guarded unit:\n%s", run.transcript())
+	}
+	if st := m.Status(); st.Running || !strings.Contains(st.LastError, "busy") {
+		t.Errorf("status = running %v, %+v", st.Running, st.Snapshot)
+	}
+
+	// Without one, the same update starts.
+	run.say(showOf(finishUnit), unitAbsent)
+	m.Run = run
+	run.say(showOf(TransientUnit), unitExited)
+	if _, err := m.Apply(t.Context(), false, nil); err != nil {
+		t.Errorf("Apply with nothing in the way: %v", err)
+	}
+	if !run.ranMatching("systemd-run") {
+		t.Errorf("the update did not start:\n%s", run.transcript())
+	}
+}

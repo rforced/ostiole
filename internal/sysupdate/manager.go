@@ -431,7 +431,7 @@ func (m *Manager) begin(security bool) error {
 	if err != nil {
 		return err
 	}
-	guarded := m.guardActive(context.Background(), "")
+	guarded := m.guardActive(context.Background())
 	updating := m.updateUnitActive(context.Background())
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -485,6 +485,10 @@ func (m *Manager) run(ctx context.Context, argv []string) (string, error) {
 	if !m.unit.supported() {
 		// Not argv[0]: CodeQL taints the whole slice with the request's excludes.
 		return runDirect(ctx, m.Run, m.Driver.Name(), argv[1:], UpgradeTimeout)
+	}
+	// begin looked a check ago, which can take minutes.
+	if m.guardActive(ctx) {
+		return "", ErrManagerBusy
 	}
 	if err := m.unit.start(ctx, argv, UpgradeTimeout); err != nil {
 		return "", err

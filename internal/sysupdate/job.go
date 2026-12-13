@@ -33,19 +33,16 @@ func (m *Manager) jobUnit(unit string) transient {
 	return transient{unit: unit, run: m.unit.run, poll: m.unit.poll}
 }
 
-// guardActive reports whether a guarded unit other than except is running. A
-// unit systemd does not answer about counts as running: a package scriptlet
-// can drop its bus for a moment, and that is when a transaction is going.
-func (m *Manager) guardActive(ctx context.Context, except string) bool {
+// guardActive reports whether a guarded unit is running. A unit systemd does
+// not answer about counts as running: a package scriptlet can drop its bus for
+// a moment, and that is when a transaction is going.
+func (m *Manager) guardActive(ctx context.Context) bool {
 	if len(m.guard) == 0 || !m.unit.supported() {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, guardTimeout)
 	defer cancel()
 	for _, unit := range m.guard {
-		if unit == except {
-			continue
-		}
 		if st, err := m.jobUnit(unit).read(ctx); err != nil || st.Active {
 			return true
 		}
@@ -76,7 +73,7 @@ func (m *Manager) claimJob(ctx context.Context, unit string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	guarded := m.guardActive(ctx, "")
+	guarded := m.guardActive(ctx)
 	updating := m.updateUnitActive(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -227,5 +224,5 @@ func (m *Manager) Busy(ctx context.Context) bool {
 	if m.updateUnitActive(ctx) {
 		return true
 	}
-	return m.guardActive(ctx, "")
+	return m.guardActive(ctx)
 }
