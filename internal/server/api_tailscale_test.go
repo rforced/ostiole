@@ -445,6 +445,26 @@ func TestTailscaleLoginNeedsAnAppliedInterface(t *testing.T) {
 	}
 }
 
+// The login reads the configuration, so a server without an engine says it is
+// unavailable, as the other routes that read it do.
+func TestTailscaleLoginNeedsTheEngine(t *testing.T) {
+	t.Parallel()
+	cli := &tsCLI{status: tsRunningStatus}
+	srv := newTestServerWith(t, func(d *Deps) {
+		d.Engine = nil
+		d.Tailscale = &services.Tailscale{Dir: t.TempDir(), Cmd: tsUnit{installed: true, active: true},
+			LookPath: func(string) string { return "/usr/sbin/tailscaled" }}
+		d.TSClient = &tailscale.Client{Bin: "tailscale", Run: cli}
+	})
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("login without an engine: %d %s", resp.StatusCode, raw)
+	}
+	if _, ok := cli.ran("up"); ok {
+		t.Error("a login without an engine reached tailscale up")
+	}
+}
+
 func TestTailscaleLogoutIsAdminOnly(t *testing.T) {
 	t.Parallel()
 	cli := &tsCLI{status: tsRunningStatus}

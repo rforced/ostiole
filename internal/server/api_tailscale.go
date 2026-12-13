@@ -91,7 +91,7 @@ type tailscalePeer struct {
 
 func (a *api) registerTailscale(mux *router) {
 	mux.HandleFunc("GET /api/v1/tailscale/status", a.readNoEngine(a.tailscaleStatus))
-	mux.HandleFunc("POST /api/v1/tailscale/login", a.admin(a.tailscaleLogin))
+	mux.HandleFunc("POST /api/v1/tailscale/login", a.admin(a.needEngine(a.tailscaleLogin)))
 	mux.HandleFunc("POST /api/v1/tailscale/logout", a.admin(a.tailscaleLogout))
 	mux.HandleFunc("POST /api/v1/tailscale/package/retry", a.admin(a.tailscalePackageRetry))
 }
