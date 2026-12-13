@@ -95,7 +95,9 @@ const upObjectLimit = 1 << 20
 
 // Login runs `tailscale up` and returns as soon as it knows whether a
 // browser is needed. authURL is the link to open, empty when the node came
-// up without one; done carries the command's own verdict later.
+// up without one; done carries the command's own verdict once it has exited.
+// An early error hands done back as well, so a caller can wait for the exit
+// before it touches the node; it is nil only when the command did not start.
 //
 // The auth key is an argument of a root-only process for the length of the
 // login and is written nowhere.
@@ -164,7 +166,7 @@ func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey 
 
 	r := <-first
 	if r.err != nil {
-		return "", nil, r.err
+		return "", done, r.err
 	}
 	return r.url, done, nil
 }

@@ -148,10 +148,11 @@ func TestParseStatusReadsWhatThePageShows(t *testing.T) {
 
 // fakeRunner answers with canned output and records what it was asked.
 type fakeRunner struct {
-	out    []byte
-	err    error
-	stream string
-	calls  [][]string
+	out     []byte
+	err     error
+	stream  string
+	waitErr error
+	calls   [][]string
 }
 
 func (f *fakeRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -164,7 +165,7 @@ func (f *fakeRunner) Stream(_ context.Context, name string, args ...string) (io.
 	if f.err != nil {
 		return nil, nil, f.err
 	}
-	return io.NopCloser(strings.NewReader(f.stream)), func() error { return nil }, nil
+	return io.NopCloser(strings.NewReader(f.stream)), func() error { return f.waitErr }, nil
 }
 
 func TestLoginReturnsTheAuthURLWithoutWaiting(t *testing.T) {
@@ -240,12 +241,31 @@ func TestLoginSkipsAnObjectThatNeverClosed(t *testing.T) {
 	}
 }
 
+// An error printed early still leaves the command running or ending, and the
+// caller waits for that before it touches the node.
 func TestLoginReportsTheDaemonsError(t *testing.T) {
 	t.Parallel()
-	c := &Client{Run: &fakeRunner{stream: `{"Error":"invalid key: not found"}` + "\n"}}
-	if _, _, err := c.Login(t.Context(), nil, "", "tskey-wrong"); err == nil ||
-		!strings.Contains(err.Error(), "invalid key") {
+	exit := errors.New("exit status 1")
+	c := &Client{Run: &fakeRunner{stream: `{"Error":"invalid key: not found"}` + "\n", waitErr: exit}}
+	_, done, err := c.Login(t.Context(), nil, "", "tskey-wrong")
+	if err == nil || !strings.Contains(err.Error(), "invalid key") {
 		t.Errorf("error = %v, want the daemon's own text", err)
+	}
+	if done == nil {
+		t.Fatal("no done channel with an early error")
+	}
+	if got := <-done; !errors.Is(got, exit) {
+		t.Errorf("done = %v, want the exit status", got)
+	}
+}
+
+// With no command there is nothing to wait for.
+func TestLoginThatCannotStartHasNoDone(t *testing.T) {
+	t.Parallel()
+	c := &Client{Run: &fakeRunner{err: errors.New("no such file")}}
+	_, done, err := c.Login(t.Context(), nil, "", "")
+	if err == nil || done != nil {
+		t.Errorf("Login = %v, %v, want an error and no channel", err, done)
 	}
 }
 

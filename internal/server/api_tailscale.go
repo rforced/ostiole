@@ -226,18 +226,22 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	prefs := tailscale.PrefArgs(*in.Tailscale, exitNode)
 	url, done, err := a.tsClient.Login(ctx, tailscale.UpArgs(*in.Tailscale, exitNode), in.Tailscale.LoginServer, body.AuthKey)
 	a.record(r, audit.TailscaleLogin, "", loginDetail(err, body.AuthKey))
-	if err != nil {
+	if done == nil {
 		cancel()
-		go a.restoreTailscalePrefs(context.WithoutCancel(r.Context()), prefs)
 		return err
 	}
 	go func() {
 		defer cancel()
-		if err := <-done; err != nil {
-			slog.Warn("tailscale login", "err", err)
+		upErr := <-done
+		if err == nil && upErr != nil {
+			slog.Warn("tailscale login", "err", upErr)
 		}
 		a.restoreTailscalePrefs(context.WithoutCancel(r.Context()), prefs)
 	}()
+	if err != nil {
+		cancel()
+		return err
+	}
 	writeJSON(w, http.StatusOK, tailscaleLoginReply{AuthURL: url, State: a.tsState(r.Context())})
 	return nil
 }

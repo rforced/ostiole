@@ -65,6 +65,10 @@ type tsCLI struct {
 	status  string
 	statErr error
 	stream  string
+	// hold, when set, keeps tailscale up running until it is closed; upErr
+	// is how it then ends.
+	hold  chan struct{}
+	upErr error
 
 	mu    sync.Mutex
 	calls [][]string
@@ -97,7 +101,12 @@ func (c *tsCLI) Run(_ context.Context, name string, args ...string) ([]byte, err
 
 func (c *tsCLI) Stream(_ context.Context, name string, args ...string) (io.ReadCloser, func() error, error) {
 	c.note(name, args)
-	return io.NopCloser(strings.NewReader(c.stream)), func() error { return nil }, nil
+	return io.NopCloser(strings.NewReader(c.stream)), func() error {
+		if c.hold != nil {
+			<-c.hold
+		}
+		return c.upErr
+	}, nil
 }
 
 const tsRunningStatus = `{"BackendState":"Running","TailscaleIPs":["100.101.102.103"],
