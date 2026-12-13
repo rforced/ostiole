@@ -246,6 +246,42 @@ func dupOpen(t *testing.T, path string) int {
 	return -1
 }
 
+// A turn-off that cannot take the prefs lock still ends the logins it can, so
+// none outlives the daemon it was talking to, and it leaves no record.
+func TestTailscaleTurnOffWithoutTheLockStillEndsALogin(t *testing.T) {
+	t.Parallel()
+	ts, server, _ := turnOffRig(t)
+	var stopped atomic.Bool
+	var exited func()
+	exited, err := server.BeginLogin(t.Context(), func() {
+		if stopped.CompareAndSwap(false, true) {
+			go exited()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A lock file that cannot be opened: a link into a directory that is not there.
+	if err := os.Remove(ts.path(tailscalePrefsLock)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "gone", "prefs.lock"), ts.path(tailscalePrefsLock)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.Apply(t.Context(), network.Files{}); err != nil {
+		t.Fatalf("the turn-off failed: %v", err)
+	}
+	if !stopped.Load() {
+		t.Error("the login was left running")
+	}
+	if ts.ShieldsUp() {
+		t.Error("a record without the lock")
+	}
+	if ts.Applied() {
+		t.Error("the turn-off did not finish")
+	}
+}
+
 // A login begins only while Tailscale is applied, and a push after a turn-off
 // does nothing.
 func TestTailscaleLoginAndPushNeedTailscaleApplied(t *testing.T) {

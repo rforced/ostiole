@@ -264,16 +264,17 @@ func (t *Tailscale) clearPushOwed() error {
 // it never stands beside one that can still take the shields down.
 //
 // The prefs lock keeps a login's push out from the set to the stop, and a
-// login that is running is ended before the set. Without the lock, or with a
-// login still running, the turn-off goes on and writes no file.
+// login that is running is ended before the set, with the lock or without it.
+// Without the lock, or with a login still running, the turn-off goes on and
+// writes no file.
 func (t *Tailscale) withdraw(ctx context.Context) error {
 	t.forgetShields()
-	unlock, err := t.lockPrefs(ctx)
-	sure := err == nil
-	if sure {
+	unlock, lockErr := t.lockPrefs(ctx)
+	if lockErr == nil {
 		defer unlock()
-		sure = t.endLogins(ctx)
 	}
+	ended := t.endLogins(ctx)
+	sure := lockErr == nil && ended
 	if t.unitExists(ctx) {
 		shieldsUp := false
 		if t.Active(ctx) {

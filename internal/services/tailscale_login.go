@@ -110,8 +110,8 @@ func (t *Tailscale) PushIfApplied(ctx context.Context, client *tailscale.Client,
 
 // endLogins stops this process's logins in flight and waits for their `up` to
 // exit. It reports whether no login is left running, which a login in another
-// process, which cannot be stopped from here, also rules out. The caller holds
-// the prefs lock, so no login begins meanwhile.
+// process, which cannot be stopped from here, also rules out. Only a caller
+// that holds the prefs lock knows no login began meanwhile.
 func (t *Tailscale) endLogins(ctx context.Context) bool {
 	key := filepath.Clean(t.Dir)
 	logins.Lock()
