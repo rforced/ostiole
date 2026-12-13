@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -193,6 +194,56 @@ func TestTailscaleTurnOffBesideALoginItCannotEndLeavesNoRecord(t *testing.T) {
 			t.Error("a record beside another process's login")
 		}
 	})
+}
+
+// A child forked while a login lets its lock go holds a copy of the lock file
+// until it execs. The lock is let go all the same, or a turn-off in that
+// instant would take the login for one still running.
+func TestTailscaleLoginLetsItsLockGoBesideACopyOfTheFile(t *testing.T) {
+	t.Parallel()
+	_, server, _ := turnOffRig(t)
+	exited, err := server.BeginLogin(t.Context(), func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := dupOpen(t, server.path(tailscaleLoginLock))
+	t.Cleanup(func() { _ = syscall.Close(child) })
+	exited()
+	f, err := server.openLock(tailscaleLoginLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if free, err := tryLock(f, syscall.LOCK_EX); err != nil || !free {
+		t.Errorf("the login's lock is still held: %v, %v", free, err)
+	}
+}
+
+// dupOpen copies this process's open descriptor of path, as a fork does.
+func dupOpen(t *testing.T, path string) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	for _, e := range entries {
+		if target, err := os.Readlink(filepath.Join("/proc/self/fd", e.Name())); err == nil && target == path {
+			var fd int
+			if _, err := fmt.Sscan(e.Name(), &fd); err != nil {
+				t.Fatal(err)
+			}
+			dup, err := syscall.Dup(fd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return dup
+		}
+	}
+	t.Fatalf("%s is not open", path)
+	return -1
 }
 
 // A login begins only while Tailscale is applied, and a push after a turn-off

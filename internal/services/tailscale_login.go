@@ -138,7 +138,7 @@ func (t *Tailscale) endLogins(ctx context.Context) bool {
 	if err != nil {
 		return false
 	}
-	defer f.Close()
+	defer unlockFile(f)
 	free, err := tryLock(f, syscall.LOCK_EX)
 	return err == nil && free
 }
@@ -150,7 +150,7 @@ func (t *Tailscale) lockPrefs(ctx context.Context) (release func(), err error) {
 }
 
 // lockWithin takes a flock of kind how on the lock file name, polling until
-// ctx ends. Closing the file is what releases it.
+// ctx ends.
 func (t *Tailscale) lockWithin(ctx context.Context, name string, how int) (release func(), err error) {
 	f, err := t.openLock(name)
 	if err != nil {
@@ -163,7 +163,7 @@ func (t *Tailscale) lockWithin(ctx context.Context, name string, how int) (relea
 			return nil, fmt.Errorf("lock %s: %w", name, err)
 		}
 		if taken {
-			return func() { _ = f.Close() }, nil
+			return func() { unlockFile(f) }, nil
 		}
 		select {
 		case <-ctx.Done():
@@ -178,6 +178,14 @@ func (t *Tailscale) lockWithin(ctx context.Context, name string, how int) (relea
 // missing directory is ErrNotExist, and so Tailscale not applied.
 func (t *Tailscale) openLock(name string) (*os.File, error) {
 	return os.OpenFile(t.path(name), os.O_CREATE|os.O_RDONLY, 0o600)
+}
+
+// unlockFile lets the flock go before it closes the file: a child forked in
+// that instant holds a copy of the file until it execs, and closing alone would
+// leave the lock held until then.
+func unlockFile(f *os.File) {
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	_ = f.Close()
 }
 
 // tryLock takes the flock without waiting, and reports false when another
