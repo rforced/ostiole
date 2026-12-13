@@ -3,6 +3,7 @@ package sysupdate
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -496,6 +497,7 @@ func TestHostRunnerStopsItsUnitWhenTheContextEnds(t *testing.T) {
 	defer cancel()
 	var calls []string
 	var stopLive, stopLimited bool
+	var stopLeft time.Duration
 	inner := ctxRunner(func(c context.Context, line string) ([]byte, error) {
 		calls = append(calls, line)
 		switch {
@@ -503,7 +505,9 @@ func TestHostRunnerStopsItsUnitWhenTheContextEnds(t *testing.T) {
 			cancel()
 			return nil, context.Canceled
 		case strings.HasPrefix(line, "systemctl stop"):
-			_, stopLimited = c.Deadline()
+			var deadline time.Time
+			deadline, stopLimited = c.Deadline()
+			stopLeft = time.Until(deadline)
 			stopLive = c.Err() == nil
 		}
 		return nil, nil
@@ -529,6 +533,19 @@ func TestHostRunnerStopsItsUnitWhenTheContextEnds(t *testing.T) {
 	}
 	if !stopLive || !stopLimited {
 		t.Errorf("the stop ran on a context that is done (%v) or has no time limit (%v)", !stopLive, !stopLimited)
+	}
+	// systemd waits TimeoutStopSec after SIGTERM and again after SIGKILL, and
+	// a stop cut short leaves the command running past the lock.
+	var grace time.Duration
+	for _, a := range strings.Fields(calls[0]) {
+		if v, ok := strings.CutPrefix(a, "--property=TimeoutStopSec="); ok {
+			if n, err := strconv.Atoi(v); err == nil {
+				grace = time.Duration(n) * time.Second
+			}
+		}
+	}
+	if grace <= 0 || stopLeft < 2*grace {
+		t.Errorf("the unit's TimeoutStopSec is %v and the stop has %v, want a stop time it covers twice", grace, stopLeft)
 	}
 
 	// A command that ended with its context alive is not stopped.

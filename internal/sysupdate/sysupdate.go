@@ -145,8 +145,12 @@ type hostRunner struct {
 // commandTag marks the journal entries that are a command's own output.
 const commandTag = "ostiole-cmd"
 
+// cmdStopGrace is a command unit's TimeoutStopSec. systemd waits that long
+// after SIGTERM and again after SIGKILL, so cmdStopTimeout covers it twice.
+const cmdStopGrace = 4 * time.Second
+
 // cmdStopTimeout bounds the stop of a command whose context ended.
-const cmdStopTimeout = 10 * time.Second
+const cmdStopTimeout = 2*cmdStopGrace + 2*time.Second
 
 // Run implements Runner.
 func (h hostRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -160,6 +164,7 @@ func (h hostRunner) RunOK(ctx context.Context, ok []int, name string, args ...st
 	argv := []string{
 		"--unit=" + unit, "--wait", "--collect", "--quiet",
 		"--property=SyslogIdentifier=" + commandTag,
+		"--property=TimeoutStopSec=" + strconv.Itoa(int(cmdStopGrace.Seconds())),
 	}
 	if len(ok) > 0 {
 		codes := make([]string, len(ok))
