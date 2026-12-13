@@ -3,6 +3,7 @@ package model
 import (
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -256,6 +257,291 @@ func walkURLs(v reflect.Value, path string, seen []reflect.Type, set string) []s
 		}
 	}
 	return out
+}
+
+func TestRedactArgs(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{
+			name: "nil input",
+			in:   nil,
+			want: nil,
+		},
+		{
+			name: "empty arg",
+			in:   []string{""},
+			want: []string{""},
+		},
+		{
+			name: "host urls drop path query fragment and userinfo",
+			in: []string{
+				"https://hooks.slack.com/services/T00000000/B00000000/exampleSecretToken01", // gitleaks:allow
+				"https://hc-ping.com/550e8400-e29b-41d4-a716-446655440000",
+				"https://api.telegram.org/bot123456:exampleSecretToken01/sendMessage", // gitleaks:allow
+				"HTTPS://Example.com:443/x",
+				"https://alice:hunter2@example.com/x?token=abc#sig=1",
+				"http://192.0.2.1:8080/x",
+				"http://[2001:db8::1]:8080/x",
+				"https://localhost:8443/x",
+			},
+			want: []string{
+				"https://hooks.slack.com",
+				"https://hc-ping.com",
+				"https://api.telegram.org",
+				"https://Example.com:443",
+				"https://example.com",
+				"http://192.0.2.1:8080",
+				"http://[2001:db8::1]:8080",
+				"https://localhost:8443",
+			},
+		},
+		{
+			name: "non-host schemes and unsafe url authorities keep scheme only",
+			in: []string{
+				"pover://user@token",
+				"pbul://token",
+				"tgram://123:abc/chat",
+				"https://abc12345678901234xyz.example.com/x",
+				"http://[fe80::1%hunter2]/",
+				"http://[2001:db8::1]:0/x",
+			},
+			want: []string{
+				"pover://",
+				"pbul://",
+				"tgram://",
+				"https://",
+				"http://",
+				"http://",
+			},
+		},
+		{
+			name: "scheme-less urls blanked",
+			in: []string{
+				"hooks.slack.com/services/T00000000/B00000000/exampleSecretToken01", // gitleaks:allow
+				"hc-ping.com/550e8400-e29b-41d4-a716-446655440000",
+				"example.com/hook?token=abc",
+			},
+			want: []string{"", "", ""},
+		},
+		{
+			name: "scripts and bodies",
+			in: []string{
+				"sh", "-c", "curl -H 'Authorization: Bearer abc' https://example.com",
+				"sh", "-c", "curl -d 'user=alice&pass=hunter2' https://example.com",
+				"sh", "-c", `curl -d '{"token":"hunter2"}' https://example.com`,
+				"sh", "-c", "curl -b 'session=abc; csrf=def' https://example.com",
+				"-d", `{"token":"hunter2"}`,
+				"-d", "a=1&token=abc",
+				"-b", "session=abc; csrf=def",
+			},
+			want: []string{
+				"sh", "-c", "",
+				"sh", "-c", "",
+				"sh", "-c", "",
+				"sh", "-c", "",
+				"-d", "",
+				"-d", "a=",
+				"-b", "session=",
+			},
+		},
+		{
+			name: "standalone headers",
+			in: []string{
+				"X_Api_Key: abc",
+				"Cookie: a=b",
+				"Authorization : x",
+				"sk_live_1234567890abcdef123456:", // gitleaks:allow
+				"AKIAIOSFODNN7EXAMPLE:x",          // gitleaks:allow
+				"alice:hunter2",
+			},
+			want: []string{
+				"X_Api_Key:",
+				"Cookie:",
+				"",
+				"",
+				"",
+				"alice:",
+			},
+		},
+		{
+			name: "blanking flags",
+			in: []string{
+				"-u", "sk_live_1234567890abcdef123456:", // gitleaks:allow
+				"--user", "AKIAIOSFODNN7EXAMPLE:x", // gitleaks:allow
+				"-U", "alice:hunter2",
+				"--proxy-user", "bob:hunter2",
+				"--no-auth", "--token", "abc",
+				"--verbose", "--token",
+			},
+			want: []string{
+				"-u", "",
+				"--user", "",
+				"-U", "",
+				"--proxy-user", "",
+				"--no-auth", "", "",
+				"--verbose", "--token",
+			},
+		},
+		{
+			name: "credential flags with an inline value",
+			in:   []string{"--user=alice.smith:1234", "--proxy-user=correct-horse", "-u=abc", "-U=localhost:8080", "USER=alice"},
+			want: []string{"--user=", "--proxy-user=", "-u=", "-U=", "USER=alice"},
+		},
+		{
+			name: "attached header flag does not blank following arg",
+			in:   []string{"-HAuthorization: Bearer abc", "https://example.com/x"},
+			want: []string{"", "https://example.com"},
+		},
+		{
+			name: "dash and assignment forms",
+			in: []string{
+				"--data=a=1&token=abc",
+				"--token=json",
+				"--api-key=https://example.com/x",
+				"keep",
+				"-pS3cret=x",
+				"dXNlcjpwYXNz==",
+				"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", // gitleaks:allow
+				"wJalrXUtnFEMI/K7MDENG/bPxRfiCYzExample01",     // gitleaks:allow
+				"-pS3cr3tP4ss",
+				"-fsS",
+				"-9xK2mN8pQ4rS6tV0wY2z", // gitleaks:allow
+				"--Authorization: Bearer abc",
+			},
+			want: []string{
+				"--data=",
+				"--token=",
+				"--api-key=",
+				"keep",
+				"",
+				"",
+				"",
+				"",
+				"",
+				"",
+				"",
+				"",
+			},
+		},
+		{
+			name: "token-shaped and bad-zone values blanked",
+			in: []string{
+				"550e8400-e29b-41d4-a716-446655440000",
+				"fe80::1%hunter2 is",
+			},
+			want: []string{"", ""},
+		},
+		{
+			name: "kept shapes",
+			in: []string{
+				"-",
+				"--",
+				"-v",
+				"-4",
+				"-name",
+				"192.0.2.1:8080",
+				"[2001:db8::1]:53",
+				"2001:db8::/32",
+				"fe80::1%eth0",
+				"backup01.example.com:8443",
+				"/var/lib/x/out.json",
+				"@/etc/x.json",
+				"--format=json",
+				"DATABASE_URL=postgres://db.example.com/x",
+				"--url=https://hooks.example.com/x",
+			},
+			want: []string{
+				"-",
+				"--",
+				"-v",
+				"-4",
+				"-name",
+				"192.0.2.1:8080",
+				"[2001:db8::1]:53",
+				"2001:db8::/32",
+				"fe80::1%eth0",
+				"backup01.example.com:8443",
+				"/var/lib/x/out.json",
+				"@/etc/x.json",
+				"--format=json",
+				"DATABASE_URL=postgres://db.example.com",
+				"--url=https://hooks.example.com",
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			orig := slices.Clone(tc.in)
+			got := redactArgs(tc.in)
+			if (got == nil) != (tc.want == nil) {
+				t.Fatalf("redactArgs(%#v) nil = %v, want %v", tc.in, got == nil, tc.want == nil)
+			}
+			if len(got) != len(tc.in) {
+				t.Fatalf("len(redactArgs(%q)) = %d, want %d", tc.in, len(got), len(tc.in))
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("redactArgs(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			if !slices.Equal(tc.in, orig) {
+				t.Errorf("redactArgs mutated input: got %q, want %q", tc.in, orig)
+			}
+		})
+	}
+}
+
+// Not parallel: runtime.MemStats.TotalAlloc counts the whole process.
+func TestRedactArgsLinearWork(t *testing.T) {
+	const size = 64 << 10
+	const limit = uint64(8 * size)
+	deepPath := strings.Repeat("/a", size/2)
+	cases := []struct {
+		name string
+		arg  string
+		want string
+	}{
+		{name: "repeated assignment", arg: strings.Repeat("a=", size/2), want: "a="},
+		{name: "deep path", arg: deepPath, want: deepPath},
+	}
+	for _, tc := range cases {
+		in := []string{tc.arg}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		got := redactArgs(in)
+		runtime.ReadMemStats(&after)
+		if !slices.Equal(got, []string{tc.want}) {
+			t.Errorf("%s: unexpected output (len=%d)", tc.name, len(got))
+		}
+		if alloc := after.TotalAlloc - before.TotalAlloc; alloc >= limit {
+			t.Errorf("%s: allocated %d bytes, want under %d", tc.name, alloc, limit)
+		}
+	}
+}
+
+func TestRedactedScrubsCronArgs(t *testing.T) {
+	t.Parallel()
+	origArgs := []string{"-H", "Authorization: Bearer abc", "--token", "def", "https://alice:hunter2@example.com/hook"}
+	cfg := &Config{Crons: []Cron{{
+		ID:      "notify",
+		Kind:    CronCommand,
+		Command: "/usr/bin/curl",
+		Args:    slices.Clone(origArgs),
+	}}}
+	got := cfg.Redacted().Crons[0]
+	if got.Command != "/usr/bin/curl" {
+		t.Errorf("command = %q, want /usr/bin/curl", got.Command)
+	}
+	want := []string{"-H", "Authorization:", "--token", "", "https://example.com"}
+	if !slices.Equal(got.Args, want) {
+		t.Errorf("args = %q, want %q", got.Args, want)
+	}
+	if cfg.Crons[0].Command != "/usr/bin/curl" || !slices.Equal(cfg.Crons[0].Args, origArgs) {
+		t.Errorf("original cron changed: command=%q args=%q", cfg.Crons[0].Command, cfg.Crons[0].Args)
+	}
 }
 
 func TestRedactedDoesNotTouchTheOriginal(t *testing.T) {
