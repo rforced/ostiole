@@ -1142,7 +1142,7 @@ masked are not restored; run for example
 				}
 				return nil
 			}
-			if err := purgeTailscaleRepo(cmd.Context(), out, cmd.ErrOrStderr()); err != nil {
+			if err := purgeTailscaleRepoOnSignal(cmd.Context(), out, cmd.ErrOrStderr()); err != nil {
 				return err
 			}
 			// Undo a network takeover first, detached, so the router keeps its

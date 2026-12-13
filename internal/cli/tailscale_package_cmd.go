@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -444,6 +445,17 @@ func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) error {
 		return cancelled("once the Tailscale repository removal had run; nothing else was removed")
 	}
 	return nil
+}
+
+// purgeTailscaleRepoOnSignal is purgeTailscaleRepo with a context that Ctrl-C
+// and SIGTERM cancel, so that they end the purge the way a cancel does instead
+// of killing the process with the daemon stopped. It covers this step alone:
+// what follows removes the router's own setup, and half of that is worse than
+// all of it.
+func purgeTailscaleRepoOnSignal(parent context.Context, out, errOut io.Writer) error {
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return purgeTailscaleRepo(ctx, out, errOut)
 }
 
 // purgeDaemonActive reports whether the daemon runs.

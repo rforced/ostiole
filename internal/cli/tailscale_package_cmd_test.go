@@ -1111,6 +1111,55 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 	})
 }
 
+// Ctrl-C and SIGTERM end the purge like a cancel: a job that runs is left
+// alone, the daemon is started again and the error comes back, where the
+// process used to die with the daemon stopped. Not parallel: it swaps what the
+// purge runs, and it signals the test binary, which the purge has taken
+// the signals of by then.
+func TestPurgeTailscaleRepoOnSignal(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			prevRun, prevScript, prevWaits := purgeRun, purgeScript, purgeWaits
+			t.Cleanup(func() { purgeRun, purgeScript, purgeWaits = prevRun, prevScript, prevWaits })
+			purgeWaits.poll, purgeWaits.install = time.Millisecond, time.Minute
+			var events []string
+			var sent bool
+			purgeRun = &purgeSystemctl{busy: map[string]int{"ostiole-tailscale-install": -1}, daemonUp: true,
+				log: func(e string) {
+					events = append(events, e)
+					if e == "show ostiole-tailscale-install" && !sent {
+						sent = true
+						if err := syscall.Kill(os.Getpid(), sig); err != nil {
+							t.Error(err)
+						}
+					}
+				}}
+			purgeScript = func(context.Context, io.Writer, io.Writer, []string, ...string) error {
+				events = append(events, "script")
+				return nil
+			}
+			var out, errOut bytes.Buffer
+			done := make(chan error, 1)
+			go func() { done <- purgeTailscaleRepoOnSignal(t.Context(), &out, &errOut) }()
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the purge went on waiting for the job after the signal")
+			}
+			if !errors.Is(err, context.Canceled) || !strings.HasPrefix(err.Error(), "purge cancelled before it removed anything: ") {
+				t.Errorf("err = %v", err)
+			}
+			if slices.Contains(events, "script") || slices.Contains(events, "stop ostiole-tailscale-install") || !slices.Contains(events, "start ostiole.service") {
+				t.Errorf("steps = %v", events)
+			}
+			if errOut.Len() != 0 || !strings.HasSuffix(out.String(), "ostiole.service started again\n") {
+				t.Errorf("out = %q, err = %q", out.String(), errOut.String())
+			}
+		})
+	}
+}
+
 // purgeSystemctl answers a purge's systemctl. A stop of a unit that is not
 // loaded fails, as one does, and a stop of a unit that runs ends it. A job
 // unit reads as running for as many questions as busy says.
