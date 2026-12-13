@@ -299,6 +299,26 @@ func TestTailscaleLoginReturnsTheAuthURL(t *testing.T) {
 	}, "the preferences up does not take were never pushed")
 }
 
+// A login that fails has already had --reset applied, so the preferences
+// that phone home are pushed back all the same.
+func TestTailscaleLoginThatFailsStillPushesThePreferences(t *testing.T) {
+	t.Parallel()
+	cli := &tsCLI{
+		status: tsRunningStatus,
+		stream: "{\n\t\"Error\": \"invalid key: not found\"\n}\n",
+	}
+	srv, _ := newTailscaleServer(t, tsUnit{installed: true, active: true}, cli, tailscaleConfig())
+
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/tailscale/login", map[string]string{"authKey": "tskey-wrong"})
+	if resp.StatusCode == http.StatusOK {
+		t.Fatalf("login with a refused key: %d %s", resp.StatusCode, raw)
+	}
+	waitFor(t, func() bool {
+		argv, ok := cli.ran("set")
+		return ok && strings.Contains(argv, "--update-check=false")
+	}, "the preferences up does not take were not pushed after a failed login")
+}
+
 // waitFor polls until cond holds, for work a handler left running behind
 // it.
 func waitFor(t *testing.T, cond func() bool, msg string) {

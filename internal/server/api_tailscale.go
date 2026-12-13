@@ -223,27 +223,35 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	// The login is the operator's, not the request's: a browser that gives
 	// up must not take the attempt with it.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Minute)
+	prefs := tailscale.PrefArgs(*in.Tailscale, exitNode)
 	url, done, err := a.tsClient.Login(ctx, tailscale.UpArgs(*in.Tailscale, exitNode), in.Tailscale.LoginServer, body.AuthKey)
 	if err != nil {
 		cancel()
+		go a.restoreTailscalePrefs(context.WithoutCancel(r.Context()), prefs)
 		return err
 	}
 	a.record(r, audit.TailscaleLogin, "", "")
-	prefs := tailscale.PrefArgs(*in.Tailscale, exitNode)
 	go func() {
 		defer cancel()
 		if err := <-done; err != nil {
 			slog.Warn("tailscale login", "err", err)
-			return
 		}
-		// `up --reset` put the preferences it does not take back to their
-		// defaults, and one of those defaults phones home for updates.
-		if err := a.tsClient.Set(ctx, prefs); err != nil {
-			slog.Warn("tailscale preferences after login", "err", err)
-		}
+		a.restoreTailscalePrefs(context.WithoutCancel(r.Context()), prefs)
 	}()
 	writeJSON(w, http.StatusOK, tailscaleLoginReply{AuthURL: url, State: a.tsState(r.Context())})
 	return nil
+}
+
+// restoreTailscalePrefs pushes the preferences `up --reset` put back to their
+// defaults, one of which phones home for updates. It runs however the login
+// ended, since the reset lands before the login can fail, and with a time of
+// its own, since the login's may be spent.
+func (a *api) restoreTailscalePrefs(ctx context.Context, prefs []string) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := a.tsClient.Set(ctx, prefs); err != nil {
+		slog.Warn("tailscale preferences after login", "err", err)
+	}
 }
 
 // What a login and a retry are told, in the page's own words.
