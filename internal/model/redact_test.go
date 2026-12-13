@@ -54,6 +54,9 @@ func TestRedactedBlanksProviderSecrets(t *testing.T) {
 		for _, f := range kind.Fields {
 			p.Settings[f.Key] = "x"
 		}
+		if kind.Kind == "cloudflare" {
+			p.Settings["unknownKey"] = "x"
+		}
 		cfg.DNSProviders = append(cfg.DNSProviders, p)
 	}
 	cfg.DNSProviders = append(cfg.DNSProviders,
@@ -62,8 +65,8 @@ func TestRedactedBlanksProviderSecrets(t *testing.T) {
 	for i, p := range cfg.Redacted().DNSProviders {
 		kind, known := ProviderKindOf(p.Kind)
 		for key, value := range p.Settings {
-			f, _ := kind.Field(key)
-			switch secret := !known || f.Secret; {
+			f, ok := kind.Field(key)
+			switch secret := !known || !ok || f.Secret; {
 			case secret && value != "":
 				t.Errorf("dnsProviders[%d].settings.%s = %q, want it blanked", i, key, value)
 			case !secret && value == "":

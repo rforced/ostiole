@@ -62,10 +62,10 @@ func (c *Config) Redacted() *Config {
 		p := &out.DNSProviders[i]
 		kind, known := ProviderKindOf(p.Kind)
 		for key := range p.Settings {
-			// An unknown kind is one this build cannot read, so every
-			// setting it holds is treated as a secret. The keys stay so
-			// that whoever restores the backup can see what to fill in.
-			if f, _ := kind.Field(key); !known || f.Secret {
+			// An unknown kind or an unlisted key is one this build cannot read,
+			// so its value is treated as a secret. The keys stay so whoever
+			// restores the backup can see what to fill in.
+			if f, ok := kind.Field(key); !known || !ok || f.Secret {
 				p.Settings[key] = ""
 			}
 		}
