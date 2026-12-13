@@ -758,10 +758,10 @@ func TestAReattachedUpdateThatCannotBeReadRunsNothingAfterIt(t *testing.T) {
 	m.unit.poll, m.unit.slow, m.unit.patience = time.Millisecond, time.Millisecond, 20*time.Millisecond
 	reads := 0
 	m.unit.run = &failingRunner{inner: run, fail: func(line string) bool {
-		// The first read is Reattach's own.
+		// The first two reads are Reattach's own, before and under the lock.
 		if line == showUnit {
 			reads++
-			return reads > 1
+			return reads > 2
 		}
 		return false
 	}}
@@ -856,9 +856,10 @@ func TestReattachLeavesTheUpdateRunningWhenTheDaemonStopsAgain(t *testing.T) {
 	defer cancel()
 	reads := 0
 	m.unit.run = &sequencedRunner{inner: run, before: func(line string) {
-		// The first read is Reattach's own; the second is the wait's.
+		// The first two reads are Reattach's own, before and under the lock;
+		// the third is the wait's.
 		if line == showUnit {
-			if reads++; reads == 2 {
+			if reads++; reads == 3 {
 				cancel()
 			}
 		}
@@ -872,6 +873,47 @@ func TestReattachLeavesTheUpdateRunningWhenTheDaemonStopsAgain(t *testing.T) {
 	}
 	if st := m.Status(); !st.LastRun.IsZero() || st.LastError != "" || h.count() != 0 {
 		t.Errorf("a result was recorded for an update that is still going: %+v, %d hook calls", st.Snapshot, h.count())
+	}
+}
+
+// A shell that held the lock can collect the update between Reattach's first
+// read and its lock. Reattach goes by what it reads under the lock: here that
+// the unit is gone, so it records nothing and runs nothing.
+func TestReattachGoesByWhatItReadsUnderTheLock(t *testing.T) {
+	withSystemd(t, true)
+	const absent = "LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nInvocationID=\n"
+	for name, before := range map[string]string{
+		"running":  "LoadState=loaded\nActiveState=activating\nSubState=start\nResult=success\nExecMainStatus=0\nInvocationID=ghi789\n",
+		"finished": "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=ghi789\n",
+	} {
+		run := dnfRunner(t)
+		run.say(showUnit, before)
+		h := &hookLog{}
+		var m *Manager
+		m = New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true, Log: discard(),
+			AfterInstall: h.hook(func() *Manager { return m })})
+		m.unit.poll = time.Millisecond
+		reads := 0
+		m.unit.run = &sequencedRunner{inner: run, before: func(line string) {
+			if line == showUnit {
+				if reads++; reads == 2 {
+					run.say(showUnit, absent)
+				}
+			}
+		}}
+		m.Reattach(t.Context())
+		waitUntil(t, func() bool { return !m.Status().Running })
+		if st := m.Status(); !st.LastRun.IsZero() || st.LastError != "" || h.count() != 0 {
+			t.Errorf("%s: a result was recorded for an update the shell collected: %+v, %d hook calls", name, st.Snapshot, h.count())
+		}
+		if run.ranMatching("systemctl stop") {
+			t.Errorf("%s: the unit was cleared:\n%s", name, run.transcript())
+		}
+		if unlock, err := m.lockPackageManager(); err != nil {
+			t.Errorf("%s: the lock was kept: %v", name, err)
+		} else {
+			unlock()
+		}
 	}
 }
 

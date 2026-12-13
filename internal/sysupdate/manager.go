@@ -542,6 +542,13 @@ func (m *Manager) Reattach(ctx context.Context) {
 	case err != nil:
 		m.Log.Debug("could not take the package manager lock to collect an update", "err", err)
 	}
+	// A shell that held the lock until now may have collected the unit since.
+	if st = m.unit.state(ctx); !st.Known {
+		if unlock != nil {
+			unlock()
+		}
+		return
+	}
 	if !st.Active {
 		// It finished while we were away: keep the result and tidy up.
 		if unlock != nil {
