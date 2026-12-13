@@ -501,19 +501,23 @@ func (m *Manager) run(ctx context.Context, argv []string) (string, error) {
 
 // collect waits for the transient unit, reads its output and clears it. When
 // ctx ends first, or systemd cannot be asked for as long as an upgrade may
-// take, the unit is left as it is.
+// take, the unit is left as it is. A clear that runs out of time leaves it for
+// the next start, which clears it again.
 func (m *Manager) collect(ctx context.Context) (string, error) {
 	res, err := m.unit.waitCollected(ctx)
 	if err != nil {
 		return "", err
 	}
-	ctx = context.WithoutCancel(ctx)
-	out := m.unit.output(ctx, res.Invocation)
+	octx, cancel := m.unit.afterRun(ctx, true)
+	out := m.unit.output(octx, res.Invocation)
+	cancel()
 	if !res.Known {
 		// Somebody stopped the unit, or cleared it, before it was done.
 		return out, fmt.Errorf("%s ended without a result", m.unit.unit)
 	}
-	m.unit.clear(ctx)
+	cctx, cancel := m.unit.afterRun(ctx, false)
+	m.unit.clear(cctx)
+	cancel()
 	return out, res.err()
 }
 

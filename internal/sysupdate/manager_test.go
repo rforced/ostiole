@@ -181,6 +181,44 @@ func TestAnUpdateWhoseUnitVanishedIsAnError(t *testing.T) {
 	}
 }
 
+// A journalctl or a systemctl that hangs once the update has run is cut off, so
+// the update ends and lets go of the package manager.
+func TestAnUpdateDoesNotHangOnACommandAfterItsRun(t *testing.T) {
+	for name, hung := range map[string]string{
+		"journal": journalOf,
+		"clear":   "systemctl stop " + TransientUnit,
+	} {
+		t.Run(name, func(t *testing.T) {
+			withSystemd(t, true)
+			run := dnfRunner(t)
+			run.say(showUnit, unitAbsent)
+			run.say(journalOf, "Upgraded: openssl-libs")
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			stuck := &hangingRunner{inner: ranAs(run, unitExited), release: release, hang: func(line string) bool { return line == hung }}
+			m := New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: stuck, Root: true, Log: discard()})
+			m.unit.poll = time.Millisecond
+			m.unit.ask = 20 * time.Millisecond
+			done := make(chan error, 1)
+			go func() {
+				_, err := m.Apply(t.Context(), false, nil)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("Apply = %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("the update hung on %q", hung)
+			}
+			if m.Status().Running {
+				t.Error("the update still holds the package manager")
+			}
+		})
+	}
+}
+
 func TestManagerApplyReportsAFailedTransaction(t *testing.T) {
 	withSystemd(t, true)
 	run := dnfRunner(t)
