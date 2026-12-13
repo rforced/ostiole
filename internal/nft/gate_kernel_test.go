@@ -54,9 +54,13 @@ func TestAnEmptyGateHoldsAnInvertedRuleInKernel(t *testing.T) {
 	send := func(src string, sport uint16) {
 		sendFrame(t, peer, wan, synFrame(wan.HardwareAddr, peer.HardwareAddr, net.ParseIP(src), router, sport, 8443))
 	}
+	// Once a SYN counts on "seen", it has passed "drop-foreign": one read
+	// of that counter (want 0) says what it did.
 	send("203.0.113.50", 40000)
-	time.Sleep(300 * time.Millisecond)
-	if n := waitForCounter(ctx, t, x, "drop-foreign", 1); n != 0 {
+	if n := waitForCounter(ctx, t, x, "seen", 1); n != 1 {
+		t.Fatalf("the first SYN reached the rule after: %d, want 1", n)
+	}
+	if n := waitForCounter(ctx, t, x, "drop-foreign", 0); n != 0 {
 		t.Errorf("with the gate empty the rule dropped %d packets", n)
 	}
 	fill := "flush set inet ostiole alias_geo_v4\nadd element inet ostiole alias_geo_v4 { 198.51.100.0/24 }\n" +
@@ -64,14 +68,11 @@ func TestAnEmptyGateHoldsAnInvertedRuleInKernel(t *testing.T) {
 	if err := x.Apply(ctx, fill); err != nil {
 		t.Fatal(err)
 	}
-	if n := waitForCounter(ctx, t, x, "seen", 1); n != 1 {
-		t.Fatalf("the first SYN reached the rule after: %d, want 1", n)
-	}
 	send("198.51.100.7", 40001)
 	if n := waitForCounter(ctx, t, x, "seen", 2); n != 2 {
 		t.Errorf("a source in the list did not pass: %d, want 2", n)
 	}
-	if n := waitForCounter(ctx, t, x, "drop-foreign", 1); n != 0 {
+	if n := waitForCounter(ctx, t, x, "drop-foreign", 0); n != 0 {
 		t.Errorf("a source in the list was dropped (%d)", n)
 	}
 	send("203.0.113.51", 40002)
