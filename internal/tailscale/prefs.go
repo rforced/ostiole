@@ -91,6 +91,20 @@ func UpArgs(t model.Tailscale, exitNode string) []string {
 	return args
 }
 
+// NonUpArgs is what `tailscale set` is given after a login that failed: the
+// flags up does not define. Its --reset put them back to their defaults
+// whether or not the login went through, and nothing else is the login's to
+// write.
+func NonUpArgs(t model.Tailscale, exitNode string) []string {
+	var args []string
+	for _, p := range prefs(t, exitNode) {
+		if !p.up {
+			args = append(args, p.arg)
+		}
+	}
+	return args
+}
+
 // DaemonEnv is the EnvironmentFile the unit reads. The port is fixed so
 // peers keep finding this router directly, and the logs stay here unless
 // somebody asks for support.

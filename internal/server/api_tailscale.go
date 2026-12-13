@@ -215,7 +215,6 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	// The login is the operator's, not the request's: a browser that gives
 	// up must not take the attempt with it.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Minute)
-	prefs := tailscale.PrefArgs(settings, exitNode)
 	url, done, err := a.tsClient.Login(ctx, tailscale.UpArgs(settings, exitNode), settings.LoginServer, body.AuthKey)
 	a.record(r, audit.TailscaleLogin, "", loginDetail(err, body.AuthKey))
 	if done == nil {
@@ -228,7 +227,7 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 		if err == nil && upErr != nil {
 			slog.Warn("tailscale login", "err", upErr)
 		}
-		a.restoreTailscalePrefs(context.WithoutCancel(r.Context()), prefs, err == nil && upErr == nil)
+		a.restoreTailscalePrefs(context.WithoutCancel(r.Context()), err == nil && upErr == nil)
 	}()
 	if err != nil {
 		cancel()
@@ -276,18 +275,20 @@ func (a *api) tailscaleSettings() (settings model.Tailscale, exitNode string, ok
 // ended, since the reset lands before the login can fail, and with a time of
 // its own, since the login's may be spent. It does nothing once an apply has
 // turned Tailscale off: that apply has put the shields up, and a push now
-// would lower them. After a login that worked it pushes the whole list as the
-// configuration has it now, since an apply may have changed it meanwhile;
-// otherwise prefs, as the login began.
-func (a *api) restoreTailscalePrefs(ctx context.Context, prefs []string, worked bool) {
+// would lower them. The settings are the configuration's as it stands now,
+// since an apply may have changed them meanwhile. After a login that worked
+// the whole list goes; after one that did not, only what up does not take,
+// and the rest waits for the next apply, which writes the whole list.
+func (a *api) restoreTailscalePrefs(ctx context.Context, worked bool) {
 	if a.tailscale == nil || !a.tailscale.Applied() {
 		return
 	}
+	settings, exitNode, ok := a.tailscaleSettings()
+	if !ok {
+		return
+	}
+	prefs := tailscale.NonUpArgs(settings, exitNode)
 	if worked {
-		settings, exitNode, ok := a.tailscaleSettings()
-		if !ok {
-			return
-		}
 		prefs = tailscale.PrefArgs(settings, exitNode)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)

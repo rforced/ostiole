@@ -194,3 +194,30 @@ func TestTailscaleLoginThatWorkedPushesTheCurrentSettings(t *testing.T) {
 		t.Errorf("the settings from before the apply were pushed: %s", argv)
 	}
 }
+
+// A login that did not work has only had --reset land. The settings an apply
+// may have changed since are the next apply's to write, and the shields are
+// the removal's.
+func TestTailscaleLoginThatFailedPushesOnlyWhatUpDoesNotTake(t *testing.T) {
+	t.Parallel()
+	for name, stream := range map[string]string{
+		"refused early":      `{"Error":"invalid key: not found"}` + "\n",
+		"gave up in the end": `{"AuthURL":"https://login.tailscale.com/a/abc"}` + "\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			hold := make(chan struct{})
+			release := sync.OnceFunc(func() { close(hold) })
+			t.Cleanup(release)
+			cli := &tsCLI{status: tsRunningStatus, stream: stream, hold: hold, upErr: errors.New("exit status 1")}
+			rig := loginRig(t, cli)
+			rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
+			release()
+			waitFor(t, func() bool { _, ok := cli.ran("set"); return ok }, "the preferences up does not take were not pushed")
+			argv, _ := cli.ran("set")
+			if want := "tailscale set --auto-update=false --update-check=false --webclient=false"; argv != want {
+				t.Errorf("set = %q, want %q", argv, want)
+			}
+		})
+	}
+}

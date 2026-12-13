@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -85,6 +86,26 @@ func TestUpArgsLeaveOutTheFlagsUpDoesNotTake(t *testing.T) {
 		if !strings.Contains(all, arg) {
 			t.Errorf("%s is on up but not on set", arg)
 		}
+	}
+}
+
+// What a failed login pushes is exactly what up does not take, so it never
+// reaches a flag the configuration may have changed since.
+func TestNonUpArgsAreTheFlagsUpDoesNotTake(t *testing.T) {
+	t.Parallel()
+	tc := model.Tailscale{Hostname: "gateway", AdvertiseRoutes: []string{"192.0.2.0/24"}, AdvertiseExitNode: true}
+	got := NonUpArgs(tc, "")
+	want := []string{"--auto-update=false", "--update-check=false", "--webclient=false"}
+	if !slices.Equal(got, want) {
+		t.Errorf("NonUpArgs = %v, want %v", got, want)
+	}
+	// Together with what up takes, they are every preference, once.
+	both := append(UpArgs(tc, ""), got...)
+	all := PrefArgs(tc, "")
+	slices.Sort(both)
+	slices.Sort(all)
+	if !slices.Equal(both, all) {
+		t.Errorf("up and the rest = %v, want %v", both, all)
 	}
 }
 
