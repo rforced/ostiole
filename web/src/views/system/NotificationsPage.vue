@@ -116,10 +116,7 @@ const KINDS = [
       { value: 'apply-reverted', label: 'An apply was not confirmed in time' },
       { value: 'apply-undone', label: 'An apply was undone at start' },
       { value: 'foreign-tables', label: 'Other rulesets are loaded' },
-      {
-        value: 'alias-not-loaded',
-        label: 'A fetched list does not reach the firewall',
-      },
+      { value: 'alias-not-loaded', label: 'A fetched list does not reach the firewall' },
     ],
   },
   {
@@ -139,10 +136,7 @@ const KINDS = [
       { value: 'conflicting-services', label: 'A conflicting service runs' },
       { value: 'tc-missing', label: 'Traffic shaping cannot run' },
       { value: 'feed-stale', label: 'A list stops refreshing' },
-      {
-        value: 'waf',
-        label: 'What the web application firewall blocked, daily',
-      },
+      { value: 'waf', label: 'What the web application firewall blocked, daily' },
     ],
   },
   {
@@ -150,20 +144,11 @@ const KINDS = [
     kinds: [
       { value: 'drive-failing', label: 'A drive reports it is failing' },
       { value: 'certificate', label: 'A certificate is not renewing' },
-      {
-        value: 'certificate-names',
-        label: 'The built-in certificate misses a name',
-      },
-      {
-        value: 'challenges-limited',
-        label: 'Certificate checks may not reach the proxy',
-      },
+      { value: 'certificate-names', label: 'The built-in certificate misses a name' },
+      { value: 'challenges-limited', label: 'Certificate checks may not reach the proxy' },
       { value: 'logs', label: 'The logs could take more than half the memory' },
       { value: 'remote-backup-failed', label: 'A remote backup fails' },
-      {
-        value: 'remote-backup-expiry',
-        label: 'Remote backup copies can expire between runs',
-      },
+      { value: 'remote-backup-expiry', label: 'Remote backup copies can expire between runs' },
       { value: 'kernel-unsupported', label: 'The kernel is too old' },
       { value: 'kernel-settings', label: 'Kernel settings cannot be written' },
       { value: 'update-available', label: 'A new Ostiole release' },
@@ -210,11 +195,7 @@ const canTest = computed(() => auth.isAdmin && (email.value.enabled || webhook.v
 const headline = (e: NotifyEvent) => (e.level === 'ok' ? `Resolved: ${e.title}` : e.title)
 const targetStates = computed(() =>
   Object.entries(TARGETS)
-    .map(([key, label]) => ({
-      key,
-      label,
-      ...(status.value.targets?.[key] ?? {}),
-    }))
+    .map(([key, label]) => ({ key, label, ...(status.value.targets?.[key] ?? {}) }))
     .filter((t) => t.lastTried),
 )
 </script>
@@ -257,14 +238,7 @@ const targetStates = computed(() =>
                 class="input font-mono"
                 spellcheck="false"
                 :value="email.server ?? ''"
-                @change="
-                  set(
-                    {
-                      server: ($event.target as HTMLInputElement).value.trim(),
-                    },
-                    'email',
-                  )
-                "
+                @change="set({ server: ($event.target as HTMLInputElement).value.trim() }, 'email')"
               />
             </FormField>
             <FormField id="nt-security" label="Security">
@@ -296,12 +270,7 @@ const targetStates = computed(() =>
                 autocomplete="off"
                 :value="email.username ?? ''"
                 @change="
-                  set(
-                    {
-                      username: ($event.target as HTMLInputElement).value.trim(),
-                    },
-                    'email',
-                  )
+                  set({ username: ($event.target as HTMLInputElement).value.trim() }, 'email')
                 "
               />
             </FormField>
@@ -473,8 +442,7 @@ const targetStates = computed(() =>
       <div v-if="testing.error.value || results.length" class="card-strip space-y-1">
         <ErrorLine v-if="testing.error.value">{{ testing.error.value }}</ErrorLine>
         <p v-for="r in results" :key="r.target" :class="r.error ? 'text-bad' : 'text-ok'">
-          {{ TARGETS[r.target] }}:
-          {{ r.error || 'sent. Check that it arrived.' }}
+          {{ TARGETS[r.target] }}: {{ r.error || 'sent. Check that it arrived.' }}
         </p>
       </div>
       <div v-if="targetStates.length" class="card-strip">
@@ -505,9 +473,7 @@ const targetStates = computed(() =>
           <tr v-for="r in recent" :key="r.time">
             <td class="when" data-label="Time">{{ formatWhen(r.time) }}</td>
             <td data-label="Notices">
-              <div v-for="(e, i) in r.events ?? []" :key="i">
-                {{ headline(e) }}
-              </div>
+              <div v-for="(e, i) in r.events ?? []" :key="i">{{ headline(e) }}</div>
               <div v-if="r.dropped" class="text-ink-muted">and {{ r.dropped }} dropped</div>
             </td>
             <td data-label="Went to">

@@ -269,10 +269,7 @@ describe('RulesPage system rules', () => {
     vi.mocked(api.systemRules).mockResolvedValue(
       system.map((s) =>
         s.keys?.includes('input/block-bogons')
-          ? {
-              ...s,
-              logKeys: ['input/log:block-bogons', 'forward/log:block-bogons'],
-            }
+          ? { ...s, logKeys: ['input/log:block-bogons', 'forward/log:block-bogons'] }
           : s,
       ),
     )
@@ -316,10 +313,7 @@ describe('RulesPage system rules', () => {
     vi.mocked(api.systemRules).mockResolvedValue(
       system.map((s) =>
         s.keys?.includes('input/block-bogons')
-          ? {
-              ...s,
-              logKeys: ['input/log:block-bogons', 'forward/log:block-bogons'],
-            }
+          ? { ...s, logKeys: ['input/log:block-bogons', 'forward/log:block-bogons'] }
           : s,
       ),
     )
@@ -396,9 +390,7 @@ describe('RulesPage system rules', () => {
   })
 
   it('swaps the rows at once for another zone', async () => {
-    const wrapper = await mountPage('/firewall/rules', {
-      'transition-group': false,
-    })
+    const wrapper = await mountPage('/firewall/rules', { 'transition-group': false })
     await wrapper.find('[aria-label="Zone"] button:last-child').trigger('click')
     await flushPromises()
     // No lan row is left fading out beside the wan rows, and the wan rows

@@ -355,10 +355,7 @@ onMounted(() => {
             v-for="(r, i) in rules"
             :key="r.id"
             class="max-sm:relative max-sm:pl-12"
-            :class="{
-              'opacity-50': !r.enabled,
-              'row-changed': config.isChanged('rules', r.id),
-            }"
+            :class="{ 'opacity-50': !r.enabled, 'row-changed': config.isChanged('rules', r.id) }"
           >
             <td class="max-sm:absolute max-sm:top-0.5 max-sm:left-1">
               <label class="max-sm:flex max-sm:size-11 max-sm:items-center max-sm:justify-center">
