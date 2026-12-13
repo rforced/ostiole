@@ -1,7 +1,9 @@
 package sysupdate
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -67,24 +69,16 @@ func TestFixturesSayWhereTheyCameFrom(t *testing.T) {
 	t.Parallel()
 	const madeUp, captured = "# Made up", "# Captured"
 	for name, prefix := range map[string]string{
-		"apt-simulate-tailscale.txt":               madeUp,
-		"apt-policy-tailscale.txt":                 madeUp,
-		"apt-update-ok.txt":                        madeUp,
-		"apt-update-tailscale-down.txt":            captured,
-		"apt-update-tailscale-unsigned.txt":        captured,
-		"dnf-check-update-own.txt":                 madeUp,
-		"dnf-check-update-own-security.txt":        madeUp,
-		"dnf-check-update-tailscale-down-dnf4.txt": madeUp,
-		"dnf-check-update-tailscale-down-dnf5.txt": madeUp,
+		"apt-simulate-tailscale.txt":        madeUp,
+		"apt-policy-tailscale.txt":          madeUp,
+		"apt-update-ok.txt":                 madeUp,
+		"apt-update-tailscale-down.txt":     captured,
+		"apt-update-tailscale-unsigned.txt": captured,
+		"dnf-check-update-own.txt":          madeUp,
+		"dnf-check-update-own-security.txt": madeUp,
 	} {
 		if text := fixture(t, name); !strings.HasPrefix(text, prefix) {
 			t.Errorf("%s does not open with %q", name, prefix)
-		}
-	}
-	// The repository path is the one install.sh writes for Rocky and RHEL 10.
-	for _, name := range []string{"dnf-check-update-tailscale-down-dnf4.txt", "dnf-check-update-tailscale-down-dnf5.txt"} {
-		if text := fixture(t, name); !strings.Contains(text, "pkgs.tailscale.com/stable/rhel/10/x86_64") || strings.Contains(text, "centos") {
-			t.Errorf("%s names another repository path:\n%s", name, text)
 		}
 	}
 }
@@ -135,8 +129,8 @@ const (
 	dnfSecurity = "dnf -q --setopt=*.countme=0 --cacheonly check-update --security"
 )
 
-// The dnf fixtures behind these are made up from the shapes the plan
-// describes: dnf's outage and signature output has not been captured.
+// The dnf listings behind these are made up from the shapes the plan
+// describes. Every probe works unless a test makes it fail.
 func dnfOwn(refresh, security string) *fakeRunner {
 	run := &fakeRunner{
 		out:  map[string]string{dnfRefresh: refresh, dnfSecurity: security},
@@ -185,57 +179,98 @@ func TestDNFMarksWhatComesFromAnOwnRepository(t *testing.T) {
 	}
 }
 
+// dnfProbe is the command that asks one repository whether it can be read.
+func dnfProbe(id string) string {
+	return "dnf -q --setopt=*.countme=0 --repo=" + id + " --setopt=" + id + ".skip_if_unavailable=0 --refresh makecache"
+}
+
 func TestDNFDropsADistributionBuildOfTailscale(t *testing.T) {
 	t.Parallel()
 	d := dnf{}
-	for name, down := range map[string]string{
-		"dnf 4": fixture(t, "dnf-check-update-tailscale-down-dnf4.txt"),
-		"dnf 5": fixture(t, "dnf-check-update-tailscale-down-dnf5.txt"),
-	} {
-		// The same row is a security fix there, which must not be counted.
-		run := dnfOwn(down, "tailscale.x86_64 1.76.6-1.el10 appstream\n")
-		got, err := d.checkOwn(t.Context(), run, []string{"ostiole-tailscale"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(got.Packages) != 1 || got.Packages[0].Name != "bash" || got.Security != 0 || got.OwnRepo != 0 {
-			t.Errorf("%s: pending = %+v", name, got)
-		}
-		if want := "Tailscale's repository could not be read at the last check, so its updates are not listed."; got.Note != want {
-			t.Errorf("%s: note = %q", name, got.Note)
-		}
+	// Tailscale's repository could not be read, so the listing holds the
+	// distribution's build, which is a security fix there as well.
+	const listing = "bash.x86_64                     5.2.26-4.el10                   baseos\n" +
+		"tailscale.x86_64                1.76.6-1.el10                   appstream\n"
+	run := dnfOwn(listing, "tailscale.x86_64 1.76.6-1.el10 appstream\n")
+	run.code[dnfProbe(tailscaleRepo)] = 1
+	got, err := d.checkOwn(t.Context(), run, []string{"ostiole-tailscale"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Packages) != 1 || got.Packages[0].Name != "bash" || got.Security != 0 || got.OwnRepo != 0 {
+		t.Errorf("pending = %+v", got)
+	}
+	if want := "Tailscale's repository could not be read at the last check, so its updates are not listed."; got.Note != want {
+		t.Errorf("note = %q", got.Note)
+	}
 
-		// Without the registry line the row is what it always was.
-		got, err = d.checkOwn(t.Context(), run, nil)
-		if err != nil {
-			t.Fatal(err)
+	// Without the registry line the row is what it always was.
+	got, err = d.checkOwn(t.Context(), run, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Packages) != 2 || got.Note != "" {
+		t.Errorf("with no registry: %+v", got)
+	}
+}
+
+// A quiet check-update says nothing about a repository it skipped, and dnf 5
+// never names one, so each registered repository is asked on its own after
+// the refresh, with its skip turned off and no -y. A probe that fails is the
+// note; only the registered repositories are asked.
+func TestDNFNotesARepositoryWhoseProbeFails(t *testing.T) {
+	t.Parallel()
+	d := dnf{}
+	both := []string{"ostiole-tailscale", "elrepo"}
+	for _, tc := range []struct {
+		name        string
+		ids, failed []string
+		want        string
+	}{
+		{"both readable", both, nil, ""},
+		{"ELRepo unreadable", both, []string{"elrepo"}, "ELRepo's repository could not be read at the last check, so its updates are not listed."},
+		{"both unreadable", both, both, "Tailscale's repository could not be read at the last check, so its updates are not listed. " +
+			"ELRepo's repository could not be read at the last check, so its updates are not listed."},
+		{"not registered", nil, both, ""},
+	} {
+		run := dnfOwn(fixture(t, "dnf-check-update-own.txt"), fixture(t, "dnf-check-update-own-security.txt"))
+		for _, id := range tc.failed {
+			run.code[dnfProbe(id)] = 1
 		}
-		if len(got.Packages) != 2 || got.Note != "" {
-			t.Errorf("%s: with no registry: %+v", name, got)
+		got, err := d.checkOwn(t.Context(), run, tc.ids)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got.Note != tc.want || len(got.Packages) != 4 {
+			t.Errorf("%s: note %q with %d packages, want %q", tc.name, got.Note, len(got.Packages), tc.want)
+		}
+		refreshed := slices.Index(run.calls, dnfRefresh)
+		for _, id := range ownRepoOrder {
+			asked := slices.Index(run.calls, dnfProbe(id))
+			if (asked >= 0) != slices.Contains(tc.ids, id) || asked >= 0 && asked < refreshed {
+				t.Errorf("%s: %s asked at %d, refresh at %d:\n%s", tc.name, id, asked, refreshed, run.transcript())
+			}
+		}
+		if run.ranMatching("makecache", "-y") {
+			t.Errorf("%s: a probe would import a key unasked:\n%s", tc.name, run.transcript())
 		}
 	}
 }
 
-func TestDNFNotesOnlyARepositoryThatFailed(t *testing.T) {
+// A probe the check's time limit cuts short says nothing about the
+// repository: the check fails rather than say it could not be read.
+func TestDNFProbeEndsWithTheCheck(t *testing.T) {
 	t.Parallel()
-	d := dnf{}
-	for _, tc := range []struct {
-		name, out string
-		ids       []string
-		want      []string
-	}{
-		{"a healthy listing", fixture(t, "dnf-check-update-own.txt"), []string{"ostiole-tailscale", "elrepo"}, nil},
-		{"another repository failed", "Error: Failed to download metadata for repo 'epel': Cannot download repomd.xml\n", []string{"ostiole-tailscale", "elrepo"}, nil},
-		{"an id inside a longer one", "Ignoring repositories: elrepo-kernel\n", []string{"elrepo"}, nil},
-		{"ELRepo skipped", "Ignoring repositories: elrepo\n", []string{"ostiole-tailscale", "elrepo"}, []string{"elrepo"}},
-		{"both", "Ignoring repositories: ostiole-tailscale, elrepo\n", []string{"ostiole-tailscale", "elrepo"}, []string{"ostiole-tailscale", "elrepo"}},
-		{"not registered", "Ignoring repositories: ostiole-tailscale\n", nil, nil},
-		{"the id ends a sentence", "Error: could not read ostiole-tailscale.\n", []string{"ostiole-tailscale", "elrepo"}, []string{"ostiole-tailscale"}},
-		{"an id with a dot in it", "Error: could not read elrepo.extra.\n", []string{"elrepo"}, nil},
-	} {
-		if got := d.skipped([]byte(tc.out), tc.ids); !slices.Equal(got, tc.want) {
-			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	inner := dnfOwn(fixture(t, "dnf-check-update-own.txt"), "")
+	run := &sequencedRunner{inner: inner, before: func(line string) {
+		if strings.HasSuffix(line, " makecache") {
+			cancel()
 		}
+	}}
+	if got, err := (dnf{}).checkOwn(ctx, run, []string{"ostiole-tailscale"}); !errors.Is(err, context.Canceled) {
+		t.Errorf("check cut short in its probe = %+v, %v, want the context's error", got, err)
 	}
 }
 

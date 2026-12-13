@@ -1,5 +1,0 @@
-# Made up from the shapes the plan describes, not captured from a run.
-Failed to download metadata (baseurl: "https://pkgs.tailscale.com/stable/rhel/10/x86_64") for repository "ostiole-tailscale": Librepo error: Cannot download repomd.xml: All mirrors were tried
-
-bash.x86_64                     5.2.26-4.el10                   baseos
-tailscale.x86_64                1.76.6-1.el10                   appstream

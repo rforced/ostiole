@@ -33,12 +33,16 @@ func (d dnf) Check(ctx context.Context, run Runner) (Pending, error) {
 func (d dnf) checkOwn(ctx context.Context, run Runner, ids []string) (Pending, error) {
 	// --refresh so a weekly check does not report what the metadata
 	// happened to say last time.
-	all, refreshed, err := d.checkUpdate(ctx, run, []string{"--refresh"}, nil)
+	all, err := d.checkUpdate(ctx, run, []string{"--refresh"}, nil)
 	if err != nil {
 		return Pending{}, err
 	}
 	// The second pass reads the metadata the first one just downloaded.
-	sec, _, err := d.checkUpdate(ctx, run, []string{"--cacheonly"}, []string{"--security"})
+	sec, err := d.checkUpdate(ctx, run, []string{"--cacheonly"}, []string{"--security"})
+	if err != nil {
+		return Pending{}, err
+	}
+	unread, err := d.unreadable(ctx, run, ids)
 	if err != nil {
 		return Pending{}, err
 	}
@@ -52,7 +56,7 @@ func (d dnf) checkOwn(ctx context.Context, run Runner, ids []string) (Pending, e
 	}
 	d.fillInstalled(ctx, run, all)
 	sortPackages(all)
-	return Pending{Packages: all, Security: countSecurity(all), OwnRepo: countOwn(all), Note: unreadableNote(d.skipped(refreshed, ids))}, nil
+	return Pending{Packages: all, Security: countSecurity(all), OwnRepo: countOwn(all), Note: unreadableNote(unread)}, nil
 }
 
 func (dnf) ownIDs(ids []string) []string { return ids }
@@ -77,42 +81,25 @@ func (dnf) markOwn(pkgs []Package, ids []string) []Package {
 	return out
 }
 
-// skipped names the registered repositories that the refresh's output says
-// were left out: a line that holds the id and a failure word, and is not a
-// package row.
-func (dnf) skipped(out []byte, ids []string) []string {
+// unreadable names the registered repositories whose metadata cannot be
+// fetched and verified now. Their files skip them when that fails, and a
+// quiet check-update says nothing about it, so each is asked on its own with
+// the skip turned off. Neither runner gives dnf a terminal, so a key it would
+// ask to import fails at once: one a check cannot import is a repository it
+// cannot read.
+func (d dnf) unreadable(ctx context.Context, run Runner, ids []string) ([]string, error) {
 	var bad []string
-	for _, line := range lines(out) {
-		fields := strings.Fields(line)
-		if _, arch := splitArch(fields[0]); len(fields) == 3 && arch != "" {
-			continue
-		}
-		lower := strings.ToLower(line)
-		if !slices.ContainsFunc(failureWords, func(w string) bool { return strings.Contains(lower, w) }) {
-			continue
-		}
-		tokens := strings.FieldsFunc(lower, func(r rune) bool { return !isIDRune(r) })
-		for i, tok := range tokens {
-			// A full stop ends a sentence as often as it is part of an id.
-			tokens[i] = strings.TrimRight(tok, ".")
-		}
-		for _, id := range ids {
-			if slices.Contains(tokens, id) && !slices.Contains(bad, id) {
-				bad = append(bad, id)
-			}
+	for _, id := range ids {
+		_, err := run.Run(ctx, d.Name(), "-q", noCountme, "--repo="+id, "--setopt="+id+".skip_if_unavailable=0", "--refresh", "makecache")
+		switch {
+		case ctx.Err() != nil:
+			return nil, fmt.Errorf("dnf makecache --repo=%s: %w", id, ctx.Err())
+		case err != nil:
+			bad = append(bad, id)
 		}
 	}
-	return bad
+	return bad, nil
 }
-
-// isIDRune is a character a repository id is made of.
-func isIDRune(r rune) bool {
-	return r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.'
-}
-
-// failureWords are what dnf's lines about a repository it skipped, or could
-// not verify, have in common. The wording differs between dnf 4 and 5.
-var failureWords = []string{"error", "fail", "ignor", "cannot", "could not", "unable", "skip", "signature", "verif"}
 
 func (dnf) ownExcludes(ids []string) []string {
 	if slices.Contains(ids, tailscaleRepo) {
@@ -174,16 +161,16 @@ func excludeFlags(exclude []string) []string {
 // checkUpdate runs one pass of check-update. The global options go
 // before the command and the command's own after it, which is the one
 // arrangement both dnf 4 and dnf 5 accept.
-func (d dnf) checkUpdate(ctx context.Context, run Runner, global, extra []string) ([]Package, []byte, error) {
+func (d dnf) checkUpdate(ctx context.Context, run Runner, global, extra []string) ([]Package, error) {
 	argv := append([]string{"-q", noCountme}, global...)
 	argv = append(argv, "check-update")
 	argv = append(argv, extra...)
 	out, err := runOK(ctx, run, []int{dnfPending}, d.Name(), argv...)
 	switch code := exitCode(err); code {
 	case 0, dnfPending:
-		return parseDNFCheck(out), out, nil
+		return parseDNFCheck(out), nil
 	default:
-		return nil, nil, fmt.Errorf("dnf check-update: %w: %s", err, tail(out))
+		return nil, fmt.Errorf("dnf check-update: %w: %s", err, tail(out))
 	}
 }
 
