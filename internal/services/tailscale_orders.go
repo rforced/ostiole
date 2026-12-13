@@ -23,7 +23,8 @@ const (
 	TailscaleRepoUnit    = "ostiole-tailscale-repo"
 
 	tailscaleOrdersName = "orders.json"
-	// unitAskTimeout bounds one question put to systemd about a job unit.
+	// unitAskTimeout bounds one question put to systemd about a job unit, and
+	// pkgJobActive's whole question.
 	unitAskTimeout = 10 * time.Second
 	// A question about a job unit that fails is put again, this many times
 	// in all, this long apart.
@@ -149,10 +150,14 @@ func (t *Tailscale) JobActive(ctx context.Context) bool {
 
 // pkgJobActive reports whether an install or a removal is running: the jobs
 // an apply must not meet half way. A question systemd does not answer is put
-// again, then counts as one. Only a turn-on gets its start back after a skip,
-// from the install order its commit writes; a change to a daemon that already
-// runs gets none, so a blip should not cost it.
+// again, then counts as one. The whole question, retries included, has one
+// deadline, since an apply waits for it under the store's lock. Only a turn-on
+// gets its start back after a skip, from the install order its commit writes;
+// a change to a daemon that already runs gets none, so a blip should not cost
+// it.
 func (t *Tailscale) pkgJobActive(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, unitAskTimeout)
+	defer cancel()
 	pause := cmp.Or(t.readPause, unitReadPause)
 	for try := 1; ; try++ {
 		running, err := t.unitsRunning(ctx, tailscalePackageUnits)

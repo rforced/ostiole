@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -397,6 +398,28 @@ func TestJobUnitRunningSeesAQueuedStart(t *testing.T) {
 	}
 }
 
+// deadlineCmd fails every question and keeps the deadline each was put under.
+type deadlineCmd struct {
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (d *deadlineCmd) Run(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+	dl, _ := ctx.Deadline()
+	d.mu.Lock()
+	d.deadlines = append(d.deadlines, dl)
+	d.mu.Unlock()
+	return []byte("Failed to connect to bus\n"), errors.New("exit status 1")
+}
+
+// hungCmd answers when its context ends.
+type hungCmd struct{}
+
+func (hungCmd) Run(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
 // A blip is asked about again; one that lasts counts as a job after the third
 // try, and an apply that is cancelled does not sit out the pause.
 func TestTailscalePkgJobActiveAsksAgain(t *testing.T) {
@@ -440,6 +463,41 @@ func TestTailscalePkgJobActiveAsksAgain(t *testing.T) {
 		}
 		if n := shows(jc, TailscaleRemoveUnit); n != 3 {
 			t.Errorf("the removal unit was asked about %d times, want 3", n)
+		}
+	})
+	t.Run("the retries share one deadline", func(t *testing.T) {
+		t.Parallel()
+		ts, _, _ := tailscaleBackend(t)
+		run := &deadlineCmd{}
+		ts.Cmd = run
+		ts.readPause = 20 * time.Millisecond
+		if !ts.pkgJobActive(t.Context()) {
+			t.Error("a question that failed counted as no job")
+		}
+		if len(run.deadlines) != 6 {
+			t.Fatalf("%d questions were put, want 6", len(run.deadlines))
+		}
+		for _, d := range run.deadlines {
+			if !d.Equal(run.deadlines[0]) {
+				t.Fatalf("the deadlines differ: %v", run.deadlines)
+			}
+		}
+		if until := time.Until(run.deadlines[0]); until > unitAskTimeout {
+			t.Errorf("the question has %v, want at most %v", until, unitAskTimeout)
+		}
+	})
+	t.Run("a hung systemctl ends at the context's deadline", func(t *testing.T) {
+		t.Parallel()
+		ts, _, _ := tailscaleBackend(t)
+		ts.Cmd = hungCmd{}
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		if !ts.pkgJobActive(ctx) {
+			t.Error("a question that never answered counted as no job")
+		}
+		if took := time.Since(start); took > 5*time.Second {
+			t.Errorf("the question took %v", took)
 		}
 	})
 	t.Run("a cancelled context does not wait", func(t *testing.T) {
