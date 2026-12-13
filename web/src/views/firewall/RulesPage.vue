@@ -6,12 +6,14 @@ import { useRoute, useRouter } from 'vue-router'
 import AppNotice from '@/components/AppNotice.vue'
 import ConfirmButton from '@/components/ConfirmButton.vue'
 import SectionCard from '@/components/SectionCard.vue'
+import { takesURLs } from '@/lib/aliases'
 import { api } from '@/lib/api'
 import { useAsync } from '@/lib/async'
 import { actionTone } from '@/lib/badge'
 import { useDraftRows } from '@/lib/draft'
 import { describeEndpoint } from '@/lib/endpoint'
 import { formatCount } from '@/lib/format'
+import { isURL } from '@/lib/lists'
 import { useReorder } from '@/lib/reorder'
 import { useTabHash } from '@/lib/tabs'
 import { tierBadge, tierLabel } from '@/lib/tiers'
@@ -189,24 +191,58 @@ const notLoaded = computed(
   () => new Set(feeds.value.filter((f) => !f.known || f.notLoaded).map((f) => f.alias)),
 )
 
-/** What a rule does while a list it names is not in the firewall, or ''. */
+/** Whether an alias has entries written beside its URLs, which its sets hold before a fetch. */
+function hasWritten(name: string) {
+  const a = config.aliases.find((x) => x.name === name)
+  return Boolean(a && takesURLs(a.type) && (a.entries ?? []).some((e) => !isURL(e)))
+}
+
+/** Whether a gateway or group a rule names is on, so the rule marks its traffic. */
+function gatewayOn(name: string) {
+  return [...config.gateways, ...config.gatewayGroups].some((g) => g.name === name && g.enabled)
+}
+
+/**
+ * What a rule does while a list it names is not in the firewall, or ''.
+ * Inverting one holds the whole rule back, except the gateway's mark. A
+ * list named plainly matches only what is written beside its URLs.
+ */
 function listNote(r: Rule) {
+  if (!r.enabled) return ''
   const named = [
-    { name: r.source.alias, inverted: r.source.notAddresses },
-    { name: r.destination.alias, inverted: r.destination.notAddresses },
-    { name: r.source.portAlias, inverted: r.source.notPorts },
-    { name: r.destination.portAlias, inverted: r.destination.notPorts },
-  ].filter((n): n is { name: string; inverted: boolean | undefined } =>
+    {
+      name: r.source.self ? '' : r.source.alias,
+      inverted: Boolean(r.source.notAddresses),
+      ports: false,
+    },
+    {
+      name: r.destination.self ? '' : r.destination.alias,
+      inverted: Boolean(r.destination.notAddresses),
+      ports: false,
+    },
+    { name: r.source.portAlias, inverted: Boolean(r.source.notPorts), ports: true },
+    { name: r.destination.portAlias, inverted: Boolean(r.destination.notPorts), ports: true },
+  ].filter((n): n is { name: string; inverted: boolean; ports: boolean } =>
     Boolean(n.name && notLoaded.value.has(n.name)),
   )
   const names = [...new Set(named.map((n) => n.name))]
   if (names.length === 0) return ''
   const which = names.length === 1 ? `List ${names[0]} is` : `Lists ${names.join(', ')} are`
-  const until = names.length === 1 ? 'it loads' : 'they load'
-  if (r.gateway && named.some((n) => n.inverted)) {
-    return `${which} not in the firewall yet. Until ${until}, this rule accepts nothing and sends the traffic it covers through ${r.gateway}.`
+  const head = `${which} not in the firewall yet. Until ${names.length === 1 ? 'it loads' : 'they load'}, this rule`
+  const empty = named.some((n) => !n.inverted && !hasWritten(n.name))
+  if (named.some((n) => n.inverted)) {
+    if (r.gateway && gatewayOn(r.gateway) && !empty) {
+      return `${head} accepts nothing and sends the traffic it covers through ${r.gateway}.`
+    }
+    return `${head} matches nothing.`
   }
-  return `${which} not in the firewall yet. Until ${until}, this rule matches nothing.`
+  if (empty) return `${head} matches nothing.`
+  const what = named.every((n) => n.ports)
+    ? 'ports'
+    : named.some((n) => n.ports)
+      ? 'entries'
+      : 'addresses'
+  return `${head} matches only the ${what} written beside the URL.`
 }
 
 function add() {

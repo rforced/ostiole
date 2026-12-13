@@ -9,7 +9,9 @@ import { api } from '@/lib/api'
 import { formatCount } from '@/lib/format'
 import type {
   AiSettingsReply,
+  Alias,
   FeedsStatus,
+  Gateway,
   Interface,
   Rule,
   SystemRule,
@@ -40,6 +42,8 @@ const config: {
   zones: DeepPartial<Zone>[]
   interfaces: DeepPartial<Interface>[]
   rules: DeepPartial<Rule>[]
+  aliases?: DeepPartial<Alias>[]
+  gateways?: DeepPartial<Gateway>[]
 } = {
   version: 3,
   zones: [
@@ -547,6 +551,8 @@ describe('RulesPage system rules', () => {
     vi.mocked(api.aliases.feeds).mockResolvedValue([
       status('ip_us', { known: false }),
       status('abuse', { notLoaded: true }),
+      status('mixed', { known: false }),
+      status('ports', { known: false }),
       status('fine'),
     ])
     const wrapper = await mountPage(
@@ -554,6 +560,18 @@ describe('RulesPage system rules', () => {
       {},
       {
         ...config,
+        aliases: [
+          {
+            name: 'mixed',
+            type: 'hosts',
+            entries: ['https://lists.example.test/a.txt', '192.0.2.1'],
+          },
+          { name: 'ports', type: 'ports', entries: ['https://lists.example.test/p.txt', '8443'] },
+        ],
+        gateways: [
+          { name: 'vpn', enabled: true, interface: 'wg0', address: '192.0.2.254' },
+          { name: 'parked', enabled: false, interface: 'wg0', address: '192.0.2.253' },
+        ],
         rules: [
           rule('not-us', { source: { alias: 'ip_us', notAddresses: true } }),
           rule('abusers', { source: { alias: 'abuse' } }),
@@ -562,6 +580,21 @@ describe('RulesPage system rules', () => {
             gateway: 'vpn',
             destination: { alias: 'ip_us', notAddresses: true },
           }),
+          rule('parked-abroad', {
+            action: 'accept',
+            gateway: 'parked',
+            destination: { alias: 'ip_us', notAddresses: true },
+          }),
+          rule('vpn-but-empty', {
+            action: 'accept',
+            gateway: 'vpn',
+            source: { alias: 'abuse' },
+            destination: { alias: 'ip_us', notAddresses: true },
+          }),
+          rule('written-hosts', { source: { alias: 'mixed' } }),
+          rule('written-ports', { destination: { portAlias: 'ports' } }),
+          rule('to-self', { destination: { self: true, alias: 'ip_us', notAddresses: true } }),
+          rule('switched-off', { enabled: false, source: { alias: 'ip_us', notAddresses: true } }),
           rule('fine-list', { source: { alias: 'fine' } }),
         ],
       },
@@ -575,7 +608,19 @@ describe('RulesPage system rules', () => {
     expect(row('vpn-abroad')).toContain(
       'Until it loads, this rule accepts nothing and sends the traffic it covers through vpn.',
     )
-    expect(row('fine-list')).not.toContain('not in the firewall')
+    expect(row('parked-abroad')).toContain('Until it loads, this rule matches nothing.')
+    expect(row('vpn-but-empty')).toContain(
+      'Lists abuse, ip_us are not in the firewall yet. Until they load, this rule matches nothing.',
+    )
+    expect(row('written-hosts')).toContain(
+      'Until it loads, this rule matches only the addresses written beside the URL.',
+    )
+    expect(row('written-ports')).toContain(
+      'this rule matches only the ports written beside the URL.',
+    )
+    for (const id of ['to-self', 'switched-off', 'fine-list']) {
+      expect(row(id)).not.toContain('not in the firewall')
+    }
   })
 })
 
