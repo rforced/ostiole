@@ -487,6 +487,8 @@ func (m *Manager) Reattach(ctx context.Context) {
 	if !m.unit.supported() {
 		return
 	}
+	// A failed read at start attaches nothing, and the unit still counts as
+	// running to begin and to start, which read it themselves.
 	st := m.unit.state(ctx)
 	if !st.Known {
 		return

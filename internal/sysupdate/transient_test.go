@@ -121,6 +121,37 @@ func TestStartSurvivesABusDropAfterQueueing(t *testing.T) {
 	}
 }
 
+// A unit that cannot be read may be running, and systemd-run would refuse its
+// name; the read after that refusal would then take it for the new command.
+func TestStartFailsClosedWhenTheUnitCannotBeRead(t *testing.T) {
+	t.Parallel()
+	show := "systemctl show " + TransientUnit + " -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p InvocationID"
+	argv := []string{"apt-get", "-s", "remove", "ufw"}
+
+	run := &fakeRunner{}
+	tr := transient{unit: TransientUnit, run: &failingRunner{inner: run, fail: func(line string) bool { return line == show }}}
+	if err := tr.start(t.Context(), argv, time.Minute); !errors.Is(err, ErrUnitUnreadable) {
+		t.Errorf("start with no answer = %v, want ErrUnitUnreadable", err)
+	}
+	if run.count() != 0 {
+		t.Errorf("a unit that could not be read was touched:\n%s", run.transcript())
+	}
+
+	// systemd-run fails, and the unit cannot be read after it either.
+	run = &fakeRunner{code: map[string]int{}}
+	reads := 0
+	tr = transient{unit: TransientUnit, run: &failingRunner{inner: run, fail: func(line string) bool {
+		if line == show {
+			reads++
+			return reads > 1
+		}
+		return strings.HasPrefix(line, "systemd-run")
+	}}}
+	if err := tr.start(t.Context(), argv, time.Minute); !errors.Is(err, ErrUnitUnreadable) || errors.Is(err, errUnitStart) {
+		t.Errorf("start whose unit cannot be read after systemd-run failed = %v, want ErrUnitUnreadable", err)
+	}
+}
+
 // sequencedRunner lets a test change the router's answers as commands
 // run, in the order they run.
 type sequencedRunner struct {

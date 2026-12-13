@@ -63,7 +63,14 @@ func (t transient) start(ctx context.Context, argv []string, timeout time.Durati
 	// running, or the console ran one — is still registered, and
 	// systemd-run refuses to start a second unit by that name. A finished
 	// one is cleared; one still running is somebody else's transaction.
-	if st := t.state(ctx); st.Known {
+	// A failed read is not "no such unit": systemd-run would refuse a name
+	// still in use, and the read after that refusal would take the old unit
+	// for the new command.
+	st, err := t.read(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", ErrUnitUnreadable, t.unit, err)
+	}
+	if st.Known {
 		if st.Active {
 			return fmt.Errorf("%w: %s is still running", ErrBusy, t.unit)
 		}
@@ -95,8 +102,13 @@ func (t transient) start(ctx context.Context, argv []string, timeout time.Durati
 	out, err := t.run.Run(ctx, "systemd-run", args...)
 	if err != nil {
 		// systemd-run can fail after the job was queued, if the bus
-		// dropped under it. A unit systemd knows is a unit that started.
-		if t.state(ctx).Known {
+		// dropped under it. A unit systemd knows is a unit that started,
+		// and one it cannot be asked about may be.
+		st, readErr := t.read(ctx)
+		switch {
+		case readErr != nil:
+			return fmt.Errorf("%w: %s: %w", ErrUnitUnreadable, t.unit, readErr)
+		case st.Known:
 			return nil
 		}
 		return fmt.Errorf("%w: systemd-run: %w: %s", errUnitStart, err, tail(out))
@@ -143,7 +155,8 @@ func (t transient) read(ctx context.Context) (result, error) {
 }
 
 // state is read for a caller that has no better answer to a failed read than
-// that the unit is not running. A wait must not use it.
+// that the unit is not running, and for which that is the safe one: nothing
+// is refused or collected on it. A wait, a start and an exclusion use read.
 func (t transient) state(ctx context.Context) result {
 	st, _ := t.read(ctx)
 	return st

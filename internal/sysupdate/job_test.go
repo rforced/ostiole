@@ -555,3 +555,83 @@ func TestStartJobRefusesWhatItCannotRun(t *testing.T) {
 		t.Error("a unit was found without systemd")
 	}
 }
+
+// Systemd stops answering for a moment while a package's scriptlet reloads it,
+// which is when a transaction is going. The exclusion reads that as busy, and
+// nothing starts until it can look.
+func TestAFailedReadOfTheUpdateUnitCountsAsBusy(t *testing.T) {
+	m, run := jobManager(t)
+	broken := true
+	m.unit.run = &failingRunner{inner: run, fail: func(line string) bool { return broken && line == showOf(TransientUnit) }}
+
+	if !m.Busy(t.Context()) {
+		t.Error("not busy while the update unit cannot be read")
+	}
+	if _, err := m.CheckNow(t.Context()); !errors.Is(err, ErrBusy) {
+		t.Errorf("CheckNow = %v, want ErrBusy", err)
+	}
+	if err := m.Start(false, nil); !errors.Is(err, ErrBusy) {
+		t.Errorf("Start = %v, want ErrBusy", err)
+	}
+	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); !errors.Is(err, ErrBusy) {
+		t.Errorf("StartJob = %v, want ErrBusy", err)
+	}
+	if run.ranMatching("check-update") || run.ranMatching("systemd-run") || m.Status().Running {
+		t.Errorf("something started while the update unit could not be read:\n%s", run.transcript())
+	}
+
+	broken = false
+	if m.Busy(t.Context()) {
+		t.Error("busy once systemd answers that nothing runs")
+	}
+	if _, err := m.CheckNow(t.Context()); err != nil {
+		t.Errorf("CheckNow once systemd answers: %v", err)
+	}
+}
+
+func TestAFailedReadOfAGuardedUnitCountsAsBusy(t *testing.T) {
+	m, run := jobManager(t, finishUnit)
+	broken := true
+	m.unit.run = &failingRunner{inner: run, fail: func(line string) bool { return broken && line == showOf(finishUnit) }}
+
+	if !m.Busy(t.Context()) {
+		t.Error("not busy while the guarded unit cannot be read")
+	}
+	if _, err := m.CheckNow(t.Context()); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("CheckNow = %v, want ErrManagerBusy", err)
+	}
+	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); !errors.Is(err, ErrManagerBusy) {
+		t.Errorf("StartJob = %v, want ErrManagerBusy", err)
+	}
+	if run.ranMatching("check-update") || run.ranMatching("systemd-run") {
+		t.Errorf("something started while the guarded unit could not be read:\n%s", run.transcript())
+	}
+
+	broken = false
+	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); err != nil {
+		t.Errorf("StartJob once systemd answers: %v", err)
+	}
+}
+
+// A job whose own unit cannot be read at the start may be running there:
+// that is busy too, and the claim is let go for the next try.
+func TestAJobWhoseUnitCannotBeReadAtStartIsRefusedAsBusy(t *testing.T) {
+	m, run := jobManager(t)
+	broken := true
+	m.unit.run = &failingRunner{inner: run, fail: func(line string) bool { return broken && line == showOf(installUnit) }}
+
+	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); !errors.Is(err, ErrManagerBusy) || !errors.Is(err, ErrUnitUnreadable) {
+		t.Errorf("StartJob = %v, want ErrManagerBusy from ErrUnitUnreadable", err)
+	}
+	if run.ranMatching("systemd-run") {
+		t.Errorf("a unit that could not be read was started over:\n%s", run.transcript())
+	}
+	if m.Busy(t.Context()) {
+		t.Error("the claim was kept after the refusal")
+	}
+
+	broken = false
+	if _, err := m.StartJob(t.Context(), installUnit, installArgv, time.Minute); err != nil {
+		t.Errorf("StartJob once systemd answers: %v", err)
+	}
+}

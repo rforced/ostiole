@@ -33,7 +33,9 @@ func (m *Manager) jobUnit(unit string) transient {
 	return transient{unit: unit, run: m.unit.run, poll: m.unit.poll}
 }
 
-// guardActive reports whether a guarded unit other than except is running.
+// guardActive reports whether a guarded unit other than except is running. A
+// unit systemd does not answer about counts as running: a package scriptlet
+// can drop its bus for a moment, and that is when a transaction is going.
 func (m *Manager) guardActive(ctx context.Context, except string) bool {
 	if len(m.guard) == 0 || !m.unit.supported() {
 		return false
@@ -41,7 +43,10 @@ func (m *Manager) guardActive(ctx context.Context, except string) bool {
 	ctx, cancel := context.WithTimeout(ctx, guardTimeout)
 	defer cancel()
 	for _, unit := range m.guard {
-		if unit != except && m.jobUnit(unit).state(ctx).Active {
+		if unit == except {
+			continue
+		}
+		if st, err := m.jobUnit(unit).read(ctx); err != nil || st.Active {
 			return true
 		}
 	}
@@ -49,14 +54,16 @@ func (m *Manager) guardActive(ctx context.Context, except string) bool {
 }
 
 // updateUnitActive reports whether the update unit is running, whoever
-// started it: a daemon that has since gone, or the console.
+// started it: a daemon that has since gone, or the console. A unit systemd
+// does not answer about counts as running, as in guardActive.
 func (m *Manager) updateUnitActive(ctx context.Context) bool {
 	if !m.unit.supported() {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, guardTimeout)
 	defer cancel()
-	return m.unit.state(ctx).Active
+	st, err := m.unit.read(ctx)
+	return err != nil || st.Active
 }
 
 // claimJob takes the package manager for a job. An update running, in this
@@ -127,6 +134,10 @@ func (m *Manager) StartJob(ctx context.Context, unit string, argv []string, time
 		if errors.Is(err, ErrBusy) {
 			return nil, ErrManagerBusy
 		}
+		// One that cannot be read may be running: ask again later.
+		if errors.Is(err, ErrUnitUnreadable) {
+			return nil, fmt.Errorf("%w: %w", ErrManagerBusy, err)
+		}
 		return nil, err
 	}
 	m.Log.Info("package job started", "unit", unit)
@@ -144,6 +155,8 @@ func (m *Manager) AttachJob(ctx context.Context, unit string) (*Job, bool) {
 		return nil, false
 	}
 	t := m.jobUnit(unit)
+	// A failed read attaches nothing: a start of the same unit reads it
+	// again and refuses while it runs.
 	if !t.state(ctx).Known {
 		return nil, false
 	}
@@ -184,7 +197,8 @@ func (j *Job) Wait(ctx context.Context) (string, error) {
 }
 
 // JobActive reports whether a job unit is still running, whoever started it.
-// A name that cannot be a job unit, the update's own included, is not.
+// A name that cannot be a job unit, the update's own included, is not. Nothing
+// is refused on the answer, so a failed read is simply not running.
 func (m *Manager) JobActive(ctx context.Context, unit string) bool {
 	return m.unit.supported() && checkJobUnit(unit) == nil && m.jobUnit(unit).state(ctx).Active
 }
