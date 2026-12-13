@@ -209,6 +209,9 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	authKey := strings.TrimSpace(body.AuthKey)
+	if authKey != "" && !tailscale.ValidAuthKey(authKey) {
+		return &badRequest{tailscale.ErrAuthKey}
+	}
 	if err := a.tailscaleLoginRefusal(r.Context()); err != nil {
 		return err
 	}
@@ -229,7 +232,7 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 		}
 		return err
 	}
-	url, done, err := a.tsClient.Login(ctx, tailscale.UpArgs(settings, exitNode), settings.LoginServer, authKey)
+	url, done, err := a.tsClient.Login(ctx, tailscale.UpArgs(settings, exitNode), settings.LoginServer, authKey, a.tailscale.Dir)
 	// A login that needs a browser has only begun; it is recorded once up has
 	// exited, signed in or not.
 	browser := err == nil && url != ""

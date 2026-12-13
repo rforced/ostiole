@@ -167,13 +167,16 @@ func TestParseStatusReadsWhatThePageShows(t *testing.T) {
 	}
 }
 
-// fakeRunner answers with canned output and records what it was asked.
+// fakeRunner answers with canned output and records what it was asked, and
+// what the key file up was pointed at held when up started.
 type fakeRunner struct {
 	out     []byte
 	err     error
 	stream  string
 	waitErr error
 	calls   [][]string
+	key     string
+	keyMode os.FileMode
 }
 
 func (f *fakeRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -183,6 +186,15 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) ([]byte
 
 func (f *fakeRunner) Stream(_ context.Context, name string, args ...string) (io.ReadCloser, func() error, error) {
 	f.calls = append(f.calls, append([]string{name}, args...))
+	for _, arg := range args {
+		if path, ok := strings.CutPrefix(arg, "--auth-key=file:"); ok {
+			if fi, err := os.Stat(path); err == nil {
+				f.keyMode = fi.Mode().Perm()
+			}
+			raw, _ := os.ReadFile(path)
+			f.key = string(raw)
+		}
+	}
 	if f.err != nil {
 		return nil, nil, f.err
 	}
@@ -196,7 +208,7 @@ func TestLoginReturnsTheAuthURLWithoutWaiting(t *testing.T) {
 {"BackendState":"Running"}
 `}
 	c := &Client{Bin: "tailscale", Run: run}
-	url, done, err := c.Login(t.Context(), []string{"--hostname=gw"}, "https://control.example", "tskey-secret")
+	url, done, err := c.Login(t.Context(), []string{"--hostname=gw"}, "https://control.example", "tskey-secret", t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,9 +220,62 @@ func TestLoginReturnsTheAuthURLWithoutWaiting(t *testing.T) {
 	}
 	argv := strings.Join(run.calls[0], " ")
 	for _, want := range []string{"up --reset --json", "--hostname=gw",
-		"--login-server=https://control.example", "--auth-key=tskey-secret"} {
+		"--login-server=https://control.example", "--auth-key=file:"} {
 		if !strings.Contains(argv, want) {
 			t.Errorf("missing %s in %s", want, argv)
+		}
+	}
+}
+
+// Any local user can read a process's arguments, so the key goes to up in a
+// file only root can read, and the file goes once up has exited, however the
+// login went.
+func TestLoginHandsTheKeyOverInAFile(t *testing.T) {
+	t.Parallel()
+	for name, run := range map[string]*fakeRunner{
+		"signed in":       {stream: `{"BackendState":"Running"}` + "\n"},
+		"refused":         {stream: `{"Error":"invalid key: not found"}` + "\n", waitErr: errors.New("exit status 1")},
+		"up cannot start": {err: errors.New("no such file")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			c := &Client{Run: run}
+			_, done, _ := c.Login(t.Context(), nil, "", "tskey-auth-k123-secret", dir)
+			if done != nil {
+				if err := <-done; (err == nil) != (run.waitErr == nil) {
+					t.Errorf("done = %v", err)
+				}
+			}
+			if argv := strings.Join(run.calls[0], " "); strings.Contains(argv, "tskey-auth-k123-secret") {
+				t.Errorf("up = %q, carries the key", argv)
+			}
+			if run.err == nil && (run.key != "tskey-auth-k123-secret" || run.keyMode != 0o600) {
+				t.Errorf("the key file held %q with mode %v, want the key and 0600", run.key, run.keyMode)
+			}
+			if left, _ := os.ReadDir(dir); len(left) != 0 {
+				t.Errorf("left behind: %v", left)
+			}
+		})
+	}
+}
+
+// up reads a value that starts with "file:" as a path to read the key from,
+// so only a value made of a key's characters is handed on.
+func TestLoginRefusesAKeyThatIsNotAKey(t *testing.T) {
+	t.Parallel()
+	for _, key := range []string{"file:/etc/shadow", "arn:aws:ssm:us-east-1:0:parameter/k", "tskey abc", "../k"} {
+		run := &fakeRunner{}
+		dir := t.TempDir()
+		_, done, err := (&Client{Run: run}).Login(t.Context(), nil, "", key, dir)
+		if !errors.Is(err, ErrAuthKey) || done != nil {
+			t.Errorf("%q: Login = %v, %v, want ErrAuthKey and nothing run", key, err, done)
+		}
+		if len(run.calls) != 0 {
+			t.Errorf("%q: up ran: %v", key, run.calls)
+		}
+		if left, _ := os.ReadDir(dir); len(left) != 0 {
+			t.Errorf("%q: left behind: %v", key, left)
 		}
 	}
 }
@@ -223,7 +288,7 @@ func TestLoginReadsIndentedObjects(t *testing.T) {
 		"{\n\t\"AuthURL\": \"https://login.tailscale.com/a/abc123\",\n\t\"QR\": \"data:image/png;base64,iVBORw0KGgo=\",\n\t\"BackendState\": \"NeedsLogin\"\n}\n" +
 		"{\n  \"BackendState\": \"Running\"\n}\n"}
 	c := &Client{Run: run}
-	url, done, err := c.Login(t.Context(), nil, "", "")
+	url, done, err := c.Login(t.Context(), nil, "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +313,7 @@ func TestLoginSkipsAnObjectThatNeverClosed(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			c := &Client{Run: &fakeRunner{stream: stream}}
-			url, done, err := c.Login(t.Context(), nil, "", "")
+			url, done, err := c.Login(t.Context(), nil, "", "", "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -268,7 +333,7 @@ func TestLoginReportsTheDaemonsError(t *testing.T) {
 	t.Parallel()
 	exit := errors.New("exit status 1")
 	c := &Client{Run: &fakeRunner{stream: `{"Error":"invalid key: not found"}` + "\n", waitErr: exit}}
-	_, done, err := c.Login(t.Context(), nil, "", "tskey-wrong")
+	_, done, err := c.Login(t.Context(), nil, "", "tskey-wrong", t.TempDir())
 	if err == nil || !strings.Contains(err.Error(), "invalid key") {
 		t.Errorf("error = %v, want the daemon's own text", err)
 	}
@@ -300,14 +365,14 @@ func TestLoginStrikesKeysOutOfItsErrors(t *testing.T) {
 			stream:  `{"Error":"invalid key ` + key + ` (not tskey-auth-kOther-123)"}` + "\n",
 			waitErr: errors.New("exit status 1: backend error: --auth-key=" + key + " tskey-client-abc_DEF"),
 		}}
-		_, done, err := c.Login(t.Context(), nil, "", key)
+		_, done, err := c.Login(t.Context(), nil, "", key, t.TempDir())
 		clean(t, "the early error", err)
 		clean(t, "done", <-done)
 	})
 	t.Run("a command that cannot start", func(t *testing.T) {
 		t.Parallel()
 		c := &Client{Run: &fakeRunner{err: errors.New("cannot run up --auth-key=" + key)}}
-		_, _, err := c.Login(t.Context(), nil, "", key)
+		_, _, err := c.Login(t.Context(), nil, "", key, t.TempDir())
 		clean(t, "the error", err)
 	})
 }
@@ -316,7 +381,7 @@ func TestLoginStrikesKeysOutOfItsErrors(t *testing.T) {
 func TestLoginThatCannotStartHasNoDone(t *testing.T) {
 	t.Parallel()
 	c := &Client{Run: &fakeRunner{err: errors.New("no such file")}}
-	_, done, err := c.Login(t.Context(), nil, "", "")
+	_, done, err := c.Login(t.Context(), nil, "", "", "")
 	if err == nil || done != nil {
 		t.Errorf("Login = %v, %v, want an error and no channel", err, done)
 	}
@@ -326,7 +391,7 @@ func TestLoginThatCannotStartHasNoDone(t *testing.T) {
 func TestLoginFallsBackToTheExitStatus(t *testing.T) {
 	t.Parallel()
 	c := &Client{Run: &fakeRunner{stream: "not json at all\n"}}
-	url, done, err := c.Login(t.Context(), nil, "", "")
+	url, done, err := c.Login(t.Context(), nil, "", "", "")
 	if err != nil || url != "" {
 		t.Fatalf("Login = %q, %v", url, err)
 	}

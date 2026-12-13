@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,13 @@ func loginRig(t *testing.T, cli *tsCLI) *pkgRig {
 	rig := newPkgRig(t, pkgOptions{cfg: tailscaleConfig(), cli: cli, unit: tsUnit{installed: true, active: true}})
 	markApplied(t, rig.backend)
 	return rig
+}
+
+// pushed waits for the push a login ends with, the last file it touches, so a
+// test does not end while the login still writes into its folder.
+func pushed(t *testing.T, cli *tsCLI) {
+	t.Helper()
+	waitFor(t, func() bool { _, ok := cli.ran("set"); return ok }, "the login never pushed its preferences")
 }
 
 func logins(t *testing.T, rig *pkgRig) []audit.Event {
@@ -68,11 +76,13 @@ func TestTailscaleLoginIsAuditedWhateverItsOutcome(t *testing.T) {
 	})
 	t.Run("refused by tailscale", func(t *testing.T) {
 		t.Parallel()
-		rig := loginRig(t, &tsCLI{status: tsRunningStatus, stream: "{\n\t\"Error\": \"invalid key: not found\"\n}\n"})
+		cli := &tsCLI{status: tsRunningStatus, stream: "{\n\t\"Error\": \"invalid key: not found\"\n}\n"}
+		rig := loginRig(t, cli)
 		rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{"authKey": "tskey-wrong"})
 		if rec.Code == http.StatusOK {
 			t.Fatalf("login with a refused key: %d %s", rec.Code, rec.Body)
 		}
+		pushed(t, cli)
 		got := logins(t, rig)
 		if len(got) != 1 || got[0].Detail != "error: invalid key: not found" || got[0].By.Name != "alice" {
 			t.Errorf("audit = %+v, want one entry by alice with the error", got)
@@ -80,8 +90,10 @@ func TestTailscaleLoginIsAuditedWhateverItsOutcome(t *testing.T) {
 	})
 	t.Run("the key stays out of the detail", func(t *testing.T) {
 		t.Parallel()
-		rig := loginRig(t, &tsCLI{status: tsRunningStatus, stream: `{"Error":"invalid key tskey-wrong: not found"}` + "\n"})
+		cli := &tsCLI{status: tsRunningStatus, stream: `{"Error":"invalid key tskey-wrong: not found"}` + "\n"}
+		rig := loginRig(t, cli)
 		rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{"authKey": "tskey-wrong"})
+		pushed(t, cli)
 		got := logins(t, rig)
 		if len(got) != 1 || strings.Contains(got[0].Detail, "tskey-wrong") || !strings.HasPrefix(got[0].Detail, "error: invalid key ") {
 			t.Errorf("audit = %+v, want the error without the key", got)
@@ -207,14 +219,58 @@ func TestTailscaleLoginTrimsTheKeyAndStrikesItOut(t *testing.T) {
 	if rec.Code == http.StatusOK {
 		t.Fatalf("login with a refused key: %d %s", rec.Code, rec.Body)
 	}
-	if argv, _ := cli.ran("up"); !strings.HasSuffix(argv, " --auth-key=tskey-wrong") {
-		t.Errorf("up = %q, want the key trimmed", argv)
+	if got := cli.keyRead(); got != "tskey-wrong" {
+		t.Errorf("up read the key %q, want it trimmed", got)
 	}
 	if strings.Contains(rec.Body.String(), "tskey-") {
 		t.Errorf("answer = %s, carries the key", rec.Body)
 	}
 	if got := logins(t, rig); len(got) != 1 || strings.Contains(got[0].Detail, "tskey-") {
 		t.Errorf("audit = %+v, want one entry without the key", got)
+	}
+	pushed(t, cli)
+}
+
+// up would read a key that starts with "file:" from that path as root, and
+// send what it read to a login server the administrator chose, so a key with
+// anything but a key's characters never reaches it.
+func TestTailscaleLoginRefusesAKeyThatIsNotAKey(t *testing.T) {
+	t.Parallel()
+	for _, key := range []string{"file:/etc/shadow", "tskey abc", "tskey-x;y"} {
+		cli := &tsCLI{status: tsRunningStatus, stream: `{"BackendState":"Running"}` + "\n"}
+		rig := loginRig(t, cli)
+		rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{"authKey": key})
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%q: %d %s, want 400", key, rec.Code, rec.Body)
+		}
+		if strings.Contains(rec.Body.String(), key) {
+			t.Errorf("%q: the answer quotes the key: %s", key, rec.Body)
+		}
+		if _, ok := cli.ran("up"); ok {
+			t.Errorf("%q reached tailscale up", key)
+		}
+	}
+}
+
+// The key file is gone once up has exited, whether the login worked or not.
+func TestTailscaleLoginLeavesNoKeyFile(t *testing.T) {
+	t.Parallel()
+	for name, cli := range map[string]*tsCLI{
+		"signed in": {status: tsRunningStatus, stream: `{"BackendState":"Running"}` + "\n"},
+		"refused":   {status: tsRunningStatus, stream: `{"Error":"invalid key: not found"}` + "\n", upErr: errors.New("exit status 1")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rig := loginRig(t, cli)
+			rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{"authKey": "tskey-auth-k123"})
+			pushed(t, cli)
+			if got := cli.keyRead(); got != "tskey-auth-k123" {
+				t.Errorf("up read the key %q", got)
+			}
+			if left, _ := filepath.Glob(filepath.Join(rig.backend.Dir, "login-key-*")); len(left) != 0 {
+				t.Errorf("the key file outlived up: %v", left)
+			}
+		})
 	}
 }
 

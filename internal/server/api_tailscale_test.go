@@ -77,6 +77,8 @@ type tsCLI struct {
 	mu    sync.Mutex
 	calls [][]string
 	upCtx context.Context
+	// key is what the key file up was pointed at held when up started.
+	key string
 }
 
 // loginEnded waits for the context of tailscale up to end. The handler ends it
@@ -125,6 +127,12 @@ func (c *tsCLI) Stream(ctx context.Context, name string, args ...string) (io.Rea
 	c.note(name, args)
 	c.mu.Lock()
 	c.upCtx = ctx
+	for _, arg := range args {
+		if path, ok := strings.CutPrefix(arg, "--auth-key=file:"); ok {
+			raw, _ := os.ReadFile(path)
+			c.key = string(raw)
+		}
+	}
 	c.mu.Unlock()
 	return io.NopCloser(strings.NewReader(c.stream)), func() error {
 		if c.hold != nil && c.endOnCancel {
@@ -139,6 +147,12 @@ func (c *tsCLI) Stream(ctx context.Context, name string, args ...string) (io.Rea
 		}
 		return c.upErr
 	}, nil
+}
+
+func (c *tsCLI) keyRead() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.key
 }
 
 // at is where the first call of verb is in the order of the calls, -1 when
@@ -341,10 +355,13 @@ func TestTailscaleLoginReturnsTheAuthURL(t *testing.T) {
 	if !ok {
 		t.Fatal("up was never run")
 	}
-	for _, want := range []string{"--reset", "--hostname=fw", "--netfilter-mode=off", "--auth-key=tskey-x"} {
+	for _, want := range []string{"--reset", "--hostname=fw", "--netfilter-mode=off", "--auth-key=file:"} {
 		if !strings.Contains(argv, want) {
 			t.Errorf("missing %s in %s", want, argv)
 		}
+	}
+	if strings.Contains(argv, "tskey-x") || cli.keyRead() != "tskey-x" {
+		t.Errorf("up = %q with a key file holding %q, want the key in the file only", argv, cli.keyRead())
 	}
 	// up does not define these, so giving them to it would fail the login.
 	for _, never := range []string{"--auto-update", "--update-check", "--webclient"} {

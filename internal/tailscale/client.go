@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -100,18 +101,27 @@ const upObjectLimit = 1 << 20
 // An early error hands done back as well, so a caller can wait for the exit
 // before it touches the node; it is nil only when the command did not start.
 //
-// The auth key is an argument of a root-only process for the length of the
-// login and is written nowhere: every error Login hands back has it struck out.
-func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey string) (string, <-chan error, error) {
+// The auth key is never an argument: any local user can read a process's
+// arguments. It goes to up in a new file in keyDir, which only root can read,
+// and the file is removed once up has exited. Every error Login hands back has
+// the key struck out.
+func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey, keyDir string) (string, <-chan error, error) {
 	argv := append([]string{"up", "--reset", "--json", "--timeout=3m"}, args...)
 	if loginServer != "" {
 		argv = append(argv, "--login-server="+loginServer)
 	}
+	forget := func() {}
 	if authKey != "" {
-		argv = append(argv, "--auth-key="+authKey)
+		path, err := writeKey(keyDir, authKey)
+		if err != nil {
+			return "", nil, redact(fmt.Errorf("tailscale up: %w", err), authKey)
+		}
+		forget = func() { _ = os.Remove(path) }
+		argv = append(argv, "--auth-key=file:"+path)
 	}
 	stdout, wait, err := c.runner().Stream(ctx, c.bin(), argv...)
 	if err != nil {
+		forget()
 		return "", nil, redact(fmt.Errorf("tailscale up: %w", err), authKey)
 	}
 
@@ -160,6 +170,7 @@ func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey 
 		// command does not block on a full pipe.
 		_, _ = io.Copy(io.Discard, stdout)
 		err := redact(wait(), authKey)
+		forget()
 		// Nothing usable was printed, so the exit status is the answer.
 		answer(result{err: err})
 		done <- err
@@ -180,8 +191,41 @@ type result struct {
 // tsKey is any key Tailscale issues: auth, OAuth client or API.
 var tsKey = regexp.MustCompile(`tskey-[A-Za-z0-9_-]*`)
 
+// authKeyChars are the characters of every key Tailscale or Headscale issues.
+// up reads a value with a prefix such as "file:" as where to find the key, so
+// a value outside them is never handed on.
+var authKeyChars = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// ErrAuthKey is what Login answers for a key with other characters in it.
+var ErrAuthKey = errors.New("an auth key holds only letters, digits, - and _")
+
+// ValidAuthKey reports whether key is made of the characters an auth key has.
+func ValidAuthKey(key string) bool { return authKeyChars.MatchString(key) }
+
+// writeKey puts the key in a new file in dir, made with O_EXCL and mode 0600,
+// and returns its path.
+func writeKey(dir, key string) (string, error) {
+	if !ValidAuthKey(key) {
+		return "", ErrAuthKey
+	}
+	if dir == "" {
+		return "", errors.New("no directory for the auth key")
+	}
+	f, err := os.CreateTemp(dir, "login-key-*")
+	if err != nil {
+		return "", err
+	}
+	_, werr := f.WriteString(key)
+	if err := errors.Join(werr, f.Close()); err != nil {
+		_ = os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
 // redact strikes the auth key, and anything shaped like a Tailscale key, out
-// of err. A login's errors go to the audit log, the journal and the caller.
+// of err. up reads the key from a file, so it is in an error only if up quotes
+// it; the errors go to the audit log, the journal and the caller.
 func redact(err error, authKey string) error {
 	if err == nil {
 		return nil
