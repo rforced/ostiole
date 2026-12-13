@@ -82,7 +82,7 @@ func dnsNames(cfg *model.Config, file []services.Lease, links []network.Link) []
 		}
 	}
 	for _, o := range cfg.Services.DNS.HostOverrides {
-		hold(o.Names(local), o.IP, nameHolder{Source: "override", Name: o.FQDN(local)})
+		hold(o.Names(local), model.FormatIP(o.IP), nameHolder{Source: "override", Name: o.FQDN(local)})
 	}
 
 	named := map[string]bool{}
@@ -141,7 +141,7 @@ func dnsNames(cfg *model.Config, file []services.Lease, links []network.Link) []
 			MAC: strings.ToLower(l.MAC), Expires: l.Expires,
 		}
 		for _, n := range []string{name, bare} {
-			if h, ok := holders[strings.ToLower(n)]; ok && n != "" && h.addr != l.IP {
+			if h, ok := holders[strings.ToLower(n)]; ok && n != "" && h.addr != ip.String() {
 				row.HeldBy = &h.holder
 				break
 			}

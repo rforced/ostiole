@@ -98,3 +98,50 @@ func TestDNSNames(t *testing.T) {
 		}
 	}
 }
+
+func TestDNSNamesMatchesPaddedOverrideIP(t *testing.T) {
+	t.Parallel()
+	cfg := model.Starter(model.StarterOptions{Hostname: "fw", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0", Services: true})
+	cfg.Services.DNS.Domain = "example.com"
+	cfg.Services.DNS.HostOverrides = []model.HostOverride{
+		{Hostname: "printer", IP: " 192.0.2.30\n"},
+		{Hostname: "phone", IP: " 2001:db8:0001::0150\n"},
+	}
+	cfg.Services.DHCP.Servers[0].DNSRegistration = true
+	lan, _ := cfg.Interface("eth1")
+	lan.IPv6 = model.IPv6{Mode: model.AddrStatic, Address: "2001:db8:1::1/64"}
+	cfg.Services.DHCP.V6 = []model.DHCPv6Server{{
+		Interface: "eth1", Enabled: true, Mode: model.RAManaged,
+		RangeStart: "::100", RangeEnd: "::1ff", DNSRegistration: true,
+	}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	file := []services.Lease{
+		{MAC: "02:00:00:00:00:30", IP: "192.0.2.30", Hostname: "printer", Family: 4},
+		{MAC: "02:00:00:00:00:31", IP: "192.0.2.31", Hostname: "printer", Family: 4},
+		{IP: "2001:db8:1::150", Hostname: "phone", Family: 6},
+	}
+	links := []network.Link{
+		{Name: "eth1", Addresses: []string{"192.0.2.1/24", "2001:db8:1::1/64"}},
+	}
+	var got []string
+	for _, r := range dnsNames(cfg, file, links) {
+		if r.Source != "device" {
+			continue
+		}
+		held := ""
+		if r.HeldBy != nil {
+			held = r.HeldBy.Source + ":" + r.HeldBy.Name
+		}
+		got = append(got, r.Name+"="+r.Addresses[0]+"("+held+")")
+	}
+	want := []string{
+		"printer.example.com=192.0.2.30()",
+		"printer.example.com=192.0.2.31(override:printer.example.com)",
+		"phone.example.com=2001:db8:1::150()",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("device rows = %v, want %v", got, want)
+	}
+}
