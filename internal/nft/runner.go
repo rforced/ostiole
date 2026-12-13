@@ -149,6 +149,65 @@ func (x *Exec) HasTable(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
+// GateLoaded reports whether an alias's gate holds its element, which it
+// does only once the alias's list was loaded with it. A table without the
+// gate is false; no table at all is ErrNoTable.
+func (x *Exec) GateLoaded(ctx context.Context, alias string) (bool, error) {
+	out, err := x.listSet(ctx, aliasGateSet(alias), false)
+	if err != nil || out == nil {
+		return false, err
+	}
+	var doc struct {
+		Nftables []struct {
+			Set *struct {
+				Elem []json.RawMessage `json:"elem"`
+			} `json:"set"`
+		} `json:"nftables"`
+	}
+	if err := json.Unmarshal(out, &doc); err != nil {
+		return false, fmt.Errorf("parse nft set: %w", err)
+	}
+	for _, item := range doc.Nftables {
+		if item.Set != nil {
+			return len(item.Set.Elem) > 0, nil
+		}
+	}
+	return false, nil
+}
+
+// SetExists reports whether Ostiole's table holds a set, reading none of
+// its elements. No table at all is ErrNoTable.
+func (x *Exec) SetExists(ctx context.Context, set string) (bool, error) {
+	out, err := x.listSet(ctx, set, true)
+	return out != nil, err
+}
+
+// listSet lists one set, or returns nil when the table lacks it. nft says
+// "No such file or directory" of a missing set and a missing table alike,
+// so the table is asked after.
+func (x *Exec) listSet(ctx context.Context, set string, terse bool) ([]byte, error) {
+	args := []string{"-j"}
+	if terse {
+		args = append(args, "-t")
+	}
+	out, err := x.run(ctx, "list set", "", append(args, "list", "set", "inet", "ostiole", set)...)
+	if err == nil {
+		return out, nil
+	}
+	var nerr *Error
+	if !errors.As(err, &nerr) || !strings.Contains(nerr.Stderr, "No such file or directory") {
+		return nil, err
+	}
+	has, herr := x.HasTable(ctx)
+	switch {
+	case herr != nil:
+		return nil, herr
+	case !has:
+		return nil, ErrNoTable
+	}
+	return nil, nil
+}
+
 // Version returns the nft version string, e.g. "nftables v1.1.6 (…)".
 func (x *Exec) Version(ctx context.Context) (string, error) {
 	out, err := x.run(ctx, "version", "", "--version")
