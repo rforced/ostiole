@@ -150,6 +150,7 @@ describe('HostPage', () => {
     })
     expect(switching.text()).toContain('being handed to the network service')
     expect(switching.text()).not.toContain('owned by')
+    expect(switching.text()).not.toContain('--confirm')
   })
 
   // A waiting handover is a console matter: the page says which command

@@ -204,7 +204,7 @@ func TestAConfirmDuringTheSwitchWaitsForIt(t *testing.T) {
 				t.Fatal(err)
 			}
 			text := out.String()
-			if !strings.Contains(text, "the switch to networkd is still running; run `ostiole takeover --network --confirm` again once it ends") {
+			if !strings.Contains(text, "the switch to networkd is still running, so nothing was confirmed; once it ends, `ostiole host` says whether a handover is waiting") {
 				t.Errorf("output = %q", text)
 			}
 			if strings.Contains(text, "confirmed:") || strings.Contains(text, "waiting to be confirmed") || strings.Contains(text, "web UI") {

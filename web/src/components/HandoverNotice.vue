@@ -45,8 +45,7 @@ const nobodyApplying = computed(
   </AppNotice>
   <AppNotice v-else-if="switching">
     A handover is under way: the router's addresses are moving to the network service. Once it ends,
-    on the console:
-    <code class="font-mono text-code">ostiole takeover --network --confirm</code> keeps it.
+    this page says whether a handover is waiting to be confirmed.
   </AppNotice>
   <AppNotice v-else-if="waiting">
     A handover is waiting. On the console:

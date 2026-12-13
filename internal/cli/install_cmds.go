@@ -358,7 +358,7 @@ func addressingPlan(ctx context.Context, g *globals, sc install.Systemctl) strin
 	case install.RevertRunning(ctx, sc):
 		return fmt.Sprintf("  leave alone:          addressing, while a revert gives it back to %s", previousManagers(rec))
 	case install.TakeoverRunning(ctx, sc):
-		return "  leave alone:          addressing, while the switch to networkd is still running (ostiole takeover --network --confirm once it ends)"
+		return "  leave alone:          addressing, while the switch to networkd is still running (once it ends, ostiole host says whether a handover is waiting)"
 	case install.RevertInFlight(ctx, sc) && !host.NetworkdRuns(ctx, sc):
 		return "  leave alone:          addressing, with systemd-networkd stopped while a revert timer is armed (the previous manager comes back when it fires)"
 	case install.RevertInFlight(ctx, sc):
@@ -943,9 +943,10 @@ func keepHandover(ctx context.Context, g *globals, out io.Writer) error {
 func confirmHandover(cmd *cobra.Command, g *globals) error {
 	ctx, out := cmd.Context(), cmd.OutOrStdout()
 	// Disarming the timer under a switch that has not ended would leave the
-	// removal waiting on it, and the revert unarmed.
+	// removal waiting on it, and the revert unarmed. Whether the switch arms
+	// one (--confirm-window 0 does not) is not known from here.
 	if install.TakeoverRunning(ctx, handoverSystemctl) && !install.RevertRunning(ctx, handoverSystemctl) {
-		fmt.Fprintf(out, "the switch to networkd is still running; run `ostiole takeover --network --confirm` again once it ends (journalctl -u %s)\n", install.TakeoverUnit)
+		fmt.Fprintf(out, "the switch to networkd is still running, so nothing was confirmed; once it ends, `ostiole host` says whether a handover is waiting (journalctl -u %s)\n", install.TakeoverUnit)
 		return nil
 	}
 	armed, reverting := settleRevert(ctx)
@@ -985,7 +986,7 @@ func handoverWaiting(ctx context.Context, out io.Writer) {
 	}
 	if install.TakeoverRunning(ctx, handoverSystemctl) {
 		fmt.Fprintln(out, "the switch to networkd is still running; nothing was removed")
-		fmt.Fprintln(out, "`ostiole takeover --network --confirm` keeps it and finishes the install, once the switch ends")
+		fmt.Fprintln(out, "once it ends, `ostiole host` says whether a handover is waiting; `ostiole takeover --network --confirm` keeps it and finishes the install")
 		return
 	}
 	if !host.NetworkdRuns(ctx, handoverSystemctl) {

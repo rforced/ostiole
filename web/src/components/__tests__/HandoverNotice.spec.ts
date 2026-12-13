@@ -97,12 +97,15 @@ describe('HandoverNotice', () => {
   })
 
   // The switch is still moving the addresses: a confirm has to wait for it,
-  // and it is not the old manager's, a revert's, or nobody's.
+  // and it is not the old manager's, a revert's, or nobody's. A switch run
+  // with a confirm window of 0 arms no timer, so no confirm is promised.
   it('says the handover is under way while the switch runs', () => {
     const text = shown(report({ switching: true, networkd: 'active' })).text()
     expect(text).toContain('A handover is under way')
-    expect(text).toContain('Once it ends')
-    expect(text).toContain('ostiole takeover --network --confirm')
+    expect(text).toContain(
+      'Once it ends, this page says whether a handover is waiting to be confirmed',
+    )
+    expect(text).not.toContain('--confirm')
     expect(text).not.toContain('Addressing is still with')
     expect(text).not.toContain('A handover is waiting.')
   })

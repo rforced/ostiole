@@ -110,7 +110,7 @@ func printHost(cmd *cobra.Command, rep host.Report) {
 		fmt.Fprintln(out, "            the network service is stopped while a revert timer is armed: the revert puts the previous manager back when it fires")
 	}
 	if rep.Network.Switching {
-		fmt.Fprintln(out, "            the switch is still running: ostiole takeover --network --confirm once it ends")
+		fmt.Fprintln(out, "            the switch is still running: once it ends, ostiole host says whether a handover is waiting")
 	}
 	if len(rep.Legacy.Tables) > 0 {
 		fmt.Fprintln(out, "\nLEFTOVER RULESET       RULES  CHAINS")

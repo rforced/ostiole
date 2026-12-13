@@ -88,7 +88,8 @@ func TestPrintHostSaysARevertIsRunning(t *testing.T) {
 }
 
 // While the switch runs the addresses are changing hands, and nothing can be
-// confirmed yet: the report says so, and not that nothing owns them.
+// confirmed yet: the report says so, and not that nothing owns them. A switch
+// run with --confirm-window 0 arms no timer, so it promises no confirm.
 func TestPrintHostSaysTheSwitchIsRunning(t *testing.T) {
 	t.Parallel()
 	var out bytes.Buffer
@@ -100,13 +101,13 @@ func TestPrintHostSaysTheSwitchIsRunning(t *testing.T) {
 	for _, want := range []string{
 		"being handed to the network service",
 		"being replaced: NetworkManager",
-		"the switch is still running: ostiole takeover --network --confirm once it ends",
+		"the switch is still running: once it ends, ostiole host says whether a handover is waiting",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("no %q in\n%s", want, out.String())
 		}
 	}
-	for _, bad := range []string{"waiting", "does not drive", "still running: NetworkManager"} {
+	for _, bad := range []string{"a handover is waiting:", "--confirm", "does not drive", "still running: NetworkManager"} {
 		if strings.Contains(out.String(), bad) {
 			t.Errorf("a running switch reads as %q:\n%s", bad, out.String())
 		}

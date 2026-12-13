@@ -63,6 +63,9 @@ func TestAddressingPlan(t *testing.T) {
 			if c.active[install.RevertTimerUnit+".service"] && strings.Contains(got, "waiting to be confirmed") {
 				t.Errorf("plan line = %q, a running revert is not waiting", got)
 			}
+			if c.active[install.TakeoverUnit+".service"] && strings.Contains(got, "--confirm") {
+				t.Errorf("plan line = %q, a running switch promises a confirm", got)
+			}
 			if !c.active[install.NetworkdUnit] && c.active[timer] && strings.Contains(got, "--confirm") {
 				t.Errorf("plan line = %q, a stopped networkd has nothing to confirm", got)
 			}
