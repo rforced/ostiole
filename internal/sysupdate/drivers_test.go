@@ -28,6 +28,9 @@ type fakeRunner struct {
 	out   map[string]string
 	code  map[string]int
 	calls []string
+	// clears has a stop that works take a transient unit away, as systemd
+	// does.
+	clears bool
 }
 
 func (f *fakeRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -47,6 +50,12 @@ func (f *fakeRunner) Run(ctx context.Context, name string, args ...string) ([]by
 	out := []byte(f.out[key])
 	if code := f.code[key]; code != 0 && !successFor(line, code) {
 		return out, fakeExit(code)
+	}
+	if unit, ok := strings.CutPrefix(key, "systemctl stop "); ok && f.clears {
+		if f.out == nil {
+			f.out = map[string]string{}
+		}
+		f.out[showOf(unit)] = unitAbsent
 	}
 	return out, nil
 }

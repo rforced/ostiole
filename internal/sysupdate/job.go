@@ -23,8 +23,13 @@ type Job struct {
 
 	mu   sync.Mutex
 	done bool
-	out  string
-	err  error
+	// ended says res, out and err hold how the run ended, while done waits
+	// for its unit to be cleared.
+	ended  bool
+	res    result
+	warned bool
+	out    string
+	err    error
 }
 
 // jobUnit is the unit a job of this name runs in. It shares the systemd
@@ -179,26 +184,37 @@ func (m *Manager) AttachJob(ctx context.Context, unit string) (*Job, bool) {
 
 // Wait blocks until the job ends, returns its output, clears the unit and
 // releases the claim. When ctx ends first it returns ctx's error, and when
-// systemd stops answering about the unit ErrUnitUnreadable: either way the
-// job and its claim stay as they are, and Wait can be called again.
+// systemd stops answering about the unit, or the unit is still there after
+// its clear, ErrUnitUnreadable: either way the job and its claim stay as they
+// are, and Wait can be called again. A unit left there would be attached and
+// collected a second time.
 func (j *Job) Wait(ctx context.Context) (string, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.done {
 		return j.out, j.err
 	}
-	res, err := j.t.wait(ctx)
-	if err != nil {
-		return "", err
+	if !j.ended {
+		res, err := j.t.wait(ctx)
+		if err != nil {
+			return "", err
+		}
+		j.out = j.t.output(context.WithoutCancel(ctx), res.Invocation)
+		j.err = res.err()
+		if !res.Known {
+			// Somebody stopped the unit, or cleared it, before it was done.
+			j.err = fmt.Errorf("%s ended without a result", j.unit)
+		}
+		j.ended, j.res = true, res
 	}
-	ctx = context.WithoutCancel(ctx)
-	j.out = j.t.output(ctx, res.Invocation)
-	j.err = res.err()
-	if res.Known {
-		j.t.clear(ctx)
-	} else {
-		// Somebody stopped the unit, or cleared it, before it was done.
-		j.err = fmt.Errorf("%s ended without a result", j.unit)
+	if j.res.Known {
+		if err := j.t.clearRun(context.WithoutCancel(ctx), j.res.Invocation); err != nil {
+			if !j.warned {
+				j.warned = true
+				j.m.Log.Warn("a package job ended, but its unit could not be cleared; it stays held until it is", "unit", j.unit, "err", err)
+			}
+			return "", err
+		}
 	}
 	j.done = true
 	j.m.releaseJob(j.unit)

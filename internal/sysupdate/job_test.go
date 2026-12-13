@@ -39,6 +39,7 @@ func jobManager(t *testing.T, guard ...string) (*Manager, *fakeRunner) {
 	for _, u := range []string{installUnit, removeUnit, repoUnit, finishUnit, TransientUnit} {
 		run.say(showOf(u), unitAbsent)
 	}
+	run.clears = true
 	m := New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true, Direct: true, Guard: guard, Log: discard()})
 	m.unit.poll = time.Millisecond
 	return m, run
@@ -230,7 +231,7 @@ func TestAWaitAsksAgainAfterAFailedRead(t *testing.T) {
 		if !armed || line != showOf(installUnit) {
 			return false
 		}
-		if reads++; reads > 2 {
+		if reads++; reads == 3 {
 			run.say(showOf(installUnit), unitExited)
 		}
 		return reads <= 2
@@ -244,7 +245,8 @@ func TestAWaitAsksAgainAfterAFailedRead(t *testing.T) {
 	if out, err := job.Wait(t.Context()); out != "installed" || err != nil {
 		t.Errorf("Wait = %q, %v", out, err)
 	}
-	if reads != 3 {
+	// Two failed reads, the one that found it ended, and the one after its clear.
+	if reads != 4 {
 		t.Errorf("asked %d times", reads)
 	}
 }
@@ -276,6 +278,43 @@ func TestAWaitThatCannotReadTheUnitLeavesItRunning(t *testing.T) {
 	}
 	if m.Busy(t.Context()) {
 		t.Error("still held")
+	}
+}
+
+// A stop that fails leaves an ended unit loaded. Until it is cleared the job
+// keeps its claim, so the unit is not attached and collected a second time,
+// and the next Wait clears it and gives the result it read.
+func TestAJobWhoseUnitCouldNotBeClearedIsCollectedOnce(t *testing.T) {
+	m, run := jobManager(t)
+	run.say(showOf(installUnit), unitExited)
+	run.say(journalOf, "installed")
+	run.code = map[string]int{"systemctl stop " + installUnit: 1}
+	job, ok := m.AttachJob(t.Context(), installUnit)
+	if !ok {
+		t.Fatal("not attached")
+	}
+	if _, err := job.Wait(t.Context()); !errors.Is(err, ErrUnitUnreadable) {
+		t.Errorf("Wait over a unit still there = %v, want ErrUnitUnreadable", err)
+	}
+	if !m.Busy(t.Context()) {
+		t.Error("the claim was let go while the unit is still there")
+	}
+	if _, again := m.AttachJob(t.Context(), installUnit); again {
+		t.Error("a unit collected but not cleared was attached again")
+	}
+
+	run.mu.Lock()
+	run.code = nil
+	run.mu.Unlock()
+	run.say(journalOf, "")
+	if out, err := job.Wait(t.Context()); out != "installed" || err != nil {
+		t.Errorf("Wait once the clear works = %q, %v", out, err)
+	}
+	if m.Busy(t.Context()) {
+		t.Error("still held after the unit was cleared")
+	}
+	if _, again := m.AttachJob(t.Context(), installUnit); again {
+		t.Error("a cleared unit was attached")
 	}
 }
 
@@ -654,7 +693,7 @@ func TestAJobWhoseStartIsStillQueuedIsNotOneThatEnded(t *testing.T) {
 			started = true
 			run.say(showOf(installUnit), unitQueued)
 		case started && line == showOf(installUnit):
-			if queuedReads++; queuedReads > 3 {
+			if queuedReads++; queuedReads == 4 {
 				run.say(showOf(installUnit), unitExited)
 			}
 		}
@@ -704,7 +743,11 @@ func TestAnUpdateDoesNotStartBesideAGuardedUnitThatBeganDuringItsCheck(t *testin
 	// Without one, the same update starts.
 	run.say(showOf(finishUnit), unitAbsent)
 	m.Run = run
-	run.say(showOf(TransientUnit), unitExited)
+	m.unit.run = &sequencedRunner{inner: run, before: func(line string) {
+		if strings.HasPrefix(line, "systemd-run --unit="+TransientUnit+" ") {
+			run.say(showOf(TransientUnit), unitExited)
+		}
+	}}
 	if _, err := m.Apply(t.Context(), false, nil); err != nil {
 		t.Errorf("Apply with nothing in the way: %v", err)
 	}

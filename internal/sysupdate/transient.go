@@ -268,6 +268,21 @@ func (t transient) clear(ctx context.Context) {
 	_, _ = t.systemctl(ctx, "reset-failed", t.unit)
 }
 
+// clearRun clears the unit of the run invocation names and reads it again: it
+// is cleared when it is gone or has a run of its own since. Otherwise it is
+// ErrUnitUnreadable.
+func (t transient) clearRun(ctx context.Context, invocation string) error {
+	t.clear(ctx)
+	st, err := t.read(ctx)
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: %s: %w", ErrUnitUnreadable, t.unit, err)
+	case st.Known && st.Invocation == invocation:
+		return fmt.Errorf("%w: %s is still there after its clear", ErrUnitUnreadable, t.unit)
+	}
+	return nil
+}
+
 // supported reports whether this router can run a transaction in a unit of
 // its own. A dev run or a container falls back to a plain child process,
 // where the worst case is an update cut short by a restart nobody is

@@ -706,8 +706,8 @@ func (r *Runner) watch(ctx context.Context, run *running) {
 			return
 		}
 		if errors.Is(err, sysupdate.ErrUnitUnreadable) {
-			// Systemd did not say whether the unit ended, so the job stays
-			// as it is and the next pass waits for it again.
+			// Systemd did not say whether the unit ended, or it is still
+			// there after its clear: the next pass waits for it again.
 			r.mu.Lock()
 			run.watching = false
 			r.mu.Unlock()

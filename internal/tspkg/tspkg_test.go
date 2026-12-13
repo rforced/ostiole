@@ -1243,6 +1243,96 @@ func TestAUnitNobodyHeldIsAttachedOnALaterPass(t *testing.T) {
 	})
 }
 
+// stuckUnit is systemd for the real package manager: the install unit has
+// ended and stays loaded, since a stop fails, until stops work.
+type stuckUnit struct {
+	mu    sync.Mutex
+	there bool
+	stops bool
+}
+
+func (s *stuckUnit) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case name == "journalctl":
+		return []byte("installed tailscale\n"), nil
+	case name != "systemctl":
+	case args[0] == "show" && args[1] == InstallUnit && s.there:
+		return []byte("LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=abc123\nJob=\n"), nil
+	case args[0] == "show":
+		return []byte("LoadState=not-found\nActiveState=inactive\nSubState=dead\nJob=\n"), nil
+	case args[0] == "stop" && !s.stops:
+		return nil, errors.New("exit status 1")
+	case args[0] == "stop" && args[1] == InstallUnit:
+		s.there = false
+	}
+	return nil, nil
+}
+
+// waited waits for the runner's wait on a unit to return, with the job
+// finished or left for the next pass.
+func (g *rig) waited(unit string) {
+	g.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		g.r.mu.Lock()
+		run := g.r.running[unit]
+		idle := run == nil || !run.watching
+		g.r.mu.Unlock()
+		if idle {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	g.t.Fatalf("the wait on %s did not return", unit)
+}
+
+// A unit whose result was read but whose stop failed still reads exited. It is
+// finished and audited once, when a clear works, and not again on each pass.
+func TestAUnitThatStillReadsExitedAfterItWasCollectedIsFinishedOnce(t *testing.T) {
+	// Not parallel: the package manager looks for systemd on PATH.
+	bin := t.TempDir()
+	for _, name := range []string{"systemd-run", "systemctl"} {
+		if err := os.WriteFile(filepath.Join(bin, name), nil, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	g := newRig(t)
+	unit := &stuckUnit{there: true}
+	g.r.Jobs = FromManager(sysupdate.New(sysupdate.Options{
+		PackageManager: "dnf", StateDir: t.TempDir(), Run: unit, Root: true, Direct: true,
+		Log: slog.New(slog.DiscardHandler),
+	}))
+	o := g.order("alice")
+	started := o.At.Add(time.Second)
+	o.Started = &started
+	g.write(services.TailscaleOrders{Install: o})
+
+	for range 3 {
+		g.pass()
+		g.waited(InstallUnit)
+	}
+	if ev := g.events(); len(ev) != 0 {
+		t.Errorf("events while the unit could not be cleared = %+v", ev)
+	}
+
+	unit.mu.Lock()
+	unit.stops = true
+	unit.mu.Unlock()
+	g.pass()
+	g.ended(InstallUnit)
+	g.pass()
+	g.waited(InstallUnit)
+	if ev := g.events(); len(ev) != 1 || ev[0].Action != audit.TailscaleInstall || ev[0].Target != "alice" {
+		t.Errorf("events = %+v, want the one result", ev)
+	}
+	if o := g.orders(); !o.Empty() {
+		t.Errorf("orders = %+v, want the finished one dropped", o)
+	}
+}
+
 func TestAnInstallOrderForAnInstalledDaemonOnlyStartsIt(t *testing.T) {
 	t.Parallel()
 	g := newRig(t)
