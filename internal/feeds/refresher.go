@@ -12,8 +12,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"ostiole/internal/model"
 	"ostiole/internal/nft"
@@ -470,36 +468,13 @@ func sameConfig(a, b *model.Config) bool {
 // statement it refused on the next line, which for an element list is
 // megabytes of addresses.
 func cutError(err error) string {
-	text := err.Error()
 	var ne *nft.Error
-	if errors.As(err, &ne) && strings.TrimSpace(ne.Stderr) != "" {
-		text = ""
-		for line := range strings.Lines(ne.Stderr) {
-			line = strings.TrimSpace(line)
-			if strings.Contains(line, "Error:") {
-				text = line
-				break
-			}
-			if text == "" {
-				text = line
-			}
+	if errors.As(err, &ne) {
+		if msg := nft.CutStderr(ne.Stderr); msg != "" {
+			return msg
 		}
 	}
-	text = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return -1
-		}
-		return r
-	}, text)
-	const limit = 300
-	if len(text) > limit {
-		cut := limit
-		for cut > 0 && !utf8.RuneStart(text[cut]) {
-			cut--
-		}
-		text = text[:cut]
-	}
-	return text
+	return nft.CutMessage(err.Error())
 }
 
 // SetFragment renders the nftables text that replaces the contents of the

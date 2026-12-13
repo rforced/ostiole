@@ -2,6 +2,7 @@ package feeds
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"ostiole/internal/model"
+	"ostiole/internal/nft"
 	"ostiole/internal/retry"
 )
 
@@ -819,5 +821,21 @@ func TestNarrowedCacheIsRefetched(t *testing.T) {
 	}
 	if !NewCache(dir).Current(cfg, cfg.Aliases[0]) {
 		t.Error("the list fetched whole still reads as narrowed")
+	}
+}
+
+func TestCutErrorOmitsStatementLine(t *testing.T) {
+	t.Parallel()
+	nerr := &nft.Error{
+		Op:     "apply",
+		Stderr: "In file included from /dev/stdin:1:1:\n/dev/stdin:2:1: Error: File exists\nadd element inet ostiole alias_drop_v4 { 192.0.2.1 }\n",
+		Err:    errors.New("exit status 1"),
+	}
+	if got, want := cutError(nerr), "/dev/stdin:2:1: Error: File exists"; got != want {
+		t.Errorf("cutError(nft.Error) = %q, want %q", got, want)
+	}
+	plain := errors.New("\x1b[31m" + strings.Repeat("x", 350))
+	if got := cutError(plain); len(got) != 300 || strings.Contains(got, "\x1b") {
+		t.Errorf("cutError(plain) len=%d: %q", len(got), got)
 	}
 }

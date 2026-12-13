@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"ostiole/internal/procgroup"
 )
@@ -43,12 +45,83 @@ type Error struct {
 	Err    error
 }
 
+const (
+	maxErrorBytes     = 300
+	maxStatementBytes = 150
+	maxFullErrorBytes = 460
+)
+
+func cutLimit(text string, limit int) string {
+	var b strings.Builder
+	for _, r := range text {
+		if unicode.IsControl(r) {
+			continue
+		}
+		n := utf8.RuneLen(r)
+		if b.Len()+n > limit {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// CutMessage drops control characters and cuts text to 300 bytes on a rune
+// boundary.
+func CutMessage(text string) string {
+	return cutLimit(text, maxErrorBytes)
+}
+
+func splitStderr(stderr string) (errLine, stmt string) {
+	var first string
+	foundErr := false
+	for line := range strings.Lines(stderr) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if foundErr {
+			if strings.Contains(trimmed, "Error:") || strings.HasPrefix(trimmed, "In file included from") {
+				return errLine, ""
+			}
+			if clean := strings.TrimSpace(cutLimit(trimmed, maxStatementBytes)); clean != "" {
+				return errLine, clean
+			}
+			continue
+		}
+		if strings.Contains(trimmed, "Error:") {
+			errLine = strings.TrimSpace(cutLimit(trimmed, maxErrorBytes))
+			foundErr = true
+			continue
+		}
+		if first == "" {
+			if clean := strings.TrimSpace(cutLimit(trimmed, maxErrorBytes)); clean != "" {
+				first = clean
+			}
+		}
+	}
+	if foundErr {
+		return errLine, ""
+	}
+	return first, ""
+}
+
+// CutStderr picks the error line from nft's stderr, drops control characters,
+// and cuts it to 300 bytes on a rune boundary.
+func CutStderr(stderr string) string {
+	errLine, _ := splitStderr(stderr)
+	return errLine
+}
+
 func (e *Error) Error() string {
-	msg := strings.TrimSpace(e.Stderr)
-	if msg == "" {
+	errLine, stmt := splitStderr(e.Stderr)
+	if errLine == "" {
 		return fmt.Sprintf("nft %s: %v", e.Op, e.Err)
 	}
-	return fmt.Sprintf("nft %s: %s", e.Op, msg)
+	if stmt != "" {
+		return cutLimit(fmt.Sprintf("nft %s: %s: %s", e.Op, errLine, stmt), maxFullErrorBytes)
+	}
+	return cutLimit(fmt.Sprintf("nft %s: %s", e.Op, errLine), maxFullErrorBytes)
 }
 
 func (e *Error) Unwrap() error { return e.Err }
