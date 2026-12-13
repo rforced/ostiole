@@ -845,6 +845,33 @@ dnf)
 		{ cat /tmp/ts-repo3.log; fail "the repo job did not recover once the network was back"; }
 	[ "$(cat /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale)" = "$(script_key TAILSCALE_KEY)" ] ||
 		fail "the key file is not the one the release carries after the retry"
+
+	step "a repo job killed while dnf fetches the repository leaves a key file that is not the release's, so the next one runs"
+	# A reboot or the job's timeout kills it with no cleanup. A stand-in for
+	# dnf kills the script when it is asked for the makecache.
+	cut=$(mktemp -d)
+	cat >"$cut/dnf" <<EOF
+#!/bin/sh
+case " \$* " in *" makecache "*) kill -KILL \$PPID; exit 1 ;; esac
+exec $(command -v dnf) "\$@"
+EOF
+	chmod +x "$cut/dnf"
+	swap_in_old_key
+	if PATH="$cut:$PATH" OSTIOLE_TAILSCALE=repo OSTIOLE_NO_DOWNLOAD=1 OSTIOLE_IGNORE_KERNEL=1 \
+		sh /tmp/install.sh </dev/null >/tmp/ts-cut.log 2>&1; then
+		cat /tmp/ts-cut.log
+		fail "a repo job killed at the makecache succeeded"
+	fi
+	rm -rf "$cut"
+	[ "$(cat /etc/pki/rpm-gpg/RPM-GPG-KEY-ostiole-tailscale 2>/dev/null)" != "$(script_key TAILSCALE_KEY)" ] ||
+		fail "a repo job killed before dnf had the key left the release's key file, so nothing would run it again"
+	ostiole tailscale-package repo >/tmp/ts-repo4.log 2>&1 ||
+		{ cat /tmp/ts-repo4.log; fail "the repo job did not recover after the kill"; }
+	rc=0
+	dnf_ci -q --repo=ostiole-tailscale --setopt=ostiole-tailscale.skip_if_unavailable=0 --refresh \
+		check-update </dev/null >/tmp/ts-check2.log 2>&1 || rc=$?
+	case "$rc" in 0 | 100) ;; *) cat /tmp/ts-check2.log; fail "dnf check-update could not read the repository after the kill (exit $rc)" ;; esac
+	! grep -q 'Is this ok' /tmp/ts-check2.log || { cat /tmp/ts-check2.log; fail "a check asked about a key after the recovery"; }
 	rm -rf "$rot"
 	;;
 apt-get)

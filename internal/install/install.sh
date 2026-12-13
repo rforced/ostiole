@@ -791,18 +791,22 @@ tailscale_repo_write_dnf() {
 	fi
 	# A first write or a rotation: the old key is found in the rpm keyring
 	# by its name, and the pinned one by its id. dnf's own keyring for the
-	# repository is filled by the makecache, which takes the key from the
-	# file, so no later check has to ask; the rpm keyring gets it only once
-	# that has worked.
+	# repository is filled by the makecache, so no later check has to ask;
+	# the rpm keyring gets the key only once that has worked. The makecache
+	# reads the key from $TMP and the key file goes in last: a job cut short
+	# before that leaves a key file that is missing or old, which is what
+	# makes the daemon run the job again. The cache directory's name does
+	# not depend on gpgkey, so a later check reads the keyring made here.
 	tailscale_rpm_forget || return 1
 	tailscale_dnf_clean ostiole-tailscale
 	if ! {
 		printf '%s\n' "$TAILSCALE_KEY" >"$TMP/tailscale.key" &&
-			install -D -m 0644 "$TMP/tailscale.key" "$TS_RPM_KEY" &&
 			tailscale_dnf_repo_file "$ts_path" &&
-			pkg_dnf -y --repo=ostiole-tailscale --setopt=ostiole-tailscale.skip_if_unavailable=0 makecache >"$TMP/tailscale.log" 2>&1 &&
-			rpm --import "$TS_RPM_KEY" &&
-			added_repo ostiole-tailscale
+			pkg_dnf -y --repo=ostiole-tailscale --setopt=ostiole-tailscale.skip_if_unavailable=0 \
+				"--setopt=ostiole-tailscale.gpgkey=file://$TMP/tailscale.key" makecache >"$TMP/tailscale.log" 2>&1 &&
+			rpm --import "$TMP/tailscale.key" &&
+			added_repo ostiole-tailscale &&
+			install -D -m 0644 "$TMP/tailscale.key" "$TS_RPM_KEY"
 	}; then
 		[ ! -f "$TMP/tailscale.log" ] || tail -5 "$TMP/tailscale.log" >&2
 		# With the new key left in place nothing would ever write it again.
