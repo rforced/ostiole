@@ -1055,6 +1055,31 @@ func TestNotLoadedWarnings(t *testing.T) {
 	}
 }
 
+// refusingSets builds the fragment as the engine does and refuses it.
+type refusingSets struct{ cfg *model.Config }
+
+func (s refusingSets) LoadSets(_ context.Context, build func(*model.Config) string) error {
+	build(s.cfg)
+	return errors.New("nft: Error: Could not process rule")
+}
+
+// The Dashboard carries a push the firewall refused.
+func TestTheDashboardWarnsOfAListNotLoaded(t *testing.T) {
+	t.Parallel()
+	a := model.Alias{Name: "drop", Type: model.AliasHosts, Entries: []string{"https://lists.example.test/drop.txt"}}
+	cfg := &model.Config{Aliases: []model.Alias{a}}
+	cache := feeds.NewCache(t.TempDir())
+	if err := cache.Save(a, []feeds.Part{{Source: a.Entries[0], Entries: 1}}, []string{"192.0.2.0/24"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	r := &feeds.Refresher{Cache: cache, Sets: refusingSets{cfg}, Source: func() *model.Config { return cfg }, Log: slog.New(slog.DiscardHandler)}
+	r.Push(context.Background())
+	ws := (&api{feedCache: cache}).warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{})
+	if w := warning(Overview{Warnings: ws}, "alias-not-loaded"); w == nil || w.Title != "Alias drop could not be updated in the firewall" {
+		t.Errorf("warning = %+v in %+v", w, ws)
+	}
+}
+
 // Except these clients matches the client's own address, so an alias with
 // nothing written inside the router's networks exempts no one.
 func TestWarnsWhenEnforcementExemptsNoClient(t *testing.T) {
