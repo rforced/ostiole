@@ -90,6 +90,9 @@ type globals struct {
 	// blockCache is shared rather than made twice: the refresher and the
 	// service backend have to agree on what was last fetched.
 	blockCache *dnsblock.Cache
+	// feedCache is shared for the same reason: the engine renders the
+	// lists the refresher fetched.
+	feedCache *feeds.Cache
 	// shapeBackend is shared for the same reason and one more: the engine
 	// and the monitor's tick lock against each other through it.
 	shapeBackend *shaping.Shaper
@@ -150,7 +153,14 @@ func (g *globals) network() (network.Backend, error) {
 // beside the configuration but never part of it.
 func (g *globals) feedsDir() string { return filepath.Join(g.configDir, "feeds") }
 
-func (g *globals) feeds() *feeds.Cache { return feeds.NewCache(g.feedsDir()) }
+// feeds is the process's one feed cache: the engine renders from it and the
+// refresher saves into it, so an apply after a fetch carries the list.
+func (g *globals) feeds() *feeds.Cache {
+	if g.feedCache == nil {
+		g.feedCache = feeds.NewCache(g.feedsDir())
+	}
+	return g.feedCache
+}
 
 // fetcher reads fetched aliases within this router's memory.
 func (g *globals) fetcher() *feeds.Fetcher {
