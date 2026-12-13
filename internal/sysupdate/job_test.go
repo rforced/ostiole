@@ -414,6 +414,42 @@ func TestAWaitDoesNotHangOnACommandAfterTheRun(t *testing.T) {
 	}
 }
 
+// slowRunner answers the commands slow picks only after delay, as a journalctl
+// does that searches a large journal on a slow disk.
+type slowRunner struct {
+	inner Runner
+	slow  func(line string) bool
+	delay time.Duration
+}
+
+func (s *slowRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if s.slow(strings.TrimSpace(name + " " + strings.Join(args, " "))) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(s.delay):
+		}
+	}
+	return s.inner.Run(ctx, name, args...)
+}
+
+// The journal read gets longer than a systemctl, so a slow one still gives the
+// run's output, and with it the reason a job failed.
+func TestAJobsOutputMayTakeLongerThanItsClear(t *testing.T) {
+	m, run := jobManager(t)
+	m.unit.ask = 100 * time.Millisecond
+	run.say(showOf(installUnit), unitFailed)
+	run.say(journalOf, "dnf: no such package")
+	m.unit.run = &slowRunner{inner: run, delay: 2 * m.unit.ask, slow: func(line string) bool { return line == journalOf }}
+	job, ok := m.AttachJob(t.Context(), installUnit)
+	if !ok {
+		t.Fatal("not attached")
+	}
+	if out, err := job.Wait(t.Context()); out != "dnf: no such package" || err == nil {
+		t.Errorf("Wait = %q, %v, want the output of the failed run", out, err)
+	}
+}
+
 func TestAJobAndAnUpdateExcludeEachOther(t *testing.T) {
 	m, run := jobManager(t)
 	if err := m.begin(false); err != nil {

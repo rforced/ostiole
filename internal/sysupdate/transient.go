@@ -27,8 +27,8 @@ type transient struct {
 	// systemd has stopped answering, and patience how long that goes on:
 	// zero is slowPoll and UpgradeTimeout.
 	slow, patience time.Duration
-	// ask bounds each command a job's Wait runs once the run has ended: zero
-	// is guardTimeout.
+	// ask bounds each systemctl that collects a run once it has ended, and
+	// the journal read journalFactor times over: zero is guardTimeout.
 	ask time.Duration
 	// keep leaves a unit that has ended to whoever collects it: start refuses
 	// it rather than clearing it, which would lose its result.
@@ -267,6 +267,26 @@ func (t transient) waitFor(ctx context.Context, patience time.Duration) (result,
 		case <-time.After(delay):
 		}
 	}
+}
+
+// journalFactor is how many times as long as a systemctl the journal read of a
+// run that has ended may take, 30 s by default: a large journal on a slow disk
+// is slow to search, and the reason for a failure cut off is lost for good.
+const journalFactor = 3
+
+// afterRun is the context of a command that collects a run once it has ended:
+// a systemctl or, with journal, the read of its output. The daemon stopping
+// does not cut it short, but a bound does: one that hangs would otherwise hold
+// the package manager, and the daemon's stop, forever.
+func (t transient) afterRun(ctx context.Context, journal bool) (context.Context, context.CancelFunc) {
+	d := t.ask
+	if d <= 0 {
+		d = guardTimeout
+	}
+	if journal {
+		d *= journalFactor
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), d)
 }
 
 // output reads what the command printed, from the journal.

@@ -12,7 +12,7 @@ import (
 )
 
 // guardTimeout bounds the questions put to systemd about the guarded units, and
-// each command a job's Wait runs once the run has ended.
+// each systemctl that collects a job's run once it has ended.
 const guardTimeout = 10 * time.Second
 
 // Job is a command running in a transient unit of its own that holds the
@@ -202,7 +202,7 @@ func (j *Job) Wait(ctx context.Context) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		octx, cancel := j.afterRun(ctx)
+		octx, cancel := j.t.afterRun(ctx, true)
 		j.out = j.t.output(octx, res.Invocation)
 		cancel()
 		j.err = res.err()
@@ -213,7 +213,7 @@ func (j *Job) Wait(ctx context.Context) (string, error) {
 		j.ended, j.res = true, res
 	}
 	if j.res.Known {
-		cctx, cancel := j.afterRun(ctx)
+		cctx, cancel := j.t.afterRun(ctx, false)
 		err := j.t.clearRun(cctx, j.res.Invocation)
 		cancel()
 		if err != nil {
@@ -227,18 +227,6 @@ func (j *Job) Wait(ctx context.Context) (string, error) {
 	j.done = true
 	j.m.releaseJob(j.unit)
 	return j.out, j.err
-}
-
-// afterRun is the context of a command Wait runs once the run has ended. The
-// daemon stopping does not cut it short, but a bound does: a systemctl or a
-// journalctl that hangs would otherwise hold the claim, and the daemon's stop,
-// forever.
-func (j *Job) afterRun(ctx context.Context) (context.Context, context.CancelFunc) {
-	d := j.t.ask
-	if d <= 0 {
-		d = guardTimeout
-	}
-	return context.WithTimeout(context.WithoutCancel(ctx), d)
 }
 
 // JobActive reports whether a job unit is still running, whoever started it.
