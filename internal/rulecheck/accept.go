@@ -42,7 +42,8 @@ func tcpCarrying(p model.Protocol) bool {
 // a URL, missing or of another type) proves no port is covered, so a draft rule
 // that names one counts as losing the ports when it is not the saved rule's
 // alias unchanged: another alias, another inversion, an alias whose entries
-// differ.
+// differ. Not so when the entries written in a filled one, which a fetched list
+// only adds to, still hold every port the saved rule let through.
 func losesPort(saved, draft *model.Config, savedAlias, draftAlias Aliases, s, d *model.Rule) bool {
 	sWeb, sSSH := acceptPorts(saved, savedAlias, s)
 	dWeb, dSSH := acceptPorts(draft, draftAlias, d)
@@ -50,10 +51,23 @@ func losesPort(saved, draft *model.Config, savedAlias, draftAlias Aliases, s, d 
 		return true
 	}
 	name := d.Destination.PortAlias
-	if name == "" || !unreadablePorts(draftAlias, name) {
+	if name == "" || !unreadablePorts(draftAlias, name) || writtenHolds(draft, draftAlias, d, sWeb, sSSH) {
 		return false
 	}
 	return name != s.Destination.PortAlias || d.Destination.NotPorts != s.Destination.NotPorts || aliasChanged(saved, draft, name)
+}
+
+// writtenHolds reports whether the draft rule names a ports alias, not
+// inverted, whose written entries hold the web port when web is set and the SSH
+// port when ssh is.
+func writtenHolds(draft *model.Config, alias Aliases, d *model.Rule, web, ssh bool) bool {
+	a := alias.find(d.Destination.PortAlias)
+	if a == nil || a.Type != model.AliasPorts || d.Destination.NotPorts {
+		return false
+	}
+	webPort, sshPort := managementPorts(draft)
+	written := a.Written()
+	return (!web || holdsPort(written, false, webPort)) && (!ssh || holdsPort(written, false, sshPort))
 }
 
 // unreadablePorts reports whether a ports alias is one nothing here can read.

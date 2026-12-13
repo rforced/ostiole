@@ -191,6 +191,10 @@ func TestLostAcceptLosingOneOfTheTwoManagementPorts(t *testing.T) {
 		c.Aliases = []model.Alias{{Name: "feed", Type: model.AliasPorts, Entries: []string{"https://lists.example.net/ports.txt"}}}
 		c.Rules[0].Destination.Ports, c.Rules[0].Destination.PortAlias = nil, "feed"
 	}
+	writtenPortsAlias := func(c *model.Config) {
+		c.Aliases = []model.Alias{portsAlias("mgmt", "22", "9443")}
+		c.Rules[0].Destination.Ports, c.Rules[0].Destination.PortAlias = nil, "mgmt"
+	}
 	for _, tc := range []struct {
 		name  string
 		setup func(*model.Config)
@@ -237,6 +241,19 @@ func TestLostAcceptLosingOneOfTheTwoManagementPorts(t *testing.T) {
 			c.Rules[0].Destination.Ports, c.Rules[0].Destination.PortAlias = nil, "feed"
 		}, func(c *model.Config) { c.Aliases[0].Entries = []string{"https://lists.example.net/ports.txt"} }, true},
 		{"a ports alias filled from a URL, inverted", fetchedPorts, func(c *model.Config) { c.Rules[0].Destination.NotPorts = true }, true},
+		{"a written ports alias that gains a URL and keeps both ports", writtenPortsAlias, func(c *model.Config) {
+			c.Aliases[0].Entries = append(c.Aliases[0].Entries, "https://lists.example.net/ports.txt")
+		}, false},
+		{"the same, with the web port a range", writtenPortsAlias, func(c *model.Config) {
+			c.Aliases[0].Entries = []string{"https://lists.example.net/ports.txt", "22", "9000-9999"}
+		}, false},
+		{"a written ports alias that gains a URL and drops a port", writtenPortsAlias, func(c *model.Config) {
+			c.Aliases[0].Entries = []string{"22", "https://lists.example.net/ports.txt"}
+		}, true},
+		{"a written ports alias that gains a URL, inverted", writtenPortsAlias, func(c *model.Config) {
+			c.Aliases[0].Entries = append(c.Aliases[0].Entries, "https://lists.example.net/ports.txt")
+			c.Rules[0].Destination.NotPorts = true
+		}, true},
 		{"a ports alias that is no ports alias any more", func(c *model.Config) {
 			c.Aliases = []model.Alias{portsAlias("mgmt", "22", "9443")}
 			c.Rules[0].Destination.Ports, c.Rules[0].Destination.PortAlias = nil, "mgmt"
