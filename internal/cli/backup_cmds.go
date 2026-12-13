@@ -152,7 +152,9 @@ which signs everyone out and revokes the tokens the accounts own. With
 this router's; no call is made to the endpoint.
 
 Over SSH, --apply refuses a backup whose management source list leaves out
-the address you are connected from; --allow-lockout goes on anyway.`,
+the address you are connected from, or changes it when the shell cannot tell
+where the session comes from (tmux, screen, mosh, run0); --allow-lockout goes
+on anyway.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			raw, err := os.ReadFile(args[0])
@@ -256,7 +258,7 @@ the address you are connected from; --allow-lockout goes on anyway.`,
 	cmd.Flags().BoolVar(&withAI, "with-ai", false, "also replace the AI assistant's settings and API key")
 	cmd.Flags().DurationVar(&timeout, "confirm-timeout", 60*time.Second, "how long to wait for confirmation before reverting")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "commit immediately without a confirmation window")
-	cmd.Flags().BoolVar(&allowLockout, "allow-lockout", false, "go on when the management sources leave out the address of your SSH session")
+	cmd.Flags().BoolVar(&allowLockout, "allow-lockout", false, allowLockoutHelp)
 	return cmd
 }
 
