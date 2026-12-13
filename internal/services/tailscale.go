@@ -332,6 +332,12 @@ func (t *Tailscale) bringUp(ctx context.Context, restart bool, prefs string) err
 		if err := systemctl(ctx, t.cmd(), "restart "+TailscaleUnit, "restart", TailscaleUnit); err != nil {
 			return err
 		}
+		// The daemon runs on env as it is now, so a push that fails from here is
+		// tried again without dropping the tunnel a second time. A word that
+		// cannot be rewritten costs that retry one more restart.
+		if owed, _ := t.pushOwed(); owed {
+			_ = writeFile(t.path(tailscalePushName), "push\n")
+		}
 	}
 	// `tailscale set` works before a login, so this does not wait for one.
 	if err := t.client().Set(ctx, prefLines(prefs)); err != nil {

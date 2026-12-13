@@ -528,16 +528,43 @@ func TestTailscalePush(t *testing.T) {
 			t.Errorf("a push of the preferences restarted the daemon: %v %v", cmd.calls, run.calls)
 		}
 	})
-	t.Run("a push that fails stays owed, restart included", func(t *testing.T) {
+	t.Run("a restart that fails stays owed", func(t *testing.T) {
 		t.Parallel()
 		ts, cmd, run := setup(t, "restart")
 		cmd.active = true
-		run.err = errors.New("no daemon")
+		ts.Cmd = restartFailsCmd{cmd}
 		if tried, err := ts.Push(t.Context()); !tried || err == nil {
 			t.Fatalf("Push = %v, %v, want a failed try", tried, err)
 		}
+		if len(run.calls) != 0 {
+			t.Errorf("pushed past a failed restart: %v", run.calls)
+		}
 		if got := pushOwed(t, ts); got != "restart" {
 			t.Errorf("the word is %q", got)
+		}
+	})
+	// The daemon already runs on the new env, so the retry pushes and does
+	// not drop the tunnel again.
+	t.Run("a push that fails after the restart stays owed without it", func(t *testing.T) {
+		t.Parallel()
+		ts, cmd, run := setup(t, "restart")
+		cmd.active = true
+		run.err = errors.New("socket not ready")
+		if tried, err := ts.Push(t.Context()); !tried || err == nil {
+			t.Fatalf("Push = %v, %v, want a failed try", tried, err)
+		}
+		if got := pushOwed(t, ts); got != "push" {
+			t.Errorf("the word is %q, want push", got)
+		}
+		cmd.calls, run.err = nil, nil
+		if tried, err := ts.Push(t.Context()); !tried || err != nil {
+			t.Fatalf("retry: Push = %v, %v", tried, err)
+		}
+		if cmd.has("systemctl", "restart", TailscaleUnit) {
+			t.Errorf("the retry restarted the daemon again: %v", cmd.calls)
+		}
+		if got := pushOwed(t, ts); got != "" {
+			t.Errorf("%q is left", got)
 		}
 	})
 	t.Run("no daemon to push to keeps it for the install", func(t *testing.T) {
@@ -885,6 +912,17 @@ func TestTailscaleTurnOffPutsShieldsUpFirst(t *testing.T) {
 			}
 		})
 	}
+}
+
+// restartFailsCmd is a systemctl that cannot restart the unit.
+type restartFailsCmd struct{ *fakeCmd }
+
+func (r restartFailsCmd) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if name == "systemctl" && len(args) > 0 && args[0] == "restart" {
+		r.calls = append(r.calls, append([]string{name}, args...))
+		return []byte("Job failed\n"), errors.New("exit status 1")
+	}
+	return r.fakeCmd.Run(ctx, name, args...)
 }
 
 // disableFailsCmd is a systemctl that cannot stop the unit.
