@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -189,7 +190,7 @@ func (t *Tailscale) unitsRunning(ctx context.Context, units []string) (bool, err
 func JobUnitRunning(ctx context.Context, run Runner, unit string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, unitAskTimeout)
 	defer cancel()
-	out, err := run.Run(ctx, "systemctl", "show", unit, "-p", "ActiveState", "-p", "SubState")
+	out, err := run.Run(ctx, "systemctl", "show", unit, "-p", "ActiveState", "-p", "SubState", "-p", "Job")
 	if err != nil {
 		return false, fmt.Errorf("read %s: %w", unit, err)
 	}
@@ -199,9 +200,24 @@ func JobUnitRunning(ctx context.Context, run Runner, unit string) (bool, error) 
 			fields[k] = v
 		}
 	}
+	// A start queued with --no-block reads inactive until its job runs.
+	if queuedJob(fields["Job"]) {
+		return true, nil
+	}
 	switch fields["ActiveState"] {
 	case "activating", "deactivating":
 		return true, nil
 	}
 	return fields["SubState"] == "start" || fields["SubState"] == "running", nil
+}
+
+// queuedJob says v, the Job property, names a job: only a positive id does.
+// A unit with none prints "Job=" and no id is 0.
+func queuedJob(v string) bool {
+	f := strings.Fields(v)
+	if len(f) == 0 {
+		return false
+	}
+	id, err := strconv.ParseUint(f[0], 10, 32)
+	return err == nil && id > 0
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -352,6 +353,47 @@ func TestJobUnitRunningReportsAFailedRead(t *testing.T) {
 	}
 	if running, err := JobUnitRunning(t.Context(), ts.Cmd, TailscaleRemoveUnit); running || err != nil {
 		t.Errorf("a finished unit read as %v, %v", running, err)
+	}
+}
+
+// showCmd answers a `systemctl show` with a fixed text and keeps what it was
+// asked for.
+type showCmd struct {
+	out  string
+	args []string
+}
+
+func (s *showCmd) Run(_ context.Context, _ string, args ...string) ([]byte, error) {
+	s.args = args
+	return []byte(s.out), nil
+}
+
+// A start queued with --no-block reads inactive until its job runs, and that
+// is a unit about to run. Only a positive job id says so.
+func TestJobUnitRunningSeesAQueuedStart(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, out string
+		want      bool
+	}{
+		{"a queued job", "ActiveState=inactive\nSubState=dead\nJob=4711\n", true},
+		{"a queued job with its type", "ActiveState=inactive\nSubState=dead\nJob=4711 start\n", true},
+		{"no job", "ActiveState=inactive\nSubState=dead\nJob=\n", false},
+		{"job zero", "ActiveState=inactive\nSubState=dead\nJob=0\n", false},
+		{"a job that is not a number", "ActiveState=active\nSubState=exited\nJob=none\n", false},
+		{"a unit at work with no job", "ActiveState=activating\nSubState=start\nJob=\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			run := &showCmd{out: tc.out}
+			got, err := JobUnitRunning(t.Context(), run, TailscaleInstallUnit)
+			if err != nil || got != tc.want {
+				t.Errorf("read as %v, %v, want %v", got, err, tc.want)
+			}
+			if !slices.Contains(run.args, "Job") {
+				t.Errorf("the job was not asked for: %v", run.args)
+			}
+		})
 	}
 }
 
