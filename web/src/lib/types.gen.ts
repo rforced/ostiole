@@ -1816,6 +1816,18 @@ export interface WakeRequest {
   mac: string
 }
 
+export interface ConfigRisksReply {
+  risks: Risk[] | null
+}
+
+export interface Risk {
+  kind: string
+  id: string
+  zone: string
+  codes: string[] | null
+  text: string
+}
+
 export interface Credentials {
   username: string
   password: string

@@ -49,6 +49,7 @@ import type {
   ClearedReply,
   Config,
   ConfigRequest,
+  ConfigRisksReply,
   ConfirmReply,
   Counters,
   CreateTokenRequest,
@@ -515,6 +516,14 @@ export const api = {
     drift: () => get<Drift>('/apply/drift'),
     /** Compares two configurations; each side is a revision id, 'current', or inline. */
     diff: (body: DiffRequest) => post<Change[]>('/config/diff', body),
+    /** What the draft opens to the outside or may lock out, against the saved configuration. */
+    risks: (config: Config, signal?: AbortSignal) =>
+      request<ConfigRisksReply>(
+        'POST',
+        '/config/risks',
+        { config } satisfies ConfigRequest,
+        signal,
+      ),
     /** What a configuration leaves unused or switched off. */
     unused: (config: Config) => post<UnusedResponse>('/config/unused', config),
     /**

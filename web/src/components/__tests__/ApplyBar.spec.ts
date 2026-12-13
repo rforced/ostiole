@@ -25,6 +25,7 @@ vi.mock('@/lib/api', () => ({
       revert: vi.fn(),
       diff: vi.fn(),
       drift: vi.fn(),
+      risks: vi.fn(),
     },
   },
   ApiError: class ApiError extends Error {
@@ -83,6 +84,7 @@ describe('ApplyBar', () => {
     vi.useFakeTimers()
     vi.clearAllMocks()
     vi.mocked(api.config.diff).mockResolvedValue([])
+    vi.mocked(api.config.risks).mockResolvedValue({ risks: [] })
     route.name = 'rules'
   })
   afterEach(() => vi.useRealTimers())

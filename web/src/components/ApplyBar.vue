@@ -6,11 +6,14 @@ import { useRoute } from 'vue-router'
 import ActionButton from '@/components/ActionButton.vue'
 import ApplyPending from '@/components/ApplyPending.vue'
 import ChangeList from '@/components/ChangeList.vue'
+import RiskList from '@/components/RiskList.vue'
 import type { ApiIssue, Config, Drift } from '@/lib/api'
 import { ApiError, api } from '@/lib/api'
 import { applyWithConfirm } from '@/lib/apply'
 import { errorMessage } from '@/lib/async'
+import { useDraftRisks } from '@/lib/draftRisks'
 import { useNarrow } from '@/lib/media'
+import { summary } from '@/lib/risks'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import { useConfirmStore } from '@/stores/confirm'
@@ -114,6 +117,40 @@ watch(
     if (deadline && !wizard && pending.value?.deadline !== deadline) pending.value = { deadline }
   },
   { immediate: true },
+)
+
+/**
+ * What the draft shows beyond its changes: a draft that can still be applied.
+ * Not a drift, not an apply that waits, not a draft the saved configuration
+ * has moved on from. None of the checks below is made otherwise. Opened, it
+ * has three regions, none inside another's scroll (the risk list, the
+ * panel, the changes), so the risks stay in view whatever the model writes.
+ */
+const forDraft = computed(
+  () =>
+    config.dirty &&
+    !auth.readOnly &&
+    !onWizard.value &&
+    pending.value === null &&
+    drift.value === null &&
+    !stale.value,
+)
+const { risks, state: risksState, error: risksError } = useDraftRisks(forDraft)
+/** What the folded bar says of the checks: the count and the worst level, that they run, or that they did not. */
+const strip = computed(() => {
+  if (!forDraft.value) return null
+  if (risksState.value === 'failed')
+    return { text: 'Risks not checked', warning: true, busy: false }
+  const found = summary(risks.value)
+  const busy = risksState.value === 'reading'
+  if (!found) return busy ? { text: 'Checking risks…', warning: false, busy } : null
+  const text = `${found.count} ${found.count === 1 ? 'risk' : 'risks'} · ${found.level}`
+  return { text: busy ? `${text} · checking…` : text, warning: found.level === 'warning', busy }
+})
+/** A draft always has its risk list to open, whatever the change list holds. */
+const toggleLabel = computed(
+  () =>
+    `${showChanges.value ? 'Hide' : 'Show'} ${count.value ? `${count.value} ${count.value === 1 ? 'change' : 'changes'}` : 'details'}`,
 )
 
 watch(
@@ -243,11 +280,11 @@ async function settle() {
     <div
       v-if="visible"
       ref="bar"
-      class="sticky top-0 z-30 grid grid-rows-[1fr] max-lg:fixed max-lg:inset-x-0 max-lg:top-auto max-lg:bottom-0"
+      class="sticky top-0 z-30 grid max-h-dvh grid-rows-[1fr] max-lg:fixed max-lg:inset-x-0 max-lg:top-auto max-lg:bottom-0"
     >
-      <div class="min-h-0 overflow-hidden">
+      <div class="flex min-h-0 flex-col overflow-hidden">
         <div
-          class="border-b border-line bg-surface px-6 py-3 max-lg:border-t max-lg:border-b-0 max-lg:px-[max(1.5rem,env(safe-area-inset-left),env(safe-area-inset-right))] max-lg:pb-[calc(0.75rem+env(safe-area-inset-bottom))] max-sm:px-4"
+          class="flex min-h-0 flex-col border-b border-line bg-surface px-6 py-3 max-lg:border-t max-lg:border-b-0 max-lg:px-[max(1.5rem,env(safe-area-inset-left),env(safe-area-inset-right))] max-lg:pb-[calc(0.75rem+env(safe-area-inset-bottom))] max-sm:px-4"
         >
           <ApplyPending
             v-if="pending"
@@ -257,8 +294,8 @@ async function settle() {
             @confirmed="confirmed"
             @reverted="reverted"
           />
-          <div v-else class="space-y-2">
-            <div class="flex flex-wrap items-center gap-3 text-sm">
+          <div v-else class="flex min-h-0 flex-col gap-2">
+            <div class="flex shrink-0 flex-wrap items-center gap-3 text-sm">
               <AlertTriangle class="size-4 text-warn" aria-hidden="true" />
               <span v-if="stale" role="alert" class="font-medium"
                 >This router's configuration changed since this draft was read. Reload to see what
@@ -269,15 +306,22 @@ async function settle() {
               >
               <span v-else class="font-medium">Unapplied changes.</span>
               <button
-                v-if="count"
+                v-if="count || forDraft"
                 type="button"
                 class="link max-sm:-my-3 max-sm:py-3"
                 :aria-expanded="showChanges"
                 @click="showChanges = !showChanges"
               >
-                {{ showChanges ? 'Hide' : 'Show' }} {{ count }}
-                {{ count === 1 ? 'change' : 'changes' }}
+                {{ toggleLabel }}
               </button>
+              <span
+                v-if="strip"
+                class="badge"
+                :class="{ 'badge-warn': strip.warning }"
+                :aria-busy="strip.busy"
+                data-risk-strip
+                >{{ strip.text }}</span
+              >
               <div class="ml-auto flex gap-2 max-sm:ml-0 max-sm:w-full">
                 <ActionButton
                   v-if="stale"
@@ -316,15 +360,44 @@ async function settle() {
               :empty-label="driftLines ? 'No differences.' : 'Reading…'"
               :limit="SHOWN_CHANGES"
               lines
-              class="max-lg:max-h-[40dvh] max-lg:overflow-y-auto"
+              class="min-h-0 overflow-y-auto max-lg:max-h-[40dvh]"
             />
+            <div
+              v-else-if="forDraft"
+              v-show="showChanges"
+              class="flex max-h-[70dvh] min-h-0 flex-col gap-3 overflow-hidden"
+              data-draft-details
+            >
+              <RiskList
+                v-if="showChanges"
+                :risks="risks"
+                :state="risksState"
+                :error="risksError"
+                class="max-h-[22dvh] shrink-0 overflow-y-auto"
+                tabindex="0"
+              />
+              <div
+                v-if="showChanges"
+                role="region"
+                aria-label="Changes"
+                class="min-h-0 flex-1 overflow-y-auto"
+                tabindex="0"
+                data-draft-changes
+              >
+                <ChangeList :changes="config.changes" :limit="SHOWN_CHANGES" />
+              </div>
+            </div>
             <ChangeList
               v-else-if="showChanges"
               :changes="config.changes"
               :limit="SHOWN_CHANGES"
-              class="max-lg:max-h-[40dvh] max-lg:overflow-y-auto"
+              class="min-h-0 overflow-y-auto max-lg:max-h-[40dvh]"
             />
-            <div v-if="error" role="alert" class="text-sm text-bad">
+            <div
+              v-if="error"
+              role="alert"
+              class="max-h-[20dvh] shrink-0 overflow-y-auto text-sm text-bad"
+            >
               <p>{{ error }}</p>
               <ul v-if="issues.length" class="mt-1 list-disc pl-5">
                 <li v-for="i in issues" :key="i.path + i.message">

@@ -1798,6 +1798,8 @@ export const useConfigStore = defineStore('config', () => {
    * bar works without it, so a failed diff is not an error anyone sees.
    */
   const changes = ref<Change[]>([])
+  /** Moves on every edit of the draft or the saved configuration, for what follows an edit without walking the draft again. */
+  const edits = ref(0)
   let diffTimer = 0
   let diffSeq = 0
 
@@ -1818,6 +1820,7 @@ export const useConfigStore = defineStore('config', () => {
   watch(
     [draft, saved],
     () => {
+      edits.value++
       window.clearTimeout(diffTimer)
       if (!dirty.value) {
         changes.value = []
@@ -1942,6 +1945,7 @@ export const useConfigStore = defineStore('config', () => {
 
   return {
     changes,
+    edits,
     hasChanges,
     isChanged,
     sectionFor,

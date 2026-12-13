@@ -1,5 +1,6 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 
 import type {
   ACMEAccount,
@@ -823,6 +824,28 @@ describe('config store draft changes', () => {
     config.changes = [{ path: 'services.unknown', kind: 'added' }]
     expect(config.hasChanges('/services')).toBe(true)
     expect(config.hasChanges('/services/dhcp')).toBe(false)
+  })
+
+  it('counts each edit of the draft and each change of the saved configuration, for readers that must not walk the draft', async () => {
+    const config = useConfigStore()
+    config.saved = configOf(wired())
+    config.replaceDraft(configOf(wired()))
+    await nextTick()
+    const start = config.edits
+
+    must(draftOf(config).zones).push({ name: 'iot' })
+    await nextTick()
+    expect(config.edits).toBe(start + 1)
+    must(draftOf(config).zones).pop()
+    await nextTick()
+    expect(config.edits).toBe(start + 2)
+
+    config.saved = configOf(wired())
+    await nextTick()
+    expect(config.edits).toBe(start + 3)
+    // Nothing moved: nothing counted.
+    await nextTick()
+    expect(config.edits).toBe(start + 3)
   })
 
   it('sends a change to the tailnet node to its own page', () => {
