@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"text/tabwriter"
 	"time"
 
@@ -34,18 +35,7 @@ them on a schedule; this shows what it has and refreshes on demand.`,
 			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
 			fmt.Fprintln(w, "ALIAS\tENTRIES\tFETCHED\tSOURCES\tNOTE")
 			for _, s := range statuses {
-				note := ""
-				switch {
-				case s.LastError != "":
-					note = s.LastError
-				case s.Stale:
-					note = "stale"
-				}
-				fetched := "never"
-				if !s.FetchedAt.IsZero() {
-					fetched = s.FetchedAt.Local().Format(time.RFC3339)
-				}
-				fmt.Fprintf(w, "%s\t%d\t%s\t%d\t%s\n", s.Alias, s.Entries, fetched, len(s.Sources), note)
+				fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\n", s.Alias, entriesOf(s), fetchedOf(s), len(s.Sources), noteOf(s))
 			}
 			return w.Flush()
 		},
@@ -90,4 +80,33 @@ them on a schedule; this shows what it has and refreshes on demand.`,
 	}
 	cmd.AddCommand(refresh)
 	return cmd
+}
+
+func entriesOf(s feeds.Status) string {
+	if !s.Known {
+		return "not fetched"
+	}
+	return strconv.Itoa(s.Entries)
+}
+
+func fetchedOf(s feeds.Status) string {
+	if s.FetchedAt.IsZero() {
+		return "never"
+	}
+	return s.FetchedAt.Local().Format(time.RFC3339)
+}
+
+// noteOf leads with what the firewall holds, which outweighs a late fetch.
+func noteOf(s feeds.Status) string {
+	switch {
+	case s.LoadError != "":
+		return "not updated in the firewall: " + s.LoadError
+	case s.NotLoaded:
+		return "not in the firewall"
+	case s.LastError != "":
+		return s.LastError
+	case s.Stale:
+		return "stale"
+	}
+	return ""
 }
