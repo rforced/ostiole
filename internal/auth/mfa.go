@@ -520,21 +520,22 @@ func (s *Service) ResolvePending(token, remote string) (*Session, error) {
 }
 
 // ResolvePendingFrom ends a pending sign-in that got past the password with
-// a session and forgives the address its failures. The token works once. A
-// step whose account changed since it opened is gone. An address that is
-// blocked, now or by the time the step is taken, is refused with
-// ErrRateLimited whatever the token, and is not forgiven.
+// a session and forgives the address its failures against the account. The
+// token works once. A step whose account changed since it opened is gone. An
+// address that is blocked, now or by the time the step is taken, is refused
+// with ErrRateLimited whatever the token, and is not forgiven; during a flood
+// so is any token but one for a name that signed in from the address.
 func (s *Service) ResolvePendingFrom(token string, from Client) (*Session, error) {
 	// Before any lock, so a change by another process counts at once.
 	s.refresh()
-	if s.limiter.blocked(from.Address) {
+	if s.limiter.blockedFor(from.Address, s.mfa.userOf(token)) {
 		return nil, ErrRateLimited
 	}
 	var sess *Session
 	err := ErrPendingGone
 	s.mu.RLock()
 	if p, ok := s.mfa.take(token, false, s.now()); ok && s.pendingHolds(p) {
-		if s.limiter.admit(from.Address) {
+		if s.limiter.admit(from.Address, p.username) {
 			sess = s.sessions.createFrom(p.username, from)
 		} else {
 			err = ErrRateLimited
@@ -554,7 +555,7 @@ func (s *Service) ResolvePendingFrom(token string, from Client) (*Session, error
 // deleted and made again is another account.
 func (s *Service) ResolvePasskeyFrom(token, username, handle, keyID string, from Client) (*Session, error) {
 	s.refresh()
-	if s.limiter.blocked(from.Address) {
+	if s.limiter.blockedFor(from.Address, username) {
 		return nil, ErrRateLimited
 	}
 	var sess *Session
@@ -569,7 +570,7 @@ func (s *Service) ResolvePasskeyFrom(token, username, handle, keyID string, from
 		err = fmt.Errorf("%w %q", ErrNoSuchUser, username)
 	case cur.ID != handle || !slices.ContainsFunc(cur.Passkeys, func(k Passkey) bool { return k.ID == keyID }):
 		err = ErrPendingGone
-	case !s.limiter.admit(from.Address):
+	case !s.limiter.admit(from.Address, username):
 		err = ErrRateLimited
 	default:
 		sess = s.sessions.createFrom(username, from)
@@ -579,6 +580,18 @@ func (s *Service) ResolvePasskeyFrom(token, username, handle, keyID string, from
 		return nil, err
 	}
 	return sess, nil
+}
+
+// userOf is the name of the step behind token, for the first look at the
+// address before the step is taken. It sweeps nothing, so take decides
+// whether the step is live. A passwordless step or no step has none.
+func (f *mfa) userOf(token string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p, ok := f.pending[token]; ok && !p.passwordless {
+		return p.username
+	}
+	return ""
 }
 
 // take removes the live pending sign-in behind token and returns it, when it
@@ -601,9 +614,15 @@ func (f *mfa) take(token string, passwordless bool, now time.Time) (*pendingSign
 // a stolen password cannot be turned into many sign-ins, each with tries of
 // its own. A sign-in with a passkey alone ends at its first failure.
 func (s *Service) FailPending(token, remote string) {
-	s.limiter.failure(remote)
-	shut := s.limiter.blocked(remote)
 	f := s.mfa
+	f.mu.Lock()
+	var username string
+	if p, ok := f.pending[token]; ok && !s.now().After(p.expires) {
+		username = p.username
+	}
+	f.mu.Unlock()
+	// Counted outside f.mu: the limiter can wait on a disk write.
+	shut := s.limiter.failure(remote, username)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sweep(s.now())

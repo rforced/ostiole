@@ -538,6 +538,9 @@ func (a *api) loginTOTP(w http.ResponseWriter, r *http.Request) error {
 	if !ok || !checked {
 		return errUnauthorized
 	}
+	if a.auth.BlockedFor(remoteIP(r), user) {
+		return auth.ErrRateLimited
+	}
 	secret, ok := a.auth.TOTPSecret(user)
 	if !ok {
 		return errUnauthorized
@@ -597,6 +600,9 @@ func (a *api) loginPasskeyOptions(w http.ResponseWriter, r *http.Request) error 
 	if !ok || !checked {
 		return errUnauthorized
 	}
+	if a.auth.BlockedFor(remoteIP(r), user) {
+		return auth.ErrRateLimited
+	}
 	rp := relyingParty(r)
 	if rp.ID == "" {
 		return &badRequest{errNeedsAName}
@@ -639,6 +645,9 @@ func (a *api) loginPasskey(w http.ResponseWriter, r *http.Request) error {
 	user, checked, ok := a.auth.PendingUser(req.Pending)
 	if !ok {
 		return errUnauthorized
+	}
+	if checked && a.auth.BlockedFor(remoteIP(r), user) {
+		return auth.ErrRateLimited
 	}
 	rp := relyingParty(r)
 	if rp.ID == "" {
@@ -705,6 +714,9 @@ func (a *api) passkeyAlone(w http.ResponseWriter, r *http.Request, pending, id s
 	if err != nil || handle == "" || string(held) != handle {
 		a.auth.FailPending(pending, remoteIP(r))
 		return a.refused(r, user, &refusal{fmt.Errorf("passkey refused: %w", errNotItsHandle)})
+	}
+	if a.auth.BlockedFor(remoteIP(r), user) {
+		return auth.ErrRateLimited
 	}
 	cred, err := credentialOf(key)
 	if err != nil {

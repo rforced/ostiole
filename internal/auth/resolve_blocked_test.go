@@ -9,7 +9,7 @@ import (
 // blockSignInAddr shuts signInAddr out of signing in.
 func blockSignInAddr(s *Service) {
 	for range MaxFailures {
-		s.limiter.failure(signInAddr)
+		s.limiter.failure(signInAddr, "")
 	}
 }
 
@@ -113,6 +113,9 @@ func TestABlockThatLandsWhileAStepIsResolvedHolds(t *testing.T) {
 			}
 			if !errors.Is(err, ErrRateLimited) || sess != nil {
 				t.Errorf("resolve = %v, %v; want ErrRateLimited and no session", sess, err)
+			}
+			if _, _, ok := s.PendingUser(token); ok {
+				t.Error("the step was not taken, so the block landed before the first look")
 			}
 			if !s.Blocked(signInAddr) {
 				t.Error("the block was lifted")

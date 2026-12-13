@@ -130,9 +130,10 @@ type Service struct {
 	// tokens before the users in each. A mutex is never held while a file lock
 	// is waited for, and nothing in Service calls Tokens. The sessions' and the
 	// pending steps' mutexes are taken under mu, never one inside the other,
-	// and nothing takes mu under either. Code that holds mu.RLock (verify's
-	// grant, a resolve) calls nothing that takes mu again: a second read lock
-	// behind a waiting writer hangs.
+	// and nothing takes mu under either. The limiter's mutex is a leaf, taken
+	// under mu or alone, and the limiter calls nothing. Code that holds
+	// mu.RLock (verify's grant, a resolve) calls nothing that takes mu again:
+	// a second read lock behind a waiting writer hangs.
 	mu     sync.RWMutex
 	users  map[string]User
 	loaded stamp
@@ -176,7 +177,13 @@ func openService(dir string, offline bool) (*Service, error) {
 	}
 	s.sessions = newSessionStore(dir, func() time.Time { return s.now() })
 	s.sessions.offline = offline
-	s.limiter = newLimiter(dir, func() time.Time { return s.now() })
+	// Offline, the limiter keeps its sign-ins in memory: a write from here
+	// would put back the daemon's file as it was when this process opened it.
+	limits := dir
+	if offline {
+		limits = ""
+	}
+	s.limiter = newLimiter(limits, func() time.Time { return s.now() })
 	s.setupLimit = newSetupLimiter(func() time.Time { return s.now() })
 	s.mu.Lock()
 	err := s.reloadLocked(true)
@@ -626,6 +633,7 @@ func (s *Service) bornLocked(u User, carry carry) error {
 	}
 	removeSetupCode(filepath.Dir(s.path))
 	s.endAccessLocked(u.Username)
+	s.limiter.moveName(u.Username, "")
 	return nil
 }
 
@@ -828,6 +836,7 @@ func (s *Service) renameLocked(username, next string, carry carry) error {
 	s.sessions.rename(username, next)
 	s.mfa.dropFor(username)
 	s.mfa.dropFor(next)
+	s.limiter.moveName(username, next)
 	return nil
 }
 
@@ -912,6 +921,7 @@ func (s *Service) deleteLocked(username string, carry carry) error {
 		return undone(err, undo)
 	}
 	s.endAccessLocked(username)
+	s.limiter.moveName(username, "")
 	return nil
 }
 
@@ -935,7 +945,7 @@ var dummyHash = sync.OnceValue(func() string {
 // look or wholly after the grant, and the writer's own drop ends what grant
 // made. An account that changed during the hash reads as a wrong password.
 func (s *Service) verify(username, password, remote string, afterRefresh func(), grant func(cur User)) (User, error) {
-	if s.limiter.blocked(remote) {
+	if s.limiter.blockedFor(remote, username) {
 		return User{}, ErrRateLimited
 	}
 	done, err := s.turn()
@@ -947,7 +957,7 @@ func (s *Service) verify(username, password, remote string, afterRefresh func(),
 	defer done()
 	// Failures from the same address may have landed while this waited,
 	// and a burst that all got past the first look must not all be tried.
-	if s.limiter.blocked(remote) {
+	if s.limiter.blockedFor(remote, username) {
 		return User{}, ErrRateLimited
 	}
 	s.refresh()
@@ -978,21 +988,27 @@ func (s *Service) verify(username, password, remote string, afterRefresh func(),
 		}
 		s.mu.RUnlock()
 	}
-	s.limiter.failure(remote)
+	s.limiter.failure(remote, username)
 	return User{}, ErrInvalidCredentials
 }
 
 // Authenticate checks the password under the sign-in limiter and makes no
-// session. While the account still owes MFA the address is not
-// forgiven its earlier failures: a stolen password would otherwise buy fresh
-// tries at the code each time it was entered.
+// session. While the account still owes MFA the address is not forgiven its
+// earlier failures against the account: a stolen password would otherwise
+// buy fresh tries at the code each time it was entered.
 func (s *Service) Authenticate(username, password, remote string) error {
 	u, err := s.verify(username, password, remote, nil, nil)
 	if err != nil {
 		return err
 	}
-	if !s.mfaDue(u) {
-		s.limiter.success(remote)
+	if s.mfaDue(u) {
+		if s.limiter.blockedFor(remote, username) {
+			return ErrRateLimited
+		}
+		return nil
+	}
+	if !s.limiter.admit(remote, username) {
+		return ErrRateLimited
 	}
 	return nil
 }
@@ -1008,36 +1024,47 @@ func (s *Service) Login(username, password, remote string) (*Session, error) {
 func (s *Service) LoginFrom(username, password string, from Client) (*Session, error) {
 	var sess *Session
 	_, err := s.verify(username, password, from.Address, nil, func(cur User) {
-		sess = s.sessions.createFrom(cur.Username, from)
+		if s.limiter.admit(from.Address, username) {
+			sess = s.sessions.createFrom(cur.Username, from)
+		}
 	})
-	if err != nil {
+	switch {
+	case err != nil:
 		return nil, err
+	case sess == nil:
+		return nil, ErrRateLimited
 	}
-	s.limiter.success(from.Address)
 	return sess, nil
 }
 
 // PasswordSignIn ends the first step of a sign-in: a session, or the token of
 // a pending MFA step when the account owes one and no bypass is running.
 // Exactly one of the two comes back with a nil error. The address is forgiven
-// its failures only when no MFA is due, as Authenticate does.
+// its failures against the account only when no MFA is due, as Authenticate
+// does.
 func (s *Service) PasswordSignIn(username, password string, from Client) (sess *Session, pending string, err error) {
 	// Read when the hash has returned, so a bypass that ends meanwhile counts,
 	// and outside the lock, which a grant must not take a file under.
-	var bypassed bool
+	var bypassed, limited bool
 	readBypass := func() { _, bypassed = s.Bypass() }
 	_, err = s.verify(username, password, from.Address, readBypass, func(cur User) {
-		if hasMFA(cur) && !bypassed {
+		switch {
+		case hasMFA(cur) && !bypassed && !s.limiter.blockedFor(from.Address, username):
 			pending = s.pendingFor(cur)
-			return
+		case hasMFA(cur) && !bypassed:
+			limited = true
+		case s.limiter.admit(from.Address, username):
+			sess = s.sessions.createFrom(cur.Username, from)
+		default:
+			limited = true
 		}
-		sess = s.sessions.createFrom(cur.Username, from)
 	})
 	switch {
 	case err != nil:
 		return nil, "", err
+	case limited:
+		return nil, "", ErrRateLimited
 	case sess != nil:
-		s.limiter.success(from.Address)
 		return sess, "", nil
 	case pending == "":
 		return nil, "", errNoPending
@@ -1086,6 +1113,9 @@ func (s *Service) ChangePassword(username, sessionID, current, next string, from
 		if asker, live := s.sessions.peek(sessionID); !live || asker.Username != username {
 			return errChangeLost
 		}
+		if !s.limiter.admit(from.Address, username) {
+			return ErrRateLimited
+		}
 		if err := s.setHashLocked(u, hash); err != nil {
 			return err
 		}
@@ -1094,17 +1124,23 @@ func (s *Service) ChangePassword(username, sessionID, current, next string, from
 	})
 	switch {
 	case errors.Is(err, errChangeLost):
-		s.limiter.failure(from.Address)
+		s.limiter.failure(from.Address, username)
 		return nil, ErrInvalidCredentials
 	case err != nil:
 		return nil, err
 	}
-	s.limiter.success(from.Address)
 	return sess, nil
 }
 
-// Blocked reports whether the address is shut out of signing in for now.
+// Blocked reports whether the address is shut out of signing in as any name
+// for now.
 func (s *Service) Blocked(remote string) bool { return s.limiter.blocked(remote) }
+
+// BlockedFor reports whether the address is shut out of signing in as
+// username for now.
+func (s *Service) BlockedFor(remote, username string) bool {
+	return s.limiter.blockedFor(remote, username)
+}
 
 // Session resolves a session ID, refreshing its idle timer.
 func (s *Service) Session(id string) (*Session, bool) {

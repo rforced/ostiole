@@ -1231,18 +1231,18 @@ func TestResolvingASignInForgivesTheAddress(t *testing.T) {
 	s, _ := withAccounts(t, "admin")
 	const addr = "192.0.2.10"
 	for range MaxFailures - 1 {
-		s.limiter.failure(addr)
+		s.limiter.failure(addr, "admin")
 	}
 	if _, err := s.ResolvePending(openPending(t, s, "admin"), addr); err != nil {
 		t.Fatal(err)
 	}
 	for range MaxFailures - 1 {
-		s.limiter.failure(addr)
+		s.limiter.failure(addr, "admin")
 	}
 	if s.Blocked(addr) {
 		t.Error("failures from before the sign-in still count")
 	}
-	s.limiter.failure(addr)
+	s.limiter.failure(addr, "admin")
 	if !s.Blocked(addr) || s.Blocked("192.0.2.11") {
 		t.Errorf("Blocked: %v for the address, %v for another", s.Blocked(addr), s.Blocked("192.0.2.11"))
 	}

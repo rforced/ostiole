@@ -320,7 +320,7 @@ func TestSignInsTakeTurnsToHash(t *testing.T) {
 	// the first look would refuse it, and the answer would be the same.
 	time.Sleep(20 * time.Millisecond)
 	for range MaxFailures {
-		s.limiter.failure("192.0.2.2")
+		s.limiter.failure("192.0.2.2", "admin")
 	}
 	<-s.hashing
 	if err := <-result; !errors.Is(err, ErrRateLimited) {
