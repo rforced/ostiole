@@ -163,6 +163,29 @@ func TestUnusedRemoveLeavesTheListsAlone(t *testing.T) {
 	}
 }
 
+// unused never changes a list, so it does not look for the SSH session and
+// has no --allow-lockout.
+func TestUnusedDoesNotLookForTheSSHSession(t *testing.T) {
+	dir := t.TempDir()
+	cfg := limitedConfig(t)
+	cfg.Aliases = []model.Alias{{Name: "spare_hosts", Type: model.AliasHosts, Entries: []string{"203.0.113.0/24"}}}
+	if _, err := store.New(dir).Save(cfg, "", store.Author{}); err != nil {
+		t.Fatal(err)
+	}
+	g, fake := pathsRouter(t, dir)
+	read := procWith(t, fakeProc{parent: map[int]int{os.Getpid(): 500, 500: 1}, conn: map[int]string{500: sshSession}, pty: true})
+	t.Setenv("SSH_CONNECTION", "")
+	if out, err := runCmd(t, newUnusedCmd(g), "--remove", "-y"); err != nil || len(fake.Applied()) != 1 {
+		t.Fatalf("unused: %v, %d rulesets applied\n%s", err, len(fake.Applied()), out)
+	}
+	if len(*read) != 0 {
+		t.Errorf("read the environment of %v", *read)
+	}
+	if newUnusedCmd(g).Flags().Lookup("allow-lockout") != nil {
+		t.Error("unused still has --allow-lockout")
+	}
+}
+
 // A backup that holds the lists the router already runs is not refused from
 // an address those lists leave out, and one that changes them is.
 func TestRestoreIsJudgedAgainstWhatTheRouterRuns(t *testing.T) {
