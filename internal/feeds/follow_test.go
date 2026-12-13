@@ -107,6 +107,16 @@ func TestAFileThatDoesNotParseKeepsTheLastList(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Errorf("the file was removed: %v", err)
 	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemon.mu.Lock()
+	kept := daemon.files["drop.json"]
+	daemon.mu.Unlock()
+	if kept.stamp != stampOf(info) || kept.alias != "drop" {
+		t.Errorf("tracked %+v; a file that does not parse is read again at every look", kept)
+	}
 	if NewCache(dir); !errors.Is(statErr(path), os.ErrNotExist) {
 		t.Error("the first load of a new cache kept a file that does not parse")
 	}
