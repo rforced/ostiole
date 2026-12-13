@@ -366,10 +366,11 @@ func (m *Manager) install(ctx context.Context, security bool, exclude []string, 
 
 	out, err := m.runAll(ctx, cmds)
 	m.record(mode, out, err)
-	if errors.Is(err, ErrUnitUnreadable) {
-		// Whether the transaction ended is not known, so nothing runs
-		// after it: not the hook, which would restart a service in the
-		// middle of it, and not a re-check, which reads its database.
+	if errors.Is(err, ErrUnitUnreadable) || errors.Is(err, ErrManagerBusy) {
+		// Whether the transaction ended is not known, or a guarded unit holds
+		// the package manager, so nothing runs after it: not the hook, which
+		// would restart a service in the middle of it, and not a re-check,
+		// which reads its database.
 		return out, err
 	}
 	m.installed(ctx)
@@ -396,9 +397,10 @@ func (m *Manager) installed(ctx context.Context) {
 }
 
 // runAll runs each command in turn, whatever became of the one before, except
-// that it stops where systemd cannot be asked about a unit, since the next
-// command would meet that one still running. With more than one command, each
-// output is headed by the command that made it.
+// that it stops where systemd cannot be asked about a unit or a guarded unit
+// has the package manager, since the next command would meet it still running.
+// With more than one command, each output is headed by the command that made
+// it.
 func (m *Manager) runAll(ctx context.Context, cmds [][]string) (string, error) {
 	var outs []string
 	var errs []error
@@ -411,7 +413,7 @@ func (m *Manager) runAll(ctx context.Context, cmds [][]string) (string, error) {
 		if err != nil {
 			errs = append(errs, err)
 		}
-		if errors.Is(err, ErrUnitUnreadable) {
+		if errors.Is(err, ErrUnitUnreadable) || errors.Is(err, ErrManagerBusy) {
 			break
 		}
 	}

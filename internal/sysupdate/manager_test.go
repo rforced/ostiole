@@ -672,6 +672,44 @@ func TestAnUpdateWhoseUnitCannotBeReadRunsNothingAfterIt(t *testing.T) {
 	}
 }
 
+// A guarded unit that began during the check holds the package manager. The
+// update is refused at its first command, and the next commands would be
+// refused as well; the hook and the re-check would run beside the guarded unit
+// the refusal was for.
+func TestAnUpdateRefusedAtAGuardedUnitRunsNothingAfterIt(t *testing.T) {
+	withSystemd(t, true)
+	registry(t, "ostiole-tailscale\nelrepo\n")
+	run := dnfOwn(fixture(t, "dnf-check-update-own.txt"), fixture(t, "dnf-check-update-own-security.txt"))
+	h := &hookLog{}
+	var m *Manager
+	m = New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true, Log: discard(), Guard: []string{finishUnit},
+		AfterInstall: h.hook(func() *Manager { return m })})
+	m.unit.poll = time.Millisecond
+	m.unit.run = &sequencedRunner{inner: run, before: func(line string) {
+		// begin's look finds nothing; the next one finds the unit.
+		if line == showOf(finishUnit) && strings.Count(run.transcript(), line) >= 1 {
+			run.say(showOf(finishUnit), unitRunning)
+		}
+	}}
+
+	out, err := m.Apply(t.Context(), true, nil)
+	if !errors.Is(err, ErrManagerBusy) {
+		t.Fatalf("Apply = %v, want ErrManagerBusy", err)
+	}
+	if got := strings.Count(run.transcript(), showOf(finishUnit)); got != 2 || strings.Count(out, "$ dnf") != 1 {
+		t.Errorf("%d looks at the guarded unit and %d commands with output, want begin's and the first command's:\n%s", got, strings.Count(out, "$ dnf"), run.transcript())
+	}
+	if h.count() != 0 {
+		t.Errorf("the hook ran %d times beside a guarded unit", h.count())
+	}
+	if got := strings.Count(run.transcript(), "--refresh check-update"); got != 1 || len(upgrades(run)) != 0 {
+		t.Errorf("%d checks and %d updates ran, want the one check before the update:\n%s", got, len(upgrades(run)), run.transcript())
+	}
+	if st := m.Status(); st.Running || !strings.Contains(st.LastError, "busy") {
+		t.Errorf("status = running %v, %+v", st.Running, st.Snapshot)
+	}
+}
+
 // Systemd can be silent for longer than a job's few reads: a scriptlet that
 // restarts it, or a bus that takes a while to come back. The update waits for
 // it, and what follows an update still follows.
