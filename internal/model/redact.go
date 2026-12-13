@@ -50,6 +50,7 @@ func (c *Config) Redacted() *Config {
 	out.Backup.Remote.KeyID = ""
 	for i := range out.ACME.Accounts {
 		out.ACME.Accounts[i].PrivateKey = ""
+		out.ACME.Accounts[i].EABKeyID = ""
 		out.ACME.Accounts[i].EABHMAC = ""
 	}
 	for i := range out.DNSProviders {
