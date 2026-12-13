@@ -227,6 +227,34 @@ func TestAQueuedStartJobReadsAsRunning(t *testing.T) {
 	}
 }
 
+// Only a job id above zero is a queued job. A unit that has none must read as
+// the unit that is gone or inactive, whatever its Job line says, or nothing
+// would ever be taken as free.
+func TestOnlyAPositiveJobIdIsAQueuedJob(t *testing.T) {
+	t.Parallel()
+	show := showOf(TransientUnit)
+	const idle = "LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nInvocationID=\n"
+	for _, tc := range []struct {
+		job    string
+		queued bool
+	}{
+		{"", false},
+		{"Job=", false},
+		{"Job=0", false},
+		{"Job=0 /", false},
+		{"Job=junk", false},
+		{"Job=-3", false},
+		{"Job=4711", true},
+		{"Job=4711 /org/freedesktop/systemd1/job/4711", true},
+	} {
+		tr := transient{unit: TransientUnit, run: &fakeRunner{out: map[string]string{show: idle + tc.job + "\n"}}}
+		st, err := tr.read(t.Context())
+		if err != nil || st.Known != tc.queued || st.Active != tc.queued {
+			t.Errorf("%q: %+v, %v, want a unit that is queued: %v", tc.job, st, err, tc.queued)
+		}
+	}
+}
+
 // sequencedRunner lets a test change the router's answers as commands
 // run, in the order they run.
 type sequencedRunner struct {

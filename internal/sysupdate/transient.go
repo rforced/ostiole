@@ -151,7 +151,7 @@ func (t transient) read(ctx context.Context) (result, error) {
 	}
 	// systemd-run --no-block returns with the start job queued, and until it
 	// runs the unit reads inactive: a queued job is a unit about to run.
-	queued := fields["Job"] != ""
+	queued := queuedJob(fields["Job"])
 	if !queued && (fields["LoadState"] == "not-found" || fields["ActiveState"] == "" || fields["ActiveState"] == "inactive") {
 		return result{}, nil
 	}
@@ -163,6 +163,17 @@ func (t transient) read(ctx context.Context) (result, error) {
 		Status:     status,
 		Invocation: fields["InvocationID"],
 	}, nil
+}
+
+// queuedJob reports whether a Job property names a job: an id above zero, with
+// whatever systemd prints after it. An empty value and 0 are no job.
+func queuedJob(v string) bool {
+	f := strings.Fields(v)
+	if len(f) == 0 {
+		return false
+	}
+	id, err := strconv.Atoi(f[0])
+	return err == nil && id > 0
 }
 
 // state is read for a caller that has no better answer to a failed read than
