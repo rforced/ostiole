@@ -362,6 +362,8 @@ func (r *Refresher) load(ctx context.Context) error {
 }
 
 // lookAtGates marks each known alias whose gate a failed push left empty.
+// A table without the alias's sets, an older one without gates or the
+// fallback, says nothing about it.
 func (r *Refresher) lookAtGates(ctx context.Context, cfg *model.Config) {
 	if r.Probe == nil {
 		return
@@ -371,8 +373,19 @@ func (r *Refresher) lookAtGates(ctx context.Context, cfg *model.Config) {
 			continue
 		}
 		loaded, err := r.Probe.GateLoaded(ctx, a.Name)
-		if err != nil {
+		if errors.Is(err, nft.ErrNoTable) || ctx.Err() != nil {
 			return
+		}
+		if err != nil {
+			r.log().Debug("could not read a list's gate", "alias", a.Name, "err", err)
+			continue
+		}
+		if !loaded {
+			gate, _ := nft.AliasGate(a, false)
+			exists, err := r.Probe.SetExists(ctx, gate.Name)
+			if err != nil || !exists {
+				continue
+			}
 		}
 		r.Cache.setNotLoaded(a.Name, !loaded)
 	}

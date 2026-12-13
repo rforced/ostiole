@@ -418,6 +418,26 @@ func TestARefreshReadsTheConfigurationOnceItsTurnComes(t *testing.T) {
 	}
 }
 
+// After a failed push, an empty gate marks its list not loaded, unless the
+// table has no gate for it, as an older one has not.
+func TestAFailedPushMarksOnlyGatesThatAreThere(t *testing.T) {
+	t.Parallel()
+	a, b := urlAlias("a", "http://example.invalid/a"), urlAlias("b", "http://example.invalid/b")
+	cfg := config(a, b)
+	r, sets := passRefresher(t, cfg)
+	for _, x := range []model.Alias{a, b} {
+		saveLists(t, r.Cache, x, map[string][]string{x.Entries[0]: {"192.0.2.0/24"}})
+	}
+	r.Probe = &probeFake{sets: map[string]bool{"alias_a_ready": false}}
+	sets.errs = []error{errors.New("nft: Error: refused")}
+	r.Push(context.Background())
+	for _, st := range r.Cache.Statuses(cfg) {
+		if want := st.Alias == "b"; st.NotLoaded != want {
+			t.Errorf("%s: notLoaded %v, want %v", st.Alias, st.NotLoaded, want)
+		}
+	}
+}
+
 // A pass that pushed does not probe.
 func TestAPassThatPushedDoesNotProbe(t *testing.T) {
 	t.Parallel()
