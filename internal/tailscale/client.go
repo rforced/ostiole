@@ -123,6 +123,11 @@ func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey 
 		var obj []byte
 		for scan.Scan() {
 			line := scan.Bytes()
+			// up indents what is inside an object, so a line that starts with a
+			// brace is a new one, and an object that never closed ends here.
+			if len(line) > 0 && line[0] == '{' {
+				obj = obj[:0]
+			}
 			if len(obj) == 0 && !bytes.HasPrefix(bytes.TrimSpace(line), []byte("{")) {
 				continue
 			}

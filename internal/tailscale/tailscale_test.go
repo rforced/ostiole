@@ -213,6 +213,33 @@ func TestLoginReadsIndentedObjects(t *testing.T) {
 	}
 }
 
+// A line that opens an object and never closes it must not swallow the
+// objects after it, or a login waiting on a link would never hear of it.
+func TestLoginSkipsAnObjectThatNeverClosed(t *testing.T) {
+	t.Parallel()
+	for name, stream := range map[string]string{
+		"stray brace line": "{ not json\n" +
+			"{\"AuthURL\":\"https://login.tailscale.com/a/abc123\"}\n",
+		"unclosed indented object": "{\n\t\"AuthURL\": \"https://login.tailscale.com/a/lost\",\n" +
+			"{\n\t\"AuthURL\": \"https://login.tailscale.com/a/abc123\"\n}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := &Client{Run: &fakeRunner{stream: stream}}
+			url, done, err := c.Login(t.Context(), nil, "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if url != "https://login.tailscale.com/a/abc123" {
+				t.Errorf("auth URL = %q", url)
+			}
+			if err := <-done; err != nil {
+				t.Errorf("up finished with %v", err)
+			}
+		})
+	}
+}
+
 func TestLoginReportsTheDaemonsError(t *testing.T) {
 	t.Parallel()
 	c := &Client{Run: &fakeRunner{stream: `{"Error":"invalid key: not found"}` + "\n"}}
