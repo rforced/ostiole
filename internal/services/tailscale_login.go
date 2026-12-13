@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"ostiole/internal/model"
 	"ostiole/internal/tailscale"
 )
 
@@ -85,12 +87,14 @@ func (t *Tailscale) BeginLogin(ctx context.Context, stop func()) (exited func(),
 	}), nil
 }
 
-// PushIfApplied runs `tailscale set` with args through client, nil for the
-// backend's own, under the prefs lock and only while Tailscale is applied, so
-// it never lowers shields a turn-off put up. It reports whether it ran. Read
-// the configuration before: a turn-off holds the engine's lock while it waits
-// for this one.
-func (t *Tailscale) PushIfApplied(ctx context.Context, client *tailscale.Client, args []string) (bool, error) {
+// PushIfApplied pushes the preferences the last apply wrote through client,
+// nil for the backend's own: all of them, or with full false only those
+// `tailscale up` does not take. It reads them and pushes under the prefs lock,
+// and only while Tailscale is applied, so it never lowers shields a turn-off
+// put up and never lands an older list after an apply's push. It reports
+// whether it ran. Nothing under the lock takes the engine's: a turn-off and an
+// apply hold that one while they wait for this one.
+func (t *Tailscale) PushIfApplied(ctx context.Context, client *tailscale.Client, full bool) (bool, error) {
 	unlock, err := t.lockPrefs(ctx)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -102,10 +106,40 @@ func (t *Tailscale) PushIfApplied(ctx context.Context, client *tailscale.Client,
 	if !t.Applied() {
 		return false, nil
 	}
+	raw, err := os.ReadFile(t.path(tailscalePrefsName))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	args := prefLines(string(raw))
+	if !full {
+		args = notForUp(args)
+	}
+	if len(args) == 0 {
+		return false, nil
+	}
 	if client == nil {
 		client = t.client()
 	}
 	return true, client.Set(ctx, args)
+}
+
+// notForUp keeps the flags `tailscale up` does not define.
+func notForUp(args []string) []string {
+	names := map[string]bool{}
+	for _, arg := range tailscale.NonUpArgs(model.Tailscale{}, "") {
+		name, _, _ := strings.Cut(arg, "=")
+		names[name] = true
+	}
+	var out []string
+	for _, arg := range args {
+		if name, _, _ := strings.Cut(arg, "="); names[name] {
+			out = append(out, arg)
+		}
+	}
+	return out
 }
 
 // endLogins stops this process's logins in flight and waits for their `up` to

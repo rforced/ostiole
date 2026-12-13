@@ -91,7 +91,7 @@ func TestTailscaleTurnOffKeepsAPushOutUntilTheDaemonStops(t *testing.T) {
 			return
 		}
 		go func() {
-			ran, _ := server.PushIfApplied(context.Background(), nil, []string{"--shields-up=false"})
+			ran, _ := server.PushIfApplied(context.Background(), nil, true)
 			pushed <- ran
 		}()
 		// The push gets its chance to land in the window.
@@ -282,6 +282,65 @@ func TestTailscaleTurnOffWithoutTheLockStillEndsALogin(t *testing.T) {
 	}
 }
 
+// lateRunner is a tailscale command line whose call lands in the log only
+// after before has run.
+type lateRunner struct {
+	log    *tsLog
+	before func()
+}
+
+func (r lateRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	r.before()
+	return r.log.Run(ctx, name, args...)
+}
+
+func (r lateRunner) Stream(ctx context.Context, name string, args ...string) (io.ReadCloser, func() error, error) {
+	return r.log.Stream(ctx, name, args...)
+}
+
+// An apply that changes the preferences while a login's push of the older list
+// is landing pushes after it, so the newer list is the one the daemon keeps.
+func TestTailscaleApplyPushesAfterALoginsPush(t *testing.T) {
+	t.Parallel()
+	ts, server, log := turnOffRig(t)
+	cfg := loadConfig(t, "testdata/tailscale.json")
+	in, _ := cfg.TailscaleInterface()
+	in.Tailscale.AdvertiseRoutes = []string{"192.0.2.0/24"}
+	changed := mustRender(t, ts, cfg)
+	applied := make(chan error, 1)
+	server.Client = &tailscale.Client{Bin: "tailscale", Run: lateRunner{log: log, before: func() {
+		go func() { applied <- ts.Apply(context.Background(), changed) }()
+		// The apply gets its chance to push before the login's push lands.
+		select {
+		case err := <-applied:
+			applied <- err
+		case <-time.After(200 * time.Millisecond):
+		}
+	}}}
+	if ran, err := server.PushIfApplied(t.Context(), nil, true); !ran || err != nil {
+		t.Fatalf("PushIfApplied = %v, %v", ran, err)
+	}
+	select {
+	case err := <-applied:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the apply never ended")
+	}
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	last := ""
+	for _, line := range log.lines {
+		if strings.HasPrefix(line, "tailscale set ") {
+			last = line
+		}
+	}
+	if !strings.Contains(last, "--advertise-routes=192.0.2.0/24") {
+		t.Errorf("the last push was %q, want the apply's routes", last)
+	}
+}
+
 // A login begins only while Tailscale is applied, and a push after a turn-off
 // does nothing.
 func TestTailscaleLoginAndPushNeedTailscaleApplied(t *testing.T) {
@@ -305,7 +364,7 @@ func TestTailscaleLoginAndPushNeedTailscaleApplied(t *testing.T) {
 		t.Errorf("BeginLogin after the turn-off = %v, want ErrTailscaleOff", err)
 	}
 	before := len(log.lines)
-	if ran, err := server.PushIfApplied(t.Context(), nil, []string{"--shields-up=false"}); ran || err != nil {
+	if ran, err := server.PushIfApplied(t.Context(), nil, true); ran || err != nil {
 		t.Errorf("PushIfApplied after the turn-off = %v, %v", ran, err)
 	}
 	if len(log.lines) != before {

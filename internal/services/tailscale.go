@@ -353,8 +353,15 @@ func (t *Tailscale) bringUp(ctx context.Context, restart bool, prefs string) err
 			_ = writeFile(t.path(tailscalePushName), "push\n")
 		}
 	}
-	// `tailscale set` works before a login, so this does not wait for one.
-	if err := t.client().Set(ctx, prefLines(prefs)); err != nil {
+	// `tailscale set` works before a login, so this does not wait for one. The
+	// prefs lock keeps a login's push of an older list from landing after it.
+	unlock, err := t.lockPrefs(ctx)
+	if err != nil {
+		return err
+	}
+	err = t.client().Set(ctx, prefLines(prefs))
+	unlock()
+	if err != nil {
 		return err
 	}
 	return t.clearPushOwed()

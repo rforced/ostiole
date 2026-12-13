@@ -309,28 +309,19 @@ func (a *api) tailscaleSettings() (settings model.Tailscale, exitNode string, ok
 // restoreTailscalePrefs pushes the preferences `up --reset` put back to their
 // defaults, one of which phones home for updates. It runs however the login
 // ended, since the reset lands before the login can fail, and with a time of
-// its own, since the login's may be spent. It does nothing once an apply has
-// turned Tailscale off: that apply has put the shields up, and a push now
-// would lower them, so the push is made under the turn-off's lock. The settings
-// are the configuration's as it stands now, since an apply may have changed
-// them meanwhile. After a login that worked the whole list goes; after one that
-// did not, only what up does not take, and the rest waits for the next apply,
-// which writes the whole list.
+// its own, since the login's may be spent. What it pushes is what the last
+// apply wrote, read under the turn-off's lock: nothing once an apply has
+// turned Tailscale off and put the shields up, and never an older list than an
+// apply pushed meanwhile. After a login that worked the whole list goes; after
+// one that did not, only what up does not take, and the rest waits for the
+// next apply, which writes the whole list.
 func (a *api) restoreTailscalePrefs(ctx context.Context, worked bool) {
 	if a.tailscale == nil || !a.tailscale.Applied() {
 		return
 	}
-	settings, exitNode, ok := a.tailscaleSettings()
-	if !ok {
-		return
-	}
-	prefs := tailscale.NonUpArgs(settings, exitNode)
-	if worked {
-		prefs = tailscale.PrefArgs(settings, exitNode)
-	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if _, err := a.tailscale.PushIfApplied(ctx, a.tsClient, prefs); err != nil {
+	if _, err := a.tailscale.PushIfApplied(ctx, a.tsClient, worked); err != nil {
 		slog.Warn("tailscale preferences after login", "err", err)
 	}
 }

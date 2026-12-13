@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -24,7 +25,7 @@ import (
 func loginRig(t *testing.T, cli *tsCLI) *pkgRig {
 	t.Helper()
 	rig := newPkgRig(t, pkgOptions{cfg: tailscaleConfig(), cli: cli, unit: tsUnit{installed: true, active: true}})
-	markApplied(t, rig.backend)
+	markApplied(t, rig.backend, tailscaleConfig())
 	return rig
 }
 
@@ -377,9 +378,10 @@ func TestTailscaleLoginPushesNothingOnceTailscaleIsOff(t *testing.T) {
 	}
 }
 
-// An apply can change the settings while a login waits in the browser. What
-// is pushed once it is through is what the configuration says then.
-func TestTailscaleLoginThatWorkedPushesTheCurrentSettings(t *testing.T) {
+// An apply can change the preferences while a login waits in the browser,
+// and even while its push waits for the lock. What is pushed once the login is
+// through is what the latest apply wrote, read under that lock.
+func TestTailscaleLoginThatWorkedPushesWhatTheLatestApplyWrote(t *testing.T) {
 	t.Parallel()
 	hold := make(chan struct{})
 	cli := &tsCLI{
@@ -396,14 +398,28 @@ func TestTailscaleLoginThatWorkedPushesTheCurrentSettings(t *testing.T) {
 		t.Fatalf("up = %s, want the hostname the login began with", argv)
 	}
 
+	// An apply's push holds the prefs lock while the login ends.
+	lock, err := os.OpenFile(filepath.Join(rig.backend.Dir, "prefs.lock"), os.O_CREATE|os.O_RDONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	close(hold)
+	time.Sleep(100 * time.Millisecond)
+	// The apply wrote the new list and saves the configuration, and lets go.
 	changed := tailscaleConfig()
 	in, _ := changed.TailscaleInterface()
 	in.Tailscale.Hostname = "renamed"
 	in.Tailscale.AdvertiseRoutes = []string{"192.168.1.0/24"}
+	markApplied(t, rig.backend, changed)
 	if _, err := rig.store.Save(changed, "table inet ostiole {}\n", store.Author{}); err != nil {
 		t.Fatal(err)
 	}
-	close(hold)
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
 	cli.loginEnded(t)
 
 	argv, ok := cli.ran("set")
@@ -416,7 +432,7 @@ func TestTailscaleLoginThatWorkedPushesTheCurrentSettings(t *testing.T) {
 		}
 	}
 	if strings.Contains(argv, "--hostname=fw") {
-		t.Errorf("the settings from before the apply were pushed: %s", argv)
+		t.Errorf("the preferences from before the apply were pushed: %s", argv)
 	}
 }
 

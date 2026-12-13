@@ -10,6 +10,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -168,15 +169,21 @@ const tsRunningStatus = `{"BackendState":"Running","TailscaleIPs":["100.101.102.
 "CurrentTailnet":{"Name":"example.com","MagicDNSSuffix":"tail1.ts.net"},
 "Peer":{"a":{"HostName":"phone","Online":false},"b":{"HostName":"laptop","Online":true}}}`
 
-// markApplied leaves what an apply that turned Tailscale on leaves: the
-// environment file the daemon's unit reads.
-func markApplied(t *testing.T, ts *services.Tailscale) {
+// markApplied leaves what an apply of cfg, with Tailscale on, leaves: the
+// environment file the daemon's unit reads and the preference list.
+func markApplied(t *testing.T, ts *services.Tailscale, cfg *model.Config) {
 	t.Helper()
-	if err := os.MkdirAll(ts.Dir, 0o755); err != nil {
+	if err := os.MkdirAll(ts.Dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(ts.EnvPath(), []byte(tailscale.DaemonEnv(model.Tailscale{})), 0o600); err != nil {
-		t.Fatal(err)
+	files, err := ts.Render(cfg)
+	if err != nil || len(files) == 0 {
+		t.Fatalf("render: %v %v", files, err)
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(ts.Dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -196,7 +203,7 @@ func newTailscaleServer(t *testing.T, unit tsUnit, cli *tsCLI, cfg *model.Config
 	}
 	ts := &services.Tailscale{Dir: dir, Cmd: unit, LookPath: func(string) string { return "/usr/sbin/tailscaled" }}
 	if cfg != nil && cfg.TailscaleEnabled() {
-		markApplied(t, ts)
+		markApplied(t, ts, cfg)
 	}
 	deps := Deps{Engine: eng, Auth: as, Tailscale: ts, Units: unit.systemd()}
 	if cli != nil {
