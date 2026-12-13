@@ -7,7 +7,14 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 
 import { api } from '@/lib/api'
 import { formatCount } from '@/lib/format'
-import type { AiSettingsReply, Interface, Rule, SystemRule, Zone } from '@/lib/types.gen'
+import type {
+  AiSettingsReply,
+  FeedsStatus,
+  Interface,
+  Rule,
+  SystemRule,
+  Zone,
+} from '@/lib/types.gen'
 import { useAiStore } from '@/stores/ai'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
@@ -19,6 +26,7 @@ vi.mock('@/lib/api', () => ({
   api: {
     counters: vi.fn(),
     systemRules: vi.fn(),
+    aliases: { feeds: vi.fn(() => Promise.resolve([])) },
     config: { get: vi.fn(), diff: vi.fn() },
     ai: { settings: vi.fn() },
   },
@@ -261,7 +269,10 @@ describe('RulesPage system rules', () => {
     vi.mocked(api.systemRules).mockResolvedValue(
       system.map((s) =>
         s.keys?.includes('input/block-bogons')
-          ? { ...s, logKeys: ['input/log:block-bogons', 'forward/log:block-bogons'] }
+          ? {
+              ...s,
+              logKeys: ['input/log:block-bogons', 'forward/log:block-bogons'],
+            }
           : s,
       ),
     )
@@ -305,7 +316,10 @@ describe('RulesPage system rules', () => {
     vi.mocked(api.systemRules).mockResolvedValue(
       system.map((s) =>
         s.keys?.includes('input/block-bogons')
-          ? { ...s, logKeys: ['input/log:block-bogons', 'forward/log:block-bogons'] }
+          ? {
+              ...s,
+              logKeys: ['input/log:block-bogons', 'forward/log:block-bogons'],
+            }
           : s,
       ),
     )
@@ -382,7 +396,9 @@ describe('RulesPage system rules', () => {
   })
 
   it('swaps the rows at once for another zone', async () => {
-    const wrapper = await mountPage('/firewall/rules', { 'transition-group': false })
+    const wrapper = await mountPage('/firewall/rules', {
+      'transition-group': false,
+    })
     await wrapper.find('[aria-label="Zone"] button:last-child').trigger('click')
     await flushPromises()
     // No lan row is left fading out beside the wan rows, and the wan rows
@@ -514,6 +530,60 @@ describe('RulesPage system rules', () => {
     expect(via('no-mail')).toBe('')
     expect(destination('backup-line')).toBe('any')
     expect(via('backup-line')).toBe('→ backup')
+  })
+
+  it('says under a rule that a list it names is not in the firewall yet', async () => {
+    const rule = (id: string, extra: DeepPartial<Rule>): DeepPartial<Rule> => ({
+      id,
+      zone: 'lan',
+      enabled: true,
+      action: 'drop',
+      protocol: 'any',
+      source: {},
+      destination: {},
+      description: id,
+      ...extra,
+    })
+    const status = (alias: string, over: Partial<FeedsStatus> = {}): FeedsStatus => ({
+      alias,
+      sources: [],
+      entries: 10,
+      known: true,
+      stale: false,
+      ...over,
+    })
+    vi.mocked(api.aliases.feeds).mockResolvedValue([
+      status('ip_us', { known: false }),
+      status('abuse', { notLoaded: true }),
+      status('fine'),
+    ])
+    const wrapper = await mountPage(
+      '/firewall/rules',
+      {},
+      {
+        ...config,
+        rules: [
+          rule('not-us', { source: { alias: 'ip_us', notAddresses: true } }),
+          rule('abusers', { source: { alias: 'abuse' } }),
+          rule('vpn-abroad', {
+            action: 'accept',
+            gateway: 'vpn',
+            destination: { alias: 'ip_us', notAddresses: true },
+          }),
+          rule('fine-list', { source: { alias: 'fine' } }),
+        ],
+      },
+    )
+    const row = (id: string) =>
+      must(wrapper.findAll('tr').find((tr) => tr.text().includes(id))).text()
+    expect(row('not-us')).toContain(
+      'List ip_us is not in the firewall yet. Until it loads, this rule matches nothing.',
+    )
+    expect(row('abusers')).toContain('List abuse is not in the firewall yet.')
+    expect(row('vpn-abroad')).toContain(
+      'Until it loads, this rule accepts nothing and sends the traffic it covers through vpn.',
+    )
+    expect(row('fine-list')).not.toContain('not in the firewall')
   })
 })
 

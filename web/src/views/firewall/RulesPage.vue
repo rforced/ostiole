@@ -17,7 +17,7 @@ import { useTabHash } from '@/lib/tabs'
 import { tierBadge, tierLabel } from '@/lib/tiers'
 import { useAuthStore } from '@/stores/auth'
 import { useCanExplain, type ExplainKind } from '@/stores/aiExplain'
-import type { Counters, Rule, SystemRule } from '@/lib/types.gen'
+import type { Counters, FeedsStatus, Rule, SystemRule } from '@/lib/types.gen'
 import { useConfigStore } from '@/stores/config'
 import AskAiButton from '@/views/firewall/ai/AskAiButton.vue'
 import ExplainDialog from '@/views/firewall/ai/ExplainDialog.vue'
@@ -173,6 +173,42 @@ useAsync(
   { interval: 5000, immediate: true },
 )
 
+/**
+ * The fetched lists the firewall does not hold yet: never fetched for the
+ * sources an alias names now, or found missing after a push. A rule that
+ * names one matches nothing until it loads. A failed read shows no notes.
+ */
+const feeds = ref<FeedsStatus[]>([])
+useAsync(
+  async () => {
+    feeds.value = await api.aliases.feeds()
+  },
+  { interval: 30000, immediate: true },
+)
+const notLoaded = computed(
+  () => new Set(feeds.value.filter((f) => !f.known || f.notLoaded).map((f) => f.alias)),
+)
+
+/** What a rule does while a list it names is not in the firewall, or ''. */
+function listNote(r: Rule) {
+  const named = [
+    { name: r.source.alias, inverted: r.source.notAddresses },
+    { name: r.destination.alias, inverted: r.destination.notAddresses },
+    { name: r.source.portAlias, inverted: r.source.notPorts },
+    { name: r.destination.portAlias, inverted: r.destination.notPorts },
+  ].filter((n): n is { name: string; inverted: boolean | undefined } =>
+    Boolean(n.name && notLoaded.value.has(n.name)),
+  )
+  const names = [...new Set(named.map((n) => n.name))]
+  if (names.length === 0) return ''
+  const which = names.length === 1 ? `List ${names[0]} is` : `Lists ${names.join(', ')} are`
+  const until = names.length === 1 ? 'it loads' : 'they load'
+  if (r.gateway && named.some((n) => n.inverted)) {
+    return `${which} not in the firewall yet. Until ${until}, this rule accepts nothing and sends the traffic it covers through ${r.gateway}.`
+  }
+  return `${which} not in the firewall yet. Until ${until}, this rule matches nothing.`
+}
+
 function add() {
   editing.value = null
   open.value = true
@@ -319,7 +355,10 @@ onMounted(() => {
             v-for="(r, i) in rules"
             :key="r.id"
             class="max-sm:relative max-sm:pl-12"
-            :class="{ 'opacity-50': !r.enabled, 'row-changed': config.isChanged('rules', r.id) }"
+            :class="{
+              'opacity-50': !r.enabled,
+              'row-changed': config.isChanged('rules', r.id),
+            }"
           >
             <td class="max-sm:absolute max-sm:top-0.5 max-sm:left-1">
               <label class="max-sm:flex max-sm:size-11 max-sm:items-center max-sm:justify-center">
@@ -362,7 +401,12 @@ onMounted(() => {
                 >{{ tierLabel(r.priority) }}</span
               >
             </td>
-            <td class="max-sm:order-1 max-sm:basis-full max-sm:font-medium">{{ r.description }}</td>
+            <td class="max-sm:order-1 max-sm:basis-full max-sm:font-medium">
+              {{ r.description }}
+              <p v-if="listNote(r)" class="text-sm font-normal text-warn">
+                {{ listNote(r) }}
+              </p>
+            </td>
             <td class="num font-mono text-code max-sm:hidden">
               {{ counters[r.id] ? formatCount(counters[r.id]?.packets ?? 0) : '' }}
               <div v-if="ruleLogged(r) !== ''" class="font-sans text-xs text-ink-muted">
