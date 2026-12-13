@@ -339,3 +339,63 @@ describe('RestorePreview AI assistant settings', () => {
     expect(api.ai.restore).not.toHaveBeenCalled()
   })
 })
+
+describe('RestorePreview redacted backup', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
+  const redactedOf = (blanked?: string[]): RestoreResponse => ({
+    ...pendingOf(),
+    summary: {
+      ...pendingOf().summary,
+      redacted: true,
+      ...(blanked ? { blanked } : {}),
+    },
+  })
+
+  const paths = (n: number, prefix = 'job') =>
+    Array.from({ length: n }, (_, i) => `crons[${prefix}-${i + 1}].args[1]`)
+
+  it('lists blanked paths cut at 12 and reveals the rest on click', async () => {
+    const w = open('admin', redactedOf(paths(15)))
+    expect(w.text()).toContain(
+      'Secrets were left out of this backup. Fill these in again before you apply the draft:',
+    )
+    expect(w.text()).not.toContain('The draft needs them before it applies.')
+    expect(w.text()).toContain('crons[job-1].args[1]')
+    expect(w.text()).toContain('crons[job-12].args[1]')
+    expect(w.text()).not.toContain('crons[job-13].args[1]')
+    expect(w.findAll('li')[0]?.text()).toBe('crons[job-1].args[1]')
+
+    const more = w.findAll('button').find((b) => b.text() === 'Show 3 more')
+    expect(more).toBeTruthy()
+    await must(more).trigger('click')
+
+    expect(w.text()).toContain('crons[job-13].args[1]')
+    expect(w.text()).toContain('crons[job-15].args[1]')
+    expect(w.findAll('button').find((b) => b.text() === 'Show 3 more')).toBeUndefined()
+  })
+
+  it('keeps the older sentence when there is no blanked list', () => {
+    for (const pending of [redactedOf(), redactedOf([])]) {
+      const w = open('admin', pending)
+      expect(w.text()).toContain(
+        'Secrets were left out of this backup. The draft needs them before it applies.',
+      )
+      expect(w.text()).not.toContain('Fill these in again')
+    }
+  })
+
+  it('resets the expanded blanked list when pending switches', async () => {
+    const w = open('admin', redactedOf(paths(15)))
+    const more = w.findAll('button').find((b) => b.text() === 'Show 3 more')
+    await must(more).trigger('click')
+    expect(w.text()).toContain('crons[job-15].args[1]')
+
+    await w.setProps({ pending: redactedOf(paths(14, 'next')) })
+    expect(w.text()).toContain('crons[next-12].args[1]')
+    expect(w.text()).not.toContain('crons[next-13].args[1]')
+    expect(w.findAll('button').find((b) => b.text() === 'Show 2 more')).toBeTruthy()
+  })
+})

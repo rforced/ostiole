@@ -53,6 +53,12 @@ const restoreAi = useAsync(async () => {
 })
 
 const heldAi = computed(() => props.pending.summary.ai)
+const blankedLines = computed(() =>
+  (props.pending.summary.blanked ?? []).map((path) => ({
+    path,
+    kind: 'removed',
+  })),
+)
 
 // The backup's passphrase is kept by the parent only while the settings can still be restored.
 const canRestoreAi = computed(
@@ -139,7 +145,13 @@ function count(n: number, one: string, many = `${one}s`) {
         <span class="font-mono">ostiole restore --with-users</span> restores.
       </template>
     </p>
-    <p v-if="pending.summary.redacted">
+    <div v-if="pending.summary.redacted && blankedLines.length">
+      <p class="mb-1">
+        Secrets were left out of this backup. Fill these in again before you apply the draft:
+      </p>
+      <ChangeList :changes="blankedLines" bare :limit="12" />
+    </div>
+    <p v-else-if="pending.summary.redacted">
       Secrets were left out of this backup. The draft needs them before it applies.
     </p>
     <template v-if="heldAi && !auth.readOnly">

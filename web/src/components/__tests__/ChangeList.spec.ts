@@ -53,4 +53,32 @@ describe('ChangeList', () => {
     expect(after.at(-1)?.text()).toBe('and 5 more')
     expect(after.at(-1)?.find('button').exists()).toBe(false)
   })
+
+  it('shows only paths with bare: no mark and no value', () => {
+    const w = mount(ChangeList, {
+      props: {
+        bare: true,
+        changes: [
+          {
+            path: 'interfaces[wg0].wireguard.privateKey',
+            kind: 'removed',
+            before: 'old',
+          },
+          {
+            path: 'crons[notify].args[1]',
+            kind: 'changed',
+            before: 'old',
+            after: 'new',
+          },
+          { path: 'notifications.webhook', kind: 'added', after: 'new' },
+        ],
+      },
+    })
+    expect(w.findAll('li').map((li) => li.text())).toEqual([
+      'interfaces[wg0].wireguard.privateKey',
+      'crons[notify].args[1]',
+      'notifications.webhook',
+    ])
+    expect(w.findAll('[aria-hidden="true"]')).toHaveLength(0)
+  })
 })

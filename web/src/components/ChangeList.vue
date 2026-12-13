@@ -18,6 +18,8 @@ const props = defineProps({
   limit: { type: Number, default: 0 },
   /** The changes are lines of files, shown as written rather than as values. */
   lines: { type: Boolean, default: false },
+  /** Only each path is shown: no mark and no value. */
+  bare: { type: Boolean, default: false },
   /** Changes counted past the list, which the server did not send. */
   more: { type: Number, default: 0 },
 })
@@ -83,10 +85,11 @@ function pieces(v: unknown) {
       :tabindex="expanded && i === limit ? -1 : undefined"
       class="flex gap-2"
     >
-      <span :class="tones[c.kind]" aria-hidden="true">{{ marks[c.kind] }}</span>
+      <span v-if="!bare" :class="tones[c.kind]" aria-hidden="true">{{ marks[c.kind] }}</span>
       <span class="min-w-0 wrap-break-word">
         <span class="font-medium">{{ c.path }}</span>
-        <template v-if="lines">: {{ line(c) }}</template>
+        <template v-if="bare" />
+        <template v-else-if="lines">: {{ line(c) }}</template>
         <template v-else-if="c.kind === 'changed'">
           :
           <span class="text-ink-muted"

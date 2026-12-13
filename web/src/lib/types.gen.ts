@@ -2565,6 +2565,7 @@ export interface Summary {
   gateways: number
   users: number
   redacted?: boolean
+  blanked?: string[]
   ai?: AISummary
 }
 

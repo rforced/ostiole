@@ -179,7 +179,14 @@ on anyway.`,
 			fmt.Fprintf(out, "%d zones, %d interfaces, %d rules, %d aliases, %d gateways, %d accounts\n",
 				s.Zones, s.Interfaces, s.Rules, s.Aliases, s.Gateways, s.Users)
 			if s.Redacted {
-				fmt.Fprintln(out, "secrets were left out of this backup; validation names each one it needs")
+				if len(s.Blanked) > 0 {
+					fmt.Fprintln(out, "secrets were left out of this backup; fill these in again before you apply:")
+					for _, p := range s.Blanked {
+						fmt.Fprintln(out, "  "+safePrint(p))
+					}
+				} else {
+					fmt.Fprintln(out, "secrets were left out of this backup; validation names each one it needs")
+				}
 			}
 			if line := aiSummaryLine(s.AI); line != "" {
 				fmt.Fprintln(out, line)

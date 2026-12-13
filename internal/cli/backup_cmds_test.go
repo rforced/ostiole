@@ -253,6 +253,79 @@ func epochOf(t *testing.T, dir string) string {
 	return f.Epoch
 }
 
+func TestRestorePreviewPrintsBlankedPaths(t *testing.T) {
+	g := aiRouter(t)
+	cfg := model.Starter(model.StarterOptions{Hostname: "gateway", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	cfg.Zones = append(cfg.Zones, model.Zone{Name: "vpn"})
+	cfg.Interfaces = append(cfg.Interfaces, model.Interface{
+		Name:      "wg0",
+		Zone:      "vpn",
+		Enabled:   true,
+		IPv4:      model.IPv4{Mode: model.AddrStatic, Address: "192.0.2.2/24"},
+		IPv6:      model.IPv6{Mode: model.AddrNone},
+		WireGuard: &model.WireGuard{PrivateKey: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}, // gitleaks:allow
+	})
+	cfg.Crons = []model.Cron{{
+		ID:       "notify",
+		Enabled:  true,
+		Schedule: "@hourly",
+		Kind:     model.CronCommand,
+		Command:  "/usr/bin/curl",
+		Args:     []string{"-H", "Authorization: Bearer hunter2", "https://example.com"},
+	}}
+	a, err := backup.Create(cfg, backup.Options{Redact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := a.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "redacted.json")
+	if err := os.WriteFile(file, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := runCmd(t, newRestoreCmd(g), file)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"secrets were left out of this backup; fill these in again before you apply:",
+		"  interfaces[wg0].wireguard.privateKey",
+		"  crons[notify].args[1]",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+
+	// A redacted backup with no blanked list keeps the older notice.
+	plainCfg := model.Starter(model.StarterOptions{Hostname: "gateway", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	plain, err := backup.Create(plainCfg, backup.Options{Redact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainRaw, err := plain.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainFile := filepath.Join(t.TempDir(), "redacted-empty.json")
+	if err := os.WriteFile(plainFile, plainRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCmd(t, newRestoreCmd(g), plainFile)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "secrets were left out of this backup; validation names each one it needs") {
+		t.Errorf("output lacks fallback line:\n%s", out)
+	}
+	if strings.Contains(out, "fill these in again") {
+		t.Errorf("output unexpectedly printed blanked header:\n%s", out)
+	}
+}
+
 func TestRestorePreviewStripsControlCharacters(t *testing.T) {
 	g := aiRouter(t)
 	cfg := model.Starter(model.StarterOptions{Hostname: "gateway", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})

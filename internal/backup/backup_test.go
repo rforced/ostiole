@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -666,5 +668,215 @@ func TestAISectionCarriesTheReportSwitch(t *testing.T) {
 	var section AISettings
 	if err := json.Unmarshal(old, &section); err != nil || section.Report || !section.valid() {
 		t.Errorf("an older section reads as %+v, %v", section, err)
+	}
+}
+
+var backupSecretName = regexp.MustCompile(`(?i)(password|passphrase|privatekey|presharedkey|secret|authkey|hmac|keypem|keyid|token|licencekey|apikey|accesskey|secretkey|signingkey|licensekey|credential)$`)
+
+var backupRedactExempt = []string{
+	"Interfaces[].IPv6.Token",
+}
+
+func fillDistinctSecrets(v reflect.Value, path string, seen []reflect.Type, next *int) []string {
+	if slices.Contains(seen, v.Type()) {
+		return nil
+	}
+	seen = append(seen, v.Type())
+	var out []string
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			v.Set(reflect.New(v.Type().Elem()))
+		}
+		return fillDistinctSecrets(v.Elem(), path, seen, next)
+	case reflect.Struct:
+		for i := range v.NumField() {
+			f := v.Type().Field(i)
+			if !f.IsExported() {
+				continue
+			}
+			p := f.Name
+			if path != "" {
+				p = path + "." + f.Name
+			}
+			out = append(out, fillDistinctSecrets(v.Field(i), p, seen, next)...)
+		}
+	case reflect.Slice:
+		if v.Len() == 0 {
+			v.Set(reflect.MakeSlice(v.Type(), 1, 1))
+		}
+		for i := range v.Len() {
+			out = append(out, fillDistinctSecrets(v.Index(i), path+"[]", seen, next)...)
+		}
+	case reflect.String:
+		name := strings.TrimSuffix(path[strings.LastIndex(path, ".")+1:], "[]")
+		if !backupSecretName.MatchString(name) || slices.Contains(backupRedactExempt, path) {
+			return nil
+		}
+		*next++
+		s := fmt.Sprintf("secret-sentinel-%03d", *next)
+		v.SetString(s)
+		return []string{s}
+	}
+	return out
+}
+
+func TestCreateRedactedBlankedHoldsNoSentinels(t *testing.T) {
+	t.Parallel()
+	c := &model.Config{}
+	seq := 0
+	sentinels := fillDistinctSecrets(reflect.ValueOf(c).Elem(), "", nil, &seq)
+	if len(sentinels) == 0 {
+		t.Fatal("no secret fields filled")
+	}
+	c.Interfaces[0].Name = "wg0"
+	c.Interfaces[0].WireGuard.Peers[0].Name = "peer1"
+	c.ACME.Accounts[0].ID = "le"
+	c.Certificates[0].ID = "site"
+	c.DNSProviders[0].ID = "cf"
+	c.DNSProviders[0].Kind = "cloudflare"
+	c.DNSProviders[0].Settings = map[string]string{"token": "secret-sentinel-provider"} // gitleaks:allow
+	c.Crons[0].ID = "notify"
+	c.Crons[0].Kind = model.CronCommand
+	c.Crons[0].Command = "/usr/bin/curl"
+	c.Crons[0].Args = []string{"-H", "Authorization: Bearer secret-sentinel-cron", "https://example.com/hook"} // gitleaks:allow
+	sentinels = append(sentinels, "secret-sentinel-provider", "secret-sentinel-cron")
+
+	a, err := Create(c, Options{Redact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := a.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range sentinels {
+		if bytes.Contains(raw, []byte(s)) {
+			t.Errorf("sentinel %q appeared in redacted archive", s)
+		}
+	}
+	for _, want := range []string{
+		"acme.accounts[le].eabKeyId",
+		"crons[notify].args[1]",
+		"interfaces[wg0].wireguard.privateKey",
+	} {
+		if !slices.Contains(a.Blanked, want) {
+			t.Errorf("blanked = %q, missing %q", a.Blanked, want)
+		}
+	}
+	cfgRaw, err := json.Marshal(a.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range a.Blanked {
+		rest := p
+		for {
+			_, after, ok := strings.Cut(rest, "[")
+			if !ok {
+				break
+			}
+			key, tail, ok := strings.Cut(after, "]")
+			if !ok {
+				break
+			}
+			rest = tail
+			if _, err := strconv.Atoi(key); err == nil {
+				continue
+			}
+			if !bytes.Contains(cfgRaw, []byte(key)) {
+				t.Errorf("path %q key %q does not appear in redacted config", p, key)
+			}
+		}
+	}
+}
+
+func TestCreateRedactedOmitzeroWebhookReportsParent(t *testing.T) {
+	t.Parallel()
+	c := cfg()
+	c.Notifications.Report.Enabled = true
+	c.Notifications.Webhook = model.NotifyWebhook{
+		URL:   "https://hooks.example.com/services/secret",
+		Token: "hunter2",
+	}
+	a, err := Create(c, Options{Redact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(a.Blanked, []string{"notifications.webhook"}) {
+		t.Errorf("blanked = %q, want [notifications.webhook]", a.Blanked)
+	}
+}
+
+func TestBlankedRoundTripAndFiltering(t *testing.T) {
+	t.Parallel()
+	c := cfg()
+	c.Notifications.Email.Password = "hunter2"
+
+	full, err := Create(c, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full.Blanked != nil || full.Summary().Blanked != nil {
+		t.Errorf("full backup blanked = %q, want nil", full.Blanked)
+	}
+	fullRaw, err := full.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(fullRaw, []byte(`"blanked"`)) {
+		t.Errorf("full backup wrote blanked: %s", fullRaw)
+	}
+	gotFull, err := Parse(withSection(t, fullRaw, "blanked", `["notifications.email.password"]`))
+	if err != nil {
+		t.Fatalf("Parse full with blanked: %v", err)
+	}
+	if gotFull.Blanked != nil || gotFull.Summary().Blanked != nil {
+		t.Errorf("full Parse kept blanked = %q", gotFull.Blanked)
+	}
+
+	red, err := Create(c, Options{Redact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	redRaw, err := red.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := Parse(redRaw)
+	if err != nil {
+		t.Fatalf("Parse redacted: %v", err)
+	}
+	want := []string{"notifications"}
+	if !slices.Equal(back.Blanked, want) || !slices.Equal(back.Summary().Blanked, want) {
+		t.Errorf("round-trip blanked = %q, summary = %q, want %q", back.Blanked, back.Summary().Blanked, want)
+	}
+
+	longOK := strings.Repeat("a", 512)
+	longBad := strings.Repeat("b", 513)
+	mixed := `["","   ","bad\u001bseq","bad\u202eseq","` + longBad + `","interfaces[wg0].wireguard.privateKey","` + longOK + `"]`
+	gotMixed, err := Parse(withSection(t, redRaw, "blanked", mixed))
+	if err != nil {
+		t.Fatalf("Parse mixed blanked: %v", err)
+	}
+	wantMixed := []string{"interfaces[wg0].wireguard.privateKey", longOK}
+	if !slices.Equal(gotMixed.Blanked, wantMixed) || !slices.Equal(gotMixed.Summary().Blanked, wantMixed) {
+		t.Errorf("mixed blanked = %q, want %q", gotMixed.Blanked, wantMixed)
+	}
+
+	allBad := `["","bad\u001bseq","bad\u202eseq","` + longBad + `"]`
+	gotEmpty, err := Parse(withSection(t, redRaw, "blanked", allBad))
+	if err != nil {
+		t.Fatalf("Parse all-bad blanked: %v", err)
+	}
+	if gotEmpty.Blanked != nil || gotEmpty.Summary().Blanked != nil {
+		t.Errorf("all-bad blanked = %#v, want nil", gotEmpty.Blanked)
+	}
+
+	gotObj, err := Parse(withSection(t, redRaw, "blanked", `{}`))
+	if err != nil {
+		t.Fatalf("Parse object blanked: %v", err)
+	}
+	if gotObj.Blanked != nil || gotObj.Summary().Blanked != nil {
+		t.Errorf("object blanked = %#v, want nil", gotObj.Blanked)
 	}
 }

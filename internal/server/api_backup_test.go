@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -632,6 +633,10 @@ func TestRestoreOfARedactedBackupSaysWhatIsMissing(t *testing.T) {
 	}
 	if !res.Summary.Redacted {
 		t.Error("the summary does not say the secrets are missing")
+	}
+	wantBlanked := []string{"interfaces[wg0].wireguard.privateKey"}
+	if !slices.Equal(res.Summary.Blanked, wantBlanked) {
+		t.Errorf("summary.blanked = %q, want %q", res.Summary.Blanked, wantBlanked)
 	}
 	err := res.Config.Validate()
 	if err == nil || !strings.Contains(err.Error(), "wireguard.privateKey") {

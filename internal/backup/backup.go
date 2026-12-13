@@ -9,11 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/auth"
+	"ostiole/internal/diff"
 	"ostiole/internal/model"
 )
 
@@ -63,6 +66,8 @@ type Archive struct {
 	// Redacted says every secret was blanked before the file was written,
 	// so restoring it loads a draft that needs them typed back in.
 	Redacted bool `json:"redacted,omitempty"`
+	// Blanked lists the configuration paths redaction changed or cleared.
+	Blanked []string `json:"blanked,omitempty"`
 	// AIInvalid says the file had an assistant section that could not be read, so
 	// Parse dropped it. It is never written.
 	AIInvalid bool `json:"-"`
@@ -170,8 +175,22 @@ func Create(cfg *model.Config, opts Options) (*Archive, error) {
 		hostname = cfg.System.Hostname
 	}
 	ai := opts.AI.OrNil()
+	var blanked []string
 	if opts.Redact {
-		cfg = cfg.Redacted()
+		orig := cfg
+		cfg = orig.Redacted()
+		changes, err := diff.Compare(orig, cfg)
+		if err != nil {
+			return nil, err
+		}
+		if len(changes) > 0 {
+			blanked = make([]string, len(changes))
+			for i, ch := range changes {
+				blanked[i] = ch.Path
+			}
+			slices.Sort(blanked)
+			blanked = slices.Compact(blanked)
+		}
 		ai = nil
 	}
 	return &Archive{
@@ -185,6 +204,7 @@ func Create(cfg *model.Config, opts Options) (*Archive, error) {
 		Users:      opts.Users,
 		AI:         ai,
 		Redacted:   opts.Redact,
+		Blanked:    blanked,
 		passphrase: opts.Passphrase,
 	}, nil
 }
@@ -224,8 +244,9 @@ func Parse(raw []byte) (*Archive, error) {
 	// An "ai" section, the key an earlier build wrote, is not read.
 	var file struct {
 		Archive
-		Config json.RawMessage `json:"config"`
-		AI     json.RawMessage `json:"assistant"`
+		Config  json.RawMessage `json:"config"`
+		AI      json.RawMessage `json:"assistant"`
+		Blanked json.RawMessage `json:"blanked"`
 	}
 	if err := json.Unmarshal(raw, &file); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrNotABackup, err)
@@ -253,15 +274,41 @@ func Parse(raw []byte) (*Archive, error) {
 			a.AI = ai.OrNil()
 		}
 	}
-	// A redacted backup is invalid by design: the secrets were taken out
-	// so the file could be shared. It loads as a draft and validation is
-	// what names each one that has to be typed back in.
+	if a.Redacted && len(file.Blanked) > 0 && string(file.Blanked) != "null" {
+		var list []string
+		if err := json.Unmarshal(file.Blanked, &list); err == nil {
+			a.Blanked = cleanBlanked(list)
+		}
+	}
+	// A redacted backup may be invalid or incomplete by design: secrets and
+	// scrubbed cron args were left out so the file could be shared. It loads
+	// as a draft, and Blanked lists what was cleared or changed.
 	if !a.Redacted {
 		if err := a.Config.Validate(); err != nil {
 			return nil, fmt.Errorf("the configuration in this backup is not valid: %w", err)
 		}
 	}
 	return &a, nil
+}
+
+func cleanBlanked(in []string) []string {
+	var out []string
+	for _, p := range in {
+		if strings.TrimSpace(p) == "" || len(p) > 512 || !isPrintable(p) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func isPrintable(s string) bool {
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
 }
 
 var (
@@ -315,9 +362,11 @@ type Summary struct {
 	Aliases    int `json:"aliases"`
 	Gateways   int `json:"gateways"`
 	Users      int `json:"users"`
-	// Redacted says the secrets were left out, so the draft needs them
-	// before it can apply.
+	// Redacted says secrets were left out of the backup; Blanked lists
+	// what was cleared or changed.
 	Redacted bool `json:"redacted,omitempty"`
+	// Blanked lists the configuration paths redaction changed or cleared.
+	Blanked []string `json:"blanked,omitempty"`
 	// AI says what the AI assistant section holds, never the key.
 	AI *AISummary `json:"ai,omitempty"`
 }
@@ -344,6 +393,7 @@ func (a *Archive) Summary() Summary {
 		Note:      a.Note,
 		Users:     len(a.Users),
 		Redacted:  a.Redacted,
+		Blanked:   slices.Clone(a.Blanked),
 	}
 	if a.Config != nil {
 		s.Zones = len(a.Config.Zones)
