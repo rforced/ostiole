@@ -146,6 +146,26 @@ func TestLoadSetsLoadsNothingItShouldNot(t *testing.T) {
 			t.Errorf("err %v, loads %d", err, fr.count())
 		}
 	})
+	t.Run("a caller that leaves during the load", func(t *testing.T) {
+		t.Parallel()
+		e, fr, _ := newEngine(t)
+		if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		gone, cancel := context.WithCancel(ctx)
+		fr.mu.Lock()
+		fr.onApply = cancel
+		fr.mu.Unlock()
+		loads := fr.count()
+		if err := e.LoadSets(gone, fragmentOf); err != nil || fr.count() != loads+1 {
+			t.Errorf("err %v, loads %d", err, fr.count()-loads)
+		}
+		fr.mu.Lock()
+		defer fr.mu.Unlock()
+		if fr.cut {
+			t.Error("the load stopped when its caller left")
+		}
+	})
 	t.Run("an empty fragment", func(t *testing.T) {
 		t.Parallel()
 		e, fr, st := newEngine(t)

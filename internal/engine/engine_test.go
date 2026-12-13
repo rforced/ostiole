@@ -100,7 +100,9 @@ type fakeRunner struct {
 	// onApply runs as each ruleset goes in, which is how a test puts the
 	// loads in order with what else the engine does.
 	onApply func()
-	table   bool
+	// cut is set when the context an apply runs under ends during it.
+	cut   bool
+	table bool
 	// full counts the listings with the sets' elements.
 	full int
 }
@@ -120,6 +122,7 @@ func (f *fakeRunner) Apply(ctx context.Context, rs string) error {
 	}
 	if f.onApply != nil {
 		f.onApply()
+		f.cut = f.cut || ctx.Err() != nil
 	}
 	if f.applyErr != nil {
 		return f.applyErr
