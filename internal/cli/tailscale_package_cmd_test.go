@@ -915,7 +915,7 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 			t.Errorf("err = %q", res.errOut)
 		}
 	})
-	t.Run("the repository job runs no package manager and is stopped at once", func(t *testing.T) {
+	t.Run("the repository job is stopped at once, not waited for", func(t *testing.T) {
 		res := do(t, run{daemon: fakeTailscaled, busy: map[string]int{"ostiole-tailscale-repo": -1}})
 		if count(res.events, "stop ostiole-tailscale-repo") != 1 || slices.Contains(res.events, "show ostiole-tailscale-repo") {
 			t.Errorf("steps = %v", res.events)

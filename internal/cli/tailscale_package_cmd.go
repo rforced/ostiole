@@ -402,9 +402,11 @@ var purgeWaits = struct{ install, remove, poll time.Duration }{15 * time.Minute,
 // still running, or one the daemon started a moment before, would write the
 // repository back. An install or a removal is given time to end, since
 // cutting a package manager off mid-transaction leaves the package database
-// to be repaired by hand; the repository job runs no package manager and is
-// stopped at once. Errors from systemctl are ignored: a unit that is not
-// loaded is not running.
+// to be repaired by hand. The repository job is stopped at once. On dnf it
+// runs makecache, rpm -e and rpm --import, but rpm defers SIGTERM to a safe
+// point, and the repo-remove that follows takes out whatever was half
+// written. Errors from systemctl are ignored: a unit that is not loaded is
+// not running.
 func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) {
 	_, _ = purgeRun.Run(ctx, "systemctl", "stop", install.DaemonUnit)
 	purgeEndJob(ctx, out, errOut, services.TailscaleInstallUnit, purgeWaits.install)
