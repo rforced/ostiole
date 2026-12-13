@@ -1,0 +1,335 @@
+<script setup lang="ts">
+import type { PropType } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+
+import ActionButton from '@/components/ActionButton.vue'
+import AppNotice from '@/components/AppNotice.vue'
+import ErrorLine from '@/components/ErrorLine.vue'
+import { errorMessage } from '@/lib/async'
+import { formatCount } from '@/lib/format'
+import type { AiExplainPoint } from '@/lib/types.gen'
+import { OFF_TEXT, useAiStore } from '@/stores/ai'
+import { useAiExplainStore, type ExplainKind } from '@/stores/aiExplain'
+import { useAuthStore } from '@/stores/auth'
+import { useConfigStore } from '@/stores/config'
+
+/**
+ * Asks the model to explain a rule or an alias, and shows
+ * the answer. What Ostiole checked sits under "Checked by Ostiole", above
+ * everything the model wrote: the `facts` slot, then the router's own notes
+ * on the reply. The model's text is in a box of its own under its own
+ * heading, so a line of the model's that claims a check stays inside that box.
+ * It is drawn as text, never as markup and never as a link.
+ */
+const props = defineProps({
+  kind: { type: String as PropType<ExplainKind>, required: true },
+  /** The rule's id or the alias's name. */
+  target: { type: String, default: '' },
+  /** False while the dialog around it is closed: nothing may be waiting then. */
+  active: { type: Boolean, default: true },
+})
+defineEmits<{ navigate: [] }>()
+
+const auth = useAuthStore()
+const ai = useAiStore()
+const explain = useAiExplainStore()
+const config = useConfigStore()
+
+const NOUN: Record<ExplainKind, string> = {
+  rule: 'this rule',
+  alias: 'this alias',
+}
+
+const KIND_LABEL: Record<string, string> = {
+  rule: 'Rule',
+  portForward: 'Port forward',
+  outboundRule: 'Outbound rule',
+  oneToOne: '1:1 NAT',
+  alias: 'Alias',
+  zone: 'Zone',
+}
+
+/** A slow model is waited for; the line that says so shows after this many seconds. */
+const WAIT_SHOWN = 10
+
+const stale = ref(false)
+const asking = ref(false)
+const stopped = ref(false)
+const previewBusy = ref(false)
+const previewError = ref('')
+const elapsed = ref(0)
+let controller: AbortController | null = null
+let previewing: AbortController | null = null
+let ticker = 0
+
+const host = computed(() => ai.settings?.host ?? '')
+const off = computed(() => ai.settings !== null && !ai.ready)
+const canAsk = computed(() => !auth.readOnly && config.draft !== null && ai.ready)
+
+const preview = computed(() => explain.previewOf(props.kind, props.target))
+const outcome = computed(() => explain.outcome(props.kind, props.target))
+const explained = computed(() => (outcome.value?.status === 'explained' ? outcome.value : null))
+const failure = computed(() => (outcome.value?.status === 'failed' ? outcome.value.text : ''))
+const facts = computed(() => outcome.value?.facts ?? [])
+
+function stopTicker() {
+  window.clearInterval(ticker)
+  ticker = 0
+}
+
+function startTicker() {
+  const began = Date.now()
+  elapsed.value = 0
+  stopTicker()
+  ticker = window.setInterval(() => {
+    elapsed.value = Math.floor((Date.now() - began) / 1000)
+  }, 1000)
+}
+
+const clock = computed(() => {
+  const m = Math.floor(elapsed.value / 60)
+  return `${m}:${String(elapsed.value % 60).padStart(2, '0')}`
+})
+
+function abortAll() {
+  controller?.abort()
+  previewing?.abort()
+}
+
+// The draft changed, the panel is for another item or it was closed: nothing it waited for applies.
+function forget() {
+  abortAll()
+  stopTicker()
+  controller = null
+  previewing = null
+  asking.value = false
+  previewBusy.value = false
+  stale.value = false
+  stopped.value = false
+  previewError.value = ''
+}
+watch(() => explain.generation, forget)
+// A sentence about a read-out or a stale text is about the draft as it was.
+watch(
+  () => explain.edits,
+  () => {
+    previewError.value = ''
+    stale.value = false
+  },
+)
+watch(() => [props.kind, props.target], forget)
+watch(
+  () => props.active,
+  (on) => {
+    if (!on) forget()
+  },
+)
+
+onBeforeUnmount(() => {
+  stopTicker()
+  abortAll()
+})
+
+async function showPreview() {
+  if (previewBusy.value || !canAsk.value) return
+  const mine = new AbortController()
+  previewing = mine
+  previewBusy.value = true
+  previewError.value = ''
+  stale.value = false
+  try {
+    await explain.preview(props.kind, props.target, mine.signal)
+  } catch (e) {
+    if (!mine.signal.aborted) previewError.value = errorMessage(e)
+  } finally {
+    if (previewing === mine) {
+      previewing = null
+      previewBusy.value = false
+    }
+  }
+}
+
+async function run() {
+  if (asking.value || !canAsk.value) return
+  const mine = new AbortController()
+  controller = mine
+  asking.value = true
+  stopped.value = false
+  stale.value = false
+  explain.forget(props.kind, props.target)
+  startTicker()
+  try {
+    const fresh = await explain.explain(props.kind, props.target, preview.value?.hash, mine.signal)
+    if (controller === mine) {
+      // A Stop that came after the answer did not stop anything.
+      if (outcome.value) stopped.value = false
+      if (fresh) stale.value = true
+    }
+  } finally {
+    if (controller === mine) {
+      stopTicker()
+      asking.value = false
+      controller = null
+    }
+  }
+}
+
+function hide() {
+  stale.value = false
+  explain.hidePreview(props.kind, props.target)
+}
+
+function stop() {
+  stopped.value = true
+  controller?.abort()
+}
+
+const label = computed(() => {
+  if (failure.value) return 'Try again'
+  return explained.value ? 'Explain again' : 'Explain'
+})
+
+/** Where a point's reference leads, when the draft holds what it names; null otherwise. */
+function linkOf(p: AiExplainPoint) {
+  if (!p.ref) return null
+  switch (p.kind) {
+    case 'rule': {
+      const r = config.rules.find((x) => x.id === p.ref)
+      return r ? `/firewall/rules#${r.zone}` : null
+    }
+    case 'alias':
+      return config.aliases.some((a) => a.name === p.ref) ? '/firewall/aliases' : null
+    case 'portForward':
+      return (config.nat.portForwards ?? []).some((f) => f.id === p.ref) ? '/firewall/nat' : null
+    case 'outboundRule':
+      return (config.nat.outbound.rules ?? []).some((o) => o.id === p.ref) ? '/firewall/nat' : null
+    case 'oneToOne':
+      return (config.nat.oneToOne ?? []).some((o) => o.id === p.ref) ? '/firewall/nat' : null
+    case 'zone':
+      return config.zones.some((z) => z.name === p.ref) ? '/interfaces#zones' : null
+    default:
+      return null
+  }
+}
+
+/** The points with where each reference leads and how it reads. */
+const points = computed(() =>
+  (explained.value?.points ?? []).map((p) => ({
+    text: p.text,
+    ref: p.ref,
+    label: `${KIND_LABEL[p.kind] ?? p.kind} ${p.ref}`,
+    to: linkOf(p),
+  })),
+)
+
+const usage = computed(() => {
+  const e = explained.value
+  if (!e?.usage) return ''
+  if (e.usage.in === 0 && e.usage.out === 0) return `${e.model}.`
+  return `${e.model}: ${formatCount(e.usage.in)} tokens in, ${formatCount(e.usage.out)} out.`
+})
+</script>
+
+<template>
+  <div class="space-y-4">
+    <section
+      v-if="$slots.facts || facts.length"
+      aria-label="Checked by Ostiole"
+      class="space-y-1"
+      data-checked
+    >
+      <h3 class="group-title">Checked by Ostiole</h3>
+      <slot name="facts" />
+      <ul v-if="facts.length" class="list-disc space-y-0.5 pl-5 text-sm" data-facts>
+        <li v-for="(f, i) in facts" :key="i">{{ f }}</li>
+      </ul>
+    </section>
+
+    <AppNotice v-if="off" kind="info" role="status">{{ OFF_TEXT }}</AppNotice>
+    <p class="text-sm text-ink-muted">
+      This router's configuration and device list go as they are, with {{ NOUN[kind] }}.
+      <template v-if="host && !off">Sent to {{ host }}.</template>
+    </p>
+
+    <div class="space-y-2">
+      <div class="flex flex-wrap items-center gap-3">
+        <ActionButton
+          label="Show what will be sent"
+          busy-label="Reading…"
+          :busy="previewBusy"
+          :disabled="!canAsk || asking"
+          @click="showPreview"
+        />
+        <button v-if="preview" type="button" class="link-action" @click="hide">Hide it</button>
+        <span class="grow"></span>
+        <button v-if="asking" type="button" class="btn-secondary" @click="stop">Stop</button>
+        <ActionButton
+          kind="primary"
+          :label="label"
+          busy-label="Explaining…"
+          :busy="asking"
+          :disabled="!canAsk || previewBusy"
+          @click="run"
+        />
+      </div>
+      <ErrorLine v-if="previewError">{{ previewError }}</ErrorLine>
+      <AppNotice v-if="stale" kind="info" role="status">
+        What would be sent changed since you read it. Read the new text, then explain again.
+      </AppNotice>
+      <template v-if="preview">
+        <pre
+          id="explain-preview"
+          class="max-h-72 overflow-auto rounded-lg border border-line bg-surface-2 p-3 font-mono text-code break-words whitespace-pre-wrap"
+          >{{ preview.text }}</pre>
+        <p v-if="preview.truncated" class="text-sm text-ink-muted">
+          Part of what will be sent is cut to fit, so the model sees only the rest.
+        </p>
+      </template>
+    </div>
+
+    <p v-if="asking && elapsed >= WAIT_SHOWN" class="text-sm text-ink-muted">
+      Waiting for {{ host || 'the endpoint' }}, {{ clock }}. A slow model can take up to three
+      minutes.
+    </p>
+    <AppNotice v-if="stopped && !asking" kind="info" role="status">
+      Stopped. The endpoint may still finish this request and bill it.
+    </AppNotice>
+    <ErrorLine v-if="failure">{{ failure }}</ErrorLine>
+
+    <template v-if="explained">
+      <section
+        aria-label="From the Model"
+        class="space-y-3 rounded-lg border border-line p-3"
+        data-model-box
+      >
+        <h3 class="group-title">From the Model</h3>
+        <p class="whitespace-pre-line">{{ explained.summary }}</p>
+        <ul v-if="points.length" class="space-y-1.5 text-sm">
+          <li v-for="(p, i) in points" :key="i" data-point>
+            <span v-if="p.ref"
+              ><RouterLink v-if="p.to" :to="p.to" class="link" @click="$emit('navigate')">{{
+                p.label
+              }}</RouterLink
+              ><span v-else class="text-ink-muted" data-unlinked>{{ p.label }}</span
+              >{{ ':' }}</span
+            >
+            {{ p.text }}
+          </li>
+        </ul>
+        <div v-if="explained.caveats.length" class="space-y-1">
+          <p class="text-sm font-medium">Caveats</p>
+          <ul class="list-disc space-y-0.5 pl-5 text-sm">
+            <li v-for="(c, i) in explained.caveats" :key="i">{{ c }}</li>
+          </ul>
+        </div>
+      </section>
+      <p v-if="explained.truncated" class="text-sm text-ink-muted">
+        Part of what was sent was cut to fit, so the model did not see all of it.
+      </p>
+      <p v-if="explained.cut" class="text-sm text-ink-muted">
+        Some of the model's text was cut to fit.
+      </p>
+      <p v-if="usage" class="text-xs text-ink-muted">{{ usage }}</p>
+    </template>
+  </div>
+</template>

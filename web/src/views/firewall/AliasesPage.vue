@@ -21,10 +21,12 @@ import { COUNTRIES } from '@/lib/countries'
 import { formatCount } from '@/lib/format'
 import { byNumber, byText, useSort } from '@/lib/sort'
 import { useAuthStore } from '@/stores/auth'
+import { useCanExplain } from '@/stores/aiExplain'
 import { useConfigStore } from '@/stores/config'
 import type { Alias, FeedsStatus } from '@/lib/types.gen'
 import AliasDialog from '@/views/firewall/AliasDialog.vue'
 import AskAiButton from '@/views/firewall/ai/AskAiButton.vue'
+import ExplainDialog from '@/views/firewall/ai/ExplainDialog.vue'
 
 const auth = useAuthStore()
 const config = useConfigStore()
@@ -134,6 +136,14 @@ function add() {
 function edit(a: Alias) {
   editing.value = a
   open.value = true
+}
+
+const canExplain = useCanExplain()
+const explaining = ref('')
+const explainOpen = ref(false)
+function explain(a: Alias) {
+  explaining.value = a.name
+  explainOpen.value = true
 }
 
 /** The alias whose fetched entries are open. */
@@ -246,6 +256,15 @@ async function readEntries(q: string, offset: number, limit: number) {
                   Make a rule
                 </button>
               </template>
+              <button
+                v-if="canExplain"
+                type="button"
+                class="link-action"
+                :aria-label="`Explain alias ${a.name}`"
+                @click="explain(a)"
+              >
+                Explain
+              </button>
               <button type="button" class="link-action" @click="edit(a)">
                 {{ auth.readOnly ? 'View' : 'Edit' }}
               </button>
@@ -263,6 +282,13 @@ async function readEntries(q: string, offset: number, limit: number) {
     </SectionCard>
 
     <AliasDialog v-model:open="open" :alias="editing" :feeds="status" />
+    <ExplainDialog
+      v-if="explaining"
+      :key="explaining"
+      v-model:open="explainOpen"
+      kind="alias"
+      :target="explaining"
+    />
     <ListContentsDialog
       v-model:open="showingOpen"
       :title="`Entries Fetched for ${showing?.name ?? ''}`"

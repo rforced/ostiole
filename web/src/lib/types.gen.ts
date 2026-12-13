@@ -3364,3 +3364,31 @@ export interface AiStaleReply {
   code: string
   preview: AiPreviewReply
 }
+
+export interface AiExplainRequest {
+  kind: string
+  config: DraftConfig | null
+  target?: string
+  previewHash?: string
+}
+
+export interface AiExplainReply {
+  status: AiExplainStatus | ''
+  reason?: string
+  model: string
+  usage?: AiUsage
+  truncated: boolean
+  cut: boolean
+  facts: string[] | null
+  summary: string
+  points: AiExplainPoint[] | null
+  caveats: string[] | null
+}
+
+export type AiExplainStatus = 'explained' | 'failed'
+
+export interface AiExplainPoint {
+  kind: string
+  ref: string
+  text: string
+}

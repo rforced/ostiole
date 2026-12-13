@@ -278,6 +278,7 @@ func (a *api) register(mux *router) {
 	a.registerReportRun(mux)
 	a.registerReportSummary(mux)
 	a.registerAIAsk(mux)
+	a.registerAIExplain(mux)
 	a.registerMetrics(mux)
 	a.registerOpenAPI(mux)
 	mux.HandleFunc("GET /api/v1/status", a.read(a.status))

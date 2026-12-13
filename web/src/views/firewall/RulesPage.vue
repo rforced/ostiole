@@ -16,9 +16,11 @@ import { useReorder } from '@/lib/reorder'
 import { useTabHash } from '@/lib/tabs'
 import { tierBadge, tierLabel } from '@/lib/tiers'
 import { useAuthStore } from '@/stores/auth'
+import { useCanExplain, type ExplainKind } from '@/stores/aiExplain'
 import type { Counters, Rule, SystemRule } from '@/lib/types.gen'
 import { useConfigStore } from '@/stores/config'
 import AskAiButton from '@/views/firewall/ai/AskAiButton.vue'
+import ExplainDialog from '@/views/firewall/ai/ExplainDialog.vue'
 import RuleDialog from '@/views/firewall/RuleDialog.vue'
 import SystemRuleRow from '@/views/firewall/SystemRuleRow.vue'
 import SystemRulesSummary from '@/views/firewall/SystemRulesSummary.vue'
@@ -183,6 +185,15 @@ function edit(rule: Rule) {
 
 function toggle(rule: Rule) {
   config.upsertRule({ ...rule, enabled: !rule.enabled })
+}
+
+const canExplain = useCanExplain()
+const explaining = ref<{ kind: ExplainKind; target: string } | null>(null)
+const explainOpen = ref(false)
+
+function explain(kind: ExplainKind, target = '') {
+  explaining.value = { kind, target }
+  explainOpen.value = true
 }
 
 /**
@@ -377,6 +388,15 @@ onMounted(() => {
                   <ArrowDown class="size-4" />
                 </button>
               </template>
+              <button
+                v-if="canExplain"
+                type="button"
+                class="link-action"
+                :aria-label="`Explain rule ${r.id}`"
+                @click="explain('rule', r.id)"
+              >
+                Explain
+              </button>
               <button type="button" class="link-action" @click="edit(r)">
                 {{ auth.readOnly ? 'View' : 'Edit' }}
               </button>
@@ -410,5 +430,12 @@ onMounted(() => {
     </SectionCard>
 
     <RuleDialog v-model:open="open" :rule="editing" :zone="zone" />
+    <ExplainDialog
+      v-if="explaining"
+      :key="`${explaining.kind}:${explaining.target}`"
+      v-model:open="explainOpen"
+      :kind="explaining.kind"
+      :target="explaining.target"
+    />
   </div>
 </template>

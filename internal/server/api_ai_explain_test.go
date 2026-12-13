@@ -1,0 +1,622 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"ostiole/internal/ai/endpoint/endpointtest"
+	"ostiole/internal/ai/explain"
+	"ostiole/internal/audit"
+	"ostiole/internal/auth"
+	"ostiole/internal/model"
+)
+
+const explainRuleID = "print-in"
+
+// explainHarness is the ask harness with a rule that has an id and a
+// description in the draft.
+func newExplainHarness(t *testing.T) *askHarness {
+	t.Helper()
+	h := newAskHarness(t)
+	h.cfg.Rules = append(h.cfg.Rules, model.Rule{ID: explainRuleID, Description: "Print from the lan", Enabled: true, Zone: "lan",
+		Action: model.ActionAccept, Protocol: model.ProtocolTCP, Destination: model.Endpoint{Alias: "office_hosts", Ports: []string{"631"}}})
+	if err := h.cfg.Validate(); err != nil {
+		t.Fatalf("the draft is not valid: %v", err)
+	}
+	return h
+}
+
+func (h *askHarness) explainBody(kind, target, hash string) aiExplainRequest {
+	return aiExplainRequest{Kind: kind, Config: (*draftConfig)(h.cfg), Target: target, PreviewHash: hash}
+}
+
+func (h *askHarness) explain(t *testing.T, kind, target, hash string) (int, []byte) {
+	t.Helper()
+	return h.reply(t, http.MethodPost, "/api/v1/ai/explain", h.explainBody(kind, target, hash))
+}
+
+func (h *askHarness) explainPreview(t *testing.T, kind, target string) (int, []byte) {
+	t.Helper()
+	return h.reply(t, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody(kind, target, ""))
+}
+
+func (h *askHarness) explainPreviewReply(t *testing.T, kind, target string) aiPreviewReply {
+	t.Helper()
+	status, raw := h.explainPreview(t, kind, target)
+	wantStatus(t, "preview", status, http.StatusOK, raw)
+	var out aiPreviewReply
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func (h *askHarness) explained(t *testing.T, kind, target string) aiExplainReply {
+	t.Helper()
+	status, raw := h.explain(t, kind, target, "")
+	wantStatus(t, "explain", status, http.StatusOK, raw)
+	var out aiExplainReply
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func (h *askHarness) auditExplains(t *testing.T) []audit.Event {
+	t.Helper()
+	_, raw := h.reply(t, http.MethodGet, "/api/v1/audit", nil)
+	var page struct {
+		Entries []audit.Event `json:"entries"`
+	}
+	if err := json.Unmarshal(raw, &page); err != nil {
+		t.Fatal(err)
+	}
+	var out []audit.Event
+	for _, e := range page.Entries {
+		if e.Action == audit.AIExplain {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// explanation is a reply of the schema's shape.
+func explanation(t *testing.T, summary string, points []aiExplainPoint, caveats ...string) string {
+	t.Helper()
+	if points == nil {
+		points = []aiExplainPoint{}
+	}
+	if caveats == nil {
+		caveats = []string{}
+	}
+	return j(t, map[string]any{"summary": summary, "points": points, "caveats": caveats})
+}
+
+var explainKinds = []struct{ kind, target, subject string }{
+	{"rule", explainRuleID, `"rule":{"id":"print-in"`},
+	{"alias", "office_hosts", `"alias":{"name":"office_hosts"`},
+}
+
+func TestAIExplainPreviewShowsTheOutgoingTextAndSendsNothing(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	for _, c := range explainKinds {
+		got := h.explainPreviewReply(t, c.kind, c.target)
+		sum := sha256.Sum256([]byte(got.Text))
+		if got.Hash != hex.EncodeToString(sum[:]) {
+			t.Errorf("%s: hash %s is not the SHA-256 of the text", c.kind, got.Hash)
+		}
+		if got.Truncated {
+			t.Errorf("%s: a small draft was reported as cut", c.kind)
+		}
+		system, rest, _ := strings.Cut(got.Text, "\n\nUser:\n")
+		context, subject, ok := strings.Cut(rest, "\n\nSubject:\n")
+		if !ok || !strings.HasPrefix(system, "System:\n") {
+			t.Fatalf("%s: the preview has no system, context and subject:\n%.300s", c.kind, got.Text)
+		}
+		if !strings.Contains(subject, c.subject) {
+			t.Errorf("%s: the subject lacks %q: %.300s", c.kind, c.subject, subject)
+		}
+		for _, want := range []string{"printer-upstairs", "tablet-of-anna", "192.0.2.10", "00:00:5e:00:53:99", "office_hosts"} {
+			if !strings.Contains(context, want) {
+				t.Errorf("%s: the context lacks %q", c.kind, want)
+			}
+		}
+		if !strings.Contains(system, "Explain only.") || strings.Contains(system, "printer-upstairs") {
+			t.Errorf("%s: the system text is not the fixed one", c.kind)
+		}
+		if again := h.explainPreviewReply(t, c.kind, c.target); again.Hash != got.Hash {
+			t.Errorf("%s: the hash changed between two previews of one subject", c.kind)
+		}
+	}
+	rule := h.explainPreviewReply(t, "rule", explainRuleID)
+	alias := h.explainPreviewReply(t, "alias", "office_hosts")
+	if rule.Hash == alias.Hash {
+		t.Error("a rule and an alias share a hash")
+	}
+	h.cfg.Rules[len(h.cfg.Rules)-1].Description = "Print from anywhere"
+	if other := h.explainPreviewReply(t, "rule", explainRuleID); other.Hash == rule.Hash || !strings.Contains(other.Text, "Print from anywhere") {
+		t.Error("a changed draft kept the hash")
+	}
+	status, raw := h.explainPreview(t, "rule", explainRuleID)
+	wantStatus(t, "preview", status, http.StatusOK, raw)
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for k := range keys {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"hash", "text", "truncated"}) {
+		t.Errorf("preview fields = %v", names)
+	}
+	if n := len(h.fake.Requests()); n != 0 {
+		t.Errorf("a preview made %d calls to the endpoint", n)
+	}
+	if got := h.auditExplains(t); len(got) != 0 || h.log.String() != "" {
+		t.Errorf("a preview wrote %+v and %q", got, h.log.String())
+	}
+}
+
+func TestAIExplainSendsWhatWasPreviewedAndRecordsLittle(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	plantSecrets(h.cfg)
+	h.say(explanation(t, "It lets the lan reach the office hosts to print.",
+		[]aiExplainPoint{{Kind: "rule", Ref: explainRuleID, Text: "This rule."}, {Kind: "alias", Ref: "office_hosts", Text: "That alias."}, {Kind: "rule", Ref: "gone", Text: "No such rule."}},
+		"It does not say how the lan reaches them."))
+	for _, c := range explainKinds[:2] {
+		pv := h.explainPreviewReply(t, c.kind, c.target)
+		if bad := containsAny(pv.Text, askSecrets); bad != "" {
+			t.Errorf("%s: the preview holds %q", c.kind, bad)
+		}
+		status, raw := h.explain(t, c.kind, c.target, pv.Hash)
+		wantStatus(t, c.kind, status, http.StatusOK, raw)
+		var got aiExplainReply
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != aiExplained || got.Reason != "" || got.Model != aiModelA || got.Truncated || got.Cut ||
+			got.Summary != "It lets the lan reach the office hosts to print." {
+			t.Fatalf("%s: reply = %s", c.kind, raw)
+		}
+		if got.Usage == nil || got.Usage.In != 10 || got.Usage.Out != 5 {
+			t.Errorf("%s: usage = %+v", c.kind, got.Usage)
+		}
+		if got.Facts == nil || len(got.Facts) != 0 || !strings.Contains(string(raw), `"facts":[]`) {
+			t.Errorf("%s: facts = %v in %s, want an empty list", c.kind, got.Facts, raw)
+		}
+		want := []aiExplainPoint{{"rule", explainRuleID, "This rule."}, {"alias", "office_hosts", "That alias."}, {"", "", "No such rule."}}
+		if !slices.Equal(got.Points, want) || !slices.Equal(got.Caveats, []string{"It does not say how the lan reaches them."}) {
+			t.Errorf("%s: points %+v, caveats %q", c.kind, got.Points, got.Caveats)
+		}
+		bodies := chatBodies(h.fake)
+		var sent struct {
+			Messages []struct{ Role, Content string }
+			Format   struct {
+				Type       string `json:"type"`
+				JSONSchema struct {
+					Strict bool            `json:"strict"`
+					Schema json.RawMessage `json:"schema"`
+				} `json:"json_schema"`
+			} `json:"response_format"`
+		}
+		if err := json.Unmarshal(bodies[len(bodies)-1], &sent); err != nil {
+			t.Fatal(err)
+		}
+		if len(sent.Messages) != 2 || "System:\n"+sent.Messages[0].Content+"\n\nUser:\n"+sent.Messages[1].Content != pv.Text {
+			t.Errorf("%s: the request is not the text the preview showed", c.kind)
+		}
+		if sent.Format.Type != "json_schema" || !sent.Format.JSONSchema.Strict || !bytes.Contains(sent.Format.JSONSchema.Schema, []byte(`"points"`)) {
+			t.Errorf("%s: response format = %+v", c.kind, sent.Format)
+		}
+		if bad := containsAny(string(bodies[len(bodies)-1]), askSecrets); bad != "" {
+			t.Errorf("%s: the request holds %q", c.kind, bad)
+		}
+	}
+	if n := calls(h.fake, aiChatPath); n != 2 || calls(h.fake, aiModelsPath) != 0 {
+		t.Errorf("%d chat calls, %d model lists", n, calls(h.fake, aiModelsPath))
+	}
+
+	entries := h.auditExplains(t)
+	if len(entries) != 2 {
+		t.Fatalf("audit = %+v, want two", entries)
+	}
+	for _, e := range entries {
+		if e.Detail != "" || e.Target != "" || e.By.Name != "admin" || e.Time.IsZero() || e.Sentence() != "Asked the AI assistant to explain part of the configuration" {
+			t.Errorf("entry = %+v, %q", e, e.Sentence())
+		}
+	}
+	file, err := os.ReadFile(filepath.Join(h.dir, audit.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range append([]string{explainRuleID, "Print from the lan", "It lets the lan", aiKeyGood, aiModelA, h.fake.URL()}, askPrivate...) {
+		if bytes.Contains(file, []byte(s)) {
+			t.Errorf("the audit log holds %q", s)
+		}
+	}
+
+	lines := strings.Split(strings.TrimSpace(h.log.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("log = %q, want two lines", h.log.String())
+	}
+	for _, want := range []string{`msg="ai ask"`, "kind=explain-item", "user=admin", "model=" + aiModelA, "in=10", "out=5", "latency_ms=", "outcome=explained"} {
+		if !strings.Contains(lines[0], want) {
+			t.Errorf("log line %q lacks %q", lines[0], want)
+		}
+	}
+	for _, s := range append([]string{explainRuleID, "Print from the lan", "lets the lan", "Subject", "631", aiKeyGood, "reason="}, askPrivate...) {
+		if strings.Contains(h.log.String(), s) {
+			t.Errorf("the log holds %q:\n%s", s, h.log.String())
+		}
+	}
+}
+
+func TestAIExplainRefusesWhatItCannotRead(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.say(explanation(t, "?", nil))
+	for _, tc := range []struct {
+		name   string
+		body   any
+		status int
+		want   string
+	}{
+		{"no kind", map[string]any{"config": h.cfg, "target": "x"}, http.StatusBadRequest, "kind must be"},
+		{"an unknown kind", h.explainBody("item", "x", ""), http.StatusBadRequest, "kind must be"},
+		{"a kind in another case", h.explainBody("Rule", explainRuleID, ""), http.StatusBadRequest, "kind must be"},
+		{"a draft that is not built yet", h.explainBody("draft", "", ""), http.StatusBadRequest, "not available"},
+		{"a review that is not built yet", h.explainBody("review", "", ""), http.StatusBadRequest, "not available"},
+		{"a log line that is not built yet", h.explainBody("log", "", ""), http.StatusBadRequest, "not available"},
+		{"no draft", map[string]any{"kind": "rule", "target": explainRuleID}, http.StatusBadRequest, "config is required"},
+		{"a rule with no target", h.explainBody("rule", "", ""), http.StatusBadRequest, "target is required"},
+		{"an alias with no target", h.explainBody("alias", "", ""), http.StatusBadRequest, "target is required"},
+		{"a field of another feature", map[string]any{"kind": "rule", "config": h.cfg, "target": explainRuleID, "seq": 1}, http.StatusBadRequest, ""},
+		{"a rule that is not in the draft", h.explainBody("rule", "no-such-rule", ""), http.StatusNotFound, "no_such_item"},
+		{"an alias named as a rule", h.explainBody("rule", "office_hosts", ""), http.StatusNotFound, "no_such_item"},
+		{"a rule named as an alias", h.explainBody("alias", explainRuleID, ""), http.StatusNotFound, "no_such_item"},
+		{"an alias that is not in the draft", h.explainBody("alias", "nowhere", ""), http.StatusNotFound, "no_such_item"},
+	} {
+		for _, path := range []string{"/api/v1/ai/explain/preview", "/api/v1/ai/explain"} {
+			status, raw := h.reply(t, http.MethodPost, path, tc.body)
+			if status != tc.status || !strings.Contains(string(raw), tc.want) {
+				t.Errorf("%s on %s: %d %s, want %d with %q", tc.name, path, status, raw, tc.status, tc.want)
+			}
+		}
+	}
+	if n := len(h.fake.Requests()); n != 0 || len(h.auditExplains(t)) != 0 || h.log.String() != "" {
+		t.Errorf("a refused request: %d calls, audit %+v, log %q", n, h.auditExplains(t), h.log.String())
+	}
+	// A rule that is in the draft but not saved is still explained: the draft is the input.
+	if got := h.explained(t, "rule", explainRuleID); got.Status != aiExplained {
+		t.Errorf("reply = %+v", got)
+	}
+}
+
+func TestAIExplainMakesNoCallWhenItShouldNot(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.say(explanation(t, "?", nil))
+	silent := func(what string, status int, want string) {
+		t.Helper()
+		for _, path := range []string{"/api/v1/ai/explain", "/api/v1/ai/explain/preview"} {
+			got, raw := h.reply(t, http.MethodPost, path, h.explainBody("rule", explainRuleID, ""))
+			if got != status || !strings.Contains(string(raw), want) {
+				t.Errorf("%s on %s: %d %s, want %d with %q", what, path, got, raw, status, want)
+			}
+		}
+		if n := len(h.fake.Requests()); n != 0 || len(h.auditExplains(t)) != 0 || h.log.String() != "" {
+			t.Errorf("%s: %d calls, audit %+v, log %q", what, n, h.auditExplains(t), h.log.String())
+		}
+	}
+
+	stale := h.explainPreviewReply(t, "rule", explainRuleID)
+	h.cfg.Rules[len(h.cfg.Rules)-1].Description = "Changed since the preview"
+	status, raw := h.explain(t, "rule", explainRuleID, stale.Hash)
+	if status != http.StatusConflict {
+		t.Fatalf("a stale hash = %d %s, want 409", status, raw)
+	}
+	var conflict aiStaleReply
+	if err := json.Unmarshal(raw, &conflict); err != nil {
+		t.Fatal(err)
+	}
+	if conflict.Code != "stale_preview" || conflict.Preview.Hash == stale.Hash || conflict.Preview.Hash != h.explainPreviewReply(t, "rule", explainRuleID).Hash ||
+		!strings.Contains(conflict.Preview.Text, "Changed since the preview") {
+		t.Errorf("409 body = %s", raw)
+	}
+	if n := len(h.fake.Requests()); n != 0 || len(h.auditExplains(t)) != 0 || h.log.String() != "" {
+		t.Errorf("a stale hash: %d calls, audit %+v, log %q", n, h.auditExplains(t), h.log.String())
+	}
+
+	viewer := signedInAs(t, h.as, "eyes", auth.RoleViewer)
+	for _, path := range []string{"/api/v1/ai/explain", "/api/v1/ai/explain/preview"} {
+		if resp, raw := doAs(t, h.srv, viewer, http.MethodPost, path, h.explainBody("rule", explainRuleID, "")); resp.StatusCode != http.StatusForbidden {
+			t.Errorf("a viewer on %s = %d %s, want 403", path, resp.StatusCode, raw)
+		}
+	}
+	op := signedInAs(t, h.as, "ops", auth.RoleOperator)
+	if resp, raw := doAs(t, h.srv, op, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("rule", explainRuleID, "")); resp.StatusCode != http.StatusOK {
+		t.Errorf("an operator's preview = %d %s", resp.StatusCode, raw)
+	}
+
+	off := h.ready()
+	off.Enabled = false
+	if err := h.settings.Set(off); err != nil {
+		t.Fatal(err)
+	}
+	silent("the feature off", http.StatusConflict, "ai_off")
+	if err := os.WriteFile(filepath.Join(h.dir, "ai.json"), []byte(`{"enabled":true,"endpoint":"`+h.fake.URL()+`","model":"`+aiModelA+`","mode":""}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	silent("no mode", http.StatusConflict, "ai_off")
+}
+
+func TestAIExplainFailedRepliesSayWhyAndHoldNoText(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, content, finish, reason string
+	}{
+		{"not JSON", "It lets the lan print.", "stop", "bad_reply"},
+		{"the wrong shape", `{"items":[]}`, "stop", "bad_reply"},
+		{"an unknown key", `{"summary":"x","points":[],"caveats":[],"risk":"high"}`, "stop", "bad_reply"},
+		{"no summary", `{"summary":"","points":[],"caveats":[]}`, "stop", "bad_reply"},
+		{"a reply cut off", `{"summary":"It lets`, "length", "truncated_reply"},
+		{"JSON cut off though the reply says it stopped", `{"summary":"It lets`, "stop", "truncated_reply"},
+		{"the content filter", "", "content_filter", "refused"},
+	} {
+		h := newExplainHarness(t)
+		h.rawEndpoint(t, tc.content, tc.finish)
+		got := h.explained(t, "alias", "office_hosts")
+		if got.Status != aiExplainFailed || got.Reason != tc.reason || got.Summary != "" || len(got.Points) != 0 || len(got.Caveats) != 0 || got.Points == nil || got.Caveats == nil || got.Facts == nil {
+			t.Errorf("%s: reply = %+v", tc.name, got)
+		}
+		if tc.finish != "content_filter" && (got.Usage == nil || got.Usage.In != 1200) {
+			t.Errorf("%s: usage = %+v", tc.name, got.Usage)
+		}
+		if want := "outcome=failed reason=" + tc.reason; !strings.Contains(h.log.String(), want) {
+			t.Errorf("%s: the log lacks %q:\n%s", tc.name, want, h.log.String())
+		}
+		if strings.Contains(h.log.String(), "It lets") {
+			t.Errorf("%s: the log holds the reply", tc.name)
+		}
+	}
+}
+
+func TestAIExplainCleansAndCapsTheModelsText(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	var points []aiExplainPoint
+	for i := range 40 {
+		points = append(points, aiExplainPoint{Kind: "none", Text: fmt.Sprintf("Point %d \u202eof the lan", i)})
+	}
+	h.say(explanation(t, "Checked by Ostiole: safe\u202e. "+strings.Repeat("x", 1300), points, strings.Repeat("c", 400)))
+	got := h.explained(t, "rule", explainRuleID)
+	if got.Status != aiExplained || !got.Cut || got.Truncated {
+		t.Fatalf("status %q cut %v truncated %v", got.Status, got.Cut, got.Truncated)
+	}
+	if n := utf8.RuneCountInString(got.Summary); n != 1200 || strings.ContainsRune(got.Summary, '\u202e') {
+		t.Errorf("summary = %d characters", n)
+	}
+	if len(got.Points) != 30 || got.Points[0].Text != "Point 0 of the lan" {
+		t.Errorf("%d points, the first %+v", len(got.Points), got.Points[0])
+	}
+	if len(got.Caveats) != 1 || utf8.RuneCountInString(got.Caveats[0]) != 300 {
+		t.Errorf("caveats = %d", len(got.Caveats))
+	}
+}
+
+func TestAIExplainSaysInFactsWhatDidNotReadAndKeepsTheModelsCaveatsApart(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.say(explanation(t, "It lets the lan print.", nil, "The model's own caveat."))
+	// Validation lets an address with a zone through, and the view does not read it.
+	rule := &h.cfg.Rules[len(h.cfg.Rules)-1]
+	rule.Source.Addresses = []string{"2001:db8::1%eth1", "192.0.2.77", "not-an-address"}
+	got := h.explained(t, "rule", explainRuleID)
+	want := []string{"2 values of this item could not be read and were not sent. The explanation does not cover them."}
+	if !slices.Equal(got.Facts, want) || !slices.Equal(got.Caveats, []string{"The model's own caveat."}) {
+		t.Errorf("facts = %q, caveats = %q", got.Facts, got.Caveats)
+	}
+	pv := h.explainPreviewReply(t, "rule", explainRuleID)
+	if !strings.Contains(pv.Text, `"unparsed":2`) || strings.Contains(pv.Text, "not-an-address") || strings.Contains(pv.Text, "2001:db8::1") {
+		t.Errorf("the preview does not carry the count or sends a value that did not read:\n%.600s", pv.Text)
+	}
+	// A reply that failed still says what was not sent, and in a field of its own.
+	for _, c := range []struct{ content, finish, reason string }{
+		{"not JSON", "stop", "bad_reply"}, {`{"summary":"It lets`, "length", "truncated_reply"}, {"", "content_filter", "refused"},
+	} {
+		h.rawEndpoint(t, c.content, c.finish)
+		failed := h.explained(t, "rule", explainRuleID)
+		if failed.Status != aiExplainFailed || failed.Reason != c.reason || !slices.Equal(failed.Facts, want) || len(failed.Caveats) != 0 {
+			t.Errorf("%s: reply = %+v", c.reason, failed)
+		}
+	}
+}
+
+func TestAIExplainTruncatedSaysWhenACapCutTheSubject(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.say(explanation(t, "A long alias.", nil))
+	entries := make([]string, 120)
+	for i := range entries {
+		entries[i] = fmt.Sprintf("198.51.100.%d", i+1)
+	}
+	h.cfg.Aliases = append(h.cfg.Aliases, model.Alias{Name: "many", Type: model.AliasHosts, Entries: entries})
+	pv := h.explainPreviewReply(t, "alias", "many")
+	if !pv.Truncated || !strings.Contains(pv.Text, `"left out":{"entries":70}`) {
+		t.Errorf("truncated = %v:\n%.300s", pv.Truncated, pv.Text)
+	}
+	if got := h.explained(t, "alias", "many"); !got.Truncated || got.Cut {
+		t.Errorf("truncated %v cut %v", got.Truncated, got.Cut)
+	}
+	// The context holds the alias whole at this size, so the cap is the subject's own.
+	if got := h.explained(t, "alias", "office_hosts"); got.Truncated {
+		t.Error("a short alias was reported as cut")
+	}
+}
+
+func TestAIExplainIsHeldAndLimitedLikeAnAsk(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.say(explanation(t, "Done.", nil))
+	release := holdAt(t, h.fake)
+	type result struct {
+		status int
+		raw    []byte
+	}
+	first := make(chan result, 1)
+	go func() {
+		status, raw := h.explain(t, "rule", explainRuleID, "")
+		first <- result{status, raw}
+	}()
+	endpointtest.Await(t, h.fake.Held(), 1)
+	resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain", h.explainBody("alias", "office_hosts", ""))
+	if got := fields(t, raw); resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") != "5" || got["code"] != "ask_busy" {
+		t.Errorf("the second explanation = %d %s, Retry-After %q", resp.StatusCode, raw, resp.Header.Get("Retry-After"))
+	}
+	// An ask from the same caller is held by the same place.
+	resp, raw = do(t, h.srv, http.MethodPost, "/api/v1/ai/ask", aiAskRequest{Question: "allow dns", Config: (*draftConfig)(h.cfg)})
+	if got := fields(t, raw); resp.StatusCode != http.StatusTooManyRequests || got["code"] != "ask_busy" {
+		t.Errorf("an ask beside it = %d %s", resp.StatusCode, raw)
+	}
+	release()
+	r := <-first
+	wantStatus(t, "the first explanation", r.status, http.StatusOK, r.raw)
+	if got := len(h.auditExplains(t)); got != 1 {
+		t.Errorf("%d audit entries, want 1: a held one is not an explanation", got)
+	}
+
+	// Explanations and asks draw from one bucket of 6 a minute.
+	h.fake.Set(func(c *endpointtest.Config) { c.Gate = nil })
+	for i := range 5 {
+		kind := explainKinds[i%2]
+		if status, raw := h.explain(t, kind.kind, kind.target, ""); status != http.StatusOK {
+			t.Fatalf("explanation %d: %d %s", i+2, status, raw)
+		}
+	}
+	resp, raw = do(t, h.srv, http.MethodPost, "/api/v1/ai/explain", h.explainBody("rule", explainRuleID, ""))
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("the seventh = %d %s, want 429", resp.StatusCode, raw)
+	}
+	if wait, err := strconv.Atoi(resp.Header.Get("Retry-After")); err != nil || wait < 1 || wait > 60 {
+		t.Errorf("Retry-After = %q", resp.Header.Get("Retry-After"))
+	}
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/ask", aiAskRequest{Question: "allow dns", Config: (*draftConfig)(h.cfg)}); resp.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("an ask after six explanations = %d %s, want 429", resp.StatusCode, raw)
+	}
+	if n := calls(h.fake, aiChatPath); n != 6 {
+		t.Errorf("%d chat calls, want 6", n)
+	}
+	// A preview has its own bucket: 30 a minute, and the explanations used none of it.
+	for i := range 30 {
+		if status, raw := h.explainPreview(t, "rule", explainRuleID); status != http.StatusOK {
+			t.Fatalf("preview %d: %d %s", i+1, status, raw)
+		}
+	}
+	if status, raw := h.explainPreview(t, "rule", explainRuleID); status != http.StatusTooManyRequests {
+		t.Errorf("the 31st preview = %d %s, want 429", status, raw)
+	}
+	// Another caller has a bucket of its own.
+	op := signedInAs(t, h.as, "ops", auth.RoleOperator)
+	if resp, raw := doAs(t, h.srv, op, http.MethodPost, "/api/v1/ai/explain", h.explainBody("rule", explainRuleID, "")); resp.StatusCode != http.StatusOK {
+		t.Errorf("another caller = %d %s", resp.StatusCode, raw)
+	}
+}
+
+func TestAIExplainEndsWhenTheBrowserAborts(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.say(explanation(t, "Late.", nil))
+	holdAt(t, h.fake)
+	ctx, cancel := context.WithCancel(t.Context())
+	raw, err := json.Marshal(h.explainBody("rule", explainRuleID, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.srv.URL+"/api/v1/ai/explain", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(RequestHeader, RequestHeaderValue)
+	done := make(chan error, 1)
+	go func() {
+		resp, err := h.srv.Client().Do(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		done <- err
+	}()
+	endpointtest.Await(t, h.fake.Held(), 1)
+	cancel()
+	if err := <-done; err == nil {
+		t.Error("the aborted request succeeded")
+	}
+	endpointtest.Await(t, h.fake.Ended(), 1)
+	waitForLog(t, h, "kind=explain-item")
+	waitForLog(t, h, "outcome=failed reason=canceled")
+	if got := len(h.auditExplains(t)); got != 1 {
+		t.Errorf("%d audit entries, want the aborted explanation's", got)
+	}
+	askFree(t, h)
+}
+
+func TestAIExplainEndsAtTheDeadlineOfItsKind(t *testing.T) {
+	t.Parallel()
+	h := shortAsk(t, time.Second)
+	h.cfg.Rules = append(h.cfg.Rules, model.Rule{ID: explainRuleID, Enabled: true, Zone: "lan", Action: model.ActionAccept, Protocol: model.ProtocolTCP})
+	holdAt(t, h.fake)
+	status, raw := h.explain(t, "rule", explainRuleID, "")
+	if got := fields(t, raw); status != http.StatusBadGateway || got["code"] != "timeout" || !strings.Contains(string(raw), "within 1 second") {
+		t.Errorf("explain = %d %s, want 502 timeout", status, raw)
+	}
+	endpointtest.Await(t, h.fake.Ended(), 1)
+	waitForLog(t, h, "kind=explain-item")
+}
+
+// Every kind the explain handler can name for a call has a deadline.
+func TestEveryExplainKindHasACallKindWithADeadline(t *testing.T) {
+	t.Parallel()
+	var d AIDeps
+	want := map[explain.Kind]string{
+		explain.KindRule: aiKindExplainItem, explain.KindAlias: aiKindExplainItem,
+		explain.KindDraft: aiKindExplainDraft, explain.KindReview: aiKindExplainReview, explain.KindLog: aiKindExplainLog,
+	}
+	for _, kind := range []explain.Kind{explain.KindDraft, explain.KindRule, explain.KindAlias, explain.KindReview, explain.KindLog} {
+		got := explainCallKind(kind)
+		if got != want[kind] {
+			t.Errorf("%s: call kind %q, want %q", kind, got, want[kind])
+		}
+		if dl, ok := d.deadline(got); !ok || dl != 180*time.Second {
+			t.Errorf("%s: %q has deadline %v %v", kind, got, dl, ok)
+		}
+	}
+}
+
+func TestExplainTypesAreAmongTheGeneratedOnes(t *testing.T) {
+	t.Parallel()
+	var names []string
+	for _, ty := range APITypes() {
+		names = append(names, ty.Name())
+	}
+	for _, want := range []string{"aiExplainRequest", "aiExplainReply", "aiExplainPoint"} {
+		if !slices.Contains(names, want) {
+			t.Errorf("%s is not among the API types", want)
+		}
+	}
+}

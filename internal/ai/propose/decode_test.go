@@ -376,3 +376,33 @@ func TestTidy(t *testing.T) {
 		t.Errorf("multiline with carriage returns = %q", got)
 	}
 }
+
+func TestCleanNeverShortens(t *testing.T) {
+	long := strings.Repeat("x", maxText*3)
+	if got := Clean(long, false); got != long {
+		t.Errorf("Clean cut a %d character text to %d", len(long), len(got))
+	}
+	if got := tidy(long, false); len([]rune(got)) != maxText {
+		t.Errorf("tidy kept %d characters, want %d", len([]rune(got)), maxText)
+	}
+	for _, c := range []struct {
+		in        string
+		multiline bool
+		want      string
+	}{
+		{" a\u202eb\x00c\u200bd ", false, "abcd"},
+		{"one\ntwo\tthree", false, "one two three"},
+		{"one\ntwo\tthree", true, "one\ntwo three"},
+		{"bad\xffbytes\u2028\u2029", true, "badbytes"},
+		{"allow\rall", false, "allow all"},
+		{"one\r\ntwo\rthree", true, "one\ntwo three"},
+		{"one\r\ntwo", false, "one two"},
+	} {
+		if got := Clean(c.in, c.multiline); got != c.want {
+			t.Errorf("Clean(%q, %v) = %q, want %q", c.in, c.multiline, got, c.want)
+		}
+		if got, want := tidy(c.in, c.multiline), Clean(c.in, c.multiline); got != want {
+			t.Errorf("tidy(%q, %v) = %q, Clean gives %q", c.in, c.multiline, got, want)
+		}
+	}
+}

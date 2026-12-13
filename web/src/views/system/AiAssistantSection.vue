@@ -407,7 +407,7 @@ const removeEndpointText = computed(() => {
 <template>
   <SectionCard
     title="AI Assistant"
-    intro="Drafts firewall entries from a question, and keeps the saved key when switched off."
+    intro="Drafts firewall entries from a question, explains rules, and keeps the saved key when switched off."
   >
     <template #actions>
       <ToggleRow
@@ -434,6 +434,10 @@ const removeEndpointText = computed(() => {
         what will be sent” shows the exact text first. Whoever runs the endpoint can store and read
         what is sent. The endpoint sees this router's public address, and a key is billed by its
         provider.
+      </p>
+      <p class="max-w-3xl">
+        Explain on a rule or an alias sends the same configuration and device list, with that rule
+        or that alias.
       </p>
       <ErrorLine v-if="failure">{{ failure }}</ErrorLine>
       <p v-if="!ai.settings && !load.error.value" class="text-ink-muted">Reading…</p>

@@ -1,0 +1,1 @@
+{"rule":{"id":"lan-print","description":"Print from the lan","enabled":true,"zone":"lan","action":"accept","protocol":"tcp","source":{},"destination":{"alias":"printers","ports":["631","9100"]}}}

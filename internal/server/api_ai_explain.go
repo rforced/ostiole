@@ -1,0 +1,182 @@
+package server
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"net/http"
+
+	"ostiole/internal/ai/endpoint"
+	"ostiole/internal/ai/explain"
+	"ostiole/internal/ai/propose"
+	"ostiole/internal/audit"
+	"ostiole/internal/model"
+)
+
+func (a *api) registerAIExplain(mux *router) {
+	mux.HandleFunc("POST /api/v1/ai/explain/preview", a.write(a.needAI(a.aiExplainPreview)))
+	mux.HandleFunc("POST /api/v1/ai/explain", a.write(a.needAI(a.aiExplain)))
+}
+
+// explainCallKind is the kind of aiCall that serves an explanation of kind:
+// its deadline and the kind in the daemon's log.
+func explainCallKind(kind explain.Kind) string {
+	switch kind {
+	case explain.KindDraft:
+		return aiKindExplainDraft
+	case explain.KindReview:
+		return aiKindExplainReview
+	case explain.KindLog:
+		return aiKindExplainLog
+	}
+	return aiKindExplainItem
+}
+
+// explainPlan is one explanation as it would go out: the two messages, the
+// text and hash the preview shows, the facts the answer carries and the draft
+// the reply's references are read against.
+type explainPlan struct {
+	cfg          *model.Config
+	system, user string
+	facts        []string
+	preview      aiPreviewReply
+}
+
+// explainRequest reads the body and refuses what no setting could change: a
+// kind that is not one, one that is not built, a body with no draft, and a
+// target that is missing.
+func explainRequest(r *http.Request) (aiExplainRequest, explain.Kind, error) {
+	var req aiExplainRequest
+	if err := decodeJSON(r, &req); err != nil {
+		return req, "", err
+	}
+	kind, ok := explain.ParseKind(req.Kind)
+	if !ok {
+		return req, "", &badRequest{errors.New("kind must be draft, rule, alias, review or log")}
+	}
+	switch kind {
+	case explain.KindRule, explain.KindAlias:
+	default:
+		return req, "", &badRequest{errors.New("this kind of explanation is not available")}
+	}
+	if req.Config == nil {
+		return req, "", &badRequest{errors.New("config is required")}
+	}
+	if req.Target == "" {
+		return req, "", &badRequest{errors.New("target is required")}
+	}
+	return req, kind, nil
+}
+
+// planExplain builds the context, the subject and the text that would go out
+// in the request shape mode. The same draft, devices, target and mode give the
+// same text, which is what the hash relies on. It never reads the settings, so
+// the text and the request shape of one call come from one snapshot.
+func (a *api) planExplain(kind explain.Kind, req aiExplainRequest, mode endpoint.Mode) (*explainPlan, error) {
+	cfg := req.Config.config()
+	sub, ok := explain.Item(kind, propose.View(cfg, nil), req.Target)
+	if !ok {
+		return nil, &aiRefusal{status: http.StatusNotFound, code: "no_such_item", msg: "the draft has no such " + string(kind)}
+	}
+	context, _, truncated := propose.Context(cfg, a.aiDevices())
+	system, user := explain.Prompt(kind, context, sub.Text, mode)
+	outgoing := "System:\n" + system + "\n\nUser:\n" + user
+	sum := sha256.Sum256([]byte(outgoing))
+	return &explainPlan{cfg: cfg, system: system, user: user, facts: sub.Facts, preview: aiPreviewReply{
+		Text: outgoing, Hash: hex.EncodeToString(sum[:]), Truncated: truncated || sub.Truncated,
+	}}, nil
+}
+
+// aiExplainPreview sends nothing.
+func (a *api) aiExplainPreview(w http.ResponseWriter, r *http.Request) error {
+	req, kind, err := explainRequest(r)
+	if err != nil {
+		return err
+	}
+	s := a.assistant.Store.Get()
+	if refusal := aiReady(s); refusal != nil {
+		return refusal
+	}
+	if err := a.limits.take("preview", a.limiterKey(r)); err != nil {
+		return err
+	}
+	plan, err := a.planExplain(kind, req, s.Mode)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, plan.preview)
+	return nil
+}
+
+// aiExplain sends the draft and the subject to the model and answers with its
+// explanation, cleaned and capped, or why there is none. It calls the endpoint
+// only for the assistant on with an endpoint, a model and a probed mode saved,
+// after every local check, and makes one call in the stored mode.
+func (a *api) aiExplain(w http.ResponseWriter, r *http.Request) error {
+	req, kind, err := explainRequest(r)
+	if err != nil {
+		return err
+	}
+	var plan *explainPlan
+	reply, log, err := a.aiCall(r.Context(), aiJob{
+		kind: explainCallKind(kind),
+		who:  a.limiterKey(r),
+		user: a.actor(r).Name,
+		plan: func(mode endpoint.Mode) (string, string, string, error) {
+			p, err := a.planExplain(kind, req, mode)
+			if err != nil {
+				return "", "", "", err
+			}
+			plan = p
+			return p.system, p.user, p.preview.Hash, nil
+		},
+		schema:      explain.Schema(kind),
+		previewHash: req.PreviewHash,
+		stale: func() any {
+			return aiStaleReply{
+				Error:   "what would be sent has changed since the preview",
+				Code:    "stale_preview",
+				Preview: plan.preview,
+			}
+		},
+		audit: func() { a.record(r, audit.AIExplain, "", "") },
+	})
+	if stale, ok := errors.AsType[*aiStale](err); ok {
+		writeJSON(w, http.StatusConflict, stale.Body)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer log.write(r.Context(), a.assistant.Log)
+	out := aiExplainReply{
+		Model: log.model, Truncated: plan.preview.Truncated, Usage: &aiUsage{In: reply.Usage.In, Out: reply.Usage.Out},
+		Facts: append([]string{}, plan.facts...), Points: []aiExplainPoint{}, Caveats: []string{},
+	}
+	finish := func(status aiExplainStatus, reason string) error {
+		out.Status, out.Reason = status, reason
+		log.outcome, log.reason = string(status), reason
+		writeJSON(w, http.StatusOK, out)
+		return nil
+	}
+	switch {
+	case reply.Refused:
+		return finish(aiExplainFailed, "refused")
+	case reply.Truncated:
+		return finish(aiExplainFailed, string(propose.ReasonTruncated))
+	}
+	ex, err := explain.Decode(kind, []byte(reply.Text), plan.cfg)
+	if err != nil {
+		reason := propose.ReasonBadReply
+		if errors.Is(err, explain.ErrTruncated) {
+			reason = propose.ReasonTruncated
+		}
+		return finish(aiExplainFailed, string(reason))
+	}
+	out.Summary, out.Cut = ex.Summary, ex.Cut
+	for _, p := range ex.Points {
+		out.Points = append(out.Points, aiExplainPoint{Kind: p.Kind, Ref: p.Ref, Text: p.Text})
+	}
+	out.Caveats = append(out.Caveats, ex.Caveats...)
+	return finish(aiExplained, "")
+}

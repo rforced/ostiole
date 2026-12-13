@@ -113,6 +113,7 @@ const (
 	AISettings        = "ai.settings"        // Detail: AIDetail, never the key
 	AIAsk             = "ai.ask"             // the actor and the time, nothing of the question or the answer
 	ReportSummary     = "report.summary"     // the actor and the time, nothing of the digest or the reply
+	AIExplain         = "ai.explain"         // the actor and the time, no target: nothing of the rule, the draft or the reply
 
 	MFATOTP         = "mfa-totp"
 	MFAClear        = "mfa-clear"
@@ -358,6 +359,8 @@ func (e *Event) Sentence() string {
 		return "Asked the AI assistant"
 	case ReportSummary:
 		return "Asked the AI assistant to summarise a status report"
+	case AIExplain:
+		return "Asked the AI assistant to explain part of the configuration"
 	case MFATOTP:
 		return "Set up an authenticator app"
 	case MFAClear:

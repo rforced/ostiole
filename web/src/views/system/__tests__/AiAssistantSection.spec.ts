@@ -108,6 +108,9 @@ describe('AiAssistantSection', () => {
     expect(card).toContain(
       'Passwords, keys and tokens in their own fields are never sent; anything typed into a description or the question goes as written. Of a list fetched from a URL only the host name is sent.',
     )
+    expect(card).toContain(
+      'Explain on a rule or an alias sends the same configuration and device list, with that rule or that alias.',
+    )
     expect(card).toContain('“Show what will be sent” shows the exact text first.')
     expect(card).toContain('Whoever runs the endpoint can store and read what is sent.')
     expect(card).toContain(

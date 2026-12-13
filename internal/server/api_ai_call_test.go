@@ -46,9 +46,17 @@ func TestAICallKindsHaveDeadlines(t *testing.T) {
 	var d AIDeps
 	for kind, want := range map[string]time.Duration{
 		"ask": 180 * time.Second, "report": 90 * time.Second, "probe": 120 * time.Second, "list": 30 * time.Second,
+		aiKindExplainDraft: 180 * time.Second, aiKindExplainItem: 180 * time.Second,
+		aiKindExplainReview: 180 * time.Second, aiKindExplainLog: 180 * time.Second,
 	} {
 		if got, ok := d.deadline(kind); !ok || got != want || d.timeout(kind) != want {
 			t.Errorf("%s: %v %v, want %v", kind, got, ok, want)
+		}
+	}
+	short := AIDeps{askTimeout: time.Second}
+	for _, kind := range []string{aiKindExplainDraft, aiKindExplainItem, aiKindExplainReview, aiKindExplainLog} {
+		if got, _ := short.deadline(kind); got != time.Second {
+			t.Errorf("%s ignores the ask deadline a test sets: %v", kind, got)
 		}
 	}
 	if got, ok := d.deadline("explain-typo"); ok || d.timeout("explain-typo") != 0 || got != 0 {

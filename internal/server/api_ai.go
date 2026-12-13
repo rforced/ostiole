@@ -31,6 +31,15 @@ const (
 	aiListTimeout   = 30 * time.Second
 )
 
+// The kinds of the explain calls. They are the kind of an aiJob, the name of
+// the call in the daemon log, and each has the ask deadline.
+const (
+	aiKindExplainDraft  = "explain-draft"
+	aiKindExplainItem   = "explain-item"
+	aiKindExplainReview = "explain-review"
+	aiKindExplainLog    = "explain-log"
+)
+
 // AIDeps are what the AI rule assistant needs. Without a store and a model
 // cache its endpoints answer 503.
 type AIDeps struct {
@@ -54,6 +63,8 @@ type AIDeps struct {
 func (d AIDeps) deadline(kind string) (time.Duration, bool) {
 	switch kind {
 	case "ask":
+		return durationOr(d.askTimeout, aiAskTimeout), true
+	case aiKindExplainDraft, aiKindExplainItem, aiKindExplainReview, aiKindExplainLog:
 		return durationOr(d.askTimeout, aiAskTimeout), true
 	case "report":
 		return durationOr(d.reportTimeout, aiReportTimeout), true

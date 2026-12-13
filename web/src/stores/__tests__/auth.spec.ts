@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api, type Session } from '@/lib/api'
 import * as webauthn from '@/lib/webauthn'
 import { useAiStore } from '@/stores/ai'
+import { useAiExplainStore } from '@/stores/aiExplain'
 import { ADMIN_ONLY, adminOnly, useAuthStore } from '@/stores/auth'
 
 vi.mock('@/lib/api', () => ({
@@ -191,6 +192,26 @@ describe('ending a session', () => {
     auth.invalidate()
     expect(ai.settings).toBeNull()
     expect(ai.models).toBeNull()
+  })
+})
+
+describe('ending a session with explanations kept', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.mocked(api.auth.logout).mockResolvedValue(undefined)
+  })
+
+  it('drops them on sign-out and when the session lapses', async () => {
+    const auth = useAuthStore()
+    const explain = useAiExplainStore()
+    const before = explain.generation
+    await auth.logout()
+    expect(explain.generation).toBeGreaterThan(before)
+
+    const lapsed = explain.generation
+    auth.invalidate()
+    expect(explain.generation).toBeGreaterThan(lapsed)
   })
 })
 

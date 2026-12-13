@@ -21,6 +21,8 @@ import type {
   AiAskReply,
   AiAskRequest,
   AiBasedOnRequest,
+  AiExplainReply,
+  AiExplainRequest,
   AiModelsReply,
   AiPreviewReply,
   AiPreviewRequest,
@@ -767,6 +769,12 @@ export const api = {
     /** Sends the question to the model. A stale previewHash is a 409 whose body holds the new preview. */
     ask: (body: AiAskRequest, signal?: AbortSignal) =>
       request<AiAskReply>('POST', '/ai/ask', body, signal),
+    /** The exact text an explanation would send; it sends nothing. */
+    explainPreview: (body: AiExplainRequest, signal?: AbortSignal) =>
+      request<AiPreviewReply>('POST', '/ai/explain/preview', body, signal),
+    /** Sends the draft and one item to the model. A stale previewHash is a 409 whose body holds the new preview. */
+    explain: (body: AiExplainRequest, signal?: AbortSignal) =>
+      request<AiExplainReply>('POST', '/ai/explain', body, signal),
     /** Writes a backup's AI settings section at once: an uploaded file, or a copy in the bucket. */
     restore: async (
       source: { file: File; passphrase?: string } | { remote: string; passphrase?: string },

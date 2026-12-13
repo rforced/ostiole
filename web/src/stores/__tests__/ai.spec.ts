@@ -6,6 +6,7 @@ import type {
   AiAskReply,
   AiModelsReply,
   AiSettingsReply,
+  AiTestReply,
   Alias,
   Config,
   Rule,
@@ -63,6 +64,228 @@ describe('AI store', () => {
     expect(settings).toHaveBeenCalledTimes(1)
     expect(models).toHaveBeenCalledTimes(1)
     expect(refresh).not.toHaveBeenCalled()
+  })
+
+  it('shares one read of the settings between callers that ask while it is in flight', async () => {
+    let answer: (r: AiSettingsReply) => void = () => {}
+    const read = vi
+      .spyOn(api.ai, 'settings')
+      .mockReturnValueOnce(new Promise((r) => (answer = r)))
+      .mockResolvedValue(reply({ model: 'acme/model-b' }))
+    const store = useAiStore()
+    const first = store.loadSettings()
+    const second = store.loadSettings()
+    answer(reply({ enabled: true, ready: true }))
+    await Promise.all([first, second])
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(store.settings?.ready).toBe(true)
+
+    // Once it is over, the next call reads again.
+    await store.loadSettings()
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(store.settings?.model).toBe('acme/model-b')
+  })
+
+  it('lets every caller of a read that failed see the failure, and the next one try again', async () => {
+    let fail: (e: Error) => void = () => {}
+    const read = vi
+      .spyOn(api.ai, 'settings')
+      .mockReturnValueOnce(new Promise((_, reject) => (fail = reject)))
+      .mockResolvedValue(reply())
+    const store = useAiStore()
+    const first = store.loadSettings()
+    const second = store.loadSettings()
+    fail(new Error('the AI assistant is not available'))
+    await expect(first).rejects.toThrow('not available')
+    await expect(second).rejects.toThrow('not available')
+    expect(store.settings).toBeNull()
+    await store.loadSettings()
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(store.settings).not.toBeNull()
+  })
+
+  it('keeps nothing of a read that a reset overtook, and starts a new read afterwards', async () => {
+    let answer: (r: AiSettingsReply) => void = () => {}
+    const read = vi
+      .spyOn(api.ai, 'settings')
+      .mockReturnValueOnce(new Promise((r) => (answer = r)))
+      .mockResolvedValue(reply({ model: 'acme/model-b' }))
+    const store = useAiStore()
+    const reading = store.loadSettings()
+    store.reset()
+    answer(reply({ enabled: true, ready: true, endpoint: 'https://admin.example.com/v1' }))
+    await reading
+    expect(store.settings).toBeNull()
+
+    // The next session does not join the old read.
+    await store.loadSettings()
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(store.settings?.model).toBe('acme/model-b')
+  })
+
+  it('keeps what a save wrote when an older read answers after it', async () => {
+    let answer: (r: AiSettingsReply) => void = () => {}
+    vi.spyOn(api.ai, 'settings').mockReturnValueOnce(new Promise((r) => (answer = r)))
+    vi.spyOn(api.ai, 'models').mockResolvedValue(list)
+    vi.spyOn(api.ai, 'saveSettings').mockResolvedValue(
+      reply({ enabled: true, ready: true, updated: '2026-12-10T10:00:00Z' }),
+    )
+    const store = useAiStore()
+    const reading = store.loadSettings()
+    await store.save({
+      enabled: true,
+      model: 'acme/model-a',
+      endpoint: 'https://api.example.com/v1',
+    })
+    answer(reply({ enabled: false, updated: '2026-12-10T09:00:00Z' }))
+    await reading
+    expect(store.settings).toMatchObject({ enabled: true, updated: '2026-12-10T10:00:00Z' })
+  })
+
+  it('reads again after a test or a failed call, not from a read that began before it', async () => {
+    const answers: ((r: AiSettingsReply) => void)[] = []
+    const read = vi
+      .spyOn(api.ai, 'settings')
+      .mockImplementation(() => new Promise((r) => answers.push(r)))
+    vi.spyOn(api.ai, 'test').mockResolvedValue({ ok: true })
+    const store = useAiStore()
+    const older = store.loadSettings()
+    const testing = store.test()
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2))
+    answers[1]?.(reply({ mode: 'object' }))
+    await testing
+    answers[0]?.(reply({ mode: 'prompt' }))
+    await older
+    expect(store.settings?.mode).toBe('object')
+
+    vi.spyOn(api.ai, 'refreshModels').mockRejectedValue(new ApiError(502, 'down', [], 'upstream'))
+    const early = store.loadSettings()
+    const failing = store.refreshModels().catch(() => undefined)
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(4))
+    answers[3]?.(reply({ mode: 'schema' }))
+    await failing
+    answers[2]?.(reply({ mode: 'prompt' }))
+    await early
+    expect(store.settings?.mode).toBe('schema')
+  })
+
+  describe('a call that returns after the store was reset', () => {
+    /** A call to the router that answers when the test says. */
+    function pending<T>() {
+      let answer: (r: T) => void = () => {}
+      let fail: (e: Error) => void = () => {}
+      const promise = new Promise<T>((resolve, reject) => {
+        answer = resolve
+        fail = reject
+      })
+      return { promise, answer, fail }
+    }
+
+    it('leaves no settings and starts no read after a save', async () => {
+      const call = pending<AiSettingsReply>()
+      vi.spyOn(api.ai, 'saveSettings').mockReturnValue(call.promise)
+      const settings = vi.spyOn(api.ai, 'settings')
+      const models = vi.spyOn(api.ai, 'models')
+      const store = useAiStore()
+      const saving = store.save({ enabled: true, model: 'acme/model-a' })
+      store.reset()
+      call.answer(reply({ enabled: true, ready: true, endpoint: 'https://admin.example.com/v1' }))
+      await saving
+      expect(store.settings).toBeNull()
+      expect(store.models).toBeNull()
+      expect(settings).not.toHaveBeenCalled()
+      expect(models).not.toHaveBeenCalled()
+    })
+
+    it('leaves no settings and starts no read after a restore', async () => {
+      const call = pending<AiSettingsReply>()
+      vi.spyOn(api.ai, 'restore').mockReturnValue(call.promise)
+      const settings = vi.spyOn(api.ai, 'settings')
+      const models = vi.spyOn(api.ai, 'models')
+      const store = useAiStore()
+      const restoring = store.restore({ remote: 'weekly', passphrase: '' })
+      store.reset()
+      call.answer(reply({ keySet: true }))
+      await restoring
+      expect(store.settings).toBeNull()
+      expect(settings).not.toHaveBeenCalled()
+      expect(models).not.toHaveBeenCalled()
+    })
+
+    it('does not read again for a save that was refused as out of date', async () => {
+      const call = pending<AiSettingsReply>()
+      vi.spyOn(api.ai, 'saveSettings').mockReturnValue(call.promise)
+      const settings = vi.spyOn(api.ai, 'settings')
+      const models = vi.spyOn(api.ai, 'models')
+      const store = useAiStore()
+      const saving = store.save({ enabled: true, model: 'acme/model-a' })
+      store.reset()
+      call.fail(new ApiError(409, 'moved', [], 'settings_changed'))
+      await expect(saving).rejects.toThrow('moved')
+      expect(settings).not.toHaveBeenCalled()
+      expect(models).not.toHaveBeenCalled()
+    })
+
+    it('leaves no models and starts no read after a refresh', async () => {
+      const call = pending<AiModelsReply>()
+      vi.spyOn(api.ai, 'refreshModels').mockReturnValue(call.promise)
+      const settings = vi.spyOn(api.ai, 'settings')
+      const store = useAiStore()
+      const refreshing = store.refreshModels()
+      store.reset()
+      call.answer(list)
+      await refreshing
+      expect(store.models).toBeNull()
+      expect(store.settings).toBeNull()
+      expect(settings).not.toHaveBeenCalled()
+    })
+
+    it('starts no read after a test that answered, or one that failed', async () => {
+      const settings = vi.spyOn(api.ai, 'settings')
+      const models = vi.spyOn(api.ai, 'models')
+      const store = useAiStore()
+
+      const answered = pending<AiTestReply>()
+      vi.spyOn(api.ai, 'test').mockReturnValueOnce(answered.promise)
+      const first = store.test()
+      store.reset()
+      answered.answer({ ok: true })
+      await expect(first).resolves.toMatchObject({ ok: true })
+
+      const failed = pending<AiTestReply>()
+      vi.spyOn(api.ai, 'test').mockReturnValueOnce(failed.promise)
+      const second = store.test()
+      store.reset()
+      failed.fail(new ApiError(409, 'moved', [], 'settings_changed'))
+      await expect(second).rejects.toThrow('moved')
+
+      expect(store.settings).toBeNull()
+      expect(settings).not.toHaveBeenCalled()
+      expect(models).not.toHaveBeenCalled()
+    })
+
+    it('leaves no models after a list that was being read', async () => {
+      const call = pending<AiModelsReply>()
+      vi.spyOn(api.ai, 'models').mockReturnValue(call.promise)
+      const store = useAiStore()
+      const loading = store.loadModels()
+      store.reset()
+      call.answer(list)
+      await loading
+      expect(store.models).toBeNull()
+    })
+
+    it('still writes what a call returns when no reset came between', async () => {
+      const call = pending<AiModelsReply>()
+      vi.spyOn(api.ai, 'refreshModels').mockReturnValue(call.promise)
+      vi.spyOn(api.ai, 'settings').mockResolvedValue(reply({ enabled: true, ready: true }))
+      const store = useAiStore()
+      const refreshing = store.refreshModels()
+      call.answer(list)
+      await refreshing
+      expect(store.models).toEqual(list)
+      expect(store.settings?.ready).toBe(true)
+    })
   })
 
   it('keeps what it read when a save is refused', async () => {

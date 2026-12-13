@@ -1,0 +1,1 @@
+{"alias":{"name":"printers","type":"hosts","description":"The inkjet and the laser","entries":["192.0.2.12","192.0.2.0/28"],"listsFrom":["lists.example.net"]}}

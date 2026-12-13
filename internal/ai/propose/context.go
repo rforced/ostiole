@@ -47,20 +47,21 @@ const (
 	namedByDevice  = "device"
 )
 
-type contextView struct {
-	Zones         []zoneView      `json:"zones"`
-	Interfaces    []interfaceView `json:"interfaces"`
-	Aliases       []aliasView     `json:"aliases,omitempty"`
-	Schedules     []scheduleView  `json:"schedules,omitempty"`
-	Gateways      []gatewayView   `json:"gateways,omitempty"`
-	GatewayGroups []groupView     `json:"gatewayGroups,omitempty"`
-	Peers         []peerView      `json:"wireguardPeers,omitempty"`
-	Rules         []ruleView      `json:"rules,omitempty"`
-	PortForwards  []forwardView   `json:"portForwards,omitempty"`
-	Outbound      outboundView    `json:"outboundNat"`
-	OneToOne      []oneToOneView  `json:"oneToOneNat,omitempty"`
-	Management    managementView  `json:"management"`
-	Devices       []deviceView    `json:"devices,omitempty"`
+// ContextView is the redacted draft read through named fields only, as Context sends it.
+type ContextView struct {
+	Zones         []ZoneView      `json:"zones"`
+	Interfaces    []InterfaceView `json:"interfaces"`
+	Aliases       []AliasView     `json:"aliases,omitempty"`
+	Schedules     []ScheduleView  `json:"schedules,omitempty"`
+	Gateways      []GatewayView   `json:"gateways,omitempty"`
+	GatewayGroups []GroupView     `json:"gatewayGroups,omitempty"`
+	Peers         []PeerView      `json:"wireguardPeers,omitempty"`
+	Rules         []RuleView      `json:"rules,omitempty"`
+	PortForwards  []ForwardView   `json:"portForwards,omitempty"`
+	Outbound      OutboundView    `json:"outboundNat"`
+	OneToOne      []OneToOneView  `json:"oneToOneNat,omitempty"`
+	Management    ManagementView  `json:"management"`
+	Devices       []DeviceView    `json:"devices,omitempty"`
 	LeftOut       map[string]int  `json:"left out,omitempty"`
 }
 
@@ -71,7 +72,8 @@ type lost struct {
 	Unparsed int `json:"unparsed,omitempty"`
 }
 
-type zoneView struct {
+// ZoneView is a zone and the interfaces in it.
+type ZoneView struct {
 	Name        string   `json:"name"`
 	External    bool     `json:"external,omitempty"`
 	AntiLockout bool     `json:"antiLockout,omitempty"`
@@ -80,7 +82,8 @@ type zoneView struct {
 	lost
 }
 
-type interfaceView struct {
+// InterfaceView is an interface with its zone, kind and static addresses.
+type InterfaceView struct {
 	Name        string   `json:"name"`
 	Zone        string   `json:"zone,omitempty"`
 	Type        string   `json:"type"`
@@ -89,7 +92,8 @@ type interfaceView struct {
 	lost
 }
 
-type aliasView struct {
+// AliasView is an alias; an entry that is a list URL is in ListsFrom as its host.
+type AliasView struct {
 	Name        string          `json:"name"`
 	Type        model.AliasType `json:"type"`
 	Description string          `json:"description,omitempty"`
@@ -98,62 +102,73 @@ type aliasView struct {
 	lost
 }
 
-type scheduleView struct {
+// ScheduleView is a schedule.
+type ScheduleView struct {
 	model.Schedule
 	lost
 }
 
-type gatewayView struct {
+// GatewayView is a gateway.
+type GatewayView struct {
 	Name      string `json:"name"`
 	Interface string `json:"interface"`
 	Address   string `json:"address,omitempty"`
 	lost
 }
 
-type groupView struct {
+// GroupView is a gateway group and its member gateways.
+type GroupView struct {
 	Name    string   `json:"name"`
 	Members []string `json:"members"`
 	lost
 }
 
-type peerView struct {
+// PeerView is a WireGuard peer, named by its interface and its own name.
+type PeerView struct {
 	ID               string   `json:"id"`
 	AllowedAddresses []string `json:"allowedAddresses"`
 	lost
 }
 
-type ruleView struct {
+// RuleView is a filter rule as read through the slots' parsers.
+type RuleView struct {
 	model.Rule
 	lost
 }
 
-type forwardView struct {
+// ForwardView is a port forward.
+type ForwardView struct {
 	model.PortForward
 	lost
 }
 
-type oneToOneView struct {
+// OneToOneView is a 1:1 NAT mapping.
+type OneToOneView struct {
 	model.OneToOneNAT
 	lost
 }
 
-type outboundRuleView struct {
+// OutboundRuleView is an outbound NAT rule.
+type OutboundRuleView struct {
 	model.OutboundRule
 	lost
 }
 
-type outboundView struct {
+// OutboundView is the outbound NAT mode and its rules.
+type OutboundView struct {
 	Mode  model.OutboundMode `json:"mode"`
-	Rules []outboundRuleView `json:"rules,omitempty"`
+	Rules []OutboundRuleView `json:"rules,omitempty"`
 	lost
 }
 
-type managementView struct {
+// ManagementView is the web and SSH ports.
+type ManagementView struct {
 	WebPort uint16 `json:"webPort"`
 	SSHPort uint16 `json:"sshPort"`
 }
 
-type deviceView struct {
+// DeviceView is a static mapping, a host override or a lease, with who named it.
+type DeviceView struct {
 	Name      string   `json:"name,omitempty"`
 	NamedBy   string   `json:"namedBy,omitempty"`
 	Source    string   `json:"source"`
@@ -188,7 +203,13 @@ func Context(cfg *model.Config, devs []Device) (text string, addrs AddrSet, trun
 	}
 }
 
-func marshalView(v contextView) string {
+// View is what Context's first pass renders, before any cut: every row. A caller that sends part of it bounds what it takes.
+func View(cfg *model.Config, devs []Device) ContextView {
+	b := newBuilder(cfg.Redacted(), devs)
+	return b.render(b.fullTrim())
+}
+
+func marshalView(v ContextView) string {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -198,7 +219,7 @@ func marshalView(v contextView) string {
 }
 
 type leaseEntry struct {
-	view  deviceView
+	view  DeviceView
 	addrs []netip.Addr
 	iface string
 	seen  time.Time
@@ -210,7 +231,7 @@ type leaseEntry struct {
 // their own rule.
 type builder struct {
 	cfg    *model.Config
-	static []deviceView
+	static []DeviceView
 	leases []leaseEntry
 	peers  int
 }
@@ -244,7 +265,7 @@ func newBuilder(cfg *model.Config, devs []Device) *builder {
 	local := model.NormalizeDomain(cfg.Services.DNS.Domain)
 	for _, l := range cfg.Services.DHCP.StaticLeases {
 		var rd reader
-		v := deviceView{Source: sourceStatic, MAC: macText(l.MAC), Addresses: []string{}}
+		v := DeviceView{Source: sourceStatic, MAC: macText(l.MAC), Addresses: []string{}}
 		v.Name = bound(l.Hostname, maxDeviceName)
 		var addrs []netip.Addr
 		if a, err := netip.ParseAddr(strings.TrimSpace(l.IP)); err == nil && a.Zone() == "" {
@@ -260,7 +281,7 @@ func newBuilder(cfg *model.Config, devs []Device) *builder {
 		b.static = append(b.static, finishDevice(v, addrs, namedByAdmin, held))
 	}
 	for _, h := range cfg.Services.DNS.HostOverrides {
-		v := deviceView{Source: sourceOverride, Name: bound(h.FQDN(local), maxDeviceName)}
+		v := DeviceView{Source: sourceOverride, Name: bound(h.FQDN(local), maxDeviceName)}
 		var addrs []netip.Addr
 		if a, err := netip.ParseAddr(strings.TrimSpace(h.IP)); err == nil && a.Zone() == "" {
 			addrs = append(addrs, a.Unmap())
@@ -281,7 +302,7 @@ func newBuilder(cfg *model.Config, devs []Device) *builder {
 			continue
 		}
 		var rd reader
-		v := deviceView{Source: sourceLease, Name: bound(d.Name, maxDeviceName), MAC: macText(d.MAC), Interface: rd.name(d.Iface)}
+		v := DeviceView{Source: sourceLease, Name: bound(d.Name, maxDeviceName), MAC: macText(d.MAC), Interface: rd.name(d.Iface)}
 		v.Unparsed = rd.unparsed
 		v = finishDevice(v, rest, namedByDevice, nil)
 		b.leases = append(b.leases, leaseEntry{view: v, addrs: parseAddrs(v.Addresses), iface: v.Interface, seen: d.Seen})
@@ -291,7 +312,7 @@ func newBuilder(cfg *model.Config, devs []Device) *builder {
 
 // finishDevice sorts and prints the addresses, notes them as held when asked
 // and says who named the device.
-func finishDevice(v deviceView, addrs []netip.Addr, namedBy string, held map[netip.Addr]bool) deviceView {
+func finishDevice(v DeviceView, addrs []netip.Addr, namedBy string, held map[netip.Addr]bool) DeviceView {
 	slices.SortFunc(addrs, netip.Addr.Compare)
 	addrs = slices.Compact(addrs)
 	v.Addresses = make([]string, 0, len(addrs))
@@ -384,7 +405,7 @@ func bound(s string, n int) string {
 
 // render builds the view the trim keeps. A count of what it left out goes in
 // the view.
-func (b *builder) render(t *trim) contextView {
+func (b *builder) render(t *trim) ContextView {
 	cfg := b.cfg
 	left := map[string]int{}
 	desc := func(s string) string {
@@ -395,17 +416,17 @@ func (b *builder) render(t *trim) contextView {
 		}
 		return s
 	}
-	v := contextView{
-		Zones:      []zoneView{},
-		Interfaces: []interfaceView{},
-		Management: managementView{WebPort: cfg.System.Management.WebPort, SSHPort: cfg.System.Management.SSHPort},
+	v := ContextView{
+		Zones:      []ZoneView{},
+		Interfaces: []InterfaceView{},
+		Management: ManagementView{WebPort: cfg.System.Management.WebPort, SSHPort: cfg.System.Management.SSHPort},
 	}
 	var out reader
-	v.Outbound = outboundView{Mode: keyword(&out, cfg.NAT.Outbound.Mode, model.OutboundModes)}
+	v.Outbound = OutboundView{Mode: keyword(&out, cfg.NAT.Outbound.Mode, model.OutboundModes)}
 	v.Outbound.Unparsed = out.unparsed
 	for _, z := range cfg.Zones {
 		var rd reader
-		zv := zoneView{Name: rd.name(z.Name), External: z.External, AntiLockout: z.AntiLockout.Enabled, Description: desc(z.Description)}
+		zv := ZoneView{Name: rd.name(z.Name), External: z.External, AntiLockout: z.AntiLockout.Enabled, Description: desc(z.Description)}
 		for _, in := range cfg.Interfaces {
 			if in.Zone == z.Name {
 				if n := rd.name(in.Name); n != "" {
@@ -418,7 +439,7 @@ func (b *builder) render(t *trim) contextView {
 	}
 	for _, in := range cfg.Interfaces {
 		var rd reader
-		iv := interfaceView{Name: rd.name(in.Name), Zone: rd.name(in.Zone), Type: ifaceType(in), Description: desc(in.Description)}
+		iv := InterfaceView{Name: rd.name(in.Name), Zone: rd.name(in.Zone), Type: ifaceType(in), Description: desc(in.Description)}
 		for _, a := range []struct {
 			mode model.AddrMode
 			text string
@@ -443,11 +464,11 @@ func (b *builder) render(t *trim) contextView {
 	left["schedules"] = len(cfg.Schedules) - len(v.Schedules)
 	for _, g := range cfg.Gateways {
 		var rd reader
-		v.Gateways = append(v.Gateways, gatewayView{Name: rd.name(g.Name), Interface: rd.name(g.Interface), Address: rd.addr(g.Address), lost: lost{rd.unparsed}})
+		v.Gateways = append(v.Gateways, GatewayView{Name: rd.name(g.Name), Interface: rd.name(g.Interface), Address: rd.addr(g.Address), lost: lost{rd.unparsed}})
 	}
 	for _, g := range cfg.GatewayGroups {
 		var rd reader
-		gv := groupView{Name: rd.name(g.Name), Members: []string{}}
+		gv := GroupView{Name: rd.name(g.Name), Members: []string{}}
 		for _, m := range g.Members {
 			if n := rd.name(m.Gateway); n != "" {
 				gv.Members = append(gv.Members, n)
@@ -466,7 +487,7 @@ func (b *builder) render(t *trim) contextView {
 				continue
 			}
 			var rd reader
-			v.Peers = append(v.Peers, peerView{ID: rd.peer(in.Name + "/" + p.Name), AllowedAddresses: rd.addrs(p.AllowedIPs), lost: lost{rd.unparsed}})
+			v.Peers = append(v.Peers, PeerView{ID: rd.peer(in.Name + "/" + p.Name), AllowedAddresses: rd.addrs(p.AllowedIPs), lost: lost{rd.unparsed}})
 		}
 	}
 	left["peers"] = peers - len(v.Peers)
@@ -618,7 +639,7 @@ func (rd *reader) endpoint(e model.Endpoint) model.Endpoint {
 
 var rateUnits = []model.RateUnit{model.PerSecond, model.PerMinute, model.PerHour}
 
-func ruleOf(r model.Rule, desc func(string) string) ruleView {
+func ruleOf(r model.Rule, desc func(string) string) RuleView {
 	var rd reader
 	r.ID, r.Zone, r.DestZone = rd.name(r.ID), rd.name(r.Zone), rd.name(r.DestZone)
 	r.Description = desc(r.Description)
@@ -631,35 +652,35 @@ func ruleOf(r model.Rule, desc func(string) string) ruleView {
 		l.Unit = keyword(&rd, l.Unit, rateUnits)
 		r.Limit = &l
 	}
-	return ruleView{Rule: r, lost: lost{rd.unparsed}}
+	return RuleView{Rule: r, lost: lost{rd.unparsed}}
 }
 
-func forwardOf(f model.PortForward, desc func(string) string) forwardView {
+func forwardOf(f model.PortForward, desc func(string) string) ForwardView {
 	var rd reader
 	f.ID, f.Zone = rd.name(f.ID), rd.name(f.Zone)
 	f.Protocol, f.Priority = keyword(&rd, f.Protocol, fwdProtocols), keyword(&rd, f.Priority, model.Tiers)
 	f.Description = desc(f.Description)
 	f.Ports, f.Target, f.TargetPort = rd.ports(f.Ports), rd.addr(f.Target), rd.port(f.TargetPort)
-	return forwardView{PortForward: f, lost: lost{rd.unparsed}}
+	return ForwardView{PortForward: f, lost: lost{rd.unparsed}}
 }
 
-func outboundRuleOf(o model.OutboundRule, desc func(string) string) outboundRuleView {
+func outboundRuleOf(o model.OutboundRule, desc func(string) string) OutboundRuleView {
 	var rd reader
 	o.ID, o.Zone = rd.name(o.ID), rd.name(o.Zone)
 	o.Description = desc(o.Description)
 	o.Source, o.Destination, o.Address = rd.addrs(o.Source), rd.addrs(o.Destination), rd.addr(o.Address)
-	return outboundRuleView{OutboundRule: o, lost: lost{rd.unparsed}}
+	return OutboundRuleView{OutboundRule: o, lost: lost{rd.unparsed}}
 }
 
-func oneToOneOf(o model.OneToOneNAT, desc func(string) string) oneToOneView {
+func oneToOneOf(o model.OneToOneNAT, desc func(string) string) OneToOneView {
 	var rd reader
 	o.ID, o.Zone = rd.name(o.ID), rd.name(o.Zone)
 	o.Description = desc(o.Description)
 	o.External, o.Internal = rd.addr(o.External), rd.addr(o.Internal)
-	return oneToOneView{OneToOneNAT: o, lost: lost{rd.unparsed}}
+	return OneToOneView{OneToOneNAT: o, lost: lost{rd.unparsed}}
 }
 
-func scheduleOf(s model.Schedule, desc func(string) string) scheduleView {
+func scheduleOf(s model.Schedule, desc func(string) string) ScheduleView {
 	var rd reader
 	s.Name = rd.name(s.Name)
 	s.Description = desc(s.Description)
@@ -675,15 +696,15 @@ func scheduleOf(s model.Schedule, desc func(string) string) scheduleView {
 		s.Days = days
 	}
 	s.Start, s.End = rd.clock(s.Start), rd.clock(s.End)
-	return scheduleView{Schedule: s, lost: lost{rd.unparsed}}
+	return ScheduleView{Schedule: s, lost: lost{rd.unparsed}}
 }
 
 // aliasOfView reads each entry of an alias by the parser of its kind. An
 // entry that is a URL gives its host and nothing else; any other entry that
 // is no value of its kind is counted and not sent.
-func aliasOfView(a model.Alias, t *trim, desc func(string) string, left map[string]int) aliasView {
+func aliasOfView(a model.Alias, t *trim, desc func(string) string, left map[string]int) AliasView {
 	var rd reader
-	v := aliasView{Name: rd.name(a.Name), Type: keyword(&rd, a.Type, aliasTypes), Description: desc(a.Description), Entries: []string{}}
+	v := AliasView{Name: rd.name(a.Name), Type: keyword(&rd, a.Type, aliasTypes), Description: desc(a.Description), Entries: []string{}}
 	for _, e := range a.Entries {
 		switch {
 		case model.IsURLEntry(e):
@@ -755,7 +776,7 @@ func ListHost(entry string) string {
 	return host
 }
 
-func compareDevices(a, b deviceView) int {
+func compareDevices(a, b DeviceView) int {
 	aa, ab := firstAddr(a), firstAddr(b)
 	switch {
 	case aa.IsValid() && !ab.IsValid():
@@ -766,7 +787,7 @@ func compareDevices(a, b deviceView) int {
 	return cmp.Or(aa.Compare(ab), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Source, b.Source), cmp.Compare(a.MAC, b.MAC))
 }
 
-func firstAddr(d deviceView) netip.Addr {
+func firstAddr(d DeviceView) netip.Addr {
 	if len(d.Addresses) == 0 {
 		return netip.Addr{}
 	}
@@ -776,7 +797,7 @@ func firstAddr(d deviceView) netip.Addr {
 
 // addrSet is the addresses and networks in the view's address fields. The
 // devices' own are left out when only the draft's fields are wanted.
-func (v contextView) addrSet(devices bool) AddrSet {
+func (v ContextView) addrSet(devices bool) AddrSet {
 	out := AddrSet{}
 	add := func(s string) {
 		if p, ok := canon(s); ok {

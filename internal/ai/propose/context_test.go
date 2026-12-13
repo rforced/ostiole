@@ -188,6 +188,20 @@ func TestContextGolden(t *testing.T) {
 	}
 }
 
+func TestViewMarshalledIsTheContextOfAConfigUnderTheCap(t *testing.T) {
+	cfg, devs := fixture(t)
+	text, _, truncated := Context(cfg, devs)
+	if truncated || len(text) > MaxContext {
+		t.Fatal("the fixture does not fit")
+	}
+	if got := marshalView(View(cfg, devs)); got != text {
+		t.Errorf("View, marshalled, differs from Context:\n%s\n%s", got, text)
+	}
+	if got := marshalView(View(nil, nil)); got == "" {
+		t.Error("View of nothing is empty")
+	}
+}
+
 func TestContextOfNothing(t *testing.T) {
 	text, addrs, truncated := Context(nil, nil)
 	parse(t, text)
@@ -548,7 +562,7 @@ func TestContextEmbedsOnlyModelTypesWhoseFieldsArePinned(t *testing.T) {
 			}
 		}
 	}
-	walk(reflect.TypeFor[contextView]())
+	walk(reflect.TypeFor[ContextView]())
 	if len(embedded) != 5 {
 		t.Errorf("the context embeds %v; every model type it holds needs its field list pinned here", slices.Sorted(maps.Keys(embedded)))
 	}

@@ -7,9 +7,11 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 
 import { api } from '@/lib/api'
 import { formatCount } from '@/lib/format'
-import type { Interface, Rule, SystemRule, Zone } from '@/lib/types.gen'
+import type { AiSettingsReply, Interface, Rule, SystemRule, Zone } from '@/lib/types.gen'
+import { useAiStore } from '@/stores/ai'
+import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
-import { configOf, must } from '@/test/fixtures'
+import { configOf, must, sessionOf } from '@/test/fixtures'
 import type { DeepPartial } from '@/test/fixtures'
 import RulesPage from '@/views/firewall/RulesPage.vue'
 
@@ -18,6 +20,7 @@ vi.mock('@/lib/api', () => ({
     counters: vi.fn(),
     systemRules: vi.fn(),
     config: { get: vi.fn(), diff: vi.fn() },
+    ai: { settings: vi.fn() },
   },
   ApiError: class ApiError extends Error {},
 }))
@@ -511,5 +514,97 @@ describe('RulesPage system rules', () => {
     expect(via('no-mail')).toBe('')
     expect(destination('backup-line')).toBe('any')
     expect(via('backup-line')).toBe('→ backup')
+  })
+})
+
+const assistant = (over: Partial<AiSettingsReply> = {}): AiSettingsReply => ({
+  enabled: true,
+  ready: true,
+  model: 'acme/model-a',
+  host: 'api.example.com',
+  ...over,
+})
+
+// The dialog is drawn in its own spec; here only what the page asks it for.
+const explainStub = {
+  ExplainDialog: {
+    props: ['kind', 'target', 'open'],
+    template: '<div data-explain :data-kind="kind" :data-target="target" :data-open="open" />',
+  },
+}
+const explainButtons = (wrapper: VueWrapper) =>
+  wrapper.findAll('button').filter((b) => b.text() === 'Explain')
+
+describe('RulesPage Explain', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    localStorage.clear()
+    vi.mocked(api.counters).mockResolvedValue({})
+    vi.mocked(api.systemRules).mockResolvedValue(system)
+    vi.mocked(api.config.diff).mockResolvedValue([])
+  })
+
+  async function as(role: string, reply: AiSettingsReply) {
+    useAuthStore().user = sessionOf({ username: 'u', role })
+    vi.mocked(api.ai.settings).mockResolvedValue(reply)
+    return mountPage('/firewall/rules', explainStub)
+  }
+
+  it('offers Explain among the actions of a rule, to an operator and an admin', async () => {
+    for (const role of ['operator', 'admin']) {
+      setActivePinia(createPinia())
+      const wrapper = await as(role, assistant())
+      const row = must(wrapper.findAll('tr').find((tr) => tr.text().includes('Web UI')))
+      const actions = row.findAll('td.actions button').map((b) => b.text())
+      expect(actions).toContain('Explain')
+      expect(actions.indexOf('Explain')).toBeLessThan(actions.indexOf('Edit'))
+      expect(row.get('button[aria-label="Explain rule r-web"]').text()).toBe('Explain')
+    }
+  })
+
+  it('offers nothing to a viewer, who cannot read the assistant either', async () => {
+    const wrapper = await as('viewer', assistant())
+    expect(explainButtons(wrapper)).toHaveLength(0)
+    expect(api.ai.settings).not.toHaveBeenCalled()
+  })
+
+  it('offers nothing while the assistant is off or not set up, or when the router has none', async () => {
+    for (const reply of [
+      assistant({ enabled: false, ready: false }),
+      assistant({ ready: false }),
+    ]) {
+      setActivePinia(createPinia())
+      const wrapper = await as('admin', reply)
+      expect(explainButtons(wrapper)).toHaveLength(0)
+    }
+    setActivePinia(createPinia())
+    useAuthStore().user = sessionOf({ username: 'u', role: 'admin' })
+    vi.mocked(api.ai.settings).mockRejectedValue(new Error('the AI assistant is not available'))
+    const wrapper = await mountPage('/firewall/rules', explainStub)
+    expect(explainButtons(wrapper)).toHaveLength(0)
+  })
+
+  it('appears when the settings arrive after the page, and goes when the assistant is turned off', async () => {
+    const wrapper = await as('admin', assistant({ enabled: false, ready: false }))
+    expect(explainButtons(wrapper)).toHaveLength(0)
+    useAiStore().settings = assistant()
+    await nextTick()
+    expect(explainButtons(wrapper).length).toBeGreaterThan(0)
+    useAiStore().settings = assistant({ enabled: false, ready: false })
+    await nextTick()
+    expect(explainButtons(wrapper)).toHaveLength(0)
+  })
+
+  it('opens the explanation of that rule', async () => {
+    const wrapper = await as('operator', assistant())
+    expect(wrapper.find('[data-explain]').exists()).toBe(false)
+    await must(wrapper.find('button[aria-label="Explain rule r-web"]')).trigger('click')
+    const dialog = wrapper.get('[data-explain]')
+    expect(dialog.attributes()).toMatchObject({
+      'data-kind': 'rule',
+      'data-target': 'r-web',
+      'data-open': 'true',
+    })
   })
 })

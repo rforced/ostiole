@@ -60,6 +60,32 @@ func TestPromptSystemTextIsFixed(t *testing.T) {
 	}
 }
 
+func TestHowOstioleWorksHoldsTheFactsAndNoInstructionForAProposer(t *testing.T) {
+	if !strings.HasPrefix(HowOstioleWorks, "How Ostiole works\n- A rule belongs to its source zone") || strings.HasSuffix(HowOstioleWorks, "\n") {
+		t.Errorf("the block reads %q...", HowOstioleWorks[:40])
+	}
+	for _, must := range []string{"first match decides", "destZone", "notAddresses and notPorts invert", "A port forward redirects", "Outbound rules translate", "the outbound rules are not read"} {
+		if !strings.Contains(HowOstioleWorks, must) {
+			t.Errorf("the facts do not say %q", must)
+		}
+	}
+	for _, proposer := range []string{"placeAfter", "Leave a field", "propose", "in explanation", "When in doubt", "Never ", "NEW_"} {
+		if strings.Contains(HowOstioleWorks, proposer) {
+			t.Errorf("the facts hold the proposer's instruction %q", proposer)
+		}
+	}
+	// The assistant's text holds every sentence of the facts but the one it
+	// replaces, between its Names and Scope parts.
+	if !strings.Contains(systemText, "\n\n"+howToPropose+"\n\nScope\n") {
+		t.Error("the system text does not hold its block between its Names and Scope parts")
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(HowOstioleWorks, " When it is automatic or disabled, the outbound rules are not read."), "\n") {
+		if !strings.Contains(howToPropose, strings.TrimSuffix(line, " Leave a field empty or null when it does not apply.")) {
+			t.Errorf("the assistant's block lacks the line %.50q", line)
+		}
+	}
+}
+
 func TestDataNotInstructionsHoldsOnlyWhatIsTrueOfAnyPrompt(t *testing.T) {
 	for _, assistant := range []string{"firewall", "request", "rule", "alias", "zone", "router"} {
 		if strings.Contains(DataNotInstructions, assistant) {

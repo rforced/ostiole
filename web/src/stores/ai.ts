@@ -101,7 +101,8 @@ const REFUSED: Record<string, string> = {
   ask_busy_router: 'The assistant is busy with other questions. Try again shortly.',
 }
 
-function refusal(e: ApiError) {
+/** What a refused ask or explanation says, by the code the router answered with. */
+export function refusal(e: ApiError) {
   const text = REFUSED[e.code]
   if (text) return text
   if (e.status === 429) {
@@ -261,12 +262,44 @@ export const useAiStore = defineStore('ai', () => {
   /** Ready, with summaries of status reports switched on as well. */
   const reportReady = computed(() => settings.value?.reportReady === true)
 
-  async function loadSettings() {
-    settings.value = await api.ai.settings()
+  /** The settings read in flight, so pages that mount together share one. */
+  let reading: Promise<AiSettingsReply> | null = null
+  /** Moves when a write or a reset makes any read that began before it out of date. */
+  let version = 0
+  /** Moves only when the store is reset, which ends what a call in flight may leave behind. */
+  let session = 0
+
+  function supersede() {
+    version++
+    reading = null
+  }
+
+  /**
+   * Reads the settings. Callers that ask while a read is in flight share it,
+   * unless they follow a write or a change elsewhere and want what stands now:
+   * `fresh` starts a read of its own. A read that a write or a reset has
+   * overtaken says nothing.
+   */
+  async function loadSettings({ fresh = false } = {}) {
+    if (fresh) supersede()
+    const seen = version
+    let read = reading
+    if (!read) {
+      const mine = Promise.resolve().then(() => api.ai.settings())
+      const done = () => {
+        if (reading === mine) reading = null
+      }
+      mine.then(done, done)
+      reading = read = mine
+    }
+    const reply = await read
+    if (seen === version) settings.value = reply
   }
 
   async function loadModels() {
-    models.value = await api.ai.models()
+    const was = session
+    const list = await api.ai.models()
+    if (was === session) models.value = list
   }
 
   /** A read that follows a write that worked must not turn that write into a failure. */
@@ -280,18 +313,26 @@ export const useAiStore = defineStore('ai', () => {
 
   /** A call that found the settings moved leaves the card showing what is no longer so. */
   async function reread() {
-    await Promise.all([alsoRead(loadSettings), alsoRead(loadModels)])
+    await Promise.all([alsoRead(() => loadSettings({ fresh: true })), alsoRead(loadModels)])
   }
 
-  /** A write another admin got in front of is refused, and the card reads what stands now. */
+  /**
+   * A write another admin got in front of is refused, and the card reads what
+   * stands now. One that returns after the store was reset leaves nothing.
+   */
   async function written(write: () => Promise<AiSettingsReply>) {
+    const was = session
     let reply: AiSettingsReply
     try {
       reply = await write()
     } catch (e) {
-      if (e instanceof ApiError && e.code === 'settings_changed') await reread()
+      if (was === session && e instanceof ApiError && e.code === 'settings_changed') {
+        await reread()
+      }
       throw e
     }
+    if (was !== session) return reply
+    supersede()
     settings.value = reply
     await alsoRead(loadModels)
     return reply
@@ -324,7 +365,7 @@ export const useAiStore = defineStore('ai', () => {
    */
   async function afterFailure(e: unknown) {
     if (staleSettings(e)) await reread()
-    else await alsoRead(loadSettings)
+    else await alsoRead(() => loadSettings({ fresh: true }))
   }
 
   /**
@@ -333,25 +374,30 @@ export const useAiStore = defineStore('ai', () => {
    * again.
    */
   async function test(): Promise<AiTestReply> {
+    const was = session
     let r: AiTestReply
     try {
       r = await api.ai.test(stamp())
     } catch (e) {
-      await afterFailure(e)
+      if (was === session) await afterFailure(e)
       throw e
     }
-    await alsoRead(loadSettings)
+    if (was === session) await alsoRead(() => loadSettings({ fresh: true }))
     return r
   }
 
   async function refreshModels() {
+    const was = session
+    let list: AiModelsReply
     try {
-      models.value = await api.ai.refreshModels(stamp())
+      list = await api.ai.refreshModels(stamp())
     } catch (e) {
-      await afterFailure(e)
+      if (was === session) await afterFailure(e)
       throw e
     }
-    await alsoRead(loadSettings)
+    if (was !== session) return
+    models.value = list
+    await alsoRead(() => loadSettings({ fresh: true }))
   }
 
   /** Writes a backup's AI settings section at once. */
@@ -595,6 +641,8 @@ export const useAiStore = defineStore('ai', () => {
   }
 
   function reset() {
+    session++
+    supersede()
     settings.value = null
     models.value = null
     question.value = ''
