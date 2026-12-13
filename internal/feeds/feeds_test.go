@@ -477,12 +477,45 @@ func TestStatusesReportStaleAndErrors(t *testing.T) {
 	}
 }
 
-// setsFake records the fragments the refresher loads.
-type setsFake struct{ loaded []string }
+// setsFake records the fragments the refresher loads, built from cfg as
+// the engine builds them from the configuration in force.
+type setsFake struct {
+	mu     sync.Mutex
+	cfg    *model.Config
+	loaded []string
+	// errs answer the loads in turn; past the end a load succeeds.
+	errs []error
+	// during runs inside a load, after the build.
+	during func()
+}
 
-func (s *setsFake) Apply(_ context.Context, fragment string) error {
-	s.loaded = append(s.loaded, fragment)
+func (s *setsFake) LoadSets(_ context.Context, build func(*model.Config) string) error {
+	s.mu.Lock()
+	cfg := s.cfg
+	s.mu.Unlock()
+	fragment := build(cfg)
+	if s.during != nil {
+		s.during()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.errs) > 0 {
+		err := s.errs[0]
+		s.errs = s.errs[1:]
+		if err != nil {
+			return err
+		}
+	}
+	if fragment != "" {
+		s.loaded = append(s.loaded, fragment)
+	}
 	return nil
+}
+
+func (s *setsFake) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.loaded)
 }
 
 // Push puts the cache in the kernel, leaving a list it has nothing for as
@@ -497,7 +530,7 @@ func TestPushLeavesAListTheCacheLacks(t *testing.T) {
 	if err := cache.Save(cfg.Aliases[0], nil, []string{"192.0.2.0/24"}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	sets := &setsFake{}
+	sets := &setsFake{cfg: cfg}
 	r := &Refresher{Cache: cache, Source: func() *model.Config { return cfg }, Sets: sets}
 	r.Push(context.Background())
 	if len(sets.loaded) != 1 {

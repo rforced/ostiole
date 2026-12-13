@@ -172,9 +172,20 @@ at your own.`,
 				Cache:   g.feeds(),
 				Fetcher: g.fetcher(),
 				Source:  eng.Effective,
-				Sets:    &nft.Exec{Bin: g.nftBin},
 				Log:     slog.Default(),
+				// A pending apply may be reverted to a configuration that
+				// names an alias it took out.
+				CanPrune: func() bool { return eng.Glance().Idle != engine.IdlePending },
 			}
+			if os.Geteuid() == 0 {
+				// Without root nft answers neither a load nor a look, and
+				// that is no failure worth a warning.
+				refresher.Sets = engineSets{eng}
+				refresher.Probe = &nft.Exec{Bin: g.nftBin}
+			}
+			// An undo loads the last confirmed ruleset, whose lists are as
+			// old as that apply.
+			eng.OnRestore(refresher.Resync)
 			// The country table is fetched in a loop of its own, so a slow
 			// registry never holds up an alias.
 			countries := feeds.NewCountries(g.feedsDir(), refresher.Fetcher)

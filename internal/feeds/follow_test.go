@@ -140,3 +140,52 @@ func TestSavesRacingReads(t *testing.T) {
 }
 
 func itoa(i int) string { return string(rune('0'+i/10)) + string(rune('0'+i%10)) }
+
+func TestKnownIsOnePredicate(t *testing.T) {
+	t.Parallel()
+	u1, u2, u3 := "http://example.invalid/1", "http://example.invalid/2", "http://example.invalid/3"
+	for name, tc := range map[string]struct {
+		saved   model.Alias
+		lists   map[string][]string
+		now     model.Alias
+		known   bool
+		entries []string
+	}{
+		"no record":         {now: urlAlias("x", u1)},
+		"every part moved":  {saved: urlAlias("x", u1), lists: map[string][]string{u1: {"192.0.2.0/24"}}, now: urlAlias("x", u2)},
+		"one of two kept":   {saved: urlAlias("x", u1, u2), lists: map[string][]string{u1: {"192.0.2.0/24"}, u2: {"198.51.100.0/24"}}, now: urlAlias("x", u1, u3), known: true, entries: []string{"192.0.2.0/24"}},
+		"fetched and empty": {saved: urlAlias("x", u1), lists: map[string][]string{u1: {}}, now: urlAlias("x", u1), known: true, entries: []string{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := NewCache(t.TempDir())
+			if tc.saved.Name != "" {
+				saveLists(t, c, tc.saved, tc.lists)
+			}
+			cfg := config(tc.now)
+			if got := c.Known(cfg, tc.now); got != tc.known {
+				t.Errorf("Known = %v", got)
+			}
+			got, in := c.For(cfg)["x"]
+			if in != tc.known || (tc.known && !slices.Equal(got, tc.entries)) {
+				t.Errorf("For = %v, %v; want %v, %v", got, in, tc.entries, tc.known)
+			}
+			st := c.Statuses(cfg)[0]
+			if st.Known != tc.known || st.Entries != len(tc.entries) {
+				t.Errorf("status known %v entries %d", st.Known, st.Entries)
+			}
+		})
+	}
+
+	t.Run("an older file without lists", func(t *testing.T) {
+		t.Parallel()
+		c := NewCache(t.TempDir())
+		if err := c.Save(urlAlias("x", u1), []Part{{Source: u1, Entries: 1}}, []string{"192.0.2.0/24"}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		cfg := config(urlAlias("x", u2))
+		if !c.Known(cfg, cfg.Aliases[0]) || len(c.For(cfg)["x"]) != 1 {
+			t.Error("a record without lists is not known")
+		}
+	})
+}

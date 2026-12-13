@@ -61,11 +61,20 @@ type Status struct {
 	// actually asking. The parts add up to more than Entries: a range
 	// published by two sources is counted by both and kept once, and
 	// neighbouring networks are merged.
-	Parts       []Part     `json:"parts,omitempty"`
-	Entries     int        `json:"entries"`
+	Parts   []Part `json:"parts,omitempty"`
+	Entries int    `json:"entries"`
+	// Known is true when the cache holds a list for the sources the alias
+	// names now. Until then a rule that inverts it matches nothing.
+	Known       bool       `json:"known"`
 	FetchedAt   time.Time  `json:"fetchedAt,omitzero"`
 	LastError   string     `json:"lastError,omitempty"`
 	LastTriedAt *time.Time `json:"lastTriedAt,omitempty"`
+	// LoadError is why the last push of the lists into the firewall
+	// failed, while it has not loaded since.
+	LoadError string `json:"loadError,omitempty"`
+	// NotLoaded is true when the firewall's copy of the list is missing:
+	// its gate was found empty after a push.
+	NotLoaded bool `json:"notLoaded,omitempty"`
 	// Stale is true when the cache is older than the refresh period, which
 	// usually means the router cannot reach the publisher, or was fetched
 	// before the alias's sources changed.
@@ -146,6 +155,9 @@ type Cache struct {
 	files map[string]tracked
 	// outside is set when a file another process wrote was picked up.
 	outside bool
+	// pushes is what the refresher last learned of loading the lists into
+	// the firewall.
+	pushes pushState
 }
 
 type narrowing struct {
@@ -189,7 +201,9 @@ func (c *Cache) Entries() map[string][]string {
 // For is Entries as cfg asks for them. A source taken out of an alias
 // since its fetch is left out at once where the cache knows what each
 // source held: otherwise an allow rule over a country just removed goes on
-// allowing it until a fetch succeeds. It only reads, so a draft may ask.
+// allowing it until a fetch succeeds. An alias cfg asks for that is not
+// known is left out of the map, and one known to hold nothing is in it
+// with no entries. It only reads, so a draft may ask.
 func (c *Cache) For(cfg *model.Config) map[string][]string {
 	wanted := map[string]model.Alias{}
 	for _, a := range Wanted(cfg) {
@@ -200,16 +214,87 @@ func (c *Cache) For(cfg *model.Config) map[string][]string {
 	c.sync()
 	out := make(map[string][]string, len(c.loaded))
 	for name, f := range c.loaded {
-		out[name] = slices.Clone(c.kept(f, wanted[name], cfg))
+		a := wanted[name]
+		if a.Name != "" && !known(f, a, cfg) {
+			continue
+		}
+		out[name] = slices.Clone(c.kept(f, a, cfg))
 	}
 	return out
 }
 
-// kept is what of f the alias a still asks for. Holding c.mu.
-func (c *Cache) kept(f cached, a model.Alias, cfg *model.Config) []string {
-	if f.Lists == nil || a.Name == "" {
-		return f.Entries
+// view is one alias's entries as a render would take them, and whether
+// they are known.
+func (c *Cache) view(cfg *model.Config, a model.Alias) ([]string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sync()
+	f, ok := c.loaded[a.Name]
+	if !ok || !known(f, a, cfg) {
+		return nil, false
 	}
+	return c.kept(f, a, cfg), true
+}
+
+// pushState is what the last pushes said, by alias.
+type pushState struct {
+	errs    map[string]string
+	missing map[string]bool
+}
+
+// pushLoaded clears what failed pushes left: one loaded every list.
+func (c *Cache) pushLoaded() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pushes.errs = nil
+	clear(c.pushes.missing)
+}
+
+// pushFailed records why a push of these aliases failed.
+func (c *Cache) pushFailed(aliases []string, msg string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pushes.errs = make(map[string]string, len(aliases))
+	for _, a := range aliases {
+		c.pushes.errs[a] = msg
+	}
+}
+
+// setNotLoaded records whether an alias's gate was found empty.
+func (c *Cache) setNotLoaded(alias string, missing bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !missing {
+		delete(c.pushes.missing, alias)
+		return
+	}
+	if c.pushes.missing == nil {
+		c.pushes.missing = map[string]bool{}
+	}
+	c.pushes.missing[alias] = true
+}
+
+// Known reports whether the cache holds a list for what the alias asks
+// for now: a record with no per-source lists, from an older release, or
+// one at least one of whose sources the alias still names. The render's
+// gate, the pushes, the statuses and the warnings all read this.
+func (c *Cache) Known(cfg *model.Config, a model.Alias) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sync()
+	f, ok := c.loaded[a.Name]
+	return ok && known(f, a, cfg)
+}
+
+func known(f cached, a model.Alias, cfg *model.Config) bool {
+	if f.Lists == nil || len(f.Parts) == 0 {
+		return true
+	}
+	return len(keptSources(f, a, cfg)) > 0
+}
+
+// keptSources is the sources of f the alias a still asks for.
+func keptSources(f cached, a model.Alias, cfg *model.Config) []string {
 	want := map[string]bool{}
 	for _, p := range SourceParts(cfg, a) {
 		want[p.Source] = true
@@ -225,6 +310,15 @@ func (c *Cache) kept(f cached, a model.Alias, cfg *model.Config) []string {
 			keep = append(keep, p.Source)
 		}
 	}
+	return keep
+}
+
+// kept is what of f the alias a still asks for. Holding c.mu.
+func (c *Cache) kept(f cached, a model.Alias, cfg *model.Config) []string {
+	if f.Lists == nil || a.Name == "" {
+		return f.Entries
+	}
+	keep := keptSources(f, a, cfg)
 	if len(keep) == len(f.Parts) {
 		return f.Entries
 	}
@@ -405,8 +499,13 @@ func (c *Cache) Statuses(cfg *model.Config) []Status {
 	for _, a := range Wanted(cfg) {
 		st := Status{Alias: a.Name, Sources: Sources(cfg, a)}
 		if f, ok := c.loaded[a.Name]; ok {
+			st.Known = known(f, a, cfg)
 			st.Parts = f.Parts
-			st.Entries = len(f.Entries)
+			if st.Known {
+				st.Entries = len(c.kept(f, a, cfg))
+			}
+			st.LoadError = c.pushes.errs[a.Name]
+			st.NotLoaded = c.pushes.missing[a.Name]
 			st.FetchedAt = f.FetchedAt
 			st.Stale = now.Sub(f.FetchedAt) > 2*RefreshPeriod(a) || !f.fetchedFor(cfg, a)
 		} else {

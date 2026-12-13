@@ -1,0 +1,31 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"ostiole/internal/engine"
+	"ostiole/internal/feeds"
+	"ostiole/internal/model"
+	"ostiole/internal/nft"
+)
+
+// engineSets loads the fetched lists through the engine, which builds the
+// fragment under its own lock from the configuration in force.
+type engineSets struct{ eng *engine.Engine }
+
+// LoadSets implements feeds.SetLoader. No table yet, and another process
+// applying, are not failures: the push waits for the next pass.
+func (s engineSets) LoadSets(ctx context.Context, build func(cfg *model.Config) string) error {
+	err := s.eng.LoadSets(ctx, build)
+	if errors.Is(err, engine.ErrPending) || errors.Is(err, nft.ErrNoTable) {
+		return fmt.Errorf("%w: %w", feeds.ErrNotNow, err)
+	}
+	return err
+}
+
+// neverPrune keeps a refresher outside the daemon from removing cache
+// files: it reads the saved configuration, which a pending apply's new
+// alias is not in yet.
+func neverPrune() bool { return false }

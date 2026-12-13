@@ -2751,9 +2751,12 @@ export interface FeedsStatus {
   sources: string[] | null
   parts?: Part[]
   entries: number
+  known: boolean
   fetchedAt?: string
   lastError?: string
   lastTriedAt?: string
+  loadError?: string
+  notLoaded?: boolean
   stale: boolean
 }
 

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"os"
 	"text/tabwriter"
 	"time"
 
@@ -9,7 +10,6 @@ import (
 
 	"ostiole/internal/feeds"
 	"ostiole/internal/model"
-	"ostiole/internal/nft"
 )
 
 func newAliasesCmd(g *globals) *cobra.Command {
@@ -66,7 +66,14 @@ them on a schedule; this shows what it has and refreshes on demand.`,
 					}
 					return cfg
 				},
-				Sets: &nft.Exec{Bin: g.nftBin},
+				CanPrune: neverPrune,
+			}
+			if os.Geteuid() == 0 {
+				eng, err := g.engine()
+				if err != nil {
+					return err
+				}
+				r.Sets = engineSets{eng}
 			}
 			if len(args) == 1 {
 				count, err := r.RefreshOne(cmd.Context(), args[0])
