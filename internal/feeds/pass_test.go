@@ -162,8 +162,8 @@ func TestAFailedPushIsOwedUntilOneLoads(t *testing.T) {
 		t.Fatalf("the push was tried again before its wait ran out")
 	}
 	probe.fill("drop")
-	r.Tick(ctx, false)
-	if st := r.Cache.Statuses(cfg)[0]; st.LoadError == "" {
+	r.probe(ctx, cfg)
+	if st := r.Cache.Statuses(cfg)[0]; st.LoadError == "" || st.NotLoaded {
 		t.Error("a full gate cleared the error; a failed push leaves the old list and its gate")
 	}
 	r.retryAt = time.Now().Add(-time.Second)
@@ -434,6 +434,29 @@ func TestAListAnotherProcessSavedIsPushed(t *testing.T) {
 	r.settle(context.Background(), cfg, false, false)
 	if sets.count() != 1 {
 		t.Errorf("loads = %d", sets.count())
+	}
+}
+
+// A load a configuration change overtook makes no second look: the gates
+// belong to the newer one.
+func TestARepairAnApplyOvertookLooksNoFurther(t *testing.T) {
+	t.Parallel()
+	a := urlAlias("a", "http://example.invalid/a")
+	cfg := config(a)
+	r, sets := passRefresher(t, cfg)
+	saveLists(t, r.Cache, a, map[string][]string{a.Entries[0]: {"192.0.2.0/24"}})
+	_ = r.Cache.TookOutside()
+	probe := &probeFake{}
+	r.Probe = probe
+	next := config(a)
+	next.Interfaces[0].Name = "lan2"
+	sets.during = func() { r.Source = func() *model.Config { return next } }
+	r.settle(context.Background(), cfg, false, false)
+	if sets.count() != 1 || len(probe.askedFor()) != 1 {
+		t.Errorf("loads %d, asked %v", sets.count(), probe.askedFor())
+	}
+	if st := r.Cache.Statuses(cfg)[0]; st.NotLoaded {
+		t.Error("marked not loaded from a look at another configuration")
 	}
 }
 
