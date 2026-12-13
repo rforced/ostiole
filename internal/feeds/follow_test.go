@@ -170,9 +170,14 @@ func TestKnownIsOnePredicate(t *testing.T) {
 			if in != tc.known || (tc.known && !slices.Equal(got, tc.entries)) {
 				t.Errorf("For = %v, %v; want %v, %v", got, in, tc.entries, tc.known)
 			}
+			// The status counts what was fetched, as the list it opens does.
 			st := c.Statuses(cfg)[0]
-			if st.Known != tc.known || st.Entries != len(tc.entries) {
-				t.Errorf("status known %v entries %d", st.Known, st.Entries)
+			want := 0
+			if tc.known {
+				want = len(merge(mapValues(tc.lists)))
+			}
+			if st.Known != tc.known || st.Entries != want {
+				t.Errorf("status known %v entries %d, want %v %d", st.Known, st.Entries, tc.known, want)
 			}
 		})
 	}
@@ -188,4 +193,12 @@ func TestKnownIsOnePredicate(t *testing.T) {
 			t.Error("a record without lists is not known")
 		}
 	})
+}
+
+func mapValues(m map[string][]string) [][]string {
+	out := make([][]string, 0, len(m))
+	for _, v := range m {
+		out = append(out, v)
+	}
+	return out
 }
