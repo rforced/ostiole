@@ -256,6 +256,34 @@ func TestParseDNFCheckForgetsALoneNameAtAnyOtherLine(t *testing.T) {
 	}
 }
 
+// A long version pushes the repository onto the next line, indented, and a
+// long name can push the version and the repository onto a line each. Either
+// way the row is completed, and only by the indented rest of it.
+func TestParseDNFCheckCompletesARowWrappedAfterItsVersion(t *testing.T) {
+	t.Parallel()
+	want := Package{Name: "kernel-modules-extra-matched", Arch: "x86_64", To: "6.12.0-55.40.1.el10_0.longer.release", Repo: "baseos"}
+	for name, out := range map[string]string{
+		"after the version": "kernel-modules-extra-matched.x86_64 6.12.0-55.40.1.el10_0.longer.release\n" +
+			"                                                               baseos\n",
+		"after the name and the version": "kernel-modules-extra-matched.x86_64\n" +
+			"                                6.12.0-55.40.1.el10_0.longer.release\n" +
+			"                                                               baseos\n",
+	} {
+		got := parseDNFCheck([]byte(out + "bash.x86_64                     5.2.26-4.el10                   baseos\n"))
+		if len(got) != 2 || got[0] != want || got[1].Name != "bash" {
+			t.Errorf("%s: parsed %+v", name, got)
+		}
+	}
+	for name, out := range map[string]string{
+		"not indented":         "kernel.x86_64 6.12.0-55.el10\nbaseos\n",
+		"a warning in between": "kernel.x86_64 6.12.0-55.el10\nMetadata expired\n    baseos\n",
+	} {
+		if got := parseDNFCheck([]byte(out)); len(got) != 0 {
+			t.Errorf("%s: parsed %+v", name, got)
+		}
+	}
+}
+
 func TestDNFUpgradeArgv(t *testing.T) {
 	t.Parallel()
 	d := dnf{}

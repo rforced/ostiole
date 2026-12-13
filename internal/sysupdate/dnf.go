@@ -174,14 +174,16 @@ func (d dnf) checkUpdate(ctx context.Context, run Runner, global, extra []string
 	}
 }
 
-// parseDNFCheck reads the three-column listing. A long package name is
-// printed on a line of its own with the version indented under it, so a
-// lone name is remembered until the rest of its row arrives.
+// parseDNFCheck reads the three-column listing. A column too long for its
+// width pushes the rest of the row onto the next line, indented: after the
+// name, or after the version. A row begun is remembered until the rest of it
+// arrives.
 func parseDNFCheck(out []byte) []Package {
 	var pkgs []Package
-	pending, pendingArch := "", ""
+	var row Package
 	for _, line := range lines(out) {
 		fields := strings.Fields(line)
+		rest := strings.HasPrefix(line, " ") && row.Name != ""
 		switch {
 		case len(fields) == 0:
 			continue
@@ -189,24 +191,32 @@ func parseDNFCheck(out []byte) []Package {
 		// not upgraded, and repeats what is already listed above.
 		case strings.EqualFold(fields[0], "Obsoleting"):
 			return pkgs
-		case strings.HasPrefix(line, " ") && pending != "" && len(fields) == 2:
-			pkgs = append(pkgs, Package{Name: pending, Arch: pendingArch, To: fields[0], Repo: fields[1]})
-			pending, pendingArch = "", ""
-		case len(fields) == 1:
-			pending, pendingArch = splitArch(fields[0])
-			if pendingArch == "" {
-				pending = ""
-			}
-		// A row is exactly three columns and starts with name.arch.
+		case rest && row.To == "" && len(fields) == 2:
+			row.To, row.Repo = fields[0], fields[1]
+		case rest && row.To == "" && len(fields) == 1:
+			row.To = fields[0]
+		case rest && len(fields) == 1:
+			row.Repo = fields[0]
+		// A row is at most three columns and starts with name.arch.
 		// Anything else is dnf talking about its metadata or a skipped
 		// repository, not about a package.
-		case len(fields) == 3:
-			pending, pendingArch = "", ""
+		case len(fields) <= 3:
+			row = Package{}
 			if name, arch := splitArch(fields[0]); arch != "" {
-				pkgs = append(pkgs, Package{Name: name, Arch: arch, To: fields[1], Repo: fields[2]})
+				row = Package{Name: name, Arch: arch}
+				if len(fields) > 1 {
+					row.To = fields[1]
+				}
+				if len(fields) > 2 {
+					row.Repo = fields[2]
+				}
 			}
 		default:
-			pending, pendingArch = "", ""
+			row = Package{}
+		}
+		if row.Repo != "" {
+			pkgs = append(pkgs, row)
+			row = Package{}
 		}
 	}
 	return pkgs
