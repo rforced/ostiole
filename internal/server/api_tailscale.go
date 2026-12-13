@@ -225,12 +225,12 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Minute)
 	prefs := tailscale.PrefArgs(*in.Tailscale, exitNode)
 	url, done, err := a.tsClient.Login(ctx, tailscale.UpArgs(*in.Tailscale, exitNode), in.Tailscale.LoginServer, body.AuthKey)
+	a.record(r, audit.TailscaleLogin, "", loginDetail(err, body.AuthKey))
 	if err != nil {
 		cancel()
 		go a.restoreTailscalePrefs(context.WithoutCancel(r.Context()), prefs)
 		return err
 	}
-	a.record(r, audit.TailscaleLogin, "", "")
 	go func() {
 		defer cancel()
 		if err := <-done; err != nil {
@@ -240,6 +240,21 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	}()
 	writeJSON(w, http.StatusOK, tailscaleLoginReply{AuthURL: url, State: a.tsState(r.Context())})
 	return nil
+}
+
+// loginDetail is what the audit log says of a login attempt: nothing when it
+// started, "error: " and the first line of why when it did not. The log is
+// kept, so the key is struck out of that line.
+func loginDetail(err error, authKey string) string {
+	if err == nil {
+		return ""
+	}
+	why := err.Error()
+	if authKey != "" {
+		why = strings.ReplaceAll(why, authKey, "…")
+	}
+	why, _, _ = strings.Cut(why, "\n")
+	return "error: " + strings.TrimSpace(why)
 }
 
 // restoreTailscalePrefs pushes the preferences `up --reset` put back to their
