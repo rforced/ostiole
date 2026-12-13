@@ -966,14 +966,15 @@ tailscale_install_failed() {
 # repository, and not from the distribution's or another source. dnf says
 # so itself, from what it recorded at the install and with no repository
 # loaded, so a lock or a mirror cannot read as a wrong answer. apt is asked
-# for the sources of the installed version.
+# for the sources of the installed version: a line of a priority and then a
+# URI, which has one space less once the priority has four digits.
 tailscale_from_own_repo() {
 	case "$MANAGER" in
 	dnf) pkg_dnf --disablerepo='*' repoquery --installed --qf '%{from_repo}\n' tailscale 2>/dev/null | grep -qx ostiole-tailscale ;;
 	apt-get)
 		apt-cache policy tailscale 2>/dev/null | awk '
-			substr($0, 1, 5) == " *** " { on = 1; next }
-			substr($0, 1, 8) == "        " { if (on && index($0, "pkgs.tailscale.com")) found = 1; next }
+			$1 == "***" { on = 1; next }
+			$1 ~ /^-?[0-9]+$/ && $2 !~ /^-?[0-9]+$/ { if (on && index(tolower($2), "https://pkgs.tailscale.com/") == 1) found = 1; next }
 			{ on = 0 }
 			END { exit !found }'
 		;;
