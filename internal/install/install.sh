@@ -1076,7 +1076,7 @@ tailscale_install() {
 	if ! tailscale_from_own_repo; then
 		echo "tailscale did not come from Tailscale's repository; removing it" >&2
 		case "$MANAGER" in
-		dnf) pkg_dnf -y remove tailscale >/dev/null 2>&1 || true ;;
+		dnf) pkg_dnf -y --setopt=clean_requirements_on_remove=0 remove tailscale >/dev/null 2>&1 || true ;;
 		apt-get) tailscale_apt remove --purge -y -q tailscale >/dev/null 2>&1 || true ;;
 		esac
 		tailscale_install_failed
@@ -1101,8 +1101,8 @@ tailscale_remove() {
 				tailscale_apt remove --purge -y -q tailscale >&2 || return 1
 			fi
 			;;
-		dnf) pkg_dnf -y remove tailscale >&2 || return 1 ;;
-		pacman) pacman -Rns --noconfirm tailscale >&2 || return 1 ;;
+		dnf) pkg_dnf -y --setopt=clean_requirements_on_remove=0 remove tailscale >&2 || return 1 ;;
+		pacman) pacman -Rn --noconfirm tailscale >&2 || return 1 ;;
 		esac
 	fi
 	if [ "$MANAGER" = apt-get ] && tailscale_known tailscale-archive-keyring; then
