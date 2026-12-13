@@ -230,7 +230,8 @@ func (p *tsPackage) remove(ctx context.Context) error {
 	if err := p.forgetShields(); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(p.cacheDir); err != nil {
+	// The package owns the directory itself, and rpm warns when it is gone.
+	if err := emptyDir(p.cacheDir); err != nil {
 		return err
 	}
 	if err := p.update(func(doc *tsPackageFile) {
@@ -250,12 +251,40 @@ func (p *tsPackage) remove(ctx context.Context) error {
 	if err := p.mode(ctx, "remove", nil); err != nil {
 		return err
 	}
+	if err := os.RemoveAll(p.cacheDir); err != nil {
+		return err
+	}
 	if err := p.removeUnit(ctx); err != nil {
 		return err
 	}
 	return p.update(func(doc *tsPackageFile) {
 		doc.Source, doc.Version, doc.InstalledAt = "", "", nil
 	})
+}
+
+// emptyDir empties a real directory and deletes anything else at its path,
+// without following a symlink.
+func emptyDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return os.Remove(dir)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (p *tsPackage) unitExists(ctx context.Context) bool {

@@ -43,9 +43,10 @@ type tsFixture struct {
 	printed      string // what the install script prints
 	haveTailsc   bool
 	haveTailscd  bool
-	shieldsDown  bool  // the turn-off did not put the shields up
-	stateAtStop  *bool // whether the state file existed when the child was stopped
-	stateAtShell *bool // whether it existed when the script ran
+	shieldsDown  bool     // the turn-off did not put the shields up
+	stateAtStop  *bool    // whether the state file existed when the child was stopped
+	stateAtShell *bool    // whether it existed when the script ran
+	cacheAtShell []string // what the cache directory held then, or nil without one
 	setupOpts    []services.SetupOptions
 	scriptEnv    [][]string
 	logouts      int
@@ -129,6 +130,13 @@ func (f *tsFixture) script(_ context.Context, stdout, _ io.Writer, env []string,
 	f.log("script " + mode)
 	exists := f.stateExists()
 	f.stateAtShell = &exists
+	f.cacheAtShell = nil
+	if entries, err := os.ReadDir(f.p.cacheDir); err == nil {
+		f.cacheAtShell = []string{}
+		for _, e := range entries {
+			f.cacheAtShell = append(f.cacheAtShell, e.Name())
+		}
+	}
 	_, _ = io.WriteString(stdout, f.printed)
 	return f.scriptErr
 }
@@ -235,6 +243,10 @@ func TestTailscalePackageRemoveStepsInOrder(t *testing.T) {
 	}
 	if f.stateAtShell == nil || *f.stateAtShell {
 		t.Error("the state was still there when the package was removed")
+	}
+	// The package's own directory stays for its removal, emptied.
+	if f.cacheAtShell == nil || len(f.cacheAtShell) != 0 {
+		t.Errorf("the cache held %v when the package was removed, want an empty directory", f.cacheAtShell)
 	}
 	for _, dir := range []string{f.p.stateDir, f.p.cacheDir, f.p.runDir} {
 		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
@@ -1317,5 +1329,43 @@ func TestPurgeEndJobWhenCancelled(t *testing.T) {
 				t.Errorf("err = %q, want nothing", errOut.String())
 			}
 		})
+	}
+}
+
+// The cache is emptied in place for the package to remove, but a link there
+// goes without its target being touched, and a file there goes too.
+func TestEmptyDirLeavesALinkedDirectoryAlone(t *testing.T) {
+	tmp := t.TempDir()
+	target := filepath.Join(tmp, "elsewhere")
+	if err := os.MkdirAll(filepath.Join(target, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "keep"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(tmp, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(tmp, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{link, file, filepath.Join(tmp, "absent")} {
+		if err := emptyDir(p); err != nil {
+			t.Fatalf("emptyDir(%s): %v", p, err)
+		}
+		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s survived: %v", p, err)
+		}
+	}
+	if entries, _ := os.ReadDir(target); len(entries) != 2 {
+		t.Fatalf("the link's target lost entries: %v", entries)
+	}
+	if err := emptyDir(target); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+		t.Errorf("the directory was not emptied: %v %v", entries, err)
 	}
 }
