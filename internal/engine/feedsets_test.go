@@ -138,6 +138,26 @@ func TestLoadSetsLoadsNothingItShouldNot(t *testing.T) {
 			t.Errorf("err %v, loads %d", err, fr.count()-loads)
 		}
 	})
+	t.Run("a committed apply a dead process left", func(t *testing.T) {
+		t.Parallel()
+		e, fr, st := newEngine(t)
+		if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := st.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.alive = func(int) bool { return false }
+		raw, _ := json.Marshal(record{ID: "x", PID: os.Getpid() + 1, Boot: bootID(), Config: digest(saved), Confirmed: true})
+		if err := st.WriteState(store.PendingFile, raw); err != nil {
+			t.Fatal(err)
+		}
+		loads := fr.count()
+		if err := e.LoadSets(ctx, fragmentOf); err != nil || fr.count() != loads+1 {
+			t.Errorf("err %v, loads %d", err, fr.count()-loads)
+		}
+	})
 	t.Run("nothing saved yet", func(t *testing.T) {
 		t.Parallel()
 		e, fr, _ := newEngine(t)
