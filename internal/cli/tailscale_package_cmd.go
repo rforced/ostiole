@@ -413,31 +413,41 @@ func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) {
 	}
 }
 
+// purgeStopLimit bounds the systemctl stop of a job that did not end, which
+// runs even when the purge was cancelled.
+const purgeStopLimit = 30 * time.Second
+
 // purgeEndJob waits up to limit for the job unit to end, and stops it, with a
-// warning, only when that runs out.
+// warning, only when that runs out or the purge is cancelled. A read that
+// fails does not say the job ended: it is read again until it answers or the
+// wait is up.
 func purgeEndJob(ctx context.Context, out, errOut io.Writer, unit string, limit time.Duration) {
-	if !purgeJobRunning(ctx, unit) {
-		return
-	}
-	fmt.Fprintf(out, "waiting for %s to end, up to %s\n", unit, limit)
 	deadline := time.Now().Add(limit)
-	for purgeJobRunning(ctx, unit) {
-		if ctx.Err() != nil || !time.Now().Before(deadline) {
-			fmt.Fprintf(errOut, "warning: %s did not end within %s and was stopped; a package manager cut off mid-transaction may need repairing by hand\n", unit, limit)
-			_, _ = purgeRun.Run(ctx, "systemctl", "stop", unit)
+	announced := false
+	for ctx.Err() == nil {
+		if running, err := services.JobUnitRunning(ctx, purgeRun, unit); err == nil && !running {
 			return
+		}
+		if !announced {
+			fmt.Fprintf(out, "waiting for %s to end, up to %s\n", unit, limit)
+			announced = true
+		}
+		if !time.Now().Before(deadline) {
+			break
 		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(purgeWaits.poll):
 		}
 	}
-}
-
-// purgeJobRunning counts a unit systemd did not answer for as running.
-func purgeJobRunning(ctx context.Context, unit string) bool {
-	running, err := services.JobUnitRunning(ctx, purgeRun, unit)
-	return running || err != nil
+	if ctx.Err() != nil {
+		fmt.Fprintf(errOut, "warning: cancelled before %s was seen to end, so it was stopped; a package manager cut off mid-transaction may need repairing by hand\n", unit)
+	} else {
+		fmt.Fprintf(errOut, "warning: %s did not end within %s and was stopped; a package manager cut off mid-transaction may need repairing by hand\n", unit, limit)
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), purgeStopLimit)
+	defer cancel()
+	_, _ = purgeRun.Run(sctx, "systemctl", "stop", unit)
 }
 
 type execChild struct {

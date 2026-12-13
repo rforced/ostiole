@@ -738,6 +738,8 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 		daemon  string
 		// busy is how many times a job unit reads as running; -1 is for good.
 		busy map[string]int
+		// unread is how many times a read of a job unit fails; -1 is for good.
+		unread map[string]int
 	}
 	type result struct {
 		out, errOut string
@@ -752,7 +754,7 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 		})
 		purgeWaits.install, purgeWaits.remove, purgeWaits.poll = 5*time.Second, 30*time.Millisecond, time.Millisecond
 		var res result
-		purgeRun = &purgeSystemctl{busy: r.busy, log: func(e string) { res.events = append(res.events, e) }}
+		purgeRun = &purgeSystemctl{busy: r.busy, unread: r.unread, log: func(e string) { res.events = append(res.events, e) }}
 		purgeScript = func(_ context.Context, stdout, _ io.Writer, e []string, args ...string) error {
 			res.events = append(res.events, "script")
 			res.env = e
@@ -837,6 +839,30 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 			t.Errorf("out = %q", res.out)
 		}
 	})
+	t.Run("a read that fails is read again, not taken for the end of the job", func(t *testing.T) {
+		res := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled,
+			unread: map[string]int{"ostiole-tailscale-install": 2}})
+		if n := count(res.events, "show ostiole-tailscale-install"); n != 3 {
+			t.Errorf("the unit was read %d times, want 3 (two that failed, then one that saw it ended)", n)
+		}
+		if slices.Contains(res.events, "stop ostiole-tailscale-install") || res.events[len(res.events)-1] != "script" {
+			t.Errorf("steps = %v", res.events)
+		}
+		if !strings.Contains(res.out, "waiting for ostiole-tailscale-install to end") || res.errOut != "" {
+			t.Errorf("out = %q, err = %q", res.out, res.errOut)
+		}
+	})
+	t.Run("a read that never works is a job that does not end", func(t *testing.T) {
+		res := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled,
+			unread: map[string]int{"ostiole-tailscale-remove": -1}})
+		stop := slices.Index(res.events, "stop ostiole-tailscale-remove")
+		if stop < 0 || stop > slices.Index(res.events, "script") || res.events[len(res.events)-1] != "script" {
+			t.Errorf("steps = %v", res.events)
+		}
+		if !strings.HasPrefix(res.errOut, "warning: ostiole-tailscale-remove did not end within 30ms") {
+			t.Errorf("err = %q", res.errOut)
+		}
+	})
 	t.Run("the repository job runs no package manager and is stopped at once", func(t *testing.T) {
 		res := do(t, run{daemon: fakeTailscaled, busy: map[string]int{"ostiole-tailscale-repo": -1}})
 		if count(res.events, "stop ostiole-tailscale-repo") != 1 || slices.Contains(res.events, "show ostiole-tailscale-repo") {
@@ -870,7 +896,10 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 // questions as busy says.
 type purgeSystemctl struct {
 	busy map[string]int
-	log  func(string)
+	// unread is how many reads of a job unit fail with no output, as when
+	// systemd's bus is gone for a moment.
+	unread map[string]int
+	log    func(string)
 }
 
 func (r *purgeSystemctl) Run(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -879,6 +908,12 @@ func (r *purgeSystemctl) Run(_ context.Context, name string, args ...string) ([]
 	}
 	r.log(args[0] + " " + args[1])
 	if args[0] == "show" {
+		if n := r.unread[args[1]]; n != 0 {
+			if n > 0 {
+				r.unread[args[1]] = n - 1
+			}
+			return nil, errors.New("Failed to connect to bus")
+		}
 		if n := r.busy[args[1]]; n != 0 {
 			if n > 0 {
 				r.busy[args[1]] = n - 1
@@ -888,4 +923,84 @@ func (r *purgeSystemctl) Run(_ context.Context, name string, args ...string) ([]
 		return []byte("ActiveState=active\nSubState=exited\n"), nil
 	}
 	return []byte("Unit not loaded.\n"), errors.New("exit status 5")
+}
+
+// purgeProbe reads a job unit as running for good, and notes the context each
+// stop of it gets.
+type purgeProbe struct {
+	reads  int
+	cancel func()
+	// cancelOn is the read at which the purge is cancelled; 0 is never.
+	cancelOn int
+	stops    []probedStop
+}
+
+type probedStop struct {
+	cancelled bool
+	left      time.Duration
+	deadline  bool
+}
+
+func (p *purgeProbe) Run(ctx context.Context, _ string, args ...string) ([]byte, error) {
+	switch args[0] {
+	case "show":
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		p.reads++
+		if p.reads == p.cancelOn {
+			p.cancel()
+		}
+		return []byte("ActiveState=activating\nSubState=start\n"), nil
+	case "stop":
+		d, ok := ctx.Deadline()
+		p.stops = append(p.stops, probedStop{ctx.Err() != nil, time.Until(d), ok})
+	}
+	return nil, nil
+}
+
+// A purge that is cancelled has not seen the job end, so it stops the job, and
+// with a context that is not the cancelled one. Not parallel: it swaps what
+// the purge runs.
+func TestPurgeEndJobWhenCancelled(t *testing.T) {
+	prevRun, prevWaits := purgeRun, purgeWaits
+	t.Cleanup(func() { purgeRun, purgeWaits = prevRun, prevWaits })
+	purgeWaits.poll = time.Millisecond
+
+	for _, tc := range []struct {
+		name     string
+		cancelOn int // the read after which it is cancelled; 0 is before the first
+		reads    int
+	}{
+		{"before the first read", 0, 0},
+		{"while it waits", 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			probe := &purgeProbe{cancel: cancel, cancelOn: tc.cancelOn}
+			if tc.cancelOn == 0 {
+				cancel()
+			}
+			purgeRun = probe
+			var out, errOut bytes.Buffer
+			start := time.Now()
+			purgeEndJob(ctx, &out, &errOut, "ostiole-tailscale-install", time.Hour)
+			if took := time.Since(start); took > 10*time.Second {
+				t.Errorf("waited %v on a cancelled purge", took)
+			}
+			if probe.reads != tc.reads {
+				t.Errorf("the unit was read %d times, want %d", probe.reads, tc.reads)
+			}
+			if len(probe.stops) != 1 {
+				t.Fatalf("the job was stopped %d times, want once", len(probe.stops))
+			}
+			if st := probe.stops[0]; st.cancelled || !st.deadline || st.left <= 0 || st.left > purgeStopLimit {
+				t.Errorf("the stop ran on %+v, want a live context bounded by %v", st, purgeStopLimit)
+			}
+			if !strings.Contains(errOut.String(), "cancelled before ostiole-tailscale-install was seen to end") {
+				t.Errorf("err = %q", errOut.String())
+			}
+		})
+	}
 }
