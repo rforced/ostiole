@@ -1534,6 +1534,12 @@ func TestAProcessWithNoServicesLeavesACommittedRecordForTheDaemon(t *testing.T) 
 	if idle, err := bare.WhileIdle(func() error { t.Error("the function ran"); return nil }); err != nil || idle != IdleUnfinished {
 		t.Errorf("WhileIdle = %v, %v; want unfinished", idle, err)
 	}
+	if g := glanceWithin(t, bare); g.Idle != IdleUnfinished {
+		t.Errorf("Glance = %+v; want unfinished, as WhileIdle says", g)
+	}
+	if g := glanceWithin(t, e); g.Idle != IdleRan {
+		t.Errorf("an engine that can finish it: Glance = %+v; want idle", g)
+	}
 	if got := recordFile(t, st); string(got) != string(before) {
 		t.Fatalf("the record changed: %q", got)
 	}

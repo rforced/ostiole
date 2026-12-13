@@ -421,7 +421,7 @@ type Glance struct {
 	Busy bool
 	// Idle is what WhileIdle would answer, except that a committed record
 	// left behind reads as idle: the next WhileIdle settles it, a look does
-	// not.
+	// not. One this engine cannot settle is unfinished, as for WhileIdle.
 	Idle Idle
 	// Config is the configuration in force: the pending one while an apply
 	// awaits its confirm, otherwise the saved one, nil when there is none.
@@ -486,7 +486,7 @@ func (e *Engine) look(p *pendingApply) Glance {
 		switch {
 		case e.elsewhere(&r):
 			g.Idle = IdlePending
-		case !e.committed(&r):
+		case !e.committed(&r), e.awaitsDaemon(&r):
 			g.Idle = IdleUnfinished
 		}
 	}
