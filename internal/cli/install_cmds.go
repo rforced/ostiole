@@ -768,6 +768,10 @@ func networkTakeover(cmd *cobra.Command, g *globals, o networkTakeoverOptions) e
 				printMaskedNonManagers(ctx, sc, out, rec.Managers)
 				return nil
 			}
+			install.CancelNetworkRevert(ctx, run)
+			if err := install.AwaitRevert(ctx, run); err != nil {
+				return err
+			}
 			fmt.Fprintf(out, "reverting in unit %s; if this session drops, it still completes (journalctl -u %s)\n", revertUnit, revertUnit)
 			if err := detach(ctx, g, revertUnit, "--revert"); err != nil {
 				return err
@@ -1287,6 +1291,9 @@ masked are not restored; run for example
 			if err := requireRoot(); err != nil {
 				return err
 			}
+			if purge && install.RevertRunning(cmd.Context(), install.ExecSystemctl{}) {
+				return errors.New("a revert is under way; wait for it to end, then run `ostiole uninstall --purge` again")
+			}
 			question := "this removes Ostiole's daemon and leaves the router running as configured; proceed?"
 			if purge {
 				question = "this removes the Ostiole firewall from the kernel; proceed?"
@@ -1327,6 +1334,10 @@ masked are not restored; run for example
 			if rec, err := install.LoadTakeoverRecord(g.configDir); err == nil && rec != nil {
 				restorable := install.Restorable(cmd.Context(), install.ExecSystemctl{}, rec.Managers)
 				if restoresAddressing(restorable) {
+					install.CancelNetworkRevert(cmd.Context(), install.ExecRunner{})
+					if err := install.AwaitRevert(cmd.Context(), install.ExecRunner{}); err != nil {
+						return err
+					}
 					fmt.Fprintf(out, "restoring %s in unit %s\n", strings.Join(restorable, ", "), revertUnit)
 					if err := detach(cmd.Context(), g, revertUnit, "--revert"); err != nil {
 						return err

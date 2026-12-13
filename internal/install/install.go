@@ -1418,6 +1418,14 @@ func CancelNetworkRevert(ctx context.Context, run Runner) bool {
 	return armed
 }
 
+// AwaitRevert waits for a revert the timer started to end, and reports its
+// failure. Detached waits only for a unit of its own name, so a manual revert
+// would otherwise run beside the timer's.
+func AwaitRevert(ctx context.Context, run Runner) error {
+	_, err := awaitUnit(ctx, run, RevertTimerUnit)
+	return err
+}
+
 // timerArmed reports whether a revert timer in this state will still fire.
 func timerArmed(state string) bool { return state == "active" || state == "activating" }
 
