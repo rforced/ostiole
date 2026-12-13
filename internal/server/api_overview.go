@@ -697,7 +697,11 @@ func (a *api) serviceStates(ctx context.Context, cfg *model.Config, units instal
 		netd.State = unitState(units.Active(install.NetworkdUnit))
 	}
 	if netd.State != stateActive {
-		netd.Detail = "Run `ostiole takeover --network` to hand networking to Ostiole."
+		if a.units != nil && install.RevertInFlight(ctx, a.units) {
+			netd.Detail = "A network handover is being undone or waits to be confirmed. Details under System › Operating System, or run `ostiole host`."
+		} else {
+			netd.Detail = "Run `ostiole takeover --network` to hand networking to Ostiole."
+		}
 	}
 
 	// The log listener needs root; on a dev run its absence is expected,

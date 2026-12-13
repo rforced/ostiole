@@ -14,6 +14,7 @@ import (
 	"ostiole/internal/audit"
 	"ostiole/internal/engine"
 	"ostiole/internal/model"
+	"ostiole/internal/network"
 	"ostiole/internal/nft"
 	"ostiole/internal/nft/nfttest"
 	"ostiole/internal/store"
@@ -231,4 +232,20 @@ func TestConfirmWindowPushesFeedSetsOnUndoAndNotOnConfirm(t *testing.T) {
 			t.Errorf("pushes = %d, want 0", *pushes)
 		}
 	})
+}
+
+func TestAutoNetworkWiresHandoverInFlight(t *testing.T) {
+	t.Parallel()
+	g := &globals{netBackend: "auto"}
+	b, err := g.network()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, ok := b.(*network.Auto)
+	if !ok {
+		t.Fatalf("network() = %T, want *network.Auto", b)
+	}
+	if a.HandoverInFlight == nil {
+		t.Error("Auto.HandoverInFlight is nil")
+	}
 }

@@ -1,6 +1,7 @@
 package network
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -145,5 +146,37 @@ func TestAutoApplyAndRenewFailOnAFailedCheck(t *testing.T) {
 	}
 	if snap, _ := a.Networkd.Snapshot(); len(snap) != 0 {
 		t.Error("units written after a failed check")
+	}
+}
+
+func TestAutoApplyLogsHandoverStateWhenNetworkdInactive(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		hook        func(context.Context) bool
+		wantContain string
+		wantAbsent  string
+	}{
+		{"nil hook", nil, "ostiole takeover --network", "ostiole host"},
+		{"false hook", func(context.Context) bool { return false }, "ostiole takeover --network", "ostiole host"},
+		{"true hook", func(context.Context) bool { return true }, "ostiole host", "ostiole takeover --network"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			a, _ := autoWith(t, "inactive\n", errors.New("exit status 3"))
+			a.Log = slog.New(slog.NewTextHandler(&buf, nil))
+			a.HandoverInFlight = tc.hook
+			if err := a.Apply(context.Background(), Files{"00-ostiole-eth0.network": "x"}); err != nil {
+				t.Fatalf("Apply = %v", err)
+			}
+			got := buf.String()
+			if !strings.Contains(got, tc.wantContain) {
+				t.Errorf("log = %q, want %q", got, tc.wantContain)
+			}
+			if strings.Contains(got, tc.wantAbsent) {
+				t.Errorf("log = %q, must not contain %q", got, tc.wantAbsent)
+			}
+		})
 	}
 }

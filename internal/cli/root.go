@@ -147,7 +147,11 @@ func (g *globals) accounts() (*auth.Service, error) {
 func (g *globals) network() (network.Backend, error) {
 	switch g.netBackend {
 	case "auto":
-		return network.NewAuto(), nil
+		a := network.NewAuto()
+		a.HandoverInFlight = func(ctx context.Context) bool {
+			return install.RevertInFlight(ctx, install.ExecSystemctl{})
+		}
+		return a, nil
 	case "networkd":
 		return network.NewNetworkd(), nil
 	case "none":

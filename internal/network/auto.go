@@ -18,6 +18,8 @@ import (
 type Auto struct {
 	Networkd *Networkd
 	Log      *slog.Logger
+	// HandoverInFlight reports whether a network handover or revert is in flight.
+	HandoverInFlight func(context.Context) bool
 }
 
 // NewAuto returns an Auto backend with production defaults.
@@ -104,6 +106,11 @@ func (a *Auto) Apply(ctx context.Context, files Files) error {
 		return err
 	}
 	if !active {
+		if a.HandoverInFlight != nil && a.HandoverInFlight(ctx) {
+			a.Log.Warn("network configuration waits: a network handover is being undone or waits to be confirmed (run `ostiole host`)",
+				"units", len(files))
+			return nil
+		}
 		a.Log.Warn("network configuration not applied: systemd-networkd is not running (run `ostiole takeover --network`)",
 			"units", len(files))
 		return nil

@@ -1455,3 +1455,44 @@ func TestWarnsOnApplyUndoneAndApplyUndoFailed(t *testing.T) {
 		t.Errorf("report digest did not recognise apply-undo-failed:\n%s", got)
 	}
 }
+
+func TestOverviewNetworkTileDetailWhileHandoverInFlight(t *testing.T) {
+	t.Parallel()
+	tileFor := func(t *testing.T, units install.Systemctl) ServiceState {
+		t.Helper()
+		srv := newTestServerWith(t, func(d *Deps) { d.Units = units })
+		for _, s := range getOverview(t, srv).Services {
+			if s.Name == "Network" {
+				return s
+			}
+		}
+		t.Fatal("overview has no Network tile")
+		return ServiceState{}
+	}
+
+	inFlight := tileFor(t, fakeUnits{state: map[string][2]string{
+		install.NetworkdUnit:               {"inactive", "disabled"},
+		install.RevertTimerUnit + ".timer": {"active", "static"},
+	}})
+	if inFlight.State != stateInactive {
+		t.Errorf("in-flight state = %q, want %q", inFlight.State, stateInactive)
+	}
+	if !strings.Contains(inFlight.Detail, "ostiole host") || !strings.Contains(inFlight.Detail, "System › Operating System") {
+		t.Errorf("in-flight detail = %q, want Host page and ostiole host", inFlight.Detail)
+	}
+	if strings.Contains(inFlight.Detail, "ostiole takeover --network") {
+		t.Errorf("in-flight detail advises takeover: %q", inFlight.Detail)
+	}
+
+	idle := tileFor(t, fakeUnits{state: map[string][2]string{
+		install.NetworkdUnit: {"inactive", "disabled"},
+	}})
+	if idle.State != stateInactive || !strings.Contains(idle.Detail, "ostiole takeover --network") {
+		t.Errorf("idle tile = %+v, want takeover advice", idle)
+	}
+
+	dev := tileFor(t, nil)
+	if dev.State != stateUnknown || !strings.Contains(dev.Detail, "ostiole takeover --network") {
+		t.Errorf("dev tile = %+v, want takeover advice", dev)
+	}
+}
