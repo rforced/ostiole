@@ -29,6 +29,13 @@ var urlFields = []string{
 	"Services.DHCP.Servers[].BootFile",
 }
 
+// providerSecretExempt are non-secret provider fields whose key passes
+// secretParam, and why.
+var providerSecretExempt = []string{
+	// Matches "sig" and names the TSIG hash algorithm, not a key.
+	"tsigAlgorithm",
+}
+
 func TestRedactedBlanksEverySecret(t *testing.T) {
 	cfg := &Config{}
 	filled := fillSecrets(t, reflect.ValueOf(cfg).Elem(), "", nil)
@@ -71,6 +78,17 @@ func TestRedactedBlanksProviderSecrets(t *testing.T) {
 				t.Errorf("dnsProviders[%d].settings.%s = %q, want it blanked", i, key, value)
 			case !secret && value == "":
 				t.Errorf("dnsProviders[%d].settings.%s was blanked; it holds no secret", i, key)
+			}
+		}
+	}
+}
+
+func TestProviderFieldsMatchingSecretParamAreSecret(t *testing.T) {
+	t.Parallel()
+	for _, kind := range ProviderKinds {
+		for _, f := range kind.Fields {
+			if secretParam(f.Key) && !f.Secret && !slices.Contains(providerSecretExempt, f.Key) {
+				t.Errorf("provider %s field %s passes secretParam without Secret: true", kind.Kind, f.Key)
 			}
 		}
 	}

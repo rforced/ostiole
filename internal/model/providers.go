@@ -80,7 +80,7 @@ const ProviderExec = "exec"
 var ProviderKinds = []ProviderKind{
 	{Kind: "rfc2136", Label: "RFC 2136 dynamic update", Fields: []ProviderField{
 		{Key: "nameserver", Label: "Nameserver", Required: true, Hint: "host:port"},
-		{Key: "tsigKey", Label: "TSIG key name", Required: true},
+		{Key: "tsigKey", Label: "TSIG key name", Secret: true, Required: true},
 		{Key: "tsigSecret", Label: "TSIG secret", Secret: true, Required: true},
 		{Key: "tsigAlgorithm", Label: "TSIG algorithm", Hint: "hmac-sha256."},
 	}},
@@ -100,7 +100,7 @@ var ProviderKinds = []ProviderKind{
 		{Key: "secretKey", Label: "Secret key", Secret: true, Required: true},
 	}},
 	{Kind: "route53", Label: "Amazon Route 53", Fields: []ProviderField{
-		{Key: "accessKeyId", Label: "Access key ID", Required: true},
+		{Key: "accessKeyId", Label: "Access key ID", Secret: true, Required: true},
 		{Key: "secretAccessKey", Label: "Secret access key", Secret: true, Required: true},
 		{Key: "region", Label: "Region", Hint: "us-east-1."},
 		{Key: "hostedZoneId", Label: "Hosted zone ID", Hint: "Found when empty."},
