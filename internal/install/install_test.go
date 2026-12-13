@@ -59,8 +59,11 @@ func (f *fakeSystemctl) Run(_ context.Context, args ...string) (string, error) {
 	if len(args) == 2 {
 		switch args[0] {
 		case "cat":
-			if f.enabled[args[1]] == "" {
+			switch f.enabled[args[1]] {
+			case "":
 				return "No files found for " + args[1], os.ErrNotExist
+			case "masked":
+				return "# Unit " + args[1] + " is masked.", nil
 			}
 			return "[Unit]", nil
 		case "is-enabled":
@@ -758,6 +761,68 @@ func TestNetworkRevertKeepsNetworkdWhenTheOldManagerIsGone(t *testing.T) {
 	if got := Restorable(context.Background(), sc, nil); len(got) != 0 {
 		t.Errorf("Restorable(nil) = %v", got)
 	}
+}
+
+func TestRestorableChecksMaskedUnitsOnDisk(t *testing.T) {
+	saved := systemUnitDirs
+	t.Cleanup(func() { systemUnitDirs = saved })
+
+	t.Run("unmasked unit counts", func(t *testing.T) {
+		systemUnitDirs = []string{t.TempDir()}
+		sc := &fakeSystemctl{enabled: map[string]string{"NetworkManager.service": "enabled"}}
+		if got := Restorable(t.Context(), sc, []string{"NetworkManager"}); !slices.Equal(got, []string{"NetworkManager"}) {
+			t.Errorf("Restorable = %v, want [NetworkManager]", got)
+		}
+	})
+
+	t.Run("masked with a regular unit file in a vendor dir counts", func(t *testing.T) {
+		vendorDir := t.TempDir()
+		etcDir := t.TempDir()
+		systemUnitDirs = []string{vendorDir, etcDir}
+		if err := os.WriteFile(filepath.Join(vendorDir, "NetworkManager.service"), []byte("[Unit]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/dev/null", filepath.Join(etcDir, "NetworkManager.service")); err != nil {
+			t.Fatal(err)
+		}
+		sc := &fakeSystemctl{enabled: map[string]string{"NetworkManager.service": "masked"}}
+		if got := Restorable(t.Context(), sc, []string{"NetworkManager"}); !slices.Equal(got, []string{"NetworkManager"}) {
+			t.Errorf("Restorable = %v, want [NetworkManager]", got)
+		}
+	})
+
+	t.Run("masked with no unit file anywhere does not count", func(t *testing.T) {
+		systemUnitDirs = []string{t.TempDir(), t.TempDir()}
+		sc := &fakeSystemctl{enabled: map[string]string{"NetworkManager.service": "masked"}}
+		if got := Restorable(t.Context(), sc, []string{"NetworkManager"}); len(got) != 0 {
+			t.Errorf("Restorable = %v, want empty", got)
+		}
+	})
+
+	t.Run("masked with only a /dev/null link does not count", func(t *testing.T) {
+		vendorDir := t.TempDir()
+		etcDir := t.TempDir()
+		systemUnitDirs = []string{vendorDir, etcDir}
+		if err := os.Symlink("/dev/null", filepath.Join(etcDir, "NetworkManager.service")); err != nil {
+			t.Fatal(err)
+		}
+		sc := &fakeSystemctl{enabled: map[string]string{"NetworkManager.service": "masked"}}
+		if got := Restorable(t.Context(), sc, []string{"NetworkManager"}); len(got) != 0 {
+			t.Errorf("Restorable = %v, want empty", got)
+		}
+	})
+
+	t.Run("cat failure does not count", func(t *testing.T) {
+		vendorDir := t.TempDir()
+		systemUnitDirs = []string{vendorDir}
+		if err := os.WriteFile(filepath.Join(vendorDir, "NetworkManager.service"), []byte("[Unit]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sc := &fakeSystemctl{}
+		if got := Restorable(t.Context(), sc, []string{"NetworkManager"}); len(got) != 0 {
+			t.Errorf("Restorable = %v, want empty", got)
+		}
+	})
 }
 
 func TestNetworkRevertAndRecord(t *testing.T) {

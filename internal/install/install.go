@@ -1256,6 +1256,15 @@ type RouteSweeper interface {
 	SweepStale(ctx context.Context, before []network.DefaultRoute, wait time.Duration) ([]network.DefaultRoute, error)
 }
 
+// systemUnitDirs are the directories systemd searches for unit files.
+var systemUnitDirs = []string{
+	"/usr/lib/systemd/system",
+	"/lib/systemd/system",
+	"/usr/local/lib/systemd/system",
+	"/etc/systemd/system",
+	"/run/systemd/system",
+}
+
 // Restorable is the subset of managers that still have a unit on this
 // router. The install script removes the old manager once the handover is
 // confirmed, so a revert that runs after that would stop networkd and bring
@@ -1263,11 +1272,37 @@ type RouteSweeper interface {
 func Restorable(ctx context.Context, sc Systemctl, managers []string) []string {
 	var out []string
 	for _, name := range managers {
-		if _, err := sc.Run(ctx, "cat", UnitName(name)); err == nil {
-			out = append(out, name)
+		unit := UnitName(name)
+		text, err := sc.Run(ctx, "cat", unit)
+		if err != nil {
+			continue
 		}
+		if isMaskedCat(text, unit) && !hasUnitFile(unit) {
+			continue
+		}
+		out = append(out, name)
 	}
 	return out
+}
+
+func isMaskedCat(out, unit string) bool {
+	want := "# Unit " + unit + " is masked."
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.TrimSpace(line) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnitFile(unit string) bool {
+	for _, dir := range systemUnitDirs {
+		info, err := os.Stat(filepath.Join(dir, unit))
+		if err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // NetworkRevert undoes NetworkTakeover: stops networkd and brings the
