@@ -32,8 +32,11 @@ func (e *Engine) LoadSets(ctx context.Context, build func(cfg *model.Config) str
 		if err != nil {
 			return err
 		}
-		if r != nil && e.elsewhere(r) {
-			return fmt.Errorf("%w (ostiole process %d is applying)", ErrPending, r.PID)
+		// A record is an apply in flight, or one a process left that the
+		// next start undoes: the table may hold its ruleset, not the saved
+		// one. Retime holds off for the same reason.
+		if r != nil {
+			return fmt.Errorf("%w (ostiole process %d holds an apply)", ErrPending, r.PID)
 		}
 		if cfg, err = e.store.Load(); err != nil {
 			return err
