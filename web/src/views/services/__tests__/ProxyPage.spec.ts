@@ -213,12 +213,15 @@ describe('ProxyStatus', () => {
     expect(wrapper.text()).not.toContain('A client that lacks it')
   })
 
-  it('says the key exchange was not checked when the proxy gave no group', async () => {
-    const wrapper = await strip(status({ keyExchange: { group: '', postQuantum: false } }))
-    expect(wrapper.find('dd.text-ink-muted').text()).toBe('Not checked')
-    expect(wrapper.text()).not.toContain('Classical')
-    expect(wrapper.text()).not.toContain('Post-quantum')
-  })
+  it.each([false, true])(
+    'says the key exchange was not checked when the proxy gave no group (postQuantum %s)',
+    async (postQuantum) => {
+      const wrapper = await strip(status({ keyExchange: { group: '', postQuantum } }))
+      expect(wrapper.find('dd.text-ink-muted').text()).toBe('Not checked')
+      expect(wrapper.text()).not.toContain('Classical')
+      expect(wrapper.text()).not.toContain('Post-quantum')
+    },
+  )
 
   it('leaves the key exchange out while the unit is stopped', async () => {
     const wrapper = await strip(
