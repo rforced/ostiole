@@ -2,6 +2,7 @@ package cli
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -45,9 +46,10 @@ func TestAHandoverThatLostTheRaceIsNotConfirmed(t *testing.T) {
 	}
 }
 
-// An install whose timer is gone when it looks says which of three things
-// happened: its revert is running, another session confirmed, or the revert
-// already ran and the previous manager has the addresses.
+// An install whose timer is gone when it looks says which of four things
+// happened: its revert is running, another session confirmed, the revert
+// already ran and the previous manager has the addresses, or networkd was
+// stopped by hand and nothing took over.
 func TestAnInstallThatLostTheRaceDoesNotSayAddressesWereKept(t *testing.T) {
 	for _, c := range []struct {
 		name    string
@@ -60,7 +62,9 @@ func TestAnInstallThatLostTheRaceDoesNotSayAddressesWereKept(t *testing.T) {
 		{"its revert is running, the timer stopped", map[string]bool{install.NetworkdUnit: true, install.RevertTimerUnit + ".service": true}, "the revert had already started", false},
 		{"another session confirmed", map[string]bool{install.NetworkdUnit: true}, "another session confirmed the handover", false},
 		{"the revert already ran", map[string]bool{"NetworkManager.service": true}, "the revert had already run: the previous network manager has the addresses again", false},
-		{"the revert already ran and networkd stopped", map[string]bool{}, "the revert had already run", false},
+		{"the revert already ran, networkd still up", map[string]bool{install.NetworkdUnit: true, "NetworkManager.service": true}, "the revert had already run: the previous network manager has the addresses again", false},
+		// No revert puts a manager back, so networkd was stopped by hand.
+		{"networkd stopped by hand and no old manager back", map[string]bool{}, "addresses kept, but systemd-networkd is stopped and no old manager is back", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := &handoverWorld{active: c.active}
@@ -79,6 +83,26 @@ func TestAnInstallThatLostTheRaceDoesNotSayAddressesWereKept(t *testing.T) {
 				t.Errorf("started %v, want the finish unit only when this install confirmed: %v", w.started, c.removes)
 			}
 		})
+	}
+}
+
+// A record that is gone leaves nothing to compare the units with: the install
+// says so and removes nothing.
+func TestAnInstallWithNoRecordedHandoverRemovesNothing(t *testing.T) {
+	w := &handoverWorld{active: map[string]bool{install.NetworkdUnit: true}}
+	g := handoverRouter(t, w)
+	if err := os.Remove(filepath.Join(g.configDir, install.TakeoverRecordFile)); err != nil {
+		t.Fatal(err)
+	}
+	cmd, out := handoverCmd()
+	if err := keepHandover(cmd.Context(), g, out); err != nil {
+		t.Fatal(err)
+	}
+	if want := "addresses kept, but no handover is recorded, so nothing was removed"; !strings.Contains(out.String(), want) {
+		t.Errorf("output = %q, want it to say %q", out, want)
+	}
+	if len(w.started) != 0 {
+		t.Errorf("started %v with no handover recorded", w.started)
 	}
 }
 

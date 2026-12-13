@@ -912,12 +912,22 @@ func keepHandover(ctx context.Context, g *globals, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if rec != nil && install.HandoverHolds(ctx, handoverSystemctl, rec.Managers) {
+		if rec == nil {
+			fmt.Fprintln(out, "addresses kept, but no handover is recorded, so nothing was removed")
+			return nil
+		}
+		if install.HandoverHolds(ctx, handoverSystemctl, rec.Managers) {
 			// That confirm finishes the install.
 			fmt.Fprintln(out, "addresses kept: another session confirmed the handover, systemd-networkd in charge")
 			return nil
 		}
-		fmt.Fprintln(out, "addresses kept, but the revert had already run: the previous network manager has the addresses again")
+		// A revert is what puts a manager back. Without one, networkd was
+		// stopped by hand.
+		if len(install.RunningManagers(ctx, handoverSystemctl, rec.Managers)) > 0 {
+			fmt.Fprintln(out, "addresses kept, but the revert had already run: the previous network manager has the addresses again")
+			return nil
+		}
+		fmt.Fprintln(out, "addresses kept, but systemd-networkd is stopped and no old manager is back")
 		return nil
 	}
 	fmt.Fprintln(out, "addresses kept, systemd-networkd in charge")
