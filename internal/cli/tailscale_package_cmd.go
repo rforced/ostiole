@@ -389,8 +389,12 @@ var (
 )
 
 // How long a purge waits for a package job that is running: what the daemon
-// gives the install and the removal, and how often it looks.
-var purgeWaits = struct{ install, remove, poll time.Duration }{15 * time.Minute, 5 * time.Minute, 2 * time.Second}
+// gives the install and the removal, and how often it looks. A job it has to
+// stop is given stop for systemctl to return, which is longer than the 90
+// seconds systemd waits for it to answer SIGTERM before it kills it, and then
+// gone to be seen ended, after the stop and again after a kill of its own.
+var purgeWaits = struct{ install, remove, stop, gone, poll time.Duration }{
+	15 * time.Minute, 5 * time.Minute, 2 * time.Minute, 15 * time.Second, 2 * time.Second}
 
 // purgeTailscaleRepo takes Ostiole's Tailscale repository and key off the
 // router, by running the script's own removal. It touches no network. A
@@ -411,7 +415,7 @@ func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) {
 	_, _ = purgeRun.Run(ctx, "systemctl", "stop", install.DaemonUnit)
 	purgeEndJob(ctx, out, errOut, services.TailscaleInstallUnit, purgeWaits.install)
 	purgeEndJob(ctx, out, errOut, services.TailscaleRemoveUnit, purgeWaits.remove)
-	_, _ = purgeRun.Run(ctx, "systemctl", "stop", services.TailscaleRepoUnit)
+	purgeStopJob(ctx, errOut, services.TailscaleRepoUnit)
 
 	var printed bytes.Buffer
 	env := []string{"OSTIOLE_TAILSCALE=repo-remove", "OSTIOLE_IGNORE_KERNEL=1"}
@@ -423,10 +427,6 @@ func purgeTailscaleRepo(ctx context.Context, out, errOut io.Writer) {
 		fmt.Fprintln(out, "Tailscale's package stays. Its repository and key are gone, so it gets no more updates from Tailscale.")
 	}
 }
-
-// purgeStopLimit bounds the systemctl stop of a job that did not end, which
-// runs even when the purge was cancelled.
-const purgeStopLimit = 30 * time.Second
 
 // purgeEndJob waits up to limit for the job unit to end, and stops it, with a
 // warning, only when that runs out or the purge is cancelled. A read that
@@ -456,9 +456,46 @@ func purgeEndJob(ctx context.Context, out, errOut io.Writer, unit string, limit 
 	} else {
 		fmt.Fprintf(errOut, "warning: %s did not end within %s and was stopped; a package manager cut off mid-transaction may need repairing by hand\n", unit, limit)
 	}
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), purgeStopLimit)
-	defer cancel()
+	purgeStopJob(ctx, errOut, unit)
+}
+
+// purgeStopJob stops a job unit and returns when it no longer runs. It does
+// not end on the purge's cancellation, and the repository is not touched
+// while a job could still write it: a stop that systemctl did not finish in
+// time leaves the unit deactivating, and one that ignores SIGTERM outlives
+// it, so the job is killed and waited for. A package manager is given
+// systemd's own time to answer SIGTERM first.
+func purgeStopJob(ctx context.Context, errOut io.Writer, unit string) {
+	live := context.WithoutCancel(ctx)
+	sctx, cancel := context.WithTimeout(live, purgeWaits.stop)
 	_, _ = purgeRun.Run(sctx, "systemctl", "stop", unit)
+	cut := sctx.Err() != nil
+	cancel()
+	if !cut && purgeWaitEnded(live, unit) {
+		return
+	}
+	fmt.Fprintf(errOut, "warning: %s did not end when it was stopped, so it is killed\n", unit)
+	kctx, kcancel := context.WithTimeout(live, purgeWaits.gone)
+	_, _ = purgeRun.Run(kctx, "systemctl", "kill", "-s", "SIGKILL", unit)
+	kcancel()
+	if !purgeWaitEnded(live, unit) {
+		fmt.Fprintf(errOut, "warning: %s was not seen to end after it was killed, so it may still write the repository\n", unit)
+	}
+}
+
+// purgeWaitEnded polls until the job unit reads as ended, or purgeWaits.gone
+// is up. A read that fails does not say it ended.
+func purgeWaitEnded(ctx context.Context, unit string) bool {
+	deadline := time.Now().Add(purgeWaits.gone)
+	for {
+		if running, err := services.JobUnitRunning(ctx, purgeRun, unit); err == nil && !running {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(purgeWaits.poll)
+	}
 }
 
 type execChild struct {

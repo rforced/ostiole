@@ -792,6 +792,8 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 		busy map[string]int
 		// unread is how many times a read of a job unit fails; -1 is for good.
 		unread map[string]int
+		// hang and immortal are the units a stop does not end, and a kill does not.
+		hang, immortal map[string]bool
 	}
 	type result struct {
 		out, errOut string
@@ -805,8 +807,10 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 			purgeRun, purgeScript, purgeFindTailscaled, purgeWaits = prevRun, prevScript, prevFind, prevWaits
 		})
 		purgeWaits.install, purgeWaits.remove, purgeWaits.poll = 5*time.Second, 30*time.Millisecond, time.Millisecond
+		purgeWaits.stop, purgeWaits.gone = 20*time.Millisecond, 40*time.Millisecond
 		var res result
-		purgeRun = &purgeSystemctl{busy: r.busy, unread: r.unread, log: func(e string) { res.events = append(res.events, e) }}
+		purgeRun = &purgeSystemctl{busy: r.busy, unread: r.unread, hang: r.hang, immortal: r.immortal,
+			log: func(e string) { res.events = append(res.events, e) }}
 		purgeScript = func(_ context.Context, stdout, _ io.Writer, e []string, args ...string) error {
 			res.events = append(res.events, "script")
 			res.env = e
@@ -855,6 +859,7 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 			"show ostiole-tailscale-install",
 			"show ostiole-tailscale-remove",
 			"stop ostiole-tailscale-repo",
+			"show ostiole-tailscale-repo",
 			"script",
 		}
 		if !slices.Equal(res.events, want) {
@@ -917,8 +922,49 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 	})
 	t.Run("the repository job is stopped at once, not waited for", func(t *testing.T) {
 		res := do(t, run{daemon: fakeTailscaled, busy: map[string]int{"ostiole-tailscale-repo": -1}})
-		if count(res.events, "stop ostiole-tailscale-repo") != 1 || slices.Contains(res.events, "show ostiole-tailscale-repo") {
-			t.Errorf("steps = %v", res.events)
+		stop, read := slices.Index(res.events, "stop ostiole-tailscale-repo"), slices.Index(res.events, "show ostiole-tailscale-repo")
+		if count(res.events, "stop ostiole-tailscale-repo") != 1 || stop < 0 || read < stop || res.errOut != "" {
+			t.Errorf("steps = %v, err = %q", res.events, res.errOut)
+		}
+		if slices.ContainsFunc(res.events, func(e string) bool { return strings.HasPrefix(e, "kill ") }) {
+			t.Errorf("a job that ended on the stop was killed: %v", res.events)
+		}
+	})
+	// systemctl is cut off at the limit while systemd goes on waiting for the
+	// job to answer SIGTERM, so the unit is still there when the stop returns.
+	t.Run("a stop that is cut off is followed by a kill, and the repository waits for the unit to be gone", func(t *testing.T) {
+		for _, unit := range []string{"ostiole-tailscale-remove", "ostiole-tailscale-repo"} {
+			res := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled,
+				busy: map[string]int{unit: -1}, hang: map[string]bool{unit: true}})
+			stop := slices.Index(res.events, "stop "+unit)
+			kill := slices.Index(res.events, "kill -s SIGKILL "+unit)
+			if stop < 0 || kill < stop || res.events[len(res.events)-1] != "script" {
+				t.Fatalf("%s: steps = %v", unit, res.events)
+			}
+			// It is read as ended after the kill, and only then does the script run.
+			ended := slices.Index(res.events[kill:], "show "+unit)
+			if ended < 0 || kill+ended > slices.Index(res.events, "script") {
+				t.Errorf("%s: no read of the unit between the kill and the script: %v", unit, res.events)
+			}
+			if !strings.Contains(res.errOut, "warning: "+unit+" did not end when it was stopped, so it is killed") ||
+				strings.Contains(res.errOut, "not seen to end") {
+				t.Errorf("%s: err = %q", unit, res.errOut)
+			}
+			if !strings.HasSuffix(res.out, sentence) {
+				t.Errorf("%s: out = %q", unit, res.out)
+			}
+		}
+	})
+	t.Run("a job that outlives the kill is said to, and the repository still goes", func(t *testing.T) {
+		const unit = "ostiole-tailscale-repo"
+		res := do(t, run{printed: "repo=removed\n", daemon: fakeTailscaled,
+			busy: map[string]int{unit: -1}, hang: map[string]bool{unit: true}, immortal: map[string]bool{unit: true}})
+		kill := slices.Index(res.events, "kill -s SIGKILL "+unit)
+		if kill < 0 || count(res.events[kill:], "show "+unit) < 2 || res.events[len(res.events)-1] != "script" {
+			t.Fatalf("steps = %v", res.events)
+		}
+		if !strings.Contains(res.errOut, "warning: "+unit+" was not seen to end after it was killed") {
+			t.Errorf("err = %q", res.errOut)
 		}
 	})
 	t.Run("a repository removed and no daemon", func(t *testing.T) {
@@ -943,23 +989,29 @@ func TestPurgeTailscaleRepo(t *testing.T) {
 	})
 }
 
-// purgeSystemctl answers a purge's systemctl. Every stop fails, as one for a
-// unit that is not loaded does, and a job unit reads as running for as many
-// questions as busy says.
+// purgeSystemctl answers a purge's systemctl. A stop of a unit that is not
+// loaded fails, as one does, and a stop of a unit that runs ends it. A job
+// unit reads as running for as many questions as busy says.
 type purgeSystemctl struct {
 	busy map[string]int
 	// unread is how many reads of a job unit fail with no output, as when
 	// systemd's bus is gone for a moment.
 	unread map[string]int
-	log    func(string)
+	// hang lists the units a stop does not end: systemctl waits on the job
+	// until it is cut off, and only a kill ends it, except for an immortal
+	// unit, which nothing ends.
+	hang, immortal map[string]bool
+	log            func(string)
 }
 
-func (r *purgeSystemctl) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+func (r *purgeSystemctl) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	if name != "systemctl" || len(args) < 2 {
 		return nil, errors.New("not systemctl")
 	}
-	r.log(args[0] + " " + args[1])
-	if args[0] == "show" {
+	unit := args[len(args)-1]
+	switch args[0] {
+	case "show":
+		r.log(args[0] + " " + args[1])
 		if n := r.unread[args[1]]; n != 0 {
 			if n > 0 {
 				r.unread[args[1]] = n - 1
@@ -973,18 +1025,38 @@ func (r *purgeSystemctl) Run(_ context.Context, name string, args ...string) ([]
 			return []byte("ActiveState=activating\nSubState=start\n"), nil
 		}
 		return []byte("ActiveState=active\nSubState=exited\n"), nil
+	case "stop":
+		r.log(args[0] + " " + args[1])
+		if r.hang[unit] {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		if r.busy[unit] != 0 {
+			r.busy[unit] = 0
+			return nil, nil
+		}
+	case "kill":
+		r.log(strings.Join(args, " "))
+		if r.busy[unit] != 0 && !r.immortal[unit] {
+			r.busy[unit] = 0
+			return nil, nil
+		}
+		return nil, nil
+	default:
+		r.log(args[0] + " " + args[1])
 	}
 	return []byte("Unit not loaded.\n"), errors.New("exit status 5")
 }
 
-// purgeProbe reads a job unit as running for good, and notes the context each
-// stop of it gets.
+// purgeProbe reads a job unit as running until it is stopped, and notes the
+// context each stop of it gets.
 type purgeProbe struct {
 	reads  int
 	cancel func()
 	// cancelOn is the read at which the purge is cancelled; 0 is never.
 	cancelOn int
 	stops    []probedStop
+	stopped  bool
 }
 
 type probedStop struct {
@@ -996,6 +1068,9 @@ type probedStop struct {
 func (p *purgeProbe) Run(ctx context.Context, _ string, args ...string) ([]byte, error) {
 	switch args[0] {
 	case "show":
+		if p.stopped {
+			return []byte("ActiveState=inactive\nSubState=dead\n"), nil
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -1007,6 +1082,7 @@ func (p *purgeProbe) Run(ctx context.Context, _ string, args ...string) ([]byte,
 	case "stop":
 		d, ok := ctx.Deadline()
 		p.stops = append(p.stops, probedStop{ctx.Err() != nil, time.Until(d), ok})
+		p.stopped = true
 	}
 	return nil, nil
 }
@@ -1017,7 +1093,7 @@ func (p *purgeProbe) Run(ctx context.Context, _ string, args ...string) ([]byte,
 func TestPurgeEndJobWhenCancelled(t *testing.T) {
 	prevRun, prevWaits := purgeRun, purgeWaits
 	t.Cleanup(func() { purgeRun, purgeWaits = prevRun, prevWaits })
-	purgeWaits.poll = time.Millisecond
+	purgeWaits.poll, purgeWaits.stop, purgeWaits.gone = time.Millisecond, time.Minute, time.Second
 
 	for _, tc := range []struct {
 		name     string
@@ -1047,8 +1123,8 @@ func TestPurgeEndJobWhenCancelled(t *testing.T) {
 			if len(probe.stops) != 1 {
 				t.Fatalf("the job was stopped %d times, want once", len(probe.stops))
 			}
-			if st := probe.stops[0]; st.cancelled || !st.deadline || st.left <= 0 || st.left > purgeStopLimit {
-				t.Errorf("the stop ran on %+v, want a live context bounded by %v", st, purgeStopLimit)
+			if st := probe.stops[0]; st.cancelled || !st.deadline || st.left <= 0 || st.left > purgeWaits.stop {
+				t.Errorf("the stop ran on %+v, want a live context bounded by %v", st, purgeWaits.stop)
 			}
 			if !strings.Contains(errOut.String(), "cancelled before ostiole-tailscale-install was seen to end") {
 				t.Errorf("err = %q", errOut.String())
