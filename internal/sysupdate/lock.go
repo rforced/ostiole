@@ -38,7 +38,13 @@ func (m *Manager) lockPackageManager() (func(), error) {
 		}
 		return nil, fmt.Errorf("lock %s: %w", f.Name(), err)
 	}
-	return func() { _ = f.Close() }, nil
+	// The flock is let go before the file is closed: a child forked in that
+	// instant holds a copy of the file until it execs, and closing alone would
+	// leave the lock held until then.
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
 
 // lockFor takes the lock for one claim. A lock held by this Manager's own

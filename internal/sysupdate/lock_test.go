@@ -3,9 +3,11 @@ package sysupdate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -168,6 +170,52 @@ func TestARefusedClaimLetsGoOfTheLock(t *testing.T) {
 	} else {
 		unlock()
 	}
+}
+
+// A child forked while the lock is held keeps a copy of its file until it
+// execs. The lock is let go all the same, or the next claim in that instant
+// would find it held.
+func TestTheLockGoesBesideACopyOfItsFile(t *testing.T) {
+	m, _ := jobManager(t)
+	unlock, err := m.lockPackageManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := copyOpen(t, filepath.Join(m.State.Dir, lockFile))
+	t.Cleanup(func() { _ = syscall.Close(child) })
+	unlock()
+	again, err := m.lockPackageManager()
+	if err != nil {
+		t.Fatalf("the lock is still held: %v", err)
+	}
+	again()
+}
+
+// copyOpen copies this process's open descriptor of path, as a fork does.
+func copyOpen(t *testing.T, path string) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	for _, e := range entries {
+		if target, err := os.Readlink(filepath.Join("/proc/self/fd", e.Name())); err == nil && target == path {
+			var fd int
+			if _, err := fmt.Sscan(e.Name(), &fd); err != nil {
+				t.Fatal(err)
+			}
+			dup, err := syscall.Dup(fd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return dup
+		}
+	}
+	t.Fatalf("%s is not open", path)
+	return -1
 }
 
 // Running without the lock would be running beside whatever else holds the
