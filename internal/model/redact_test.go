@@ -118,6 +118,7 @@ func TestRedactURLLeavesAPlainURLAsWritten(t *testing.T) {
 		"https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS{asn}&sourceapp=ostiole",
 		"https://www.example.com/ipblocks/{country}-aggregated.zone",
 		"http://192.168.1.10:8080/list.txt#top",
+		"https://example.com/x?a=1;b=2",
 		"not a url",
 	} {
 		if got := RedactURL(u); got != u {
@@ -136,6 +137,21 @@ func TestRedactURLScrubsCredentials(t *testing.T) {
 		in   string
 		want string
 	}{
+		{
+			name: "unreadable query name",
+			in:   "https://example.com/x?api_key%ZZ=hunter2",
+			want: "https://example.com/x?api_key%ZZ=",
+		},
+		{
+			name: "semicolon separator",
+			in:   "https://example.com/x?edition=lite;api_key=abc",
+			want: "https://example.com/x?edition=lite;api_key=",
+		},
+		{
+			name: "fragment credential",
+			in:   "https://example.com/x#access_token=abc",
+			want: "https://example.com/x#access_token=",
+		},
 		{
 			name: "credential parameter names",
 			in:   "https://example.com/x?jwt=a&psk=b&bearer=c&hmac=d&cred=e&cookie=f&credential=g",

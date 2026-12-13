@@ -96,9 +96,9 @@ func (c *Config) Redacted() *Config {
 }
 
 // RedactURL blanks what in a URL is a credential: its user part, and the
-// value of each query parameter named like a key or a token, the way a
-// private list or a GeoIP licence carries one. The rest is left exactly
-// as written, so a template keeps its {country}.
+// value of each query or fragment parameter named like a key or a token,
+// the way a private list or a GeoIP licence carries one. The rest is left
+// exactly as written, so a template keeps its {country}.
 func RedactURL(raw string) string {
 	scheme, rest, ok := strings.Cut(raw, "://")
 	if !ok {
@@ -111,22 +111,54 @@ func RedactURL(raw string) string {
 	if at := strings.LastIndex(rest[:end], "@"); at >= 0 {
 		rest = rest[at+1:]
 	}
-	out, fragment, hasFragment := strings.Cut(rest, "#")
+	return scheme + "://" + redactPath(rest)
+}
+
+func redactPath(s string) string {
+	out, fragment, hasFragment := strings.Cut(s, "#")
 	out, query, hasQuery := strings.Cut(out, "?")
 	if hasQuery {
-		pairs := strings.Split(query, "&")
-		for i, p := range pairs {
-			name, _, ok := strings.Cut(p, "=")
-			if n, err := url.QueryUnescape(name); ok && err == nil && secretParam(n) {
-				pairs[i] = name + "="
-			}
-		}
-		out += "?" + strings.Join(pairs, "&")
+		out += "?" + redactPairs(query)
 	}
 	if hasFragment {
+		if strings.Contains(fragment, "=") {
+			fragment = redactPairs(fragment)
+		}
 		out += "#" + fragment
 	}
-	return scheme + "://" + out
+	return out
+}
+
+func redactPairs(s string) string {
+	var b strings.Builder
+	for len(s) > 0 {
+		sep := strings.IndexAny(s, "&;")
+		var pair string
+		if sep < 0 {
+			pair, s = s, ""
+		} else {
+			pair = s[:sep]
+		}
+		if name, _, ok := strings.Cut(pair, "="); ok {
+			n, err := url.QueryUnescape(name)
+			if err != nil {
+				n = name
+			}
+			if secretParam(n) {
+				b.WriteString(name)
+				b.WriteByte('=')
+			} else {
+				b.WriteString(pair)
+			}
+		} else {
+			b.WriteString(pair)
+		}
+		if sep >= 0 {
+			b.WriteByte(s[sep])
+			s = s[sep+1:]
+		}
+	}
+	return b.String()
 }
 
 // secretParam says whether a query parameter is named like a credential.
