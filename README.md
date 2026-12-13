@@ -216,8 +216,9 @@ The same binary is the command line:
   log files, the services' state (proxy certificates, Tailscale's node, DHCP leases), the binaries
   and the `ostiole-proxy` account, unmasks the distribution's units Ostiole had masked and enables
   a resolver and a clock service. It also removes the Tailscale repository Ostiole added; the
-  package stays. The backups in /var/backups/ostiole stay. Packages the script removed are not
-  reinstalled.
+  package stays, and so does the mask on its `tailscaled.service`, which
+  `systemctl unmask tailscaled.service` lifts. The backups in /var/backups/ostiole stay. Packages
+  the script removed are not reinstalled.
 
 Over SSH, `ostiole init`, `apply` and `restore --apply` check a change to the management sources
 against the address you are connected from, and refuse one that would cut you off. The check finds

@@ -307,6 +307,67 @@ func TestPurgeRemovesTheRegistryOutsideTheConfigDir(t *testing.T) {
 	})
 }
 
+// A purge leaves the packages, and the deb of Tailscale enables its own unit
+// when it installs, so a purge that lifted the mask would let the next boot
+// run a stock tailscaled. The mask stays while the unit file is on the host.
+func TestPurgeKeepsAPackagesUnitMasked(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		stock string // the unit file that is on the host, "" for none
+	}{
+		{"a unit file in the first place", "usr-lib"},
+		{"a unit file in the second place", "lib"},
+		{"no unit file", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			lay := tempLayout(t)
+			host := t.TempDir()
+			places := map[string]string{"usr-lib": filepath.Join(host, "usr-lib", "quokkad.service"), "lib": filepath.Join(host, "lib", "quokkad.service")}
+			if place := places[tc.stock]; place != "" {
+				if err := os.MkdirAll(filepath.Dir(place), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(place, []byte("[Unit]\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lay.Leftovers = Leftovers{
+				Unmask:     []string{"quokkad.service", "numbat.service"},
+				StockUnits: map[string][]string{"quokkad.service": {places["usr-lib"], places["lib"]}},
+			}
+			sc := &fakeSystemctl{}
+			var logged strings.Builder
+			opts := UninstallOptions{Purge: true}
+			if err := Uninstall(context.Background(), sc, &fakeRunner{}, lay, opts, slog.New(slog.NewTextHandler(&logged, nil))); err != nil {
+				t.Fatal(err)
+			}
+			if !sc.has("unmask", "numbat.service") {
+				t.Errorf("a unit with no package was not unmasked: %v", sc.calls)
+			}
+			kept := tc.stock != ""
+			if got := sc.has("unmask", "quokkad.service"); got == kept {
+				t.Errorf("unmasked = %v with the unit file kept = %v: %v", got, kept, sc.calls)
+			}
+			var want []string
+			if kept {
+				want = []string{"quokkad.service"}
+			}
+			if got := lay.Leftovers.StaysMasked(); !slices.Equal(got, want) {
+				t.Errorf("StaysMasked() = %v, want %v", got, want)
+			}
+			if got := strings.Contains(logged.String(), "stay masked"); got != kept {
+				t.Errorf("the log says they stay masked: %v, want %v:\n%s", got, kept, logged.String())
+			}
+			// The line that lists what was unmasked leaves out the unit that stays.
+			if unmasked := strings.Contains(logged.String(), `units="quokkad.service numbat.service"`); unmasked == kept {
+				t.Errorf("the log lists quokkad.service as unmasked: %v\n%s", unmasked, logged.String())
+			}
+		})
+	}
+}
+
 func TestDefaultLayoutNamesTheRegistryTheScriptWrites(t *testing.T) {
 	t.Parallel()
 	if got := DefaultLayout().Registry; got != sysupdate.AddedReposFile {
@@ -508,6 +569,18 @@ func TestDefaultLeftovers(t *testing.T) {
 	}
 	if left.Resolv != "/etc/resolv.conf" {
 		t.Errorf("Resolv = %q", left.Resolv)
+	}
+	for unit, files := range left.StockUnits {
+		if !slices.Contains(left.Unmask, unit) {
+			t.Errorf("StockUnits names %s, which Unmask lacks", unit)
+		}
+		if len(files) == 0 {
+			t.Errorf("StockUnits has no file for %s", unit)
+		}
+	}
+	// What stock tailscaled would do at boot is why this one stays masked.
+	if got, want := left.StockUnits["tailscaled.service"], []string{"/usr/lib/systemd/system/tailscaled.service", "/lib/systemd/system/tailscaled.service"}; !slices.Equal(got, want) {
+		t.Errorf("StockUnits[tailscaled.service] = %v, want %v", got, want)
 	}
 }
 

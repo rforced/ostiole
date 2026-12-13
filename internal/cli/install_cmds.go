@@ -1067,6 +1067,14 @@ func hasAddress(l network.Link, cidr string) bool {
 	return false
 }
 
+// printStaysMasked ends a purge with the units it left masked and how to
+// unmask them.
+func printStaysMasked(out io.Writer, units []string) {
+	for _, unit := range units {
+		fmt.Fprintf(out, "%s stays masked, since the package that ships it is still installed; to let it start, run: systemctl unmask %s\n", unit, unit)
+	}
+}
+
 func newUninstallCmd(g *globals) *cobra.Command {
 	var purge, yes bool
 	cmd := &cobra.Command{
@@ -1088,13 +1096,14 @@ daemon writes, with their drop-ins and the configuration they read under
 /etc, the sysctl, modprobe, journald and sysusers drop-ins and the
 networkd units. It clears traffic shaping and policy routing, deletes the
 Ostiole nftables table, unmasks the distribution's units Ostiole masked to
-run its own (its resolver, unbound, miniupnpd, tailscaled, hostapd, time
-services, bluetooth and update timers) and starts systemd-resolved and a
-time service where the host has them. Ostiole's Tailscale repository and
-its key are removed; the Tailscale package stays. The configuration
-directory, the log files, the services' state, the ostiole and
-ostiole-proxy binaries and the ostiole-proxy account are removed too; the
-backups in /var/backups/ostiole stay. Competitors the install removed or
+run its own (its resolver, unbound, miniupnpd, hostapd, time services,
+bluetooth and update timers) and starts systemd-resolved and a time
+service where the host has them. Ostiole's Tailscale repository and its
+key are removed; the Tailscale package stays, and so does the mask on its
+own tailscaled.service, which would start a stock tailscaled at boot. The
+configuration directory, the log files, the services' state, the ostiole
+and ostiole-proxy binaries and the ostiole-proxy account are removed too;
+the backups in /var/backups/ostiole stay. Competitors the install removed or
 masked are not restored; run for example
 "systemctl unmask firewalld && systemctl enable --now firewalld".`,
 		Args: cobra.NoArgs,
@@ -1143,6 +1152,7 @@ masked are not restored; run for example
 				}
 				_ = os.Remove(filepath.Join(g.configDir, install.TakeoverRecordFile))
 			}
+			stays := lay.Leftovers.StaysMasked()
 			if err := install.Uninstall(cmd.Context(), install.ExecSystemctl{}, install.ExecRunner{}, lay, opts, slog.Default()); err != nil {
 				return err
 			}
@@ -1159,6 +1169,7 @@ masked are not restored; run for example
 				return fmt.Errorf("remove nftables table: %w", err)
 			}
 			fmt.Fprintln(out, "uninstalled")
+			printStaysMasked(out, stays)
 			return nil
 		},
 	}

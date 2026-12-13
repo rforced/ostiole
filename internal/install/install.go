@@ -75,13 +75,29 @@ type Layout struct {
 // over. State, Binaries beside the ostiole binary and User are the
 // services' state, programs and account.
 type Leftovers struct {
-	Units    []string
-	Files    []string
-	Unmask   []string
-	Resolv   string
-	State    []string
-	Binaries []string
-	User     string
+	Units  []string
+	Files  []string
+	Unmask []string
+	// StockUnits names, for a unit in Unmask, the files its package puts it
+	// in. A purge leaves the package, so while one of them is on the host
+	// the unit stays masked.
+	StockUnits map[string][]string
+	Resolv     string
+	State      []string
+	Binaries   []string
+	User       string
+}
+
+// StaysMasked lists the units of Unmask that a purge leaves masked, those
+// whose package still has their unit file on the host.
+func (l Leftovers) StaysMasked() []string {
+	var out []string
+	for _, unit := range l.Unmask {
+		if slices.ContainsFunc(l.StockUnits[unit], exists) {
+			out = append(out, unit)
+		}
+	}
+	return out
 }
 
 // DefaultLeftovers names them on a router.
@@ -98,7 +114,10 @@ func DefaultLeftovers() Leftovers {
 			"miniupnpd.service", "tailscaled.service", "hostapd.service", "bluetooth.service",
 			"chronyd.service", "chrony.service", "chronyd-restricted.service", "systemd-timesyncd.service",
 			"ntpd.service", "ntpsec.service", "openntpd.service", "ntpd-rs.service"}, KdumpUnits, ScriptMaskOnly()),
-		Resolv: "/etc/resolv.conf",
+		// The package enables its unit when it installs on Debian and Ubuntu,
+		// and the next boot would run a stock tailscaled that talks to Tailscale.
+		StockUnits: map[string][]string{"tailscaled.service": {"/usr/lib/systemd/system/tailscaled.service", "/lib/systemd/system/tailscaled.service"}},
+		Resolv:     "/etc/resolv.conf",
 		State: []string{"/var/lib/ostiole-proxy", "/var/lib/tailscale", "/var/cache/tailscale",
 			"/var/lib/dnsmasq/ostiole.leases", "/run/ostiole-openvpn"},
 		Binaries: []string{"ostiole-proxy"},
@@ -811,11 +830,20 @@ func purge(ctx context.Context, sc Systemctl, run Runner, lay Layout, log *slog.
 		return fmt.Errorf("systemctl daemon-reload: %w", err)
 	}
 	log.Info("units removed")
+	stays := left.StaysMasked()
+	var unmasked []string
 	for _, unit := range left.Unmask {
+		if slices.Contains(stays, unit) {
+			continue
+		}
 		_, _ = sc.Run(ctx, "unmask", unit)
+		unmasked = append(unmasked, unit)
 	}
-	if len(left.Unmask) > 0 {
-		log.Info("the distribution's units Ostiole had masked are unmasked", "units", strings.Join(left.Unmask, " "))
+	if len(unmasked) > 0 {
+		log.Info("the distribution's units Ostiole had masked are unmasked", "units", strings.Join(unmasked, " "))
+	}
+	if len(stays) > 0 {
+		log.Info("these units stay masked, since the package that ships them is still installed", "units", strings.Join(stays, " "))
 	}
 	if !startResolverAndClock(ctx, sc, left.Resolv, log) && left.Resolv != "" {
 		if raw, err := os.ReadFile(left.Resolv); err == nil && loopbackOnly(string(raw)) {

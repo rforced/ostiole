@@ -191,3 +191,19 @@ func TestInstallTakesSettingsFromTheConfiguration(t *testing.T) {
 		t.Errorf("zone = %q, want the clock left alone", got)
 	}
 }
+
+// A purge that leaves a unit masked says which, and how to unmask it, as its
+// last line; one that left none says nothing.
+func TestPrintStaysMasked(t *testing.T) {
+	t.Parallel()
+	var out bytes.Buffer
+	printStaysMasked(&out, nil)
+	if out.Len() != 0 {
+		t.Errorf("no units printed %q", out.String())
+	}
+	printStaysMasked(&out, []string{"quokkad.service"})
+	want := "quokkad.service stays masked, since the package that ships it is still installed; to let it start, run: systemctl unmask quokkad.service\n"
+	if out.String() != want {
+		t.Errorf("printed %q, want %q", out.String(), want)
+	}
+}
