@@ -170,7 +170,8 @@ Two steps can cut off the session you install from:
   seconds for every address to come back. If one does not, the previous network manager returns
   after three minutes unless `ostiole takeover --network --confirm` runs. If the SSH session
   drops, reconnect and confirm: that finishes the install. If you cannot reconnect, wait: the old
-  manager comes back with the old addresses. A machine where systemd-networkd was already the
+  manager comes back with the old addresses. If it fails to start, systemd-networkd takes the
+  network back instead. A machine where systemd-networkd was already the
   only network manager has nothing to go back to, so no timer is armed and nothing comes back.
 - **The first apply.** Anti-lockout keeps the web UI and SSH open from the LAN only. If you manage
   the router over its public address, tick "Allow management from the WAN side too" in the

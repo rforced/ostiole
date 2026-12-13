@@ -1338,12 +1338,15 @@ func NetworkRevert(ctx context.Context, sc Systemctl, routes RouteSweeper, manag
 		log.Warn("stopping systemd-networkd failed", "err", err, "out", out)
 	}
 	var errs []error
+	var unmasked []string
+	restoredAddressing := false
 	for _, name := range managers {
 		unit := UnitName(name)
 		if out, err := sc.Run(ctx, "unmask", unit); err != nil {
 			errs = append(errs, fmt.Errorf("unmask %s: %w: %s", unit, err, out))
 			continue
 		}
+		unmasked = append(unmasked, unit)
 		args := []string{"enable", "--now", unit}
 		if strings.Contains(name, "wait-online") {
 			args = []string{"enable", unit}
@@ -1352,7 +1355,35 @@ func NetworkRevert(ctx context.Context, sc Systemctl, routes RouteSweeper, manag
 			errs = append(errs, fmt.Errorf("%s: %w: %s", strings.Join(args, " "), err, out))
 			continue
 		}
+		if IsAddressingManager(name) {
+			restoredAddressing = true
+		}
 		log.Info("network manager restored", "unit", unit)
+	}
+	if !restoredAddressing {
+		// No replacement owns addressing, so put the takeover state back before
+		// restarting networkd, and skip the stale-route sweep (which waits for
+		// another manager's routes).
+		for _, unit := range unmasked {
+			if out, err := sc.Run(ctx, "mask", "--now", unit); err != nil {
+				log.Warn("could not re-mask network manager", "unit", unit, "err", err, "out", out)
+				errs = append(errs, fmt.Errorf("mask %s: %w: %s", unit, err, out))
+			}
+			if out, err := sc.Run(ctx, "disable", unit); err != nil {
+				log.Warn("network manager is masked again but could not be disabled", "unit", unit, "err", err, "out", out)
+			}
+		}
+		if _, err := DisableCloudInitNetwork(log); err != nil {
+			log.Warn("could not restore the cloud-init drop-in", "err", err)
+			errs = append(errs, fmt.Errorf("disable cloud-init network: %w", err))
+		}
+		if out, err := sc.Run(ctx, "enable", "--now", NetworkdSocket, NetworkdUnit); err != nil {
+			log.Warn("no previous network manager came back, and restarting systemd-networkd failed", "err", err, "out", out)
+			errs = append(errs, fmt.Errorf("enable %s: %w: %s", NetworkdUnit, err, out))
+		} else {
+			log.Warn("no previous network manager came back; systemd-networkd enabled and started again")
+		}
+		return errors.Join(errs...)
 	}
 	removed, err := routes.SweepStale(ctx, before, network.StaleRouteWait)
 	if err != nil {
@@ -1419,7 +1450,7 @@ func RevertRunning(ctx context.Context, sc Systemctl) bool {
 
 // CloudInitDropIn stops cloud-init from rendering network configuration
 // on later boots, which would otherwise compete with Ostiole's units.
-const CloudInitDropIn = "/etc/cloud/cloud.cfg.d/99-ostiole-network.cfg"
+var CloudInitDropIn = "/etc/cloud/cloud.cfg.d/99-ostiole-network.cfg"
 
 // DisableCloudInitNetwork writes the drop-in when cloud-init is present.
 // It reports whether it did.

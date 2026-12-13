@@ -20,6 +20,7 @@ type fakeSystemctl struct {
 	calls   [][]string
 	enabled map[string]string
 	active  map[string]string
+	fail    map[string]error
 }
 
 // fakeRoutes stands in for the kernel's routing table, which a unit test
@@ -35,6 +36,9 @@ func (f *fakeRoutes) SweepStale(context.Context, []network.DefaultRoute, time.Du
 
 func (f *fakeSystemctl) Run(_ context.Context, args ...string) (string, error) {
 	f.calls = append(f.calls, args)
+	if err := f.fail[strings.Join(args, " ")]; err != nil {
+		return "failed", err
+	}
 	// Both take many units, as systemd does: list-unit-files leaves out a
 	// unit with no file, and is-active answers a line for every unit.
 	if len(args) > 3 && args[0] == "list-unit-files" {
@@ -846,8 +850,21 @@ func TestNetworkRevertKeepsNetworkdWithoutAnAddressingManager(t *testing.T) {
 	}
 }
 
+func tempCloudInitDropIn(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "cloud.cfg.d")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "99-ostiole-network.cfg")
+	saved := CloudInitDropIn
+	CloudInitDropIn = p
+	t.Cleanup(func() { CloudInitDropIn = saved })
+	return p
+}
+
 func TestNetworkRevertAndRecord(t *testing.T) {
-	t.Parallel()
+	tempCloudInitDropIn(t)
 	dir := t.TempDir()
 	if rec, err := LoadTakeoverRecord(dir); err != nil || rec != nil {
 		t.Fatalf("empty record = %v, %v", rec, err)
@@ -890,6 +907,104 @@ func TestNetworkRevertAndRecord(t *testing.T) {
 	}
 	if CancelNetworkRevert(context.Background(), &fakeRunner{}) {
 		t.Error("cancel reported an armed timer on a fake that never arms one")
+	}
+}
+
+func TestNetworkRevertRestartsNetworkdWhenRestoreFails(t *testing.T) {
+	dropIn := tempCloudInitDropIn(t)
+	if err := os.WriteFile(dropIn, []byte("seeded\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sc := &fakeSystemctl{
+		enabled: map[string]string{
+			"NetworkManager.service":             "enabled",
+			"NetworkManager-wait-online.service": "enabled",
+		},
+		fail: map[string]error{
+			"enable --now NetworkManager.service": errors.New("start failed"),
+		},
+	}
+	sweeper := &fakeRoutes{}
+	var logged strings.Builder
+	err := NetworkRevert(t.Context(), sc, sweeper, []string{"NetworkManager", "NetworkManager-wait-online"},
+		slog.New(slog.NewTextHandler(&logged, nil)))
+	if err == nil || !strings.Contains(err.Error(), "enable --now NetworkManager.service") {
+		t.Fatalf("err = %v, want the enable error", err)
+	}
+	want := [][]string{
+		{"cat", "NetworkManager.service"},
+		{"cat", "NetworkManager-wait-online.service"},
+		{"disable", "--now", NetworkdSocket, NetworkdUnit},
+		{"unmask", "NetworkManager.service"},
+		{"enable", "--now", "NetworkManager.service"},
+		{"unmask", "NetworkManager-wait-online.service"},
+		{"enable", "NetworkManager-wait-online.service"},
+		{"mask", "--now", "NetworkManager.service"},
+		{"disable", "NetworkManager.service"},
+		{"mask", "--now", "NetworkManager-wait-online.service"},
+		{"disable", "NetworkManager-wait-online.service"},
+		{"enable", "--now", NetworkdSocket, NetworkdUnit},
+	}
+	if !slices.EqualFunc(sc.calls, want, slices.Equal) {
+		t.Errorf("calls = %v, want %v", sc.calls, want)
+	}
+	if raw, err := os.ReadFile(dropIn); err != nil || !strings.Contains(string(raw), "Written by ostiole") {
+		t.Errorf("cloud-init drop-in was not put back: %q, %v", raw, err)
+	}
+	if sweeper.swept {
+		t.Error("routes were swept even though networkd was restarted")
+	}
+	if !strings.Contains(logged.String(), "systemd-networkd enabled and started again") {
+		t.Errorf("log = %q, want warning that networkd was restarted", logged.String())
+	}
+}
+
+func TestNetworkRevertRestartsNetworkdEvenIfRemaskFails(t *testing.T) {
+	tempCloudInitDropIn(t)
+	sc := &fakeSystemctl{
+		enabled: map[string]string{"NetworkManager.service": "enabled"},
+		fail: map[string]error{
+			"enable --now NetworkManager.service": errors.New("start failed"),
+			"mask --now NetworkManager.service":   errors.New("mask failed"),
+		},
+	}
+	sweeper := &fakeRoutes{}
+	err := NetworkRevert(t.Context(), sc, sweeper, []string{"NetworkManager"}, slog.New(slog.DiscardHandler))
+	if err == nil || !strings.Contains(err.Error(), "start failed") || !strings.Contains(err.Error(), "mask failed") {
+		t.Fatalf("err = %v, want both start and mask errors", err)
+	}
+	if !slices.Equal(sc.calls[len(sc.calls)-1], []string{"enable", "--now", NetworkdSocket, NetworkdUnit}) {
+		t.Errorf("networkd was not enabled and started again: %v", sc.calls)
+	}
+}
+
+func TestNetworkRevertKeepsNetworkdStoppedWhenOneAddressingManagerReturns(t *testing.T) {
+	dropIn := tempCloudInitDropIn(t)
+	if err := os.WriteFile(dropIn, []byte("network: {config: disabled}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sc := &fakeSystemctl{
+		enabled: map[string]string{
+			"NetworkManager.service": "enabled",
+			"dhcpcd.service":         "enabled",
+		},
+		fail: map[string]error{
+			"enable --now dhcpcd.service": errors.New("start failed"),
+		},
+	}
+	sweeper := &fakeRoutes{}
+	err := NetworkRevert(t.Context(), sc, sweeper, []string{"NetworkManager", "dhcpcd"}, slog.New(slog.DiscardHandler))
+	if err == nil || !strings.Contains(err.Error(), "enable --now dhcpcd.service") {
+		t.Fatalf("err = %v, want the dhcpcd error", err)
+	}
+	if sc.has("enable", "--now", NetworkdSocket, NetworkdUnit) {
+		t.Errorf("networkd was restarted even though NetworkManager came back: %v", sc.calls)
+	}
+	if !sweeper.swept {
+		t.Error("routes were not swept after NetworkManager came back")
+	}
+	if _, err := os.Stat(dropIn); !os.IsNotExist(err) {
+		t.Errorf("cloud-init drop-in still exists (%v)", err)
 	}
 }
 
