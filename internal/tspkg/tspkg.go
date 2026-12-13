@@ -188,7 +188,8 @@ type hold struct {
 	err       string
 	order     orderKey
 	// queued is the order of a start whose systemd-run failed and whose unit
-	// could not be read after it: systemd may have queued the unit for it.
+	// could not be read after it: systemd may have queued the unit for it. The
+	// next unit taken over, or a start that works, uses it up.
 	queued orderKey
 }
 
@@ -365,8 +366,12 @@ func (r *Runner) attach(ctx context.Context) {
 		if k != kindRepo {
 			r.read(run)
 			r.mu.Lock()
-			h := r.holds[k.name]
-			run.started = h != nil && run.order != (orderKey{}) && h.queued == run.order
+			if h := r.holds[k.name]; h != nil {
+				// The unit a start may have queued is this one or none: one
+				// found later is older.
+				run.started = run.order != (orderKey{}) && h.queued == run.order
+				h.queued = orderKey{}
+			}
 			r.mu.Unlock()
 		}
 		r.track(ctx, run)
@@ -628,6 +633,12 @@ func (r *Runner) start(ctx context.Context, k kind, orders *services.TailscaleOr
 		r.failed(k, keyOf(order), err.Error())
 		return false
 	}
+	r.mu.Lock()
+	if h := r.holds[k.name]; h != nil {
+		// The start found no unit, so nothing an earlier start queued is left.
+		h.queued = orderKey{}
+	}
+	r.mu.Unlock()
 	run := &running{kind: k, job: job, order: keyOf(order), started: true}
 	if order != nil {
 		run.by = order.By
@@ -869,7 +880,10 @@ func (r *Runner) Retry(by string) (ordered bool, err error) {
 	defer cancel()
 	idle, err := r.Engine.WhileIdle(func() error {
 		r.mu.Lock()
-		clear(r.holds)
+		for _, h := range r.holds {
+			// A unit a start may have queued is still that order's run.
+			*h = hold{queued: h.queued}
+		}
 		r.mu.Unlock()
 		orders, err := services.LoadTailscaleOrders(r.dir())
 		if err != nil {
