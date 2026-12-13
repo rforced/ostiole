@@ -60,6 +60,7 @@ type pkgRig struct {
 	h        http.Handler
 	dir      string
 	backend  *services.Tailscale
+	store    *store.Store
 	eng      *engine.Engine
 	log      *audit.Log
 	runner   *tspkg.Runner
@@ -103,7 +104,7 @@ func newPkgRig(t *testing.T, o pkgOptions) *pkgRig {
 	if o.jobs == nil {
 		o.jobs = pkgJobs{err: errors.New("no job in this test")}
 	}
-	rig := &pkgRig{dir: dir, backend: backend, eng: eng, log: log, sessions: map[string]string{}}
+	rig := &pkgRig{dir: dir, backend: backend, store: st, eng: eng, log: log, sessions: map[string]string{}}
 	rig.runner = &tspkg.Runner{
 		Engine: eng, Store: st, Backend: backend, Jobs: o.jobs, Host: o.host, Audit: log,
 		Interval: 10 * time.Millisecond, Log: slog.New(slog.DiscardHandler),

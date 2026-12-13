@@ -207,24 +207,16 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	if err := a.tailscaleLoginRefusal(r.Context()); err != nil {
 		return err
 	}
-	cfg := a.engine.Effective()
-	if cfg == nil {
-		return &badRequest{errors.New("apply the Tailscale interface first")}
-	}
-	in, ok := cfg.TailscaleInterface()
-	if !ok || !in.Enabled {
+	settings, exitNode, ok := a.tailscaleSettings()
+	if !ok {
 		return &badRequest{errors.New("apply the Tailscale interface first")}
 	}
 
-	exitNode := ""
-	if gw, ok := cfg.ExitNode(); ok {
-		exitNode = gw.ExitNode
-	}
 	// The login is the operator's, not the request's: a browser that gives
 	// up must not take the attempt with it.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Minute)
-	prefs := tailscale.PrefArgs(*in.Tailscale, exitNode)
-	url, done, err := a.tsClient.Login(ctx, tailscale.UpArgs(*in.Tailscale, exitNode), in.Tailscale.LoginServer, body.AuthKey)
+	prefs := tailscale.PrefArgs(settings, exitNode)
+	url, done, err := a.tsClient.Login(ctx, tailscale.UpArgs(settings, exitNode), settings.LoginServer, body.AuthKey)
 	a.record(r, audit.TailscaleLogin, "", loginDetail(err, body.AuthKey))
 	if done == nil {
 		cancel()
@@ -236,7 +228,7 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 		if err == nil && upErr != nil {
 			slog.Warn("tailscale login", "err", upErr)
 		}
-		a.restoreTailscalePrefs(context.WithoutCancel(r.Context()), prefs)
+		a.restoreTailscalePrefs(context.WithoutCancel(r.Context()), prefs, err == nil && upErr == nil)
 	}()
 	if err != nil {
 		cancel()
@@ -261,15 +253,42 @@ func loginDetail(err error, authKey string) string {
 	return "error: " + strings.TrimSpace(why)
 }
 
+// tailscaleSettings is what the effective configuration asks of Tailscale
+// now: its settings and the exit node a gateway points at. It is not ok
+// while no enabled interface joins a tailnet.
+func (a *api) tailscaleSettings() (settings model.Tailscale, exitNode string, ok bool) {
+	cfg := a.engine.Effective()
+	if cfg == nil {
+		return settings, "", false
+	}
+	in, found := cfg.TailscaleInterface()
+	if !found || !in.Enabled {
+		return settings, "", false
+	}
+	if gw, found := cfg.ExitNode(); found {
+		exitNode = gw.ExitNode
+	}
+	return *in.Tailscale, exitNode, true
+}
+
 // restoreTailscalePrefs pushes the preferences `up --reset` put back to their
 // defaults, one of which phones home for updates. It runs however the login
 // ended, since the reset lands before the login can fail, and with a time of
 // its own, since the login's may be spent. It does nothing once an apply has
 // turned Tailscale off: that apply has put the shields up, and a push now
-// would lower them.
-func (a *api) restoreTailscalePrefs(ctx context.Context, prefs []string) {
+// would lower them. After a login that worked it pushes the whole list as the
+// configuration has it now, since an apply may have changed it meanwhile;
+// otherwise prefs, as the login began.
+func (a *api) restoreTailscalePrefs(ctx context.Context, prefs []string, worked bool) {
 	if a.tailscale == nil || !a.tailscale.Applied() {
 		return
+	}
+	if worked {
+		settings, exitNode, ok := a.tailscaleSettings()
+		if !ok {
+			return
+		}
+		prefs = tailscale.PrefArgs(settings, exitNode)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

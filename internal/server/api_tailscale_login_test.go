@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"ostiole/internal/audit"
+	"ostiole/internal/store"
 )
 
 // loginRig is a router whose Tailscale is installed, running and applied on,
@@ -148,5 +149,48 @@ func TestTailscaleLoginPushesNothingOnceTailscaleIsOff(t *testing.T) {
 				t.Errorf("preferences pushed after Tailscale was turned off: %s", argv)
 			}
 		})
+	}
+}
+
+// An apply can change the settings while a login waits in the browser. What
+// is pushed once it is through is what the configuration says then.
+func TestTailscaleLoginThatWorkedPushesTheCurrentSettings(t *testing.T) {
+	t.Parallel()
+	hold := make(chan struct{})
+	cli := &tsCLI{
+		status: tsRunningStatus,
+		stream: `{"AuthURL":"https://login.tailscale.com/a/abc"}` + "\n",
+		hold:   hold,
+	}
+	rig := loginRig(t, cli)
+	rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login: %d %s", rec.Code, rec.Body)
+	}
+	if argv, _ := cli.ran("up"); !strings.Contains(argv, "--hostname=fw") {
+		t.Fatalf("up = %s, want the hostname the login began with", argv)
+	}
+
+	changed := tailscaleConfig()
+	in, _ := changed.TailscaleInterface()
+	in.Tailscale.Hostname = "renamed"
+	in.Tailscale.AdvertiseRoutes = []string{"192.168.1.0/24"}
+	if _, err := rig.store.Save(changed, "table inet ostiole {}\n", store.Author{}); err != nil {
+		t.Fatal(err)
+	}
+	close(hold)
+	cli.loginEnded(t)
+
+	argv, ok := cli.ran("set")
+	if !ok {
+		t.Fatal("the preferences were not pushed")
+	}
+	for _, want := range []string{"--hostname=renamed", "--advertise-routes=192.168.1.0/24", "--update-check=false"} {
+		if !strings.Contains(argv, want) {
+			t.Errorf("missing %s in %s", want, argv)
+		}
+	}
+	if strings.Contains(argv, "--hostname=fw") {
+		t.Errorf("the settings from before the apply were pushed: %s", argv)
 	}
 }
