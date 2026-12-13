@@ -155,7 +155,9 @@ test('a blocklist alias fetches, lands in the ruleset, and refreshes', async ({ 
   await page.goto('/diagnostics/ruleset')
   await page.getByRole('button', { name: 'Show confirmed ruleset' }).click()
   await expect(page.locator('pre')).toContainText('198.51.100.7')
-  await expect(page.locator('pre')).toContainText('set alias_blocklist_ready')
+  await expect(page.locator('pre')).toContainText(
+    /set alias_blocklist_ready \{[^}]*elements = \{ 0x0-0xffffffff \}/,
+  )
 })
 
 // Two URL lines in one alias are fetched together, a JSON list and a text
