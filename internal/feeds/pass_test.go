@@ -351,6 +351,32 @@ func TestTheProbeRepairsAMissingList(t *testing.T) {
 	})
 }
 
+// A push error belongs to the list it failed for: another list for the
+// alias, or the list gone, does not carry it.
+func TestAPushErrorGoesWithTheList(t *testing.T) {
+	t.Parallel()
+	a := urlAlias("drop", "http://example.invalid/a")
+	cfg := config(a)
+	r, sets := passRefresher(t, cfg)
+	saveLists(t, r.Cache, a, map[string][]string{a.Entries[0]: {"192.0.2.0/24"}})
+	sets.errs = []error{errors.New("nft: Error: refused")}
+	r.Push(context.Background())
+	if st := r.Cache.Statuses(cfg)[0]; st.LoadError == "" {
+		t.Fatal("the failed push was not recorded")
+	}
+	moved := config(urlAlias("drop", "http://example.invalid/b"))
+	if st := r.Cache.Statuses(moved)[0]; st.LoadError != "" || st.NotLoaded {
+		t.Errorf("a list not fetched yet carries %q", st.LoadError)
+	}
+	other := NewCache(r.Cache.Dir)
+	other.Forget("drop")
+	_ = r.Cache.Statuses(cfg)
+	saveLists(t, other, a, map[string][]string{a.Entries[0]: {"198.51.100.0/24"}})
+	if st := r.Cache.Statuses(cfg)[0]; st.LoadError != "" {
+		t.Errorf("a list saved after a removal carries %q", st.LoadError)
+	}
+}
+
 // A pass that pushed does not probe.
 func TestAPassThatPushedDoesNotProbe(t *testing.T) {
 	t.Parallel()

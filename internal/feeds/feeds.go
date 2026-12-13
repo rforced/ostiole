@@ -503,9 +503,9 @@ func (c *Cache) Statuses(cfg *model.Config) []Status {
 			st.Parts = f.Parts
 			if st.Known {
 				st.Entries = len(c.kept(f, a, cfg))
+				st.LoadError = c.pushes.errs[a.Name]
+				st.NotLoaded = c.pushes.missing[a.Name]
 			}
-			st.LoadError = c.pushes.errs[a.Name]
-			st.NotLoaded = c.pushes.missing[a.Name]
 			st.FetchedAt = f.FetchedAt
 			st.Stale = now.Sub(f.FetchedAt) > 2*RefreshPeriod(a) || !f.fetchedFor(cfg, a)
 		} else {

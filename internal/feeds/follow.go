@@ -134,6 +134,8 @@ func (c *Cache) drop(alias string) {
 	delete(c.errs, alias)
 	delete(c.order, alias)
 	delete(c.narrowed, alias)
+	delete(c.pushes.errs, alias)
+	delete(c.pushes.missing, alias)
 }
 
 // TookOutside reports, once, that the cache picked up a list another
