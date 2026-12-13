@@ -326,12 +326,22 @@ func TestSystemRowCapsItsZonesAtFiftyAndSaysSo(t *testing.T) {
 		if err := json.Unmarshal([]byte(s.Text), &got); err != nil {
 			t.Fatal(err)
 		}
-		if len(got.Rows[0].Zones) != c.held || got.LeftOut["zones"] != c.left || s.Truncated != (c.left > 0) {
-			t.Errorf("%d zones: %d held, left out %v, truncated %v; want %d and %d", c.n, len(got.Rows[0].Zones), got.LeftOut, s.Truncated, c.held, c.left)
+		if len(got.Rows[0].Zones) != c.held || got.LeftOut["zones"] != c.left || got.Rows[0].ZonesLeft != c.left || s.Truncated != (c.left > 0) {
+			t.Errorf("%d zones: %d held, left out %v, row left out %d, truncated %v; want %d and %d", c.n, len(got.Rows[0].Zones), got.LeftOut, got.Rows[0].ZonesLeft, s.Truncated, c.held, c.left)
 		}
 	}
+	// The cut is marked on the row it cut, so a short list is not read as the row's whole zones.
+	s := System([]nft.SystemRule{row(3), row(60), row(70)}, false)
+	for _, want := range []string{`"zones left out":10,`, `"zones left out":20,`} {
+		if strings.Count(s.Text, want) != 1 {
+			t.Errorf("subject lacks one %s: %s", want, s.Text)
+		}
+	}
+	if strings.Count(s.Text, "zones left out") != 2 {
+		t.Errorf("a row that was not cut says it was: %s", s.Text)
+	}
 	// The counts of every row add up, and a cut row set is counted with the zones.
-	s := System([]nft.SystemRule{row(60), row(70)}, true)
+	s = System([]nft.SystemRule{row(60), row(70)}, true)
 	if !strings.Contains(s.Text, `"left out":{"zones":30}`) {
 		t.Errorf("subject = %s", s.Text)
 	}

@@ -153,6 +153,7 @@ type systemRow struct {
 	Chain       string   `json:"chain"`
 	After       bool     `json:"after,omitempty"`
 	Zones       []string `json:"zones,omitempty"`
+	ZonesLeft   int      `json:"zones left out,omitempty"`
 	Action      string   `json:"action"`
 	Protocol    string   `json:"protocol"`
 	Source      string   `json:"source"`
@@ -174,7 +175,9 @@ type systemSubject struct {
 // fewer, goes to the rows with After, and the leading rows fill the rest. The
 // rows keep their order. A reverse proxy's access entry puts its description
 // and its source list in a row with no bound of their own, so each field is
-// cleaned to one line and cut here, and a row names at most 50 zones.
+// cleaned to one line and cut here, and a row names at most 50 zones: a row
+// that has more says how many it left out, since a short list reads as the
+// whole of its zones.
 func System(rows []nft.SystemRule, overCap bool) Subject {
 	limit := maxSystemRows
 	if overCap {
@@ -195,6 +198,7 @@ func System(rows []nft.SystemRule, overCap bool) Subject {
 		zones := r.Zones
 		if n := len(zones) - maxListValues; n > 0 {
 			left["zones"] += n
+			row.ZonesLeft = n
 			zones, cut = zones[:maxListValues], true
 		}
 		for _, z := range zones {
