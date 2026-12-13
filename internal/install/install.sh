@@ -785,9 +785,13 @@ tailscale_repo_write_dnf() {
 		ts_path=fedora
 	fi
 	if [ -f "$TS_RPM_KEY" ] && [ "$(cat "$TS_RPM_KEY")" = "$TAILSCALE_KEY" ]; then
-		tailscale_dnf_repo_file "$ts_path" || return 1
-		added_repo ostiole-tailscale
-		return
+		# A key file that is right and a repository that is not recorded would
+		# never be written again.
+		if ! { tailscale_dnf_repo_file "$ts_path" && added_repo ostiole-tailscale; }; then
+			rm -f "$TS_RPM_KEY"
+			return 1
+		fi
+		return 0
 	fi
 	# A first write or a rotation: the old key is found in the rpm keyring
 	# by its name, and the pinned one by its id. dnf's own keyring for the

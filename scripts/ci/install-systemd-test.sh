@@ -790,6 +790,24 @@ pacman) ;;
 		{ cat /tmp/ts-repo-fail2.log; fail "the next repo job did not recover"; }
 	[ "$(cat "$ts_key_file")" = "$(script_key TAILSCALE_KEY)" ] ||
 		fail "the key file is not the one the release carries after the retry"
+
+	if [ "$(manager)" = dnf ]; then
+		step "a repo job that finds the right key and cannot record the repository takes the key away too"
+		# No junk this time: the key is the release's, which dnf takes as a
+		# repository that only needs its file written.
+		mv /etc/ostiole/added-repos /tmp/added-repos.keep
+		mkdir /etc/ostiole/added-repos
+		if ostiole tailscale-package repo >/tmp/ts-repo-fast.log 2>&1; then
+			cat /tmp/ts-repo-fast.log
+			fail "a repo job that could not record the repository succeeded"
+		fi
+		rmdir /etc/ostiole/added-repos
+		mv /tmp/added-repos.keep /etc/ostiole/added-repos
+		[ ! -e "$ts_key_file" ] || fail "the right key file was left after a failed job: nothing would record the repository"
+		ostiole tailscale-package repo >/tmp/ts-repo-fast2.log 2>&1 ||
+			{ cat /tmp/ts-repo-fast2.log; fail "the next repo job did not recover"; }
+		grep -qxF ostiole-tailscale /etc/ostiole/added-repos || fail "the repo job did not record the repository"
+	fi
 	;;
 esac
 
