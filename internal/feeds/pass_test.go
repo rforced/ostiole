@@ -374,6 +374,55 @@ func TestAPassPrunesOnlyWhenItMay(t *testing.T) {
 	}
 }
 
+// failedPush leaves a with a push owed and waiting.
+func failedPush(t *testing.T) (*Refresher, *setsFake, *model.Config) {
+	t.Helper()
+	a := urlAlias("drop", "http://example.invalid/a")
+	cfg := config(a)
+	r, sets := passRefresher(t, cfg)
+	saveLists(t, r.Cache, a, map[string][]string{a.Entries[0]: {"192.0.2.0/24"}})
+	sets.errs = []error{errors.New("nft: Error: refused")}
+	ctx := context.Background()
+	r.Push(ctx)
+	r.settle(ctx, cfg, false, false)
+	if sets.count() != 0 || !r.retryAt.After(time.Now()) {
+		t.Fatalf("loads %d, retryAt %v: the push is not waiting", sets.count(), r.retryAt)
+	}
+	return r, sets, cfg
+}
+
+func TestAResyncEndsTheWait(t *testing.T) {
+	t.Parallel()
+	r, sets, cfg := failedPush(t)
+	r.Resync()
+	r.settle(context.Background(), cfg, false, false)
+	if sets.count() != 1 {
+		t.Errorf("loads = %d after a Resync", sets.count())
+	}
+}
+
+func TestARefreshSomeoneAskedForEndsTheWait(t *testing.T) {
+	t.Parallel()
+	srv := newListServer(t)
+	srv.set("/a.txt", "192.0.2.0/24\n")
+	a := urlAlias("drop", srv.URL+"/a.txt")
+	cfg := config(a)
+	r, sets := passRefresher(t, cfg)
+	r.Fetcher = testFetcher()
+	ctx := context.Background()
+	r.Tick(ctx, false)
+	sets.errs = []error{errors.New("nft: Error: refused")}
+	r.Resync()
+	r.Tick(ctx, false)
+	loads := sets.count()
+	if _, err := r.RefreshOne(ctx, "drop"); err != nil {
+		t.Fatal(err)
+	}
+	if sets.count() != loads+1 {
+		t.Errorf("an unchanged list asked for by hand did not push the owed load")
+	}
+}
+
 // A list another process saved, as `ostiole aliases refresh` does, is
 // pushed at the next pass though this cache fetched nothing.
 func TestAListAnotherProcessSavedIsPushed(t *testing.T) {
