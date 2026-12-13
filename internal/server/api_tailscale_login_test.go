@@ -89,6 +89,27 @@ func TestTailscaleLoginIsAuditedWhateverItsOutcome(t *testing.T) {
 	})
 }
 
+// A key pasted with a space or a line break round it is the key: up is given it
+// trimmed, and an error that echoes it reaches neither the log nor the caller.
+func TestTailscaleLoginTrimsTheKeyAndStrikesItOut(t *testing.T) {
+	t.Parallel()
+	cli := &tsCLI{status: tsRunningStatus, stream: `{"Error":"invalid key tskey-wrong: not found"}` + "\n"}
+	rig := loginRig(t, cli)
+	rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{"authKey": " tskey-wrong\n"})
+	if rec.Code == http.StatusOK {
+		t.Fatalf("login with a refused key: %d %s", rec.Code, rec.Body)
+	}
+	if argv, _ := cli.ran("up"); !strings.HasSuffix(argv, " --auth-key=tskey-wrong") {
+		t.Errorf("up = %q, want the key trimmed", argv)
+	}
+	if strings.Contains(rec.Body.String(), "tskey-") {
+		t.Errorf("answer = %s, carries the key", rec.Body)
+	}
+	if got := logins(t, rig); len(got) != 1 || strings.Contains(got[0].Detail, "tskey-") {
+		t.Errorf("audit = %+v, want one entry without the key", got)
+	}
+}
+
 // An error printed early does not mean tailscale up is gone, and a push
 // beside it would race what it is still doing.
 func TestTailscaleLoginPushesOnlyOnceUpHasExited(t *testing.T) {

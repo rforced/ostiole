@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -100,7 +101,7 @@ const upObjectLimit = 1 << 20
 // before it touches the node; it is nil only when the command did not start.
 //
 // The auth key is an argument of a root-only process for the length of the
-// login and is written nowhere.
+// login and is written nowhere: every error Login hands back has it struck out.
 func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey string) (string, <-chan error, error) {
 	argv := append([]string{"up", "--reset", "--json", "--timeout=3m"}, args...)
 	if loginServer != "" {
@@ -111,7 +112,7 @@ func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey 
 	}
 	stdout, wait, err := c.runner().Stream(ctx, c.bin(), argv...)
 	if err != nil {
-		return "", nil, fmt.Errorf("tailscale up: %w", err)
+		return "", nil, redact(fmt.Errorf("tailscale up: %w", err), authKey)
 	}
 
 	done := make(chan error, 1)
@@ -148,7 +149,7 @@ func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey 
 			}
 			switch {
 			case ev.Error != "":
-				answer(result{err: errors.New(ev.Error)})
+				answer(result{err: redact(errors.New(ev.Error), authKey)})
 			case ev.AuthURL != "":
 				answer(result{url: ev.AuthURL})
 			case ev.BackendState == StateRunning:
@@ -158,7 +159,7 @@ func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey 
 		// A line past the limit stops the scan; the rest is read so that the
 		// command does not block on a full pipe.
 		_, _ = io.Copy(io.Discard, stdout)
-		err := wait()
+		err := redact(wait(), authKey)
 		// Nothing usable was printed, so the exit status is the answer.
 		answer(result{err: err})
 		done <- err
@@ -174,6 +175,27 @@ func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey 
 type result struct {
 	url string
 	err error
+}
+
+// tsKey is any key Tailscale issues: auth, OAuth client or API.
+var tsKey = regexp.MustCompile(`tskey-[A-Za-z0-9_-]*`)
+
+// redact strikes the auth key, and anything shaped like a Tailscale key, out
+// of err. A login's errors go to the audit log, the journal and the caller.
+func redact(err error, authKey string) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	out := msg
+	if authKey != "" {
+		out = strings.ReplaceAll(out, authKey, "…")
+	}
+	out = tsKey.ReplaceAllString(out, "…")
+	if out == msg {
+		return err
+	}
+	return errors.New(out)
 }
 
 type execRunner struct{}

@@ -280,6 +280,38 @@ func TestLoginReportsTheDaemonsError(t *testing.T) {
 	}
 }
 
+// A login's errors go to the audit log, the journal and the caller, so the key
+// is struck out of each, and so is anything else shaped like a key.
+func TestLoginStrikesKeysOutOfItsErrors(t *testing.T) {
+	t.Parallel()
+	const key = "k3y-not-shaped-like-one"
+	clean := func(t *testing.T, what string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: no error", what)
+		}
+		if msg := err.Error(); strings.Contains(msg, key) || strings.Contains(msg, "tskey-") {
+			t.Errorf("%s = %q, carries a key", what, msg)
+		}
+	}
+	t.Run("printed early and at the exit", func(t *testing.T) {
+		t.Parallel()
+		c := &Client{Run: &fakeRunner{
+			stream:  `{"Error":"invalid key ` + key + ` (not tskey-auth-kOther-123)"}` + "\n",
+			waitErr: errors.New("exit status 1: backend error: --auth-key=" + key + " tskey-client-abc_DEF"),
+		}}
+		_, done, err := c.Login(t.Context(), nil, "", key)
+		clean(t, "the early error", err)
+		clean(t, "done", <-done)
+	})
+	t.Run("a command that cannot start", func(t *testing.T) {
+		t.Parallel()
+		c := &Client{Run: &fakeRunner{err: errors.New("cannot run up --auth-key=" + key)}}
+		_, _, err := c.Login(t.Context(), nil, "", key)
+		clean(t, "the error", err)
+	})
+}
+
 // With no command there is nothing to wait for.
 func TestLoginThatCannotStartHasNoDone(t *testing.T) {
 	t.Parallel()

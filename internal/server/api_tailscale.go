@@ -207,6 +207,7 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(r, &body); err != nil {
 		return err
 	}
+	authKey := strings.TrimSpace(body.AuthKey)
 	if err := a.tailscaleLoginRefusal(r.Context()); err != nil {
 		return err
 	}
@@ -218,8 +219,8 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	// The login is the operator's, not the request's: a browser that gives
 	// up must not take the attempt with it.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Minute)
-	url, done, err := a.tsClient.Login(ctx, tailscale.UpArgs(settings, exitNode), settings.LoginServer, body.AuthKey)
-	a.record(r, audit.TailscaleLogin, "", loginDetail(err, body.AuthKey))
+	url, done, err := a.tsClient.Login(ctx, tailscale.UpArgs(settings, exitNode), settings.LoginServer, authKey)
+	a.record(r, audit.TailscaleLogin, "", loginDetail(err))
 	if done == nil {
 		cancel()
 		return err
@@ -241,17 +242,13 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 }
 
 // loginDetail is what the audit log says of a login attempt: nothing when it
-// started, "error: " and the first line of why when it did not. The log is
-// kept, so the key is struck out of that line.
-func loginDetail(err error, authKey string) string {
+// started, "error: " and the first line of why when it did not. Login has
+// struck the key out of its errors.
+func loginDetail(err error) string {
 	if err == nil {
 		return ""
 	}
-	why := err.Error()
-	if authKey != "" {
-		why = strings.ReplaceAll(why, authKey, "…")
-	}
-	why, _, _ = strings.Cut(why, "\n")
+	why, _, _ := strings.Cut(err.Error(), "\n")
 	return "error: " + strings.TrimSpace(why)
 }
 
