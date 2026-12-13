@@ -1060,3 +1060,16 @@ func TestDetachedWaitsForAUnitAlreadyRunning(t *testing.T) {
 		t.Errorf("an idle unit should be started: err=%v calls=%v", err, idle.calls)
 	}
 }
+
+// The apply watcher reads /proc/<pid>/stat of shell processes to tell whether
+// an apply's owner is still alive. Hiding other processes' /proc entries would
+// make the daemon read a live shell window as dead and undo it.
+func TestDaemonUnitCanReadOtherProcessesProc(t *testing.T) {
+	t.Parallel()
+	unit := Units(DefaultLayout(), Options{Listen: DefaultListen})[DaemonUnit]
+	for _, forbidden := range []string{"PrivatePIDs=", "ProtectProc=", "ProcSubset="} {
+		if strings.Contains(unit, forbidden) {
+			t.Errorf("%s sets %s:\n%s", DaemonUnit, forbidden, unit)
+		}
+	}
+}
