@@ -367,7 +367,18 @@ func TestAPassPrunesOnlyWhenItMay(t *testing.T) {
 	if _, ok := r.Cache.last("gone"); !ok {
 		t.Fatal("pruned while it may not")
 	}
+	before := r.Source
+	r.CanPrune = func() bool {
+		r.Source = func() *model.Config { return config(gone) }
+		return true
+	}
+	r.Tick(context.Background(), false)
+	if _, ok := r.Cache.last("gone"); !ok {
+		t.Fatal("pruned for a configuration an undo replaced")
+	}
+	r.Source = before
 	may = true
+	r.CanPrune = func() bool { return may }
 	r.Tick(context.Background(), false)
 	if _, ok := r.Cache.last("gone"); ok {
 		t.Error("not pruned once it may")

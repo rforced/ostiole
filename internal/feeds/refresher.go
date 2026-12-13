@@ -182,7 +182,9 @@ func (r *Refresher) Tick(ctx context.Context, force bool) {
 	if r.Fetcher != nil {
 		r.Cache.zipLock.Store(&r.Fetcher.maxMindState.mu)
 	}
-	if r.CanPrune == nil || r.CanPrune() {
+	// Again after CanPrune: an undo between the two may have put back a
+	// configuration that names what cfg dropped.
+	if (r.CanPrune == nil || r.CanPrune()) && sameConfig(r.config(), cfg) {
 		r.Cache.Prune(cfg)
 	}
 	changed := false
