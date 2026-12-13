@@ -165,9 +165,13 @@ func Discover() ([]Link, error) {
 	return out, nil
 }
 
-// DefaultRoutes lists the default gateway on each interface, keyed by
-// interface name, one map per family. An address with no way out is not a
-// WAN, which is the difference a seeded configuration turns on.
+// DefaultRoutes lists the links that have a default route, one map per
+// family, keyed by interface name, with the gateway the route names. A
+// default route with none (`default dev eth0`) is on-link: its link is in
+// the map with the zero Addr, so a caller that wants a gateway asks IsValid
+// and one that asks only whether the link has a way out asks for the key. An
+// address with no way out is not a WAN, which is the difference a seeded
+// configuration turns on.
 func DefaultRoutes() (v4, v6 map[string]netip.Addr, err error) {
 	links, err := netlink.Links()
 	if err != nil {
@@ -181,33 +185,62 @@ func DefaultRoutes() (v4, v6 map[string]netip.Addr, err error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("list routes: %w", err)
 	}
+	v4, v6 = routedLinks(byIndex, routes)
+	return v4, v6, nil
+}
+
+// routedLinks reads the default routes out of a listing. The family is the
+// route's own: a next hop of the other family (an IPv4 route through an IPv6
+// router) leaves the link routed in the route's family with no gateway to
+// name. A multipath route counts every hop.
+func routedLinks(names map[int]string, routes []netlink.Route) (v4, v6 map[string]netip.Addr) {
 	v4, v6 = map[string]netip.Addr{}, map[string]netip.Addr{}
 	for _, r := range routes {
-		// A default route has no destination prefix, or one of length
-		// zero; anything else is a route to somewhere in particular.
-		if r.Dst != nil {
-			if ones, _ := r.Dst.Mask.Size(); ones != 0 {
+		// A blackhole or an unreachable default is no way out.
+		if r.Type != unix.RTN_UNICAST || !defaultDst(r.Dst) {
+			continue
+		}
+		var into map[string]netip.Addr
+		switch r.Family {
+		case unix.AF_INET:
+			into = v4
+		case unix.AF_INET6:
+			into = v6
+		default:
+			continue
+		}
+		hops := r.MultiPath
+		if len(hops) == 0 {
+			hops = []netlink.Nexthop{{LinkIndex: r.LinkIndex, Gw: r.Gw}}
+		}
+		for _, hop := range hops {
+			name := names[hop.LinkIndex]
+			if name == "" {
 				continue
 			}
-		}
-		gw, ok := netip.AddrFromSlice(r.Gw)
-		if !ok {
-			continue
-		}
-		name := byIndex[r.LinkIndex]
-		if name == "" {
-			continue
-		}
-		gw = gw.Unmap()
-		into := v6
-		if gw.Is4() {
-			into = v4
-		}
-		if _, seen := into[name]; !seen {
+			gw := hopGateway(hop.Gw, r.Family)
+			// The first gateway a link names stands; a route without one
+			// does not displace it.
+			if have, seen := into[name]; seen && (have.IsValid() || !gw.IsValid()) {
+				continue
+			}
 			into[name] = gw
 		}
 	}
-	return v4, v6, nil
+	return v4, v6
+}
+
+// hopGateway is a next hop's gateway when it is in the route's family, and
+// the zero Addr when it has none or is of the other family.
+func hopGateway(ip net.IP, family int) netip.Addr {
+	gw, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}
+	}
+	if gw = gw.Unmap(); gw.Is4() != (family == unix.AF_INET) {
+		return netip.Addr{}
+	}
+	return gw
 }
 
 // carrier reports operational up. Tunnels and loopback report an unknown

@@ -261,6 +261,25 @@ func TestSeedLinkSaysWhichFamiliesAreRouted(t *testing.T) {
 	}
 }
 
+// A default route that names no gateway is a way out all the same: the link
+// is routed in its family, and there is no gateway to seed, so the
+// configuration is never given the zero address as one.
+func TestSeedLinkCountsADefaultRouteWithNoGateway(t *testing.T) {
+	t.Parallel()
+	links := []network.Link{{
+		Name: "eth0", Kind: "ethernet", MTU: 1500,
+		Addresses: []string{"203.0.113.10/24", "2001:db8::10/64"},
+	}}
+	onLink := map[string]netip.Addr{"eth0": {}}
+	in, gws, routed, err := seedLink(links, onLink, onLink, "eth0")
+	if err != nil || in == nil || routed != (model.RoutedFamilies{IPv4: true, IPv6: true}) {
+		t.Fatalf("%+v %+v %v, want it seeded and routed in both families", in, routed, err)
+	}
+	if len(gws) != 0 {
+		t.Errorf("gateways = %+v, want none", gws)
+	}
+}
+
 // A provider that numbers a server with a /32 and a gateway beside it is
 // seeded as it is, and the unit marks the route on-link or the kernel
 // refuses it.

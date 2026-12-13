@@ -98,7 +98,11 @@ func seedLink(links []network.Link, v4gw, v6gw map[string]netip.Addr, name strin
 		if in == nil {
 			return nil, nil, model.RoutedFamilies{}, fmt.Errorf("%s carries no global address", name)
 		}
-		return in, gws, model.RoutedFamilies{IPv4: v4gw[name].IsValid(), IPv6: v6gw[name].IsValid()}, nil
+		// A default route with no gateway is on-link and has a key with the
+		// zero Addr, which seedInterface turns into no gateway.
+		_, routed4 := v4gw[name]
+		_, routed6 := v6gw[name]
+		return in, gws, model.RoutedFamilies{IPv4: routed4, IPv6: routed6}, nil
 	}
 	return nil, nil, model.RoutedFamilies{}, fmt.Errorf("no interface named %s", name)
 }

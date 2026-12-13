@@ -1,6 +1,8 @@
 package network
 
 import (
+	"maps"
+	"net"
 	"net/netip"
 	"slices"
 	"testing"
@@ -79,4 +81,119 @@ func TestDiscoverListsTheTransientAddresses(t *testing.T) {
 		return
 	}
 	t.Fatal("tok0 is not in what Discover reports")
+}
+
+// A default route names the link it leaves by whether or not it names a
+// gateway, takes its family from the route and not from the gateway, and
+// counts every hop of a multipath route.
+func TestRoutedLinksReadsTheDefaultRoutes(t *testing.T) {
+	t.Parallel()
+	names := map[int]string{2: "eth0", 3: "eth1"}
+	def4 := &net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
+	def6 := &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
+	lan := &net.IPNet{IP: net.IPv4(10, 0, 0, 0).To4(), Mask: net.CIDRMask(8, 32)}
+	gw4, gw6 := net.ParseIP("192.0.2.1"), net.ParseIP("fe80::1")
+	route := func(family int, dst *net.IPNet, link int, gw net.IP) netlink.Route {
+		return netlink.Route{Family: family, Type: unix.RTN_UNICAST, Dst: dst, LinkIndex: link, Gw: gw}
+	}
+	type table = map[string]netip.Addr
+	for _, c := range []struct {
+		name   string
+		routes []netlink.Route
+		v4, v6 table
+	}{
+		{
+			"a gateway", []netlink.Route{route(unix.AF_INET, def4, 2, gw4)},
+			table{"eth0": netip.MustParseAddr("192.0.2.1")}, table{},
+		},
+		{
+			"no gateway, in either family",
+			[]netlink.Route{route(unix.AF_INET, def4, 2, nil), route(unix.AF_INET6, def6, 3, nil)},
+			table{"eth0": {}}, table{"eth1": {}},
+		},
+		{
+			"an IPv6 gateway in an IPv6 route", []netlink.Route{route(unix.AF_INET6, def6, 2, gw6)},
+			table{}, table{"eth0": netip.MustParseAddr("fe80::1")},
+		},
+		{
+			"an IPv6 next hop of an IPv4 route", []netlink.Route{route(unix.AF_INET, def4, 2, gw6)},
+			table{"eth0": {}}, table{},
+		},
+		{
+			"an IPv4 next hop of an IPv6 route", []netlink.Route{route(unix.AF_INET6, def6, 2, gw4)},
+			table{}, table{"eth0": {}},
+		},
+		{
+			"a multipath route",
+			[]netlink.Route{{
+				Family: unix.AF_INET, Type: unix.RTN_UNICAST, Dst: def4,
+				MultiPath: []netlink.Nexthop{{LinkIndex: 2, Gw: gw4}, {LinkIndex: 3}},
+			}},
+			table{"eth0": netip.MustParseAddr("192.0.2.1"), "eth1": {}}, table{},
+		},
+		{
+			"a gateway-less route does not displace a gateway",
+			[]netlink.Route{route(unix.AF_INET, def4, 2, gw4), route(unix.AF_INET, def4, 2, nil)},
+			table{"eth0": netip.MustParseAddr("192.0.2.1")}, table{},
+		},
+		{
+			"a gateway replaces the lack of one",
+			[]netlink.Route{route(unix.AF_INET, def4, 2, nil), route(unix.AF_INET, def4, 2, gw4)},
+			table{"eth0": netip.MustParseAddr("192.0.2.1")}, table{},
+		},
+		{
+			"routes that are no way out",
+			[]netlink.Route{
+				route(unix.AF_INET, lan, 2, gw4),
+				{Family: unix.AF_INET, Type: unix.RTN_BLACKHOLE, Dst: def4, LinkIndex: 2},
+				route(unix.AF_INET, def4, 9, gw4),
+			},
+			table{}, table{},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			v4, v6 := routedLinks(names, c.routes)
+			if !maps.Equal(v4, c.v4) || !maps.Equal(v6, c.v6) {
+				t.Errorf("v4 = %v, v6 = %v; want %v and %v", v4, v6, c.v4, c.v6)
+			}
+		})
+	}
+}
+
+// What the kernel reports for a default route that names no router is read
+// the same way: the link is routed, and there is no gateway to seed.
+func TestDefaultRoutesFindsARouteWithNoGateway(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	on := netnstest.Dummy(t, "dr0", "192.0.2.10/24")
+	via := netnstest.Dummy(t, "dr1", "198.51.100.10/24", "2001:db8:0:2::10/64")
+	def4 := &net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
+	def6 := &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
+	for _, r := range []netlink.Route{
+		{Dst: def4, LinkIndex: on.Index, Scope: unix.RT_SCOPE_LINK},
+		{Dst: def6, LinkIndex: on.Index},
+		{Dst: def4, LinkIndex: via.Index, Gw: net.ParseIP("198.51.100.1"), Priority: 100},
+	} {
+		if err := netlink.AddRoute(r); err != nil {
+			testenv.Unavailable(t, "cannot add a default route here: %v", err)
+		}
+	}
+	v4, v6, err := DefaultRoutes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gw, ok := v4["dr0"]; !ok || gw.IsValid() {
+		t.Errorf("v4[dr0] = %v, %v; want a route with no gateway", gw, ok)
+	}
+	if gw, ok := v6["dr0"]; !ok || gw.IsValid() {
+		t.Errorf("v6[dr0] = %v, %v; want a route with no gateway", gw, ok)
+	}
+	if gw := v4["dr1"]; gw != netip.MustParseAddr("198.51.100.1") {
+		t.Errorf("v4[dr1] = %v, want its gateway", gw)
+	}
+	if _, ok := v6["dr1"]; ok {
+		t.Error("dr1 has no IPv6 default route and is listed with one")
+	}
 }
