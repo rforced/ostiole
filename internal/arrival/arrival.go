@@ -151,17 +151,13 @@ func Resolve(k Kernel, c Conn) Result {
 	return Result{Link: route.Link}
 }
 
-// IsSelf says whether the client is the router: the loopback, or an address
-// of one of its links. It reads the links alone. A link-local client is the
-// router only on the link its zone names, since the same fe80:: address may
-// be held on one link by the router and on another by a neighbour.
+// IsSelf says whether the client is the router, as Resolve tells it: the
+// loopback, an address of one of its links, or one the kernel routes as its
+// own on no link it lists. A link-local client is the router only on the link
+// its zone names, since the same fe80:: address may be held on one link by
+// the router and on another by a neighbour.
 func IsSelf(k Kernel, c Conn) bool {
-	client := c.Client.Unmap()
-	if client.IsLoopback() {
-		return true
-	}
-	links, _ := k.Links()
-	return holds(links, client.WithZone(""), scopeLink(links, scopeOf(c)))
+	return Resolve(k, c).Self
 }
 
 // holds says whether the client is an address of one of the links. A

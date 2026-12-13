@@ -303,3 +303,25 @@ func TestIsSelf(t *testing.T) {
 		}
 	}
 }
+
+// An address the kernel routes as the router's own is the router, as Resolve
+// says, though no link it lists holds it: an AnyIP route, or links that cannot
+// be read.
+func TestIsSelfAgreesWithResolveOnAnAddressNoLinkHolds(t *testing.T) {
+	t.Parallel()
+	anyIP := arrivaltest.New(router())
+	anyIP.RouteErr = arrival.ErrLocal
+	for _, tc := range []struct {
+		name   string
+		kernel arrival.Kernel
+		client string
+	}{
+		{"an AnyIP route", anyIP, "203.0.113.5"},
+		{"links that cannot be read", &unreadable{arrivaltest.New(router())}, "198.51.100.10"},
+	} {
+		c := conn(t, tc.client, tc.client)
+		if !arrival.Resolve(tc.kernel, c).Self || !arrival.IsSelf(tc.kernel, c) {
+			t.Errorf("%s: Resolve = %+v, IsSelf = %v, want the router itself from both", tc.name, arrival.Resolve(tc.kernel, c), arrival.IsSelf(tc.kernel, c))
+		}
+	}
+}
