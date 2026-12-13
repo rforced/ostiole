@@ -85,7 +85,7 @@ const (
 	revertTimer   = install.RevertTimerUnit + ".timer"
 	waitingLine   = "a handover is waiting to be confirmed; nothing was removed"
 	underwayLine  = "a revert is under way: the previous network manager is coming back; nothing was removed"
-	switchingLine = "the switch to networkd is still running; nothing was removed"
+	switchingLine = "the switch to networkd is still running; nothing was removed\nonce it ends, `ostiole host` says whether a handover is waiting"
 )
 
 // The packages of a replaced manager stay while its revert is armed, since
@@ -94,14 +94,15 @@ func TestInstallHandoverLeavesPackagesWhileARevertIsArmed(t *testing.T) {
 	for _, c := range []struct {
 		unit string
 		// line is what it says, and confirm whether it points at the confirm:
-		// a revert that is running leaves nothing to confirm.
+		// a revert that is running leaves nothing to confirm, and a switch that
+		// is running may arm no timer (--confirm-window 0).
 		line    string
 		confirm bool
 	}{
 		{revertTimer, waitingLine, true},
 		{install.RevertTimerUnit + ".service", underwayLine, false},
 		{install.RevertNowUnit + ".service", underwayLine, false},
-		{install.TakeoverUnit + ".service", switchingLine, true},
+		{install.TakeoverUnit + ".service", switchingLine, false},
 	} {
 		t.Run(c.unit, func(t *testing.T) {
 			w := &handoverWorld{active: map[string]bool{install.NetworkdUnit: true, c.unit: true}}

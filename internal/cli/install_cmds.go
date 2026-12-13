@@ -993,7 +993,7 @@ func handoverWaiting(ctx context.Context, out io.Writer) {
 	}
 	if install.TakeoverRunning(ctx, handoverSystemctl) {
 		fmt.Fprintln(out, "the switch to networkd is still running; nothing was removed")
-		fmt.Fprintln(out, "once it ends, `ostiole host` says whether a handover is waiting; `ostiole takeover --network --confirm` keeps it and finishes the install")
+		fmt.Fprintln(out, "once it ends, `ostiole host` says whether a handover is waiting")
 		return
 	}
 	if !host.NetworkdRuns(ctx, handoverSystemctl) {
