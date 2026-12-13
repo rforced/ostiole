@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -341,6 +342,174 @@ func TestTailscaleApplyWithAnUnreadJobStartsNothing(t *testing.T) {
 	}
 	if jc.has("systemctl", "enable", "--now", TailscaleUnit) || len(run.calls) != 0 {
 		t.Errorf("the job could not be read and the apply started the daemon: %v %v", jc.calls, run.calls)
+	}
+}
+
+// pushOwed reads the word an apply left for the runner; empty when none.
+func pushOwed(t *testing.T, ts *Tailscale) string {
+	t.Helper()
+	raw, err := os.ReadFile(ts.path(tailscalePushName))
+	if errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// An apply that skips its push because a job unit could not be read must not
+// fail, and leaves the push for the runner, with the restart a change of env
+// owes. A later skip adds to that and never takes the restart away.
+func TestTailscaleApplySkippedOnAnUnreadJobOwesItsPush(t *testing.T) {
+	t.Parallel()
+	ts, jc, _ := tailscaleBackendWithJobs(t)
+	ts.readPause = time.Nanosecond
+	jc.unread[TailscaleRemoveUnit] = -1
+	cfg := loadConfig(t, "testdata/tailscale.json")
+	files := mustRender(t, ts, cfg)
+	if err := ts.Apply(t.Context(), files); err != nil {
+		t.Fatal(err)
+	}
+	if got := pushOwed(t, ts); got != "restart" {
+		t.Fatalf("after a changed env the word is %q, want restart", got)
+	}
+	// Only the preferences change this time: the restart stays owed.
+	next := loadConfig(t, "testdata/tailscale.json")
+	in, _ := next.TailscaleInterface()
+	in.Tailscale.AdvertiseRoutes = []string{"10.0.0.0/8"}
+	if err := ts.Apply(t.Context(), mustRender(t, ts, next)); err != nil {
+		t.Fatal(err)
+	}
+	if got := pushOwed(t, ts); got != "restart" {
+		t.Errorf("after a skip that changed only the preferences the word is %q, want restart", got)
+	}
+	if jc.has("systemctl", "enable", "--now", TailscaleUnit) {
+		t.Errorf("the daemon was started: %v", jc.calls)
+	}
+}
+
+// A skip that changes only the preferences owes the push and no restart.
+func TestTailscaleApplySkippedOnAnUnreadJobOwesNoRestartForPreferences(t *testing.T) {
+	t.Parallel()
+	ts, jc, _ := tailscaleBackendWithJobs(t)
+	ts.readPause = time.Nanosecond
+	cfg := loadConfig(t, "testdata/tailscale.json")
+	if err := ts.Apply(t.Context(), mustRender(t, ts, cfg)); err != nil {
+		t.Fatal(err)
+	}
+	if got := pushOwed(t, ts); got != "" {
+		t.Fatalf("a push that worked left %q", got)
+	}
+	jc.unread[TailscaleInstallUnit] = -1
+	in, _ := cfg.TailscaleInterface()
+	in.Tailscale.AdvertiseRoutes = []string{"10.0.0.0/8"}
+	if err := ts.Apply(t.Context(), mustRender(t, ts, cfg)); err != nil {
+		t.Fatal(err)
+	}
+	if got := pushOwed(t, ts); got != "push" {
+		t.Errorf("the word is %q, want push", got)
+	}
+}
+
+// A job that reads as running is a job: the install order a turn-on commit
+// writes brings the daemon up after it, and nothing is owed.
+func TestTailscaleApplyDuringAJobOwesNothing(t *testing.T) {
+	t.Parallel()
+	ts, _, _ := tailscaleBackendWithJobs(t, TailscaleRemoveUnit)
+	if err := ts.Apply(t.Context(), mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))); err != nil {
+		t.Fatal(err)
+	}
+	if got := pushOwed(t, ts); got != "" {
+		t.Errorf("a job at work left %q", got)
+	}
+}
+
+// Nor is anything owed when there is no daemon to push to.
+func TestTailscaleApplyWithoutTheDaemonOwesNothing(t *testing.T) {
+	t.Parallel()
+	ts, cmd, _ := tailscaleBackend(t)
+	cmd.installed = false
+	if err := ts.Apply(t.Context(), mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))); err != nil {
+		t.Fatal(err)
+	}
+	if got := pushOwed(t, ts); got != "" {
+		t.Errorf("a missing daemon left %q", got)
+	}
+}
+
+// What a skip left is paid by the next apply that can read the units, with
+// the restart even though its own files are equal to what is on disk.
+func TestTailscaleApplyPaysAPushOwed(t *testing.T) {
+	t.Parallel()
+	ts, jc, run := tailscaleBackendWithJobs(t)
+	ts.readPause = time.Nanosecond
+	files := mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))
+	jc.unread[TailscaleInstallUnit] = -1
+	if err := ts.Apply(t.Context(), files); err != nil {
+		t.Fatal(err)
+	}
+	jc.unread[TailscaleInstallUnit] = 0
+	jc.calls = nil
+	if err := ts.Apply(t.Context(), files); err != nil {
+		t.Fatal(err)
+	}
+	if !jc.has("systemctl", "restart", TailscaleUnit) || len(run.calls) != 1 {
+		t.Errorf("the owed restart and push were not made: %v %v", jc.calls, run.calls)
+	}
+	if got := pushOwed(t, ts); got != "" {
+		t.Errorf("the push was made and %q is left", got)
+	}
+}
+
+// A turn-off has nothing left to push.
+func TestTailscaleApplyOffForgetsAPushOwed(t *testing.T) {
+	t.Parallel()
+	ts, jc, _ := tailscaleBackendWithJobs(t)
+	ts.readPause = time.Nanosecond
+	jc.unread[TailscaleInstallUnit] = -1
+	if err := ts.Apply(t.Context(), mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))); err != nil {
+		t.Fatal(err)
+	}
+	if pushOwed(t, ts) == "" {
+		t.Fatal("no push was owed to begin with")
+	}
+	if err := ts.Apply(t.Context(), network.Files{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := pushOwed(t, ts); got != "" {
+		t.Errorf("a turn-off left %q", got)
+	}
+}
+
+// The daemon started by Start runs the files as they are now, so what is owed
+// is paid; one that is running still gets its restart.
+func TestTailscaleStartPaysAPushOwed(t *testing.T) {
+	t.Parallel()
+	for _, active := range []bool{false, true} {
+		t.Run(fmt.Sprintf("active=%v", active), func(t *testing.T) {
+			t.Parallel()
+			ts, cmd, _ := tailscaleBackend(t)
+			files := mustRender(t, ts, loadConfig(t, "testdata/tailscale.json"))
+			for name, body := range files {
+				if err := os.WriteFile(ts.path(name), []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := ts.owePush(true); err != nil {
+				t.Fatal(err)
+			}
+			cmd.active = active
+			if err := ts.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := cmd.has("systemctl", "restart", TailscaleUnit); got != active {
+				t.Errorf("restarted = %v, want %v: %v", got, active, cmd.calls)
+			}
+			if got := pushOwed(t, ts); got != "" {
+				t.Errorf("Start left %q", got)
+			}
+		})
 	}
 }
 

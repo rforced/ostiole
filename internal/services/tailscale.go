@@ -33,6 +33,9 @@ const (
 	tailscalePrefsName = "prefs"
 	// tailscaleShieldsName is the file that says the node's shields went up.
 	tailscaleShieldsName = "shields-up"
+	// tailscalePushName is the file that says an apply skipped the push to a
+	// running daemon.
+	tailscalePushName = "push-owed"
 )
 
 // Tailscale runs tailscaled and pushes the preferences an apply decided
@@ -193,12 +196,50 @@ func (t *Tailscale) Apply(ctx context.Context, files network.Files) error {
 	}
 	// A CLI apply can pass preflight just before the daemon starts a job,
 	// so one is looked for again here.
-	if !t.Installed(ctx) || t.pkgJobActive(ctx) {
+	if !t.Installed(ctx) {
 		return nil
 	}
+	running, err := t.pkgJobRead(ctx)
 	// The port and the log flag are the unit's own arguments, so only a
 	// change to those is worth dropping the tunnel for.
-	return t.bringUp(ctx, current[tailscaleEnvName] != env, files[tailscalePrefsName])
+	restart := current[tailscaleEnvName] != env
+	switch {
+	case running:
+		return nil
+	case err != nil:
+		// A read that fails is no job: a revert or a drift heal replays
+		// this and must not fail on it. The push is left for the runner.
+		return t.owePush(restart)
+	}
+	return t.bringUp(ctx, restart || t.restartOwed(), files[tailscalePrefsName])
+}
+
+// owePush leaves word that an apply wrote its files and skipped the push,
+// with a restart owed when env changed. A restart that is already owed stays,
+// since the files an earlier skip wrote are the ones this one finds equal.
+func (t *Tailscale) owePush(restart bool) error {
+	word := "push\n"
+	if restart || t.restartOwed() {
+		word = "restart\n"
+	}
+	return writeFile(t.path(tailscalePushName), word)
+}
+
+// restartOwed says a skipped apply changed env, so the daemon still runs the
+// old one. A word that cannot be read is taken as owing it.
+func (t *Tailscale) restartOwed() bool {
+	raw, err := os.ReadFile(t.path(tailscalePushName))
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	return strings.TrimSpace(string(raw)) == "restart"
+}
+
+func (t *Tailscale) clearPushOwed() error {
+	if err := os.Remove(t.path(tailscalePushName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // withdraw is the turn-off branch. The engine replays it whenever it undoes a
@@ -230,7 +271,7 @@ func (t *Tailscale) withdraw(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	return t.clearPushOwed()
 }
 
 // Start enables and starts the unit and pushes the preferences from the files
@@ -244,7 +285,9 @@ func (t *Tailscale) Start(ctx context.Context) error {
 	if _, on := current[tailscaleEnvName]; !on || !t.Installed(ctx) {
 		return nil
 	}
-	return t.bringUp(ctx, false, current[tailscalePrefsName])
+	// A daemon that is stopped starts on the files as they are now; one that
+	// runs still owes the restart a skipped apply left.
+	return t.bringUp(ctx, t.restartOwed() && t.Active(ctx), current[tailscalePrefsName])
 }
 
 func (t *Tailscale) bringUp(ctx context.Context, restart bool, prefs string) error {
@@ -258,7 +301,10 @@ func (t *Tailscale) bringUp(ctx context.Context, restart bool, prefs string) err
 		}
 	}
 	// `tailscale set` works before a login, so this does not wait for one.
-	return t.client().Set(ctx, prefLines(prefs))
+	if err := t.client().Set(ctx, prefLines(prefs)); err != nil {
+		return err
+	}
+	return t.clearPushOwed()
 }
 
 // ShieldsUp reports whether the last turn-off put the node's shields up and

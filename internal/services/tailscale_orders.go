@@ -150,23 +150,30 @@ func (t *Tailscale) JobActive(ctx context.Context) bool {
 
 // pkgJobActive reports whether an install or a removal is running: the jobs
 // an apply must not meet half way. A question systemd does not answer is put
-// again, then counts as one. The whole question, retries included, has one
-// deadline, since an apply waits for it under the store's lock. Only a turn-on
-// gets its start back after a skip, from the install order its commit writes;
-// a change to a daemon that already runs gets none, so a blip should not cost
-// it.
+// again, then counts as one.
 func (t *Tailscale) pkgJobActive(ctx context.Context) bool {
+	running, err := t.pkgJobRead(ctx)
+	return running || err != nil
+}
+
+// pkgJobRead is pkgJobActive's question with a failure to get an answer kept
+// apart from a job at work. The whole question, retries included, has one
+// deadline, since an apply waits for it under the store's lock. Only a
+// turn-on gets its start back after a skip, from the install order its commit
+// writes; a change to a daemon that already runs gets none, so a skip on a
+// failed read leaves a push owed (Apply).
+func (t *Tailscale) pkgJobRead(ctx context.Context) (running bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, unitAskTimeout)
 	defer cancel()
 	pause := cmp.Or(t.readPause, unitReadPause)
 	for try := 1; ; try++ {
-		running, err := t.unitsRunning(ctx, tailscalePackageUnits)
+		running, err = t.unitsRunning(ctx, tailscalePackageUnits)
 		if err == nil || try == unitReadTries {
-			return running || err != nil
+			return running, err
 		}
 		select {
 		case <-ctx.Done():
-			return true
+			return false, ctx.Err()
 		case <-time.After(pause):
 		}
 	}
