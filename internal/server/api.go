@@ -884,7 +884,8 @@ func statusFor(err error) int {
 		return http.StatusUnprocessableEntity
 	case errors.As(err, &ve), errors.As(err, &ne):
 		return http.StatusUnprocessableEntity
-	case errors.Is(err, engine.ErrPending), errors.Is(err, engine.ErrNothingPending), errors.Is(err, engine.ErrStale):
+	case errors.Is(err, engine.ErrPending), errors.Is(err, engine.ErrNothingPending),
+		errors.Is(err, engine.ErrStale), errors.Is(err, engine.ErrUndone):
 		return http.StatusConflict
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, nft.ErrNoTable),
 		errors.Is(err, engine.ErrUnknownInterface), errors.Is(err, smart.ErrNoDevice),

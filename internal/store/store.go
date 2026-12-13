@@ -194,8 +194,17 @@ func (s *Store) RemoveState(name string) error {
 // of what the last commit rendered does: a commit here or in another
 // process, or an edit by hand.
 func (s *Store) Stamp() string {
+	return s.stamp(ConfigFile, RulesetFile, RenderedFile)
+}
+
+// CommitStamp changes whenever the saved configuration or ruleset does.
+func (s *Store) CommitStamp() string {
+	return s.stamp(ConfigFile, RulesetFile)
+}
+
+func (s *Store) stamp(names ...string) string {
 	var b strings.Builder
-	for _, name := range []string{ConfigFile, RulesetFile, RenderedFile} {
+	for _, name := range names {
 		info, err := os.Stat(filepath.Join(s.Dir, name))
 		if err != nil {
 			b.WriteString("-;")

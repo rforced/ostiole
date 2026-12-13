@@ -746,9 +746,17 @@ func goBack(eng *engine.Engine, by audit.Actor, out io.Writer, why string) error
 	if errors.Is(err, engine.ErrNothingPending) {
 		// The window's own timer undid it first. Lapse waits for that to
 		// end and says how it went.
-		if err = eng.Lapse(); err != nil {
-			err = fmt.Errorf("going back failed: %w", err)
+		err = eng.Lapse()
+		if errors.Is(err, engine.ErrUndone) {
+			return errors.New("it had already been undone, and another apply now holds the router")
 		}
+		if err != nil {
+			return fmt.Errorf("going back failed: %w", err)
+		}
+		return nil
+	}
+	if errors.Is(err, engine.ErrUndone) {
+		return errors.New("it had already been undone, and another apply now holds the router")
 	}
 	return err
 }
@@ -767,6 +775,9 @@ func waitForConfirmation(ctx context.Context, eng *engine.Engine, by audit.Actor
 	// lapsed is the window's own undo, which Lapse waits for.
 	lapsed := func() error {
 		if err := eng.Lapse(); err != nil {
+			if errors.Is(err, engine.ErrUndone) {
+				return errors.New("not confirmed in time; it had already been undone, and another apply now holds the router")
+			}
 			return fmt.Errorf("not confirmed in time, and going back failed: %w", err)
 		}
 		return errors.New("not confirmed in time; reverted to the previous ruleset")

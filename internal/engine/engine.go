@@ -44,6 +44,8 @@ var (
 	ErrNotDynamic = errors.New("interface has no dynamic addressing")
 	// ErrNoNetwork says no backend manages the interfaces here.
 	ErrNoNetwork = errors.New("network management is not enabled")
+	// ErrUndone says the apply being confirmed was undone first.
+	ErrUndone = errors.New("the apply was undone before it was confirmed")
 )
 
 // applyTimeout bounds the part of an apply that changes the router. It is
@@ -52,7 +54,7 @@ const applyTimeout = 5 * time.Minute
 
 // Engine coordinates the store and the nft runner. One Engine per process
 // holds the pending state in memory; the record in the store keeps another
-// process from applying over it and lets the next start undo it.
+// process from applying over it and lets the daemon undo it within seconds.
 type Engine struct {
 	store  *store.Store
 	nft    nft.Runner
@@ -75,8 +77,14 @@ type Engine struct {
 	// defaultPorts are what the fallback ruleset opens when there is no
 	// configuration to read the management ports from.
 	defaultPorts []uint16
-	// alive reports whether a PID is a running Ostiole process.
-	alive func(pid int) bool
+	// alive reports whether a PID with start time is a live owner process.
+	alive func(pid int, start uint64) bool
+	// removeRecord removes the pending record; nil removes store.PendingFile.
+	removeRecord func() error
+	// watchNow returns the current time for Watch; nil uses time.Now.
+	watchNow func() time.Time
+	// watchWait sleeps d or until ctx ends for Watch; nil uses time.NewTimer.
+	watchWait func(ctx context.Context, d time.Duration) bool
 	// notifier hears of an apply undone because nobody confirmed it; nil
 	// tells nobody.
 	notifier Notifier
@@ -91,10 +99,13 @@ type Engine struct {
 	// pendingRef mirrors pending for Glance, which reads it without mu.
 	// setPending is the only writer.
 	pendingRef atomic.Pointer[pendingApply]
-	// expiry is how the last window to run out ended: nil once undone.
+	// expiry is how the last window to run out ended: nil once undone, or
+	// ErrUndone when another apply took over.
 	expiry error
 	// recovered is set when Recover undid an apply, until the next commit.
 	recovered *Recovered
+	// unrecovered is the last failed undo of an unconfirmed apply.
+	unrecovered *Unrecovered
 	// sshErr is why sshd does not do what the last apply or revert asked of
 	// it, for the dashboard.
 	sshErr string
@@ -142,6 +153,8 @@ type pendingApply struct {
 	// could be read.
 	previousKernel *sysctl.Settings
 	since          time.Time
+	recordSince    time.Time
+	baseStamp      string
 	deadline       time.Time
 	timer          *time.Timer
 	// by is who applied it.
@@ -160,7 +173,7 @@ func New(st *store.Store, runner nft.Runner, net network.Backend, log *slog.Logg
 	// and the proxy alone may take fifteen seconds to settle.
 	return &Engine{
 		store: st, nft: runner, net: net, log: log, revert: time.Minute,
-		defaultPorts: []uint16{model.DefaultWebPort, 22}, alive: ostioleRunning,
+		defaultPorts: []uint16{model.DefaultWebPort, 22}, alive: ownerAlive,
 	}
 }
 
@@ -593,7 +606,7 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 	if err != nil {
 		return nil, fmt.Errorf("load previous ruleset: %w", err)
 	}
-	rec, base, err := e.begin(ctx, cfg, opts.Base, opts.By)
+	rec, base, baseStamp, err := e.begin(ctx, cfg, opts.Base, opts.By)
 	if err != nil {
 		return nil, err
 	}
@@ -614,49 +627,41 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 	e.applyHost(ctx, cfg, nil)
 	e.retime(ctx, plan.Ruleset)
 	rollback := &pendingApply{
-		previous: previous, previousNet: rec.Network,
+		id: rec.ID, previous: previous, previousNet: rec.Network,
 		previousSvc: rec.Services, previousShape: rec.Shaping, previousKernel: rec.Kernel,
+		baseStamp: baseStamp,
 	}
 	if e.net != nil {
 		// The units were written and networkd told before the failure,
 		// so the previous ones go back too, or the router would run a
 		// network nobody confirmed.
 		if err := e.net.Apply(ctx, plan.Network); err != nil {
-			if rerr := e.undo(ctx, rollback); rerr != nil {
-				e.log.Error("network apply failed and rollback failed too", "networkErr", err, "err", rerr)
-				return nil, fmt.Errorf("network apply failed (%w) and rollback failed (%w)", err, rerr)
-			}
-			return nil, fmt.Errorf("network apply failed, firewall and network reverted: %w", err)
+			return nil, e.rollbackApply(ctx, rollback, "network apply", "firewall and network", err)
 		}
 	}
 	if e.svc != nil {
 		if err := e.svc.Apply(ctx, plan.Services); err != nil {
-			if rerr := e.undo(ctx, rollback); rerr != nil {
-				e.log.Error("services apply failed and rollback failed too", "servicesErr", err, "err", rerr)
-				return nil, fmt.Errorf("services apply failed (%w) and rollback failed (%w)", err, rerr)
-			}
-			return nil, fmt.Errorf("services apply failed, firewall and network reverted: %w", err)
+			return nil, e.rollbackApply(ctx, rollback, "services apply", "firewall and network", err)
 		}
 	}
 	// Shaping comes last: its queues hang off links that the network and
 	// the dialled sessions have only just brought up.
 	if e.shape != nil {
 		if err := e.shape.Apply(ctx, plan.Shaping); err != nil {
-			if rerr := e.undo(ctx, rollback); rerr != nil {
-				e.log.Error("traffic shaping failed and rollback failed too", "shapingErr", err, "err", rerr)
-				return nil, fmt.Errorf("traffic shaping failed (%w) and rollback failed (%w)", err, rerr)
-			}
-			return nil, fmt.Errorf("traffic shaping failed, everything else reverted: %w", err)
+			return nil, e.rollbackApply(ctx, rollback, "traffic shaping", "everything else", err)
 		}
 	}
 	e.log.Info("configuration applied", "rules", len(cfg.Rules), "networkUnits", len(plan.Network), "confirmTimeout", opts.ConfirmTimeout)
 
 	if opts.ConfirmTimeout <= 0 {
-		archived, told, err := e.commit(rec.ID, cfg, plan, rec.Services, store.Author{By: opts.By})
+		archived, told, err := e.commit(ctx, cfg, plan, rollback, store.Author{By: opts.By})
 		if err != nil {
-			// The record stays, so the next start puts the rest back to
-			// match the saved configuration, as a reboot does the firewall.
-			return nil, err
+			if errors.Is(err, ErrUndone) {
+				return nil, err
+			}
+			// The record stays, so the daemon undoes it within seconds, as a
+			// reboot does the firewall.
+			return nil, fmt.Errorf("the apply was confirmed but could not be saved, so the daemon undoes it: %w", err)
 		}
 		e.audit.Add(audit.Event{Action: audit.Apply, By: opts.By, Detail: told})
 		return &ApplyResult{Plan: *plan, Archived: archived}, nil
@@ -673,6 +678,8 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 		previousShape:  rec.Shaping,
 		previousKernel: rec.Kernel,
 		since:          now,
+		recordSince:    rec.Since,
+		baseStamp:      baseStamp,
 		deadline:       now.Add(opts.ConfirmTimeout),
 		by:             opts.By,
 		tag:            opts.Tag,
@@ -692,10 +699,10 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 // waited for the lock, or while the snapshots were taken, has nothing
 // written for it: ctx is looked at once the lock is held and again just
 // before the record goes down.
-func (e *Engine) begin(ctx context.Context, cfg *model.Config, from string, by audit.Actor) (rec, base *record, err error) {
+func (e *Engine) begin(ctx context.Context, cfg *model.Config, from string, by audit.Actor) (rec, base *record, stamp string, err error) {
 	unlock, err := e.store.Lock()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	var settled bool
 	defer func() {
@@ -705,28 +712,29 @@ func (e *Engine) begin(ctx context.Context, cfg *model.Config, from string, by a
 		}
 	}()
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	if base, settled, err = e.leftover(); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	if err = e.fresh(from); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
-	rec = &record{ID: newID(), PID: os.Getpid(), Boot: bootID(), Since: time.Now(), Config: digest(cfg), By: by}
+	_, _, start, _ := procStat(os.Getpid())
+	rec = &record{ID: newID(), PID: os.Getpid(), Boot: bootID(), Start: start, Since: time.Now(), Config: digest(cfg), By: by}
 	if base != nil {
 		rec.Network, rec.Services, rec.Shaping, rec.Kernel = base.Network, base.Services, base.Shaping, base.Kernel
 	}
 	if err := e.snapshot(rec); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	if err := e.writeRecord(rec); err != nil {
-		return nil, nil, fmt.Errorf("record the apply before making it: %w", err)
+		return nil, nil, "", fmt.Errorf("record the apply before making it: %w", err)
 	}
-	return rec, base, nil
+	return rec, base, e.store.CommitStamp(), nil
 }
 
 // fresh refuses a draft read from another configuration than the saved one.
@@ -745,7 +753,7 @@ func (e *Engine) fresh(from string) error {
 }
 
 // Confirm commits the pending apply, confirmed by by.
-func (e *Engine) Confirm(_ context.Context, by audit.Actor) (*store.Revision, error) {
+func (e *Engine) Confirm(ctx context.Context, by audit.Actor) (*store.Revision, error) {
 	defer e.working()()
 	p := e.pending
 	if p == nil {
@@ -757,16 +765,57 @@ func (e *Engine) Confirm(_ context.Context, by audit.Actor) (*store.Revision, er
 	if !by.Same(p.by) {
 		author.ConfirmedBy = &by
 	}
-	archived, told, err := e.commit(p.id, p.cfg, p.plan, p.previousSvc, author)
+	archived, told, err := e.commit(ctx, p.cfg, p.plan, p, author)
 	if err != nil {
+		if errors.Is(err, ErrUndone) {
+			return nil, err
+		}
 		// Kernel has the new ruleset but the store does not. Leave it: a
-		// reboot loads the old one and the record has the next start put
-		// the rest back to match, which is the safer failure.
-		return nil, fmt.Errorf("apply confirmed but not saved: %w", err)
+		// reboot loads the old one and the record has the daemon undo it
+		// within seconds, which is the safer failure.
+		return nil, fmt.Errorf("the apply was confirmed but could not be saved, so the daemon undoes it: %w", err)
 	}
 	e.log.Info("apply confirmed")
 	e.audit.Add(audit.Event{Action: audit.Confirm, By: by, Target: p.by.Name, Detail: told})
 	return archived, nil
+}
+
+// restoreUndone puts back p without touching any record on disk, because the
+// apply's own record is already gone.
+func (e *Engine) restoreUndone(ctx context.Context, p *pendingApply) error {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.revert)
+	defer cancel()
+	if err := e.restore(rctx, p); err != nil {
+		e.log.Error("the apply was undone before it was confirmed and putting the previous state back failed", "err", err)
+		return err
+	}
+	return nil
+}
+
+type skippedRollbackError struct {
+	what  string
+	stage error
+}
+
+func (e skippedRollbackError) Error() string {
+	return fmt.Sprintf("%s failed (%s); another apply has taken over the router since, so nothing was put back", e.what, e.stage)
+}
+
+func (e skippedRollbackError) Unwrap() []error {
+	return []error{e.stage, ErrUndone}
+}
+
+func (e *Engine) rollbackApply(ctx context.Context, rollback *pendingApply, what, reverted string, err error) error {
+	rerr := e.undo(ctx, rollback)
+	if errors.Is(rerr, ErrUndone) {
+		e.log.Warn("apply stage failed; another apply has taken over the router since, so nothing was put back", "stage", what, "err", err)
+		return skippedRollbackError{what: what, stage: err}
+	}
+	if rerr != nil {
+		e.log.Error("apply stage failed and rollback failed too", "stage", what, "stageErr", err, "err", rerr)
+		return fmt.Errorf("%s failed (%w) and rollback failed (%w)", what, err, rerr)
+	}
+	return fmt.Errorf("%s failed, %s reverted: %w", what, reverted, err)
 }
 
 // Revert cancels the pending apply and restores the previous ruleset, at
@@ -780,6 +829,9 @@ func (e *Engine) Revert(ctx context.Context, by audit.Actor) error {
 	p.timer.Stop()
 	e.setPending(nil)
 	if err := e.undo(ctx, p); err != nil {
+		if errors.Is(err, ErrUndone) {
+			return err
+		}
 		return fmt.Errorf("revert: %w", err)
 	}
 	e.log.Info("apply reverted by request")
@@ -874,7 +926,8 @@ func (e *Engine) expire(id string) {
 }
 
 // Lapse ends the confirmation window now, as its deadline does, and returns
-// once the apply is undone, with the error if undoing it failed. The timer
+// once the apply is undone, with the error if undoing it failed or ErrUndone
+// if another apply took over. The timer
 // undoes on a goroutine of its own, so a process that waits out its window
 // calls this before it exits: exiting under the timer's undo leaves the
 // apply half undone. An expiry already under way is waited for.
@@ -902,14 +955,15 @@ func (e *Engine) undoExpired(id string) (notify.Event, bool) {
 	e.setPending(nil)
 	window := p.deadline.Sub(p.since)
 	err := e.undo(context.Background(), p)
+	if errors.Is(err, ErrUndone) {
+		e.expiry = ErrUndone
+		return notify.Event{}, false
+	}
 	e.expiry = err
 	if err != nil {
+		e.unrecovered = &Unrecovered{ID: p.id, Since: p.recordSince, Error: err.Error()}
 		e.log.Error("automatic revert failed; system may still have the unconfirmed configuration", "err", err)
-		return notify.Event{
-			Kind: notify.KindApplyReverted, Title: "An unconfirmed apply could not be undone",
-			Detail: "Nobody confirmed it within " + minutes(window) + ", and putting the configuration before it back failed: " +
-				err.Error() + ". The router may still run what nobody confirmed.",
-		}, true
+		return notify.Event{}, false
 	}
 	e.log.Warn("apply not confirmed in time; reverted to previous ruleset", "window", window)
 	e.audit.Add(audit.Event{Action: audit.Expire, Target: p.by.Name, Detail: audit.Seconds(window)})
@@ -937,11 +991,11 @@ func minutes(d time.Duration) string {
 	}
 }
 
-// commit saves cfg as the confirmed configuration of the apply id. before is
-// what the services held when the apply began. told is what an audit event says of
-// services that could not be told of the commit, which does not undo it.
-func (e *Engine) commit(id string, cfg *model.Config, plan *Plan, before network.Files, author store.Author) (*store.Revision, string, error) {
-	archived, told, err := e.save(id, cfg, plan, before, author)
+// commit saves cfg as the confirmed configuration of p. told is what an audit
+// event says of services that could not be told of the commit, which does not
+// undo it.
+func (e *Engine) commit(ctx context.Context, cfg *model.Config, plan *Plan, p *pendingApply, author store.Author) (*store.Revision, string, error) {
+	archived, told, err := e.save(ctx, cfg, plan, p, author)
 	if err == nil {
 		e.wake()
 	}
@@ -952,18 +1006,28 @@ func (e *Engine) commit(id string, cfg *model.Config, plan *Plan, before network
 // confirmed goes onto its record first: a record without it was never
 // confirmed, whatever the saved configuration says. Once the services are
 // told, the record goes.
-func (e *Engine) save(id string, cfg *model.Config, plan *Plan, before network.Files, author store.Author) (*store.Revision, string, error) {
+func (e *Engine) save(ctx context.Context, cfg *model.Config, plan *Plan, p *pendingApply, author store.Author) (*store.Revision, string, error) {
 	unlock, err := e.store.Lock()
 	if err != nil {
 		return nil, "", err
 	}
 	defer unlock()
-	e.markConfirmed(id)
+	switch e.markConfirmed(p.id) {
+	case markOther:
+		return nil, "", ErrUndone
+	case markGone:
+		if e.store.CommitStamp() == p.baseStamp {
+			if err := e.restoreUndone(ctx, p); err != nil {
+				return nil, "", errors.Join(ErrUndone, err)
+			}
+		}
+		return nil, "", ErrUndone
+	}
 	archived, err := e.store.Save(cfg, plan.Ruleset, author)
 	pruned := ""
 	if err != nil {
 		if !errors.Is(err, store.ErrPruneFailed) {
-			e.unmarkConfirmed(id)
+			e.unmarkConfirmed(p.id)
 			return archived, "", err
 		}
 		// The configuration is saved and its record says it was confirmed,
@@ -979,7 +1043,7 @@ func (e *Engine) save(id string, cfg *model.Config, plan *Plan, before network.F
 	e.recovered = nil
 	// What was just rendered is what runs, so nothing differs.
 	e.drifted = &driftState{at: time.Now(), stamp: e.store.Stamp()}
-	told := e.tellServices(before, plan.Services, author.By.Name)
+	told := e.tellServices(p.previousSvc, plan.Services, author.By.Name)
 	// Under the store's lock too, as settle does it: a record left for
 	// somebody else to find after the services were told would have them
 	// told again, and another process's apply could begin while it is
@@ -1142,6 +1206,9 @@ type Status struct {
 	// Recovered is set when this daemon undid an apply that a crash or a
 	// reboot left unconfirmed, until the next commit.
 	Recovered *Recovered `json:"recovered,omitempty"`
+	// Unrecovered is the last undo of an unconfirmed apply that failed,
+	// while its record stays on disk and nothing is pending here.
+	Unrecovered *Unrecovered `json:"unrecovered,omitempty"`
 	// SSH is why sshd does not let people in the way the last apply or
 	// revert asked.
 	SSH string `json:"ssh,omitempty"`
@@ -1158,12 +1225,16 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	if p := e.pending; p != nil {
 		pending = &PendingStatus{Since: p.since, Deadline: p.deadline, Remaining: time.Until(p.deadline).Truncate(time.Second), Tag: p.tag}
 	}
-	recovered, sshErr, sysctlErr := e.recovered, e.sshErr, e.sysctlErr
+	recovered, unrecovered, sshErr, sysctlErr := e.recovered, e.unrecovered, e.sshErr, e.sysctlErr
 	e.mu.Unlock()
+
+	if pending != nil || (unrecovered != nil && !e.recordHasID(unrecovered.ID)) {
+		unrecovered = nil
+	}
 
 	st := Status{
 		Configured: e.store.Exists(), Pending: pending, Network: "none", Fallback: e.readFallback(),
-		Recovered: recovered, SSH: sshErr, Sysctl: sysctlErr,
+		Recovered: recovered, Unrecovered: unrecovered, SSH: sshErr, Sysctl: sysctlErr,
 	}
 	if e.net != nil {
 		st.Network = e.net.Name()

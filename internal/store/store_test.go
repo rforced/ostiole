@@ -477,3 +477,28 @@ func keys(m map[string]*Applied) []string {
 	}
 	return out
 }
+
+func TestCommitStampIgnoresRenderedAndChangesOnSave(t *testing.T) {
+	t.Parallel()
+	s := New(t.TempDir())
+	if _, err := s.Save(starter("one"), "rs1", Author{By: alice}); err != nil {
+		t.Fatal(err)
+	}
+	before := s.CommitStamp()
+	fullBefore := s.Stamp()
+	if err := s.WriteState(RenderedFile, []byte(`{"services":{"a":"b"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.CommitStamp(); got != before {
+		t.Errorf("CommitStamp changed after writing rendered.json: %q -> %q", before, got)
+	}
+	if got := s.Stamp(); got == fullBefore {
+		t.Error("Stamp did not change after writing rendered.json")
+	}
+	if _, err := s.Save(starter("second-config"), "rs2", Author{By: bob}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.CommitStamp(); got == before {
+		t.Errorf("CommitStamp did not change after Save: %q", got)
+	}
+}

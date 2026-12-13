@@ -644,6 +644,28 @@ func TestApplyRefusesAStaleDraft(t *testing.T) {
 	}
 }
 
+func TestConfirmAfterApplyWasUndoneReturnsConflict(t *testing.T) {
+	t.Parallel()
+	srv, _, dir := newServerIn(t)
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir)); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup: %d %s", resp.StatusCode, raw)
+	}
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/apply", applyRequest{BaseRevision: revision(t, srv), Config: (*draftConfig)(starter())}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("first apply: %d %s", resp.StatusCode, raw)
+	}
+	second := starter()
+	second.System.Hostname = "second"
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/apply", applyRequest{BaseRevision: revision(t, srv), Config: (*draftConfig)(second), ConfirmTimeoutSeconds: 60}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("pending apply: %d %s", resp.StatusCode, raw)
+	}
+	if err := store.New(dir).RemoveState(store.PendingFile); err != nil {
+		t.Fatal(err)
+	}
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/apply/confirm", nil); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("confirm after undo: %d %s, want 409", resp.StatusCode, raw)
+	}
+}
+
 // The revision hashes the secrets a viewer's copy leaves out, and a viewer
 // cannot apply, so a viewer is not given it.
 func TestConfigRevisionIsForOperators(t *testing.T) {

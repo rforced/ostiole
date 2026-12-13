@@ -313,7 +313,7 @@ func TestARevertAcrossAZoneReadsThePreviousSchedulesAgain(t *testing.T) {
 func TestRetimeWaitsForAnotherProcessesApply(t *testing.T) {
 	t.Parallel()
 	e, fr, clock, st := offsetEngine(t)
-	e.alive = func(int) bool { return true }
+	e.alive = func(int, uint64) bool { return true }
 	ctx := context.Background()
 	if _, err := e.Apply(ctx, scheduled("saved"), ApplyOptions{}); err != nil {
 		t.Fatal(err)

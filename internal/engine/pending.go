@@ -33,6 +33,7 @@ type record struct {
 	// that an earlier boot wrote, was left unfinished.
 	PID   int       `json:"pid"`
 	Boot  string    `json:"boot"`
+	Start uint64    `json:"start,omitempty"` // the owner's start time, /proc/<pid>/stat field 22
 	Since time.Time `json:"since"`
 	// Config is the SHA-256 of the configuration being applied. Finding it
 	// saved, with Confirmed set, means the apply was committed and only the
@@ -62,6 +63,13 @@ type Recovered struct {
 	At    time.Time `json:"at"`
 }
 
+// Unrecovered is the last undo of an unconfirmed apply that failed.
+type Unrecovered struct {
+	ID    string    `json:"id"`    // the record's
+	Since time.Time `json:"since"` // the record's
+	Error string    `json:"error"`
+}
+
 // digest identifies a configuration. JSON is what the store keeps, and the
 // model round-trips through it unchanged.
 func digest(cfg *model.Config) string {
@@ -81,14 +89,59 @@ func bootID() string {
 	return strings.TrimSpace(string(raw))
 }
 
-// ostioleRunning reports whether pid is a live Ostiole process. The name
-// check keeps a recycled PID from holding a record hostage.
-func ostioleRunning(pid int) bool {
+// procStat reads a process's name, state and start time from one read of
+// /proc/<pid>/stat.
+func procStat(pid int) (name, state string, start uint64, ok bool) {
 	if pid <= 0 {
+		return "", "", 0, false
+	}
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return "", "", 0, false
+	}
+	return parseProcStat(string(raw))
+}
+
+// parseProcStat parses the name, state and start time (field 22 in
+// proc_pid_stat(5)) out of a /proc/<pid>/stat line.
+func parseProcStat(line string) (name, state string, start uint64, ok bool) {
+	l := strings.IndexByte(line, '(')
+	r := strings.LastIndexByte(line, ')')
+	if l < 0 || r <= l {
+		return "", "", 0, false
+	}
+	fields := strings.Fields(line[r+1:])
+	if len(fields) < 20 {
+		return "", "", 0, false
+	}
+	start, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil {
+		return "", "", 0, false
+	}
+	return line[l+1 : r], fields[0], start, true
+}
+
+// ownerAlive reports whether pid is a live process matching the record's
+// owner. A zombie is dead. With a start time, matching start times identify
+// the process whatever its name; without one (an older binary), it falls back
+// to the name check.
+func ownerAlive(pid int, start uint64) bool {
+	return processAlive(pid, start, procStat)
+}
+
+func processAlive(pid int, start uint64, stat func(int) (string, string, uint64, bool)) bool {
+	name, state, got, ok := stat(pid)
+	if !ok {
 		return false
 	}
-	comm, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
-	return err == nil && strings.HasPrefix(strings.TrimSpace(string(comm)), "ostiole")
+	switch state {
+	case "Z", "X", "x":
+		return false
+	}
+	if start != 0 {
+		return got == start
+	}
+	return strings.HasPrefix(name, "ostiole")
 }
 
 func (e *Engine) readRecord() (*record, error) {
@@ -119,9 +172,22 @@ func (e *Engine) writeRecord(r *record) error {
 }
 
 func (e *Engine) clearRecord() {
-	if err := e.store.RemoveState(store.PendingFile); err != nil {
-		e.log.Warn("could not remove the record of the last apply; the next start looks at it again", "err", err)
+	remove := e.removeRecord
+	if remove == nil {
+		remove = func() error { return e.store.RemoveState(store.PendingFile) }
 	}
+	if err := remove(); err != nil {
+		e.log.Warn("could not remove the record of the last apply; the daemon looks at it again", "err", err)
+	}
+}
+
+// clearRecordIf removes the pending record only when id is non-empty and the
+// file on disk still carries id. The caller holds the store's lock.
+func (e *Engine) clearRecordIf(id string) {
+	if id == "" || !e.recordHasID(id) {
+		return
+	}
+	e.clearRecord()
 }
 
 // keep puts back the record an apply inherited, or removes the one it
@@ -139,7 +205,24 @@ func (e *Engine) keep(base *record) {
 // elsewhere reports whether the record belongs to another Ostiole process
 // that is still running, such as `ostiole apply` waiting at a terminal.
 func (e *Engine) elsewhere(r *record) bool {
-	return r.Boot == bootID() && r.PID != os.Getpid() && e.alive(r.PID)
+	return r.Boot == bootID() && r.PID != os.Getpid() && e.alive(r.PID, r.Start)
+}
+
+// sameBootForeign reports whether r belongs to another process of this boot.
+func sameBootForeign(r *record) bool {
+	b := bootID()
+	return b != "" && r.Boot == b && r.PID != os.Getpid()
+}
+
+// recordHasID reports whether the record on disk parses and carries id,
+// without touching the file.
+func (e *Engine) recordHasID(id string) bool {
+	raw, err := e.store.ReadState(store.PendingFile)
+	if err != nil {
+		return false
+	}
+	var r record
+	return json.Unmarshal(raw, &r) == nil && r.ID == id
 }
 
 // leftover returns the record an earlier apply left unfinished. It was
@@ -167,35 +250,46 @@ func (e *Engine) leftover() (r *record, settled bool, err error) {
 	return r, false, nil
 }
 
+type markState int
+
+const (
+	markOK markState = iota
+	markGone
+	markOther
+)
+
 // markConfirmed puts the mark of a confirm on the record of the apply id that
-// is being committed, and unmarkConfirmed takes it off again when the save
-// that followed did not land, so that a marked record is always one whose
-// apply was confirmed and saved, or whose process died in between. A record
-// that is another apply's is left as it is. The caller holds the store's
-// lock. A record that cannot be marked is logged and the commit goes on: the
-// services are still told, and only a crash in the next instant would lose
-// that, which fails safe.
-func (e *Engine) markConfirmed(id string) { e.setMark(id, true) }
+// is being committed, and reports whether that record was marked, is gone
+// (missing or dropped as unparseable), or belongs to another apply. A read or
+// write error counts as marked so the commit goes on. unmarkConfirmed takes
+// the mark off again when the save that followed did not land, so that a
+// marked record is always one whose apply was confirmed and saved, or whose
+// process died in between. The caller holds the store's lock.
+func (e *Engine) markConfirmed(id string) markState { return e.setMark(id, true) }
 
-func (e *Engine) unmarkConfirmed(id string) { e.setMark(id, false) }
+func (e *Engine) unmarkConfirmed(id string) { _ = e.setMark(id, false) }
 
-func (e *Engine) setMark(id string, on bool) {
+func (e *Engine) setMark(id string, on bool) markState {
 	r, err := e.readRecord()
 	if err != nil {
 		e.log.Warn("could not read the record of the apply to change its mark", "err", err)
-		return
+		return markOK
 	}
-	if r == nil || r.Confirmed == on {
-		return
+	if r == nil {
+		return markGone
 	}
 	if r.ID != id {
 		e.log.Warn("the record on disk is not the committing apply's; its mark is left as it was", "record", r.ID, "apply", id)
-		return
+		return markOther
+	}
+	if r.Confirmed == on {
+		return markOK
 	}
 	r.Confirmed = on
 	if err := e.writeRecord(r); err != nil {
 		e.log.Warn("could not change the mark on the record of the apply", "err", err)
 	}
+	return markOK
 }
 
 // committed reports whether r records an apply that somebody confirmed and
@@ -235,6 +329,10 @@ func (e *Engine) settle(r *record) bool {
 			e.audit.Add(audit.Event{Action: audit.Confirm, Target: r.By.Name, Detail: told})
 		}
 	}
+	if e.unrecovered != nil && e.unrecovered.ID == r.ID {
+		e.unrecovered = nil
+	}
+	e.drifted = nil
 	e.clearRecord()
 	return true
 }
@@ -292,13 +390,22 @@ func (e *Engine) snapshot(r *record) error {
 	return nil
 }
 
-// Recover undoes an apply that a previous run left unfinished: one being
-// made when the process died, or one waiting for confirmation when the
-// process died or the router rebooted. Either way nobody confirmed it. The
-// daemon calls this before anything reads the configuration; it leaves
-// alone an apply another running process is making, and reports whether
-// it put anything back.
+// Recover undoes an apply that an earlier boot or this process left
+// unfinished: one being made when it died, or one waiting for confirmation
+// when it died or the router rebooted. Either way nobody confirmed it. The
+// daemon calls this at start before anything reads the configuration; it
+// leaves an apply another process is making, or a dead foreign owner of this
+// boot, to the watcher, which undoes a dead owner's apply within seconds,
+// and reports whether it put anything back.
 func (e *Engine) Recover(ctx context.Context) (bool, error) {
+	return e.recover(ctx, "", false)
+}
+
+func (e *Engine) recoverRecord(ctx context.Context, id string) (bool, error) {
+	return e.recover(ctx, id, true)
+}
+
+func (e *Engine) recover(ctx context.Context, id string, matchID bool) (bool, error) {
 	defer e.working()()
 	if e.pending != nil {
 		return false, nil
@@ -315,30 +422,50 @@ func (e *Engine) Recover(ctx context.Context) (bool, error) {
 		}
 	}()
 	r, err := e.readRecord()
-	if err != nil || r == nil || e.elsewhere(r) {
+	if err != nil || r == nil {
 		return false, err
 	}
-	if settled = e.settle(r); settled || e.awaitsDaemon(r) {
+	if matchID && r.ID != id {
 		return false, nil
 	}
-	if saved, err := e.store.Load(); err == nil && digest(saved) == r.Config {
-		// Saved but never marked as confirmed, so the services are not told;
-		// only the record was left behind.
-		e.clearRecord()
+	if e.elsewhere(r) {
 		return false, nil
+	}
+	if !matchID && sameBootForeign(r) {
+		return false, nil
+	}
+	if r.Confirmed {
+		saved, err := e.store.Load()
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			e.log.Error("could not load the saved configuration to check a confirmed apply record", "id", r.ID, "err", err)
+			return false, err
+		}
+		if err == nil && digest(saved) == r.Config {
+			if e.awaitsDaemon(r) {
+				return false, nil
+			}
+			settled = e.settle(r)
+			return false, nil
+		}
 	}
 	previous, err := e.previousRuleset()
 	if err != nil {
+		e.unrecovered = &Unrecovered{ID: r.ID, Since: r.Since, Error: err.Error()}
 		return false, err
 	}
 	p := &pendingApply{
-		previous: previous, previousNet: r.Network, previousSvc: r.Services, previousShape: r.Shaping,
+		id: r.ID, previous: previous, previousNet: r.Network, previousSvc: r.Services, previousShape: r.Shaping,
 		previousKernel: r.Kernel,
 	}
-	if err := e.undo(ctx, p); err != nil {
+	if err := e.undoRecord(ctx, p, true); err != nil {
+		e.unrecovered = &Unrecovered{ID: r.ID, Since: r.Since, Error: err.Error()}
 		return false, fmt.Errorf("undo the apply started %s: %w", r.Since.Format(time.RFC3339), err)
 	}
+	if e.unrecovered != nil && e.unrecovered.ID == r.ID {
+		e.unrecovered = nil
+	}
 	e.recovered = &Recovered{Since: r.Since, At: time.Now()}
+	e.drifted = nil
 	e.log.Warn("undid an apply that was never confirmed; the process making it stopped or the router restarted",
 		"started", r.Since)
 	e.audit.Add(audit.Event{Action: audit.Recover, Target: r.By.Name})
@@ -355,7 +482,8 @@ const (
 	// process.
 	IdlePending
 	// IdleUnfinished means an uncommitted record is on disk with nothing
-	// pending and no live owner.
+	// pending and no live owner, waiting for the daemon to undo it within
+	// seconds.
 	IdleUnfinished
 )
 
@@ -459,7 +587,7 @@ func (e *Engine) Glance() Glance {
 // from the shell, which has no engine and takes no lock. It reads the record
 // on disk, so an apply another Ostiole process is making or holds pending
 // reads as IdlePending. A record whose process is gone reads as idle: nothing
-// is applying, and the daemon's start or the next apply settles it, which
+// is applying, and the daemon settles or undoes it within seconds, which
 // must not hold up whoever asks. A record that cannot be read says nothing
 // about its owner, and stays unfinished.
 type Reader struct{ e *Engine }
@@ -521,13 +649,48 @@ func (e *Engine) lookRecord(p *pendingApply) (g Glance, unreadable bool) {
 }
 
 // undo puts back what p recorded, on a context of its own: the one the
-// apply ran on may be what ran out. The record goes once it has worked.
+// apply ran on may be what ran out. The record goes once it has worked, if
+// it still carries p's id.
 func (e *Engine) undo(ctx context.Context, p *pendingApply) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.revert)
+	return e.undoRecord(ctx, p, false)
+}
+
+func (e *Engine) undoRecord(ctx context.Context, p *pendingApply, locked bool) error {
+	if !locked {
+		unlock, err := e.store.Lock()
+		if err != nil {
+			e.log.Warn("could not lock the store to undo the apply; restoring without removing the record", "err", err)
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.revert)
+			defer cancel()
+			if rerr := e.restore(rctx, p); rerr != nil {
+				return errors.Join(err, rerr)
+			}
+			return nil
+		}
+		defer unlock()
+		r, err := e.readRecord()
+		switch {
+		case err != nil:
+			// A read error is not proof another apply took over: restore.
+		case r == nil:
+			if e.store.CommitStamp() != p.baseStamp {
+				e.log.Warn("another apply has committed since; skipping undo", "apply", p.id, "found", "none")
+				return ErrUndone
+			}
+		case r.ID != p.id:
+			e.log.Warn("another apply holds the record; skipping undo", "apply", p.id, "found", r.ID)
+			return ErrUndone
+		}
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.revert)
 	defer cancel()
-	if err := e.restore(ctx, p); err != nil {
+	if err := e.restore(rctx, p); err != nil {
 		return err
 	}
-	e.clearRecord()
+	if locked {
+		e.clearRecord()
+	} else {
+		e.clearRecordIf(p.id)
+	}
 	return nil
 }

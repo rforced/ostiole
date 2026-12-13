@@ -390,6 +390,32 @@ func TestAnEnterAfterTheWindowLapsedSaysSo(t *testing.T) {
 	}
 }
 
+// When another apply has replaced the record before the deadline, Lapse
+// skips the undo and waitForConfirmation says another apply holds the router,
+// leaving that record on disk.
+func TestADeadlineAfterAnotherApplyTookOverSaysSo(t *testing.T) {
+	run := &slowRunner{Fake: &nfttest.Fake{}}
+	eng, st := confirmedRouter(t, run, io.Discard)
+	res, err := eng.Apply(context.Background(), routerConfig("unconfirmed"), engine.ApplyOptions{ConfirmTimeout: 100 * time.Millisecond})
+	if err != nil || !res.Pending {
+		t.Fatalf("apply with a window: %+v, %v", res, err)
+	}
+	other := `{"id":"other-apply","pid":1,"boot":"other","config":"other"}`
+	if err := st.WriteState(store.PendingFile, []byte(other)); err != nil {
+		t.Fatal(err)
+	}
+	nobody, typing := io.Pipe()
+	defer func() { _ = typing.Close() }()
+	err = waitForConfirmation(context.Background(), eng, audit.ShellActor(), res.Deadline, nobody, io.Discard)
+	want := "not confirmed in time; it had already been undone, and another apply now holds the router"
+	if err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+	if raw, err := st.ReadState(store.PendingFile); err != nil || string(raw) != other {
+		t.Errorf("pending.json = %q, %v; want %q untouched", raw, err, other)
+	}
+}
+
 // A signal during the check, which honours its context, stops the apply
 // before it has loaded anything or written a record.
 func TestASignalDuringTheCheckChangesNothing(t *testing.T) {

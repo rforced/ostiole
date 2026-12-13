@@ -931,6 +931,7 @@ export interface StatusReply {
   pending?: PendingStatus
   fallback?: FallbackStatus
   recovered?: Recovered
+  unrecovered?: Unrecovered
   ssh?: string
   sysctl?: string
   drift?: DriftStatus
@@ -951,6 +952,12 @@ export interface FallbackStatus {
 export interface Recovered {
   since: string
   at: string
+}
+
+export interface Unrecovered {
+  id: string
+  since: string
+  error: string
 }
 
 export interface DriftStatus {

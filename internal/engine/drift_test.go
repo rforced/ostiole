@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -435,5 +436,41 @@ func TestFollowNotesFilesThatAlreadyMatch(t *testing.T) {
 	}
 	if d := mustDrift(t, e); d != nil {
 		t.Errorf("drift after noting = %+v", d)
+	}
+}
+
+func TestFollowDoesNotWaitOnStoreLockWhenRecordIsOnDisk(t *testing.T) {
+	t.Parallel()
+	e, rel, st := newDriftEngine(t)
+	rel.release(network.Files{"caddy.json": "{}\n"})
+	raw, _ := json.Marshal(record{ID: "x", PID: os.Getpid() + 1, Boot: bootID(), Config: "other"})
+	if err := st.WriteState(store.PendingFile, raw); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := store.New(st.Dir).Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	_, applies := rel.state()
+	type result struct {
+		changed bool
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		changed, err := e.Follow(context.Background(), rel)
+		done <- result{changed, err}
+	}()
+	select {
+	case got := <-done:
+		if got.err != nil || got.changed {
+			t.Errorf("Follow = %v, %v; want false, nil", got.changed, got.err)
+		}
+		if _, after := rel.state(); after != applies {
+			t.Error("Follow applied files while a record was on disk")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Follow blocked on the store lock while a record was on disk")
 	}
 }

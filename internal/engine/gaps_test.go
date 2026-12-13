@@ -69,7 +69,7 @@ func TestConfirmThatCannotSaveSaysSo(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(st.Dir, 0o755) })
 	_, err := e.Confirm(ctx, tester)
-	if err == nil || !strings.Contains(err.Error(), "not saved") {
+	if err == nil || !strings.Contains(err.Error(), "could not be saved, so the daemon undoes it") {
 		t.Fatalf("confirm on a read-only store: err = %v", err)
 	}
 	if fr.last() != applied {

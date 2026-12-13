@@ -317,6 +317,16 @@ func (e *Engine) Follow(ctx context.Context, b network.Backend) (bool, error) {
 	if e.pending != nil {
 		return false, nil
 	}
+	// Do not wait on the store's lock while another process's apply or undo
+	// holds it; the check runs again under the lock below.
+	if raw, err := e.store.ReadState(store.PendingFile); err == nil {
+		var r record
+		if json.Unmarshal(raw, &r) == nil {
+			return false, nil
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return false, err
+	}
 	// The store's lock holds off an apply in another process until this
 	// is done, as an apply's own record does once it has begun.
 	unlock, err := e.store.Lock()

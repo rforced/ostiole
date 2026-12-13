@@ -435,6 +435,9 @@ at your own.`,
 			go panics.Loop(ctx, log, "blocklist refresher", blocklists.Run)
 			stopping.Go(func() { panics.Loop(ctx, log, "crons", crons.Run) })
 			stopping.Go(func() { panics.Loop(ctx, log, "tailscale package", tsPackage.Run) })
+			stopping.Go(func() {
+				panics.Loop(ctx, log, "apply watcher", func(ctx context.Context) { eng.Watch(ctx, 5*time.Second) })
+			})
 			go panics.Loop(ctx, log, "dynamic DNS", dyn.Run)
 			// The store follows the configuration the router is running
 			// rather than the apply, so a revert or an expired window puts

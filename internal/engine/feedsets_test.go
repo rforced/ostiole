@@ -112,7 +112,7 @@ func TestLoadSetsLoadsNothingItShouldNot(t *testing.T) {
 		if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		e.alive = func(int) bool { return true }
+		e.alive = func(int, uint64) bool { return true }
 		raw, _ := json.Marshal(record{ID: "x", PID: os.Getpid() + 1, Boot: bootID(), Config: "other"})
 		if err := st.WriteState(store.PendingFile, raw); err != nil {
 			t.Fatal(err)
@@ -128,7 +128,7 @@ func TestLoadSetsLoadsNothingItShouldNot(t *testing.T) {
 		if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		e.alive = func(int) bool { return false }
+		e.alive = func(int, uint64) bool { return false }
 		raw, _ := json.Marshal(record{ID: "x", PID: os.Getpid() + 1, Boot: bootID(), Config: "other"})
 		if err := st.WriteState(store.PendingFile, raw); err != nil {
 			t.Fatal(err)
@@ -148,7 +148,7 @@ func TestLoadSetsLoadsNothingItShouldNot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		e.alive = func(int) bool { return false }
+		e.alive = func(int, uint64) bool { return false }
 		raw, _ := json.Marshal(record{ID: "x", PID: os.Getpid() + 1, Boot: bootID(), Config: digest(saved), Confirmed: true})
 		if err := st.WriteState(store.PendingFile, raw); err != nil {
 			t.Fatal(err)
@@ -316,5 +316,34 @@ func TestOnRestoreHearsOfARecovery(t *testing.T) {
 	}
 	if n.Load() != 1 {
 		t.Errorf("told %d times", n.Load())
+	}
+}
+
+func TestLoadSetsDoesNotWaitOnStoreLockWhenRecordIsOnDisk(t *testing.T) {
+	t.Parallel()
+	e, fr, st := newEngine(t)
+	ctx := context.Background()
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(record{ID: "x", PID: os.Getpid() + 1, Boot: bootID(), Config: "other"})
+	if err := st.WriteState(store.PendingFile, raw); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := store.New(st.Dir).Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	loads := fr.count()
+	done := make(chan error, 1)
+	go func() { done <- e.LoadSets(ctx, fragmentOf) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrPending) || fr.count() != loads {
+			t.Errorf("LoadSets = %v, loads = %d; want ErrPending and no loads", err, fr.count()-loads)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("LoadSets blocked on the store lock while a record was on disk")
 	}
 }

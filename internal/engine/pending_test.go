@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -19,6 +20,7 @@ import (
 	"ostiole/internal/audit"
 	"ostiole/internal/model"
 	"ostiole/internal/network"
+	"ostiole/internal/notify"
 	"ostiole/internal/services"
 	"ostiole/internal/store"
 	"ostiole/internal/sysctl"
@@ -76,7 +78,7 @@ func TestRecoverLeavesACommittedApplyAlone(t *testing.T) {
 	}
 	// Committed, then killed before the record went.
 	saved, _ := st.Load()
-	raw, _ := json.Marshal(record{ID: "x", PID: os.Getpid(), Config: digest(saved)})
+	raw, _ := json.Marshal(record{ID: "x", PID: os.Getpid(), Config: digest(saved), Confirmed: true})
 	if err := st.WriteState(store.PendingFile, raw); err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +99,7 @@ func TestRecoverLeavesACommittedApplyAlone(t *testing.T) {
 func TestAnApplyInAnotherProcessIsLeftAlone(t *testing.T) {
 	t.Parallel()
 	e, fr, st := newEngine(t)
-	e.alive = func(int) bool { return true }
+	e.alive = func(int, uint64) bool { return true }
 	ctx := context.Background()
 	raw, _ := json.Marshal(record{ID: "x", PID: os.Getpid() + 1, Boot: bootID(), Config: "other"})
 	if err := st.WriteState(store.PendingFile, raw); err != nil {
@@ -113,7 +115,7 @@ func TestAnApplyInAnotherProcessIsLeftAlone(t *testing.T) {
 		t.Error("something was applied")
 	}
 	// Once that process is gone, its apply is only a leftover.
-	e.alive = func(int) bool { return false }
+	e.alive = func(int, uint64) bool { return false }
 	if _, err := e.Apply(ctx, cfg("x"), ApplyOptions{}); err != nil {
 		t.Fatalf("apply after the other process died: %v", err)
 	}
@@ -576,13 +578,14 @@ func TestTheServicesAreNotToldOfAnApplyThatIsUndone(t *testing.T) {
 	}
 }
 
-// A window that ran out and an apply of the configuration that is already
-// saved look alike on disk, and only a confirm marks the record.
+// An unmarked apply of the configuration that is already saved is undone on
+// recovery, and nobody is told of a commit.
 func TestRecoverOfAnUnmarkedApplyOfTheSavedConfigurationTellsNobody(t *testing.T) {
 	t.Parallel()
 	e, svc, st := committingEngine(t)
 	ctx := context.Background()
-	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+	saved, err := e.Apply(ctx, cfg("saved"), ApplyOptions{})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
@@ -592,16 +595,30 @@ func TestRecoverOfAnUnmarkedApplyOfTheSavedConfigurationTellsNobody(t *testing.T
 	if r := readRecordOf(t, st); r.Confirmed {
 		t.Fatal("a pending apply carries the mark")
 	}
+	if err := svc.Apply(ctx, network.Files{"host": "changed"}); err != nil {
+		t.Fatal(err)
+	}
 	woken := 0
-	next := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler)).WithServices(svc).OnCommit(func() { woken++ })
-	if undone, err := next.Recover(ctx); err != nil || undone {
+	fr := &fakeRunner{}
+	next := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc).OnCommit(func() { woken++ })
+	next.drifted = &driftState{at: time.Now()}
+	if undone, err := next.Recover(ctx); err != nil || !undone {
 		t.Fatalf("Recover = %v, %v", undone, err)
+	}
+	if fr.count() != 1 || fr.last() != saved.Ruleset {
+		t.Errorf("ruleset loads = %d, last matches saved = %v", fr.count(), fr.last() == saved.Ruleset)
+	}
+	if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "saved"}) {
+		t.Errorf("services = %v, want saved", got)
 	}
 	if got := len(svc.calls()); got != 1 {
 		t.Errorf("the services were told %d times, want only the first apply's", got)
 	}
 	if woken != 0 {
 		t.Error("OnCommit ran for a record that was not committed")
+	}
+	if next.drifted != nil {
+		t.Error("drifted was not cleared")
 	}
 	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("the record stayed: %v", err)
@@ -623,8 +640,8 @@ func TestAConfirmWhoseSaveFailsTakesTheMarkOffAndIsUndone(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.pending.cfg.Version = 0 // the store refuses it
-	if _, err := e.Confirm(ctx, tester); err == nil {
-		t.Fatal("a confirm that cannot be saved succeeded")
+	if _, err := e.Confirm(ctx, tester); err == nil || !strings.Contains(err.Error(), "the apply was confirmed but could not be saved, so the daemon undoes it:") {
+		t.Fatalf("Confirm with failing save = %v, want the undo message", err)
 	}
 	if r := readRecordOf(t, st); r.Confirmed {
 		t.Error("the record is marked as confirmed, and nothing was saved")
@@ -654,12 +671,16 @@ func TestTheMarkIsOnlyOnTheCommittingAppliesRecord(t *testing.T) {
 		}
 	}
 	write(record{ID: "other", PID: os.Getpid()})
-	e.markConfirmed("mine")
+	if got := e.markConfirmed("mine"); got != markOther {
+		t.Errorf("markConfirmed(other) = %v, want markOther", got)
+	}
 	if r := readRecordOf(t, st); r.Confirmed {
 		t.Error("another apply's record was marked")
 	}
 	write(record{ID: "mine", PID: os.Getpid()})
-	e.markConfirmed("mine")
+	if got := e.markConfirmed("mine"); got != markOK {
+		t.Errorf("markConfirmed(mine) = %v, want markOK", got)
+	}
 	if r := readRecordOf(t, st); !r.Confirmed {
 		t.Error("the apply's own record was not marked")
 	}
@@ -674,7 +695,9 @@ func TestTheMarkIsOnlyOnTheCommittingAppliesRecord(t *testing.T) {
 	if err := st.RemoveState(store.PendingFile); err != nil {
 		t.Fatal(err)
 	}
-	e.markConfirmed("mine") // no record: nothing to mark, nothing written
+	if got := e.markConfirmed("mine"); got != markGone {
+		t.Errorf("markConfirmed(gone) = %v, want markGone", got)
+	}
 	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("a record appeared: %v", err)
 	}
@@ -881,7 +904,7 @@ func TestRecoverOfACommittedRecordWithNullServicesTellsNobody(t *testing.T) {
 func TestAnApplySettlesACommittedRecordAndStartsFromWhatTheRouterHolds(t *testing.T) {
 	t.Parallel()
 	e, svc, st := committingEngine(t)
-	e.alive = func(int) bool { return false }
+	e.alive = func(int, uint64) bool { return false }
 	ctx := context.Background()
 	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
 		t.Fatal(err)
@@ -916,7 +939,7 @@ func TestAnApplySettlesACommittedRecordAndStartsFromWhatTheRouterHolds(t *testin
 func TestAnApplyStillInheritsAnUnconfirmedRecord(t *testing.T) {
 	t.Parallel()
 	e, svc, st := committingEngine(t)
-	e.alive = func(int) bool { return false }
+	e.alive = func(int, uint64) bool { return false }
 	ctx := context.Background()
 	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
 		t.Fatal(err)
@@ -995,7 +1018,7 @@ func TestWhileIdleRunsNothingWhileAnApplyAwaitsItsConfirm(t *testing.T) {
 func TestWhileIdleRunsNothingForARecordInAnotherLiveProcess(t *testing.T) {
 	t.Parallel()
 	e, _, st := committingEngine(t)
-	e.alive = func(int) bool { return true }
+	e.alive = func(int, uint64) bool { return true }
 	raw, _ := json.Marshal(record{ID: "x", PID: os.Getpid() + 1, Boot: bootID(), Config: "other"})
 	if err := st.WriteState(store.PendingFile, raw); err != nil {
 		t.Fatal(err)
@@ -1011,7 +1034,7 @@ func TestWhileIdleRunsNothingForARecordInAnotherLiveProcess(t *testing.T) {
 func TestWhileIdleCallsAnUncommittedRecordUnfinished(t *testing.T) {
 	t.Parallel()
 	e, svc, st := committingEngine(t)
-	e.alive = func(int) bool { return false }
+	e.alive = func(int, uint64) bool { return false }
 	if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -1046,7 +1069,7 @@ func TestWhileIdleCallsAnUncommittedRecordUnfinished(t *testing.T) {
 func TestWhileIdleSettlesACommittedRecordFirst(t *testing.T) {
 	t.Parallel()
 	e, svc, st := committingEngine(t)
-	e.alive = func(int) bool { return false }
+	e.alive = func(int, uint64) bool { return false }
 	if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -1281,7 +1304,7 @@ func TestGlanceSaysWhatTheRouterRunsAndWhetherItIsIdle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e.alive = func(int) bool { return true }
+	e.alive = func(int, uint64) bool { return true }
 	raw, _ := json.Marshal(record{ID: "x", PID: os.Getpid() + 1, Boot: bootID(), Config: "other"})
 	if err := st.WriteState(store.PendingFile, raw); err != nil {
 		t.Fatal(err)
@@ -1289,7 +1312,7 @@ func TestGlanceSaysWhatTheRouterRunsAndWhetherItIsIdle(t *testing.T) {
 	if g := glanceWithin(t, e); g.Idle != IdlePending {
 		t.Errorf("with a live process's record: %+v", g)
 	}
-	e.alive = func(int) bool { return false }
+	e.alive = func(int, uint64) bool { return false }
 	if g := glanceWithin(t, e); g.Idle != IdleUnfinished {
 		t.Errorf("with a dead process's record: %+v", g)
 	}
@@ -1342,7 +1365,7 @@ func TestAReaderSeesAnApplyAnotherProcessMakesAndNothingLeftBehind(t *testing.T)
 		"an apply of another boot":                        {record{ID: "x", PID: other, Boot: "old", Config: "other"}, true, IdleRan},
 	} {
 		write(c.rec)
-		rd.e.alive = func(int) bool { return c.alive }
+		rd.e.alive = func(int, uint64) bool { return c.alive }
 		before := recordFile(t, st)
 		if g := rd.Glance(); g.Busy || g.Idle != c.want || g.Config == nil || g.Config.System.Hostname != "saved" {
 			t.Errorf("%s: %+v, want %v", name, g, c.want)
@@ -1381,7 +1404,7 @@ func TestAReaderHoldsOnARecordItCannotRead(t *testing.T) {
 func TestGlanceWritesNothing(t *testing.T) {
 	t.Parallel()
 	e, svc, st := committingEngine(t)
-	e.alive = func(int) bool { return false }
+	e.alive = func(int, uint64) bool { return false }
 	if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -1515,7 +1538,8 @@ func TestASaveThatFailsBeforeItWritesIsNotACommitEvenOverTheSameFiles(t *testing
 			return err
 		},
 	} {
-		if err := apply(); err == nil || strings.Contains(err.Error(), "pruned") {
+		if err := apply(); err == nil || strings.Contains(err.Error(), "pruned") ||
+			!strings.Contains(err.Error(), "the apply was confirmed but could not be saved, so the daemon undoes it:") {
 			t.Errorf("%s: %v, want the save's own error", name, err)
 		}
 		if r := readRecordOf(t, st); r.Confirmed {
@@ -1587,7 +1611,7 @@ func TestTheRecordGoesBeforeAnyoneIsWokenAndUnderTheStoresLock(t *testing.T) {
 func TestAProcessWithNoServicesLeavesACommittedRecordForTheDaemon(t *testing.T) {
 	t.Parallel()
 	e, svc, st := committingEngine(t)
-	e.alive = func(int) bool { return false }
+	e.alive = func(int, uint64) bool { return false }
 	ctx := context.Background()
 	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
 		t.Fatal(err)
@@ -1595,7 +1619,7 @@ func TestAProcessWithNoServicesLeavesACommittedRecordForTheDaemon(t *testing.T) 
 	committedRecord(t, st, os.Getpid()+1, network.Files{"host": "older"})
 	before := recordFile(t, st)
 	bare := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler))
-	bare.alive = func(int) bool { return false }
+	bare.alive = func(int, uint64) bool { return false }
 	woken := 0
 	bare.OnCommit(func() { woken++ })
 
@@ -1626,7 +1650,7 @@ func TestAProcessWithNoServicesLeavesACommittedRecordForTheDaemon(t *testing.T) 
 
 	// The daemon has them, and finishes it.
 	daemon := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
-	daemon.alive = func(int) bool { return false }
+	daemon.alive = func(int, uint64) bool { return false }
 	if idle, err := daemon.WhileIdle(func() error { return nil }); err != nil || idle != IdleRan {
 		t.Fatalf("WhileIdle = %v, %v", idle, err)
 	}
@@ -1644,7 +1668,7 @@ func TestServicesThatTakeNoNewsDoNotKeepACommittedRecord(t *testing.T) {
 	t.Parallel()
 	st := store.New(t.TempDir())
 	e := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler)).WithServices(&fakeNet{files: network.Files{}})
-	e.alive = func(int) bool { return false }
+	e.alive = func(int, uint64) bool { return false }
 	if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -1664,7 +1688,7 @@ func TestASettleThatCannotTellTheServicesIsAudited(t *testing.T) {
 	e, svc, st := committingEngine(t)
 	l := audit.Open(st.Dir)
 	e.WithAudit(l)
-	e.alive = func(int) bool { return false }
+	e.alive = func(int, uint64) bool { return false }
 	if _, err := e.Apply(context.Background(), cfg("saved"), ApplyOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -1684,5 +1708,1051 @@ func TestASettleThatCannotTellTheServicesIsAudited(t *testing.T) {
 	}
 	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("the record stayed: %v", err)
+	}
+}
+
+func TestRecoverDecisions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("marked matching digest is settled and clears drift and unrecovered", func(t *testing.T) {
+		t.Parallel()
+		e, svc, st := committingEngine(t)
+		if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		committedRecord(t, st, os.Getpid(), network.Files{"host": "older"})
+		next := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+		next.drifted = &driftState{at: time.Now()}
+		next.unrecovered = &Unrecovered{ID: "x", Error: "earlier failure"}
+		if undone, err := next.Recover(ctx); err != nil || undone {
+			t.Fatalf("Recover = %v, %v", undone, err)
+		}
+		if got := len(svc.calls()); got != 2 {
+			t.Errorf("Committed called %d times, want 2", got)
+		}
+		if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("the record stayed: %v", err)
+		}
+		if next.drifted != nil || next.unrecovered != nil {
+			t.Errorf("after settle: drifted=%v unrecovered=%v, want nil", next.drifted, next.unrecovered)
+		}
+	})
+
+	t.Run("marked with another digest is undone", func(t *testing.T) {
+		t.Parallel()
+		st := store.New(t.TempDir())
+		fr := &fakeRunner{}
+		svc := newCommitting()
+		e := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+		saved, err := e.Apply(ctx, cfg("saved"), ApplyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Apply(ctx, network.Files{"host": "other"}); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(record{
+			ID:        "marked-other",
+			PID:       os.Getpid(),
+			Boot:      bootID(),
+			Since:     time.Now().UTC().Truncate(time.Second),
+			Config:    "other-digest",
+			Confirmed: true,
+			Services:  network.Files{"host": "saved"},
+		})
+		if err := st.WriteState(store.PendingFile, raw); err != nil {
+			t.Fatal(err)
+		}
+		next := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+		if undone, err := next.Recover(ctx); err != nil || !undone {
+			t.Fatalf("Recover = %v, %v", undone, err)
+		}
+		if fr.last() != saved.Ruleset {
+			t.Error("the saved ruleset was not loaded")
+		}
+		if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "saved"}) {
+			t.Errorf("services = %v, want saved", got)
+		}
+		if got := len(svc.calls()); got != 1 {
+			t.Errorf("Committed called %d times, want 1", got)
+		}
+		if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("the record stayed: %v", err)
+		}
+	})
+
+	t.Run("marked with unloadable saved config returns error without undoing or setting Unrecovered", func(t *testing.T) {
+		t.Parallel()
+		st := store.New(t.TempDir())
+		fr := &fakeRunner{}
+		svc := newCommitting()
+		e := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+		if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Apply(ctx, network.Files{"host": "current"}); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(record{
+			ID:        "marked-unreadable",
+			PID:       os.Getpid(),
+			Boot:      bootID(),
+			Since:     time.Now().UTC().Truncate(time.Second),
+			Config:    "any",
+			Confirmed: true,
+			Services:  network.Files{"host": "before"},
+		})
+		if err := st.WriteState(store.PendingFile, raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(st.Dir, store.ConfigFile), []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loads := fr.count()
+		next := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+		if undone, err := next.Recover(ctx); err == nil || undone {
+			t.Fatalf("Recover = %v, %v; want error and no undo", undone, err)
+		}
+		if fr.count() != loads {
+			t.Error("Recover loaded a ruleset")
+		}
+		if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "current"}) {
+			t.Errorf("services changed to %v", got)
+		}
+		if _, err := st.ReadState(store.PendingFile); err != nil {
+			t.Errorf("record was removed: %v", err)
+		}
+		if status, _ := next.Status(ctx); status.Unrecovered != nil {
+			t.Errorf("Unrecovered = %+v, want nil", status.Unrecovered)
+		}
+	})
+
+	t.Run("record without id is undone and removed", func(t *testing.T) {
+		t.Parallel()
+		e, fr, st := newEngine(t)
+		saved, err := e.Apply(ctx, cfg("saved"), ApplyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(record{PID: os.Getpid(), Boot: bootID(), Since: time.Now().UTC(), Config: "other"})
+		if err := st.WriteState(store.PendingFile, raw); err != nil {
+			t.Fatal(err)
+		}
+		if undone, err := e.Recover(ctx); err != nil || !undone {
+			t.Fatalf("Recover = %v, %v", undone, err)
+		}
+		if fr.last() != saved.Ruleset {
+			t.Error("saved ruleset was not loaded")
+		}
+		if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("empty-id record stayed: %v", err)
+		}
+	})
+}
+
+func TestRecoverNullNetworkLeavesNetworkAloneAndRestoresRest(t *testing.T) {
+	t.Parallel()
+	st := store.New(t.TempDir())
+	fr := &fakeRunner{}
+	fn := &fakeNet{files: network.Files{}}
+	svc := newCommitting()
+	sh := &fakeShaper{files: network.Files{}}
+	e := New(st, fr, fn, slog.New(slog.DiscardHandler)).WithServices(svc).WithShaping(sh)
+	ctx := context.Background()
+	saved, err := e.Apply(ctx, shapedConfig("saved", 200_000_000), ApplyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	netApplies := len(fn.applies)
+	shBefore := sh.current().String()
+
+	// Apply without a network backend so the record carries a null Network while
+	// services, shaping and firewall all move on.
+	noNet := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc).WithShaping(sh)
+	if _, err := noNet.Apply(ctx, shapedConfig("next", 64_000), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	noNet.pending.timer.Stop()
+
+	next := New(st, fr, fn, slog.New(slog.DiscardHandler)).WithServices(svc).WithShaping(sh)
+	if undone, err := next.Recover(ctx); err != nil || !undone {
+		t.Fatalf("Recover = %v, %v", undone, err)
+	}
+	if len(fn.applies) != netApplies {
+		t.Errorf("network applied %d times during recovery, want 0", len(fn.applies)-netApplies)
+	}
+	if fr.last() != saved.Ruleset {
+		t.Error("firewall ruleset was not put back")
+	}
+	if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "saved"}) {
+		t.Errorf("services = %v, want saved", got)
+	}
+	if got := sh.current().String(); got != shBefore {
+		t.Errorf("shaping = %q, want %q", got, shBefore)
+	}
+	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("the record stayed: %v", err)
+	}
+}
+
+func TestRecoverSameBootForeignSkipAndRecoverRecord(t *testing.T) {
+	t.Parallel()
+	e, fr, st := newEngine(t)
+	e.alive = func(int, uint64) bool { return false }
+	ctx := context.Background()
+	saved, err := e.Apply(ctx, cfg("saved"), ApplyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	write := func(r record) {
+		t.Helper()
+		raw, _ := json.Marshal(r)
+		if err := st.WriteState(store.PendingFile, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Same boot, foreign dead owner: start's Recover leaves it to the watcher.
+	write(record{ID: "same-boot", PID: os.Getpid() + 1, Boot: bootID(), Since: time.Now().UTC(), Config: "other"})
+	loads := fr.count()
+	if undone, err := e.Recover(ctx); err != nil || undone {
+		t.Fatalf("Recover on same-boot foreign record = %v, %v; want skipped", undone, err)
+	}
+	if fr.count() != loads {
+		t.Error("Recover loaded a ruleset for a same-boot foreign record")
+	}
+	if _, err := st.ReadState(store.PendingFile); err != nil {
+		t.Fatalf("same-boot foreign record was removed: %v", err)
+	}
+
+	// recoverRecord with a different id does nothing; with the matching id it undoes.
+	if undone, err := e.recoverRecord(ctx, "not-on-disk"); err != nil || undone {
+		t.Fatalf("recoverRecord(other) = %v, %v; want nothing", undone, err)
+	}
+	if undone, err := e.recoverRecord(ctx, "same-boot"); err != nil || !undone {
+		t.Fatalf("recoverRecord(same-boot) = %v, %v; want undone", undone, err)
+	}
+	if fr.last() != saved.Ruleset {
+		t.Error("recoverRecord did not load the saved ruleset")
+	}
+	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("the record stayed: %v", err)
+	}
+
+	// Earlier boot, foreign owner: start's Recover undoes it at once.
+	write(record{ID: "earlier-boot", PID: os.Getpid() + 1, Boot: "earlier-boot", Since: time.Now().UTC(), Config: "other"})
+	if undone, err := e.Recover(ctx); err != nil || !undone {
+		t.Fatalf("Recover on earlier-boot record = %v, %v; want undone", undone, err)
+	}
+	if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("earlier-boot record stayed: %v", err)
+	}
+}
+
+func TestUnrecoveredFollowsFailedUndosAndRecordOnDisk(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("failed undo and status visibility", func(t *testing.T) {
+		t.Parallel()
+		st := store.New(t.TempDir())
+		fr := &fakeRunner{}
+		e := New(st, fr, nil, slog.New(slog.DiscardHandler))
+		if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		since := time.Now().UTC().Truncate(time.Second)
+		raw, _ := json.Marshal(record{ID: "rec-1", PID: os.Getpid(), Boot: bootID(), Since: since, Config: "other"})
+		if err := st.WriteState(store.PendingFile, raw); err != nil {
+			t.Fatal(err)
+		}
+
+		fr.applyErr = errors.New("nft failed")
+		if undone, err := e.Recover(ctx); err == nil || undone {
+			t.Fatalf("Recover = %v, %v; want error", undone, err)
+		}
+		if _, err := st.ReadState(store.PendingFile); err != nil {
+			t.Fatalf("record was removed after failed undo: %v", err)
+		}
+		status, err := e.Status(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status.Unrecovered == nil || status.Unrecovered.ID != "rec-1" ||
+			!status.Unrecovered.Since.Equal(since) || !strings.Contains(status.Unrecovered.Error, "nft failed") {
+			t.Fatalf("Status.Unrecovered = %+v", status.Unrecovered)
+		}
+
+		// An inheriting apply replaces the record id, hiding Unrecovered; when it
+		// fails before changing the kernel, keep(base) puts rec-1 back and Status
+		// shows Unrecovered again.
+		var sawOtherID bool
+		fr.onApply = func() {
+			sawOtherID = !e.recordHasID("rec-1")
+		}
+		if _, err := e.Apply(ctx, cfg("third"), ApplyOptions{}); err == nil {
+			t.Fatal("inheriting apply succeeded despite applyErr")
+		}
+		fr.onApply = nil
+		if !sawOtherID {
+			t.Error("inheriting apply did not replace rec-1 on disk before failing")
+		}
+		if status, _ := e.Status(ctx); status.Unrecovered == nil || status.Unrecovered.ID != "rec-1" {
+			t.Fatalf("Status.Unrecovered after keep(base) = %+v, want rec-1", status.Unrecovered)
+		}
+
+		// Another engine on the same store inherits rec-1 under a new id: Status hides it.
+		other := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler))
+		if _, err := other.Apply(ctx, cfg("inheriting"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			other.mu.Lock()
+			if other.pending != nil {
+				other.pending.timer.Stop()
+			}
+			other.mu.Unlock()
+		})
+		if status, _ := e.Status(ctx); status.Unrecovered != nil {
+			t.Errorf("Status.Unrecovered while another id is on disk = %+v, want nil", status.Unrecovered)
+		}
+
+		// Once that other engine commits and removes the record, Status stays clear.
+		if _, err := other.Confirm(ctx, alice); err != nil {
+			t.Fatal(err)
+		}
+		if status, _ := e.Status(ctx); status.Unrecovered != nil {
+			t.Errorf("Status.Unrecovered after record removed = %+v, want nil", status.Unrecovered)
+		}
+
+		// A retry that puts the state back clears Unrecovered for that id even
+		// when removing the record file fails, so both warnings do not show.
+		raw, _ = json.Marshal(record{ID: "rec-2", PID: os.Getpid(), Boot: bootID(), Since: since, Config: "other"})
+		if err := st.WriteState(store.PendingFile, raw); err != nil {
+			t.Fatal(err)
+		}
+		fr.applyErr = errors.New("nft failed")
+		if _, err := e.Recover(ctx); err == nil {
+			t.Fatal("Recover succeeded despite applyErr")
+		}
+		fr.applyErr = nil
+		e.removeRecord = func() error { return errors.New("read-only") }
+		if undone, err := e.Recover(ctx); err != nil || !undone {
+			t.Fatalf("retry Recover = %v, %v", undone, err)
+		}
+		if status, _ := e.Status(ctx); status.Recovered == nil || status.Unrecovered != nil {
+			t.Errorf("after retry with sticky record: Recovered=%+v Unrecovered=%+v", status.Recovered, status.Unrecovered)
+		}
+	})
+
+	t.Run("failed previousRuleset sets Unrecovered", func(t *testing.T) {
+		t.Parallel()
+		e, _, st := newEngine(t)
+		if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		since := time.Now().UTC().Truncate(time.Second)
+		raw, _ := json.Marshal(record{ID: "rec-prev", PID: os.Getpid(), Boot: bootID(), Since: since, Config: "other"})
+		if err := st.WriteState(store.PendingFile, raw); err != nil {
+			t.Fatal(err)
+		}
+		rulesetPath := filepath.Join(st.Dir, store.RulesetFile)
+		if err := os.Remove(rulesetPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(rulesetPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if undone, err := e.Recover(ctx); err == nil || undone {
+			t.Fatalf("Recover = %v, %v; want error", undone, err)
+		}
+		if _, err := st.ReadState(store.PendingFile); err != nil {
+			t.Fatalf("record was removed: %v", err)
+		}
+		status, err := e.Status(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status.Unrecovered == nil || status.Unrecovered.ID != "rec-prev" ||
+			!status.Unrecovered.Since.Equal(since) || status.Unrecovered.Error == "" {
+			t.Fatalf("Status.Unrecovered = %+v", status.Unrecovered)
+		}
+	})
+
+	t.Run("failed expiry sets Unrecovered with record Since and sends no notice", func(t *testing.T) {
+		t.Parallel()
+		e, fr, st := newEngine(t)
+		n := &notify.Notifier{Config: e.Effective}
+		e.WithNotifier(n)
+		on := cfg("on")
+		on.Notifications = model.Notifications{Enabled: true, Webhook: model.NotifyWebhook{Enabled: true, URL: "https://hooks.example.com/x"}}
+		if _, err := e.Apply(ctx, on, ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Apply(ctx, cfg("unconfirmed"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+		rec := readRecordOf(t, st)
+		e.pending.since = rec.Since.Add(10 * time.Second)
+		fr.applyErr = errors.New("nft failed")
+		if err := e.Lapse(); err == nil {
+			t.Fatal("Lapse succeeded despite applyErr")
+		}
+		status, err := e.Status(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status.Unrecovered == nil || status.Unrecovered.ID != rec.ID ||
+			!status.Unrecovered.Since.Equal(rec.Since) || !strings.Contains(status.Unrecovered.Error, "nft failed") {
+			t.Fatalf("Status.Unrecovered = %+v, want id %q since %v", status.Unrecovered, rec.ID, rec.Since)
+		}
+		if n.Status().Waiting != 0 {
+			t.Errorf("notifier queued %d notices on failed expiry, want 0", n.Status().Waiting)
+		}
+	})
+}
+
+func TestConfirmAndWindowlessApplyRefuseWhenRecordIsGone(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("confirm after record removed", func(t *testing.T) {
+		t.Parallel()
+		st := store.New(t.TempDir())
+		fr := &fakeRunner{}
+		fn := &fakeNet{files: network.Files{}}
+		svc := newCommitting()
+		e := New(st, fr, fn, slog.New(slog.DiscardHandler)).WithServices(svc)
+		saved, err := e.Apply(ctx, cfg("saved"), ApplyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		netBefore := fn.current().String()
+		next := cfg("next")
+		next.Interfaces[0].IPv4.Address = "192.0.2.1/24"
+		if _, err := e.Apply(ctx, next, ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RemoveState(store.PendingFile); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Confirm(ctx, alice); !errors.Is(err, ErrUndone) {
+			t.Fatalf("Confirm = %v, want ErrUndone", err)
+		}
+		if got, err := st.Load(); err != nil || got.System.Hostname != "saved" {
+			t.Errorf("store = %v, %v; want saved", got, err)
+		}
+		if fr.last() != saved.Ruleset {
+			t.Error("firewall was not restored")
+		}
+		if fn.current().String() != netBefore {
+			t.Error("network was not restored")
+		}
+		if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "saved"}) {
+			t.Errorf("services = %v, want saved", got)
+		}
+		if got := len(svc.calls()); got != 1 {
+			t.Errorf("Committed called %d times, want 1", got)
+		}
+	})
+
+	t.Run("confirm after record replaced leaves the other apply untouched", func(t *testing.T) {
+		t.Parallel()
+		st := store.New(t.TempDir())
+		fr := &fakeRunner{}
+		svc := newCommitting()
+		e := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+		if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Apply(ctx, cfg("a-pending"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+
+		other := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+		other.alive = func(int, uint64) bool { return false }
+		bRes, err := other.Apply(ctx, cfg("b-pending"), ApplyOptions{ConfirmTimeout: time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			other.mu.Lock()
+			if other.pending != nil {
+				other.pending.timer.Stop()
+			}
+			other.mu.Unlock()
+		})
+		bID := readRecordOf(t, st).ID
+
+		if _, err := e.Confirm(ctx, alice); !errors.Is(err, ErrUndone) {
+			t.Fatalf("Confirm = %v, want ErrUndone", err)
+		}
+		if fr.last() != bRes.Ruleset {
+			t.Error("other apply's firewall ruleset was overwritten")
+		}
+		if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "b-pending"}) {
+			t.Errorf("services = %v, want b-pending untouched", got)
+		}
+		if r := readRecordOf(t, st); r.ID != bID {
+			t.Errorf("record on disk = %q, want %q untouched", r.ID, bID)
+		}
+		if got, err := st.Load(); err != nil || got.System.Hostname != "saved" {
+			t.Errorf("store = %v, %v; want saved", got, err)
+		}
+	})
+
+	t.Run("confirm after record gone and a commit since does not restore", func(t *testing.T) {
+		t.Parallel()
+		st := store.New(t.TempDir())
+		fr := &fakeRunner{}
+		fn := &fakeNet{files: network.Files{}}
+		svc := newCommitting()
+		e := New(st, fr, fn, slog.New(slog.DiscardHandler)).WithServices(svc)
+		if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Apply(ctx, cfg("a-pending"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+
+		other := New(st, fr, fn, slog.New(slog.DiscardHandler)).WithServices(svc)
+		other.alive = func(int, uint64) bool { return false }
+		bCfg := cfg("committed-by-b")
+		bCfg.Interfaces[0].IPv4.Address = "192.0.2.1/24"
+		bRes, err := other.Apply(ctx, bCfg, ApplyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bNet := fn.current().String()
+
+		if _, err := e.Confirm(ctx, alice); !errors.Is(err, ErrUndone) {
+			t.Fatalf("Confirm = %v, want ErrUndone", err)
+		}
+		if got, err := st.Load(); err != nil || got.System.Hostname != "committed-by-b" {
+			t.Errorf("store = %v, %v; want committed-by-b", got, err)
+		}
+		if fr.last() != bRes.Ruleset {
+			t.Error("newer commit's firewall ruleset was overwritten")
+		}
+		if fn.current().String() != bNet {
+			t.Error("newer commit's network files were overwritten")
+		}
+		if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "committed-by-b"}) {
+			t.Errorf("services = %v, want committed-by-b", got)
+		}
+	})
+
+	t.Run("confirm after record removed joins restore error", func(t *testing.T) {
+		t.Parallel()
+		e, fr, st := newEngine(t)
+		if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Apply(ctx, cfg("next"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RemoveState(store.PendingFile); err != nil {
+			t.Fatal(err)
+		}
+		fr.applyErr = errors.New("nft failed")
+		_, err := e.Confirm(ctx, alice)
+		if !errors.Is(err, ErrUndone) || !strings.Contains(err.Error(), "nft failed") {
+			t.Fatalf("Confirm = %v, want ErrUndone joined with nft failed", err)
+		}
+	})
+
+	t.Run("revert after record replaced leaves the other apply untouched", func(t *testing.T) {
+		t.Parallel()
+		st := store.New(t.TempDir())
+		fr := &fakeRunner{}
+		svc := newCommitting()
+		e := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+		if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Apply(ctx, cfg("a-pending"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+
+		other := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+		other.alive = func(int, uint64) bool { return false }
+		bRes, err := other.Apply(ctx, cfg("b-pending"), ApplyOptions{ConfirmTimeout: time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			other.mu.Lock()
+			if other.pending != nil {
+				other.pending.timer.Stop()
+			}
+			other.mu.Unlock()
+		})
+		bID := readRecordOf(t, st).ID
+
+		if err := e.Revert(ctx, alice); !errors.Is(err, ErrUndone) {
+			t.Fatalf("Revert = %v, want ErrUndone", err)
+		}
+		if fr.last() != bRes.Ruleset {
+			t.Error("other apply's firewall ruleset was overwritten")
+		}
+		if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "b-pending"}) {
+			t.Errorf("services = %v, want b-pending untouched", got)
+		}
+		if r := readRecordOf(t, st); r.ID != bID {
+			t.Errorf("record on disk = %q, want %q untouched", r.ID, bID)
+		}
+		// Empty id must never remove a record.
+		e.clearRecordIf("")
+		if r := readRecordOf(t, st); r.ID != bID {
+			t.Errorf("clearRecordIf empty removed %q", bID)
+		}
+	})
+
+	t.Run("expiry after another commit does not restore or notify", func(t *testing.T) {
+		t.Parallel()
+		st := store.New(t.TempDir())
+		fr := &fakeRunner{}
+		svc := newCommitting()
+		e := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+		n := &notify.Notifier{Config: e.Effective}
+		e.WithNotifier(n)
+		on := cfg("on")
+		on.Notifications = model.Notifications{Enabled: true, Webhook: model.NotifyWebhook{Enabled: true, URL: "https://hooks.example.com/x"}}
+		if _, err := e.Apply(ctx, on, ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Apply(ctx, cfg("a-pending"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+
+		other := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+		other.alive = func(int, uint64) bool { return false }
+		bRes, err := other.Apply(ctx, cfg("committed-by-b"), ApplyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := e.Lapse(); !errors.Is(err, ErrUndone) {
+			t.Fatalf("Lapse = %v, want ErrUndone", err)
+		}
+		if fr.last() != bRes.Ruleset {
+			t.Error("newer commit's firewall ruleset was overwritten")
+		}
+		if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "committed-by-b"}) {
+			t.Errorf("services = %v, want committed-by-b untouched", got)
+		}
+		if status, _ := e.Status(ctx); status.Pending != nil || status.Unrecovered != nil {
+			t.Errorf("status = %+v, want no pending and no unrecovered", status)
+		}
+		if n.Status().Waiting != 0 {
+			t.Errorf("notifier queued %d notices, want 0", n.Status().Waiting)
+		}
+	})
+
+	t.Run("apply rollback after record replaced leaves the other apply untouched", func(t *testing.T) {
+		t.Parallel()
+		st := store.New(t.TempDir())
+		fr := &fakeRunner{}
+		svc := newCommitting()
+		e := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+		if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		loads := fr.count()
+		stageErr := errors.New("svc failed")
+		var once sync.Once
+		fr.onApply = func() {
+			once.Do(func() {
+				raw, _ := json.Marshal(record{ID: "b-record", PID: os.Getpid() + 1, Boot: bootID(), Config: "b"})
+				_ = st.WriteState(store.PendingFile, raw)
+				_ = svc.Apply(ctx, network.Files{"host": "b-pending"})
+				svc.mu.Lock()
+				svc.applyErr = stageErr
+				svc.mu.Unlock()
+			})
+		}
+		_, err := e.Apply(ctx, cfg("a-failed"), ApplyOptions{})
+		want := "services apply failed (svc failed); another apply has taken over the router since, so nothing was put back"
+		if !errors.Is(err, ErrUndone) || !errors.Is(err, stageErr) || err.Error() != want {
+			t.Fatalf("Apply = %v, want %q wrapping both stageErr and ErrUndone", err, want)
+		}
+		if fr.count() != loads+1 {
+			t.Errorf("nft loads = %d, want 1 (no rollback load over other apply)", fr.count()-loads)
+		}
+		if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "b-pending"}) {
+			t.Errorf("services = %v, want b-pending untouched", got)
+		}
+		if r := readRecordOf(t, st); r.ID != "b-record" {
+			t.Errorf("record on disk = %q, want b-record untouched", r.ID)
+		}
+	})
+
+	t.Run("revert after record removed restores and audits", func(t *testing.T) {
+		t.Parallel()
+		st := store.New(t.TempDir())
+		fr := &fakeRunner{}
+		svc := newCommitting()
+		l := audit.Open(st.Dir)
+		e := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc).WithAudit(l)
+		saved, err := e.Apply(ctx, cfg("saved"), ApplyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Apply(ctx, cfg("next"), ApplyOptions{ConfirmTimeout: time.Hour, By: alice}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RemoveState(store.PendingFile); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Revert(ctx, bob); err != nil {
+			t.Fatalf("Revert = %v, want nil", err)
+		}
+		if fr.last() != saved.Ruleset {
+			t.Error("saved ruleset was not loaded")
+		}
+		if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "saved"}) {
+			t.Errorf("services = %v, want saved", got)
+		}
+		evs := actions(t, l)
+		if last := evs[len(evs)-1]; last.Action != audit.Revert || last.By != bob || last.Target != "alice" {
+			t.Errorf("last audit event = %+v, want Revert by bob for alice", last)
+		}
+	})
+
+	t.Run("lapse after record removed restores and notifies", func(t *testing.T) {
+		t.Parallel()
+		st := store.New(t.TempDir())
+		fr := &fakeRunner{}
+		svc := newCommitting()
+		e := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+		n := &notify.Notifier{Config: e.Effective}
+		e.WithNotifier(n)
+		on := cfg("saved")
+		on.Notifications = model.Notifications{Enabled: true, Webhook: model.NotifyWebhook{Enabled: true, URL: "https://hooks.example.com/x"}}
+		saved, err := e.Apply(ctx, on, ApplyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Apply(ctx, cfg("next"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RemoveState(store.PendingFile); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Lapse(); err != nil {
+			t.Fatalf("Lapse = %v, want nil", err)
+		}
+		if fr.last() != saved.Ruleset {
+			t.Error("saved ruleset was not loaded")
+		}
+		if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "saved"}) {
+			t.Errorf("services = %v, want saved", got)
+		}
+		if n.Status().Waiting != 1 {
+			t.Errorf("notifier queued %d notices, want 1", n.Status().Waiting)
+		}
+	})
+
+	t.Run("revert restores and keeps record when store lock cannot be taken", func(t *testing.T) {
+		t.Parallel()
+		e, fr, st := newEngine(t)
+		saved, err := e.Apply(ctx, cfg("saved"), ApplyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Apply(ctx, cfg("next"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(st.Dir, ".lock")
+		if err := os.Remove(lockPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(lockPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Revert(ctx, alice); err != nil {
+			t.Fatalf("Revert = %v, want nil", err)
+		}
+		if fr.last() != saved.Ruleset {
+			t.Error("saved ruleset was not loaded")
+		}
+		if _, err := st.ReadState(store.PendingFile); err != nil {
+			t.Errorf("pending.json did not stay after lock-failure fallback: %v", err)
+		}
+	})
+
+	t.Run("windowless apply whose record vanishes before commit", func(t *testing.T) {
+		t.Parallel()
+		st := store.New(t.TempDir())
+		fr := &fakeRunner{}
+		fn := &fakeNet{files: network.Files{}}
+		svc := newCommitting()
+		e := New(st, fr, fn, slog.New(slog.DiscardHandler)).WithServices(svc)
+		saved, err := e.Apply(ctx, cfg("saved"), ApplyOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		netBefore := fn.current().String()
+		var once sync.Once
+		fr.onApply = func() {
+			once.Do(func() {
+				_ = st.RemoveState(store.PendingFile)
+			})
+		}
+		next := cfg("next")
+		next.Interfaces[0].IPv4.Address = "192.0.2.1/24"
+		if _, err := e.Apply(ctx, next, ApplyOptions{}); !errors.Is(err, ErrUndone) {
+			t.Fatalf("Apply = %v, want ErrUndone", err)
+		}
+		if got, err := st.Load(); err != nil || got.System.Hostname != "saved" {
+			t.Errorf("store = %v, %v; want saved", got, err)
+		}
+		if fr.last() != saved.Ruleset {
+			t.Error("firewall was not restored")
+		}
+		if fn.current().String() != netBefore {
+			t.Error("network was not restored")
+		}
+		if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "saved"}) {
+			t.Errorf("services = %v, want saved", got)
+		}
+		if got := len(svc.calls()); got != 1 {
+			t.Errorf("Committed called %d times, want 1", got)
+		}
+	})
+}
+
+func TestParseProcStatAndSelfStat(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		line      string
+		wantName  string
+		wantState string
+		wantStart uint64
+		wantOK    bool
+	}{
+		{
+			name:      "normal",
+			line:      "1234 (ostiole) S 1 1234 1234 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654 10000 500",
+			wantName:  "ostiole",
+			wantState: "S",
+			wantStart: 987654,
+			wantOK:    true,
+		},
+		{
+			name:      "name with spaces and closing paren",
+			line:      "42 (my (app) 2) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 55555 0",
+			wantName:  "my (app) 2",
+			wantState: "R",
+			wantStart: 55555,
+			wantOK:    true,
+		},
+		{
+			name:      "zombie",
+			line:      "99 (ostiole) Z 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 77777 0",
+			wantName:  "ostiole",
+			wantState: "Z",
+			wantStart: 77777,
+			wantOK:    true,
+		},
+		{
+			name:   "short line",
+			line:   "1 (x) S 1 2 3",
+			wantOK: false,
+		},
+		{
+			name:   "no parens",
+			line:   "1 x S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 55555 0",
+			wantOK: false,
+		},
+		{
+			name:   "bad start time",
+			line:   "1 (x) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 nope 0",
+			wantOK: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			name, state, start, ok := parseProcStat(tc.line)
+			if ok != tc.wantOK || name != tc.wantName || state != tc.wantState || start != tc.wantStart {
+				t.Errorf("parseProcStat = (%q, %q, %d, %v), want (%q, %q, %d, %v)",
+					name, state, start, ok, tc.wantName, tc.wantState, tc.wantStart, tc.wantOK)
+			}
+		})
+	}
+
+	raw, err := os.ReadFile("/proc/self/stat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, selfStart, ok := parseProcStat(string(raw))
+	if !ok || selfStart == 0 {
+		t.Fatalf("/proc/self/stat parsed as %d, %v", selfStart, ok)
+	}
+	_, _, first, ok1 := procStat(os.Getpid())
+	_, _, second, ok2 := procStat(os.Getpid())
+	if !ok1 || !ok2 || first == 0 || first != second || first != selfStart {
+		t.Errorf("procStat(self) = (%d, %v), (%d, %v); /proc/self/stat = %d", first, ok1, second, ok2, selfStart)
+	}
+}
+
+func TestProcessLivenessRealChildAndSeam(t *testing.T) {
+	t.Parallel()
+
+	t.Run("real child process", func(t *testing.T) {
+		t.Parallel()
+		cmd := exec.CommandContext(t.Context(), "sleep", "30")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		reaped := false
+		t.Cleanup(func() {
+			if !reaped {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+		})
+		pid := cmd.Process.Pid
+		_, _, start, ok := procStat(pid)
+		if !ok || start == 0 {
+			t.Fatalf("procStat(%d) = %d, %v", pid, start, ok)
+		}
+		if !ownerAlive(pid, start) {
+			t.Error("child with matching start read as dead")
+		}
+		if ownerAlive(pid, start+1) {
+			t.Error("child with another start read as alive")
+		}
+		if ownerAlive(pid, 0) {
+			t.Error("child not named ostiole without start read as alive")
+		}
+		if err := cmd.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		_ = cmd.Wait()
+		reaped = true
+		if ownerAlive(pid, start) {
+			t.Error("killed and reaped child read as alive")
+		}
+	})
+
+	t.Run("processAlive cases", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name      string
+			recStart  uint64
+			statName  string
+			statState string
+			statStart uint64
+			statOK    bool
+			want      bool
+		}{
+			{"same start whatever name", 42, "other-name", "S", 42, true, true},
+			{"same pid other start", 42, "ostiole", "S", 99, true, false},
+			{"zombie with start", 42, "ostiole", "Z", 42, true, false},
+			{"zombie without start", 0, "ostiole", "Z", 42, true, false},
+			{"dead state X", 42, "ostiole", "X", 42, true, false},
+			{"dead state x", 42, "ostiole", "x", 42, true, false},
+			{"unreadable stat", 42, "", "", 0, false, false},
+			{"no start with ostiole name", 0, "ostiole", "S", 42, true, true},
+			{"no start with other name", 0, "sleep", "S", 42, true, false},
+		}
+		for _, tc := range cases {
+			got := processAlive(123, tc.recStart, func(int) (string, string, uint64, bool) {
+				return tc.statName, tc.statState, tc.statStart, tc.statOK
+			})
+			if got != tc.want {
+				t.Errorf("%s: processAlive = %v, want %v", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("recoverRecord uses alive seam", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		e, _, st := newEngine(t)
+		if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		statState := "S"
+		e.alive = func(pid int, start uint64) bool {
+			return processAlive(pid, start, func(int) (string, string, uint64, bool) {
+				return "ostiole", statState, 42, true
+			})
+		}
+		raw, _ := json.Marshal(record{ID: "rec", PID: os.Getpid() + 1, Boot: bootID(), Start: 42, Since: time.Now().UTC(), Config: "other"})
+		if err := st.WriteState(store.PendingFile, raw); err != nil {
+			t.Fatal(err)
+		}
+		if undone, err := e.recoverRecord(ctx, "rec"); err != nil || undone {
+			t.Fatalf("while alive: recoverRecord = %v, %v", undone, err)
+		}
+		statState = "Z"
+		if undone, err := e.recoverRecord(ctx, "rec"); err != nil || !undone {
+			t.Fatalf("as zombie: recoverRecord = %v, %v", undone, err)
+		}
+	})
+
+	t.Run("begin records start time", func(t *testing.T) {
+		t.Parallel()
+		e, _, st := newEngine(t)
+		if _, err := e.Apply(context.Background(), cfg("pending"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			e.mu.Lock()
+			if e.pending != nil {
+				e.pending.timer.Stop()
+			}
+			e.mu.Unlock()
+		})
+		_, _, want, ok := procStat(os.Getpid())
+		if !ok || want == 0 {
+			t.Fatal("could not read own start time")
+		}
+		if r := readRecordOf(t, st); r.Start != want {
+			t.Errorf("record.Start = %d, want %d", r.Start, want)
+		}
+	})
+}
+
+func TestRecoverSendsNoNoticeAndDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
+	st := store.New(t.TempDir())
+	fr := &fakeRunner{}
+	first := New(st, fr, nil, slog.New(slog.DiscardHandler))
+	ctx := context.Background()
+	on := cfg("on")
+	on.Notifications = model.Notifications{Enabled: true, Webhook: model.NotifyWebhook{Enabled: true, URL: "https://hooks.example.com/x"}}
+	if _, err := first.Apply(ctx, on, ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Apply(ctx, cfg("unconfirmed"), ApplyOptions{ConfirmTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	first.pending.timer.Stop()
+
+	next := New(st, fr, nil, slog.New(slog.DiscardHandler))
+	n := &notify.Notifier{Config: next.Effective}
+	next.WithNotifier(n)
+	if undone, err := next.Recover(ctx); err != nil || !undone {
+		t.Fatalf("Recover = %v, %v", undone, err)
+	}
+	if n.Status().Waiting != 0 {
+		t.Errorf("notifier queued %d notices, want 0", n.Status().Waiting)
+	}
+	answered := make(chan struct{})
+	go func() {
+		next.Effective()
+		close(answered)
+	}()
+	select {
+	case <-answered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the engine stayed locked after Recover")
 	}
 }
