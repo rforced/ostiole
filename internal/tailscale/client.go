@@ -81,13 +81,17 @@ func (c *Client) Logout(ctx context.Context) error {
 	return nil
 }
 
-// upEvent is one line of `tailscale up --json`: the command prints an
-// object per event rather than one document at the end.
+// upEvent is one object of `tailscale up --json`: the command prints an
+// indented object per event rather than one document at the end.
 type upEvent struct {
 	AuthURL      string `json:"AuthURL"`
 	BackendState string `json:"BackendState"`
 	Error        string `json:"Error"`
 }
+
+// upObjectLimit bounds one printed object; the QR code it can carry is a few
+// kilobytes.
+const upObjectLimit = 1 << 20
 
 // Login runs `tailscale up` and returns as soon as it knows whether a
 // browser is needed. authURL is the link to open, empty when the node came
@@ -115,9 +119,24 @@ func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey 
 		var once sync.Once
 		answer := func(r result) { once.Do(func() { first <- r }) }
 		scan := bufio.NewScanner(stdout)
+		scan.Buffer(nil, upObjectLimit)
+		var obj []byte
 		for scan.Scan() {
+			line := scan.Bytes()
+			if len(obj) == 0 && !bytes.HasPrefix(bytes.TrimSpace(line), []byte("{")) {
+				continue
+			}
+			obj = append(append(obj, line...), '\n')
+			if !json.Valid(obj) {
+				if len(obj) > upObjectLimit {
+					obj = obj[:0]
+				}
+				continue
+			}
 			var ev upEvent
-			if err := json.Unmarshal(scan.Bytes(), &ev); err != nil {
+			err := json.Unmarshal(obj, &ev)
+			obj = obj[:0]
+			if err != nil {
 				continue
 			}
 			switch {
@@ -129,6 +148,9 @@ func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey 
 				answer(result{})
 			}
 		}
+		// A line past the limit stops the scan; the rest is read so that the
+		// command does not block on a full pipe.
+		_, _ = io.Copy(io.Discard, stdout)
 		err := wait()
 		// Nothing usable was printed, so the exit status is the answer.
 		answer(result{err: err})

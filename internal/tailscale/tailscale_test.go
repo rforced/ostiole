@@ -193,6 +193,26 @@ func TestLoginReturnsTheAuthURLWithoutWaiting(t *testing.T) {
 	}
 }
 
+// tailscale 1.102 indents each object it prints, with tabs for the link and
+// spaces for the end.
+func TestLoginReadsIndentedObjects(t *testing.T) {
+	t.Parallel()
+	run := &fakeRunner{stream: "# a line that is not JSON\n" +
+		"{\n\t\"AuthURL\": \"https://login.tailscale.com/a/abc123\",\n\t\"QR\": \"data:image/png;base64,iVBORw0KGgo=\",\n\t\"BackendState\": \"NeedsLogin\"\n}\n" +
+		"{\n  \"BackendState\": \"Running\"\n}\n"}
+	c := &Client{Run: run}
+	url, done, err := c.Login(t.Context(), nil, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if url != "https://login.tailscale.com/a/abc123" {
+		t.Errorf("auth URL = %q", url)
+	}
+	if err := <-done; err != nil {
+		t.Errorf("up finished with %v", err)
+	}
+}
+
 func TestLoginReportsTheDaemonsError(t *testing.T) {
 	t.Parallel()
 	c := &Client{Run: &fakeRunner{stream: `{"Error":"invalid key: not found"}` + "\n"}}
