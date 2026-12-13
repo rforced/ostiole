@@ -158,6 +158,43 @@ func TestValidateRefusesAnEndpointInsideTheTunnel(t *testing.T) {
 	}
 }
 
+func TestValidateEndpointInsideTheTunnelWithZone(t *testing.T) {
+	t.Parallel()
+	const path = "interfaces[2].wireguard.peers[1].endpoint"
+	for _, tc := range []struct {
+		name     string
+		endpoint string
+		wantMsg  string
+	}{
+		{"zoned global inside route", "[2001:db8:8::1%eth0]:51820", "routed into this tunnel"},
+		{"zoned link-local inside route", "[fe80::1%eth0]:51820", ""},
+		{"zoned link-local naming tunnel itself", "[fe80::1%wg0]:51820", "names this tunnel as its interface"},
+		{"zoned link-local with numeric zone inside route", "[fe80::1%5]:51820", ""},
+		{"unzoned global inside route", "[2001:db8:8::1]:51820", "routed into this tunnel"},
+		{"unzoned link-local inside route", "[fe80::1]:51820", "routed into this tunnel"},
+		{"zoned mapped IPv4 link-local inside route", "[::ffff:169.254.0.1%eth0]:51820", "routed into this tunnel"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := tunnelConfig(t)
+			w := tunnel(cfg).WireGuard
+			w.Peers = append(w.Peers, WireGuardPeer{
+				Name: "branch", Enabled: true, PublicKey: newKey(t),
+				AllowedIPs: []string{"10.66.0.3/32", "169.254.0.0/16", "2001:db8:8::/64", "8000::/1"},
+				Endpoint:   tc.endpoint,
+			})
+			got := tunnelIssues(t, cfg)
+			msg, refused := got[path]
+			if refused == (tc.wantMsg == "") {
+				t.Errorf("%q: refused = %v (%s), want %v (all: %v)", tc.endpoint, refused, msg, tc.wantMsg != "", got)
+			}
+			if tc.wantMsg != "" && !strings.Contains(msg, tc.wantMsg) {
+				t.Errorf("%q: message = %q, want %q", tc.endpoint, msg, tc.wantMsg)
+			}
+		})
+	}
+}
+
 // Two homes on 192.168.1.0/24 pass every other check and cannot reach
 // each other.
 func TestValidateRefusesOverlappingPeerNetworks(t *testing.T) {

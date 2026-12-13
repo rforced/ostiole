@@ -197,6 +197,46 @@ func TestOpenVPNRemoteAcceptsInterfaceZone(t *testing.T) {
 	}
 }
 
+func TestOpenVPNRemoteRoutedIntoTunnelWithZone(t *testing.T) {
+	t.Parallel()
+	const path = "interfaces[2].openvpn.remotes[0].host"
+	for _, tc := range []struct {
+		name    string
+		host    string
+		wantMsg string
+	}{
+		{"zoned global inside route", "2001:db8:8::1%eth0", "routed into this tunnel"},
+		{"zoned link-local inside route", "fe80::1%eth0", ""},
+		{"zoned link-local naming tunnel itself", "fe80::1%ovpn0", "names this tunnel as its interface"},
+		{"zoned link-local with numeric zone inside route", "fe80::1%5", ""},
+		{"unzoned global inside route", "2001:db8:8::1", "routed into this tunnel"},
+		{"unzoned link-local inside route", "fe80::1", "routed into this tunnel"},
+		{"zoned mapped IPv4 link-local inside route", "::ffff:169.254.0.1%eth0", "routed into this tunnel"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := ovpnConfig(t)
+			o := tunnel(cfg).OpenVPN
+			o.Routes = []string{"10.8.0.0/24", "169.254.0.0/16", "2001:db8:8::/64", "8000::/1"}
+			o.Remotes = []OpenVPNRemote{{Host: tc.host, Port: 1194, Proto: "udp"}}
+			err := cfg.Validate()
+			if tc.wantMsg == "" {
+				if err != nil {
+					t.Errorf("%s: unexpected error: %v", tc.host, err)
+				}
+				return
+			}
+			var ve *ValidationError
+			if !errors.As(err, &ve) || len(ve.Issues) != 1 || ve.Issues[0].Path != path {
+				t.Fatalf("%s: err = %v, want one issue at %s", tc.host, err, path)
+			}
+			if !strings.Contains(ve.Issues[0].Message, tc.wantMsg) {
+				t.Errorf("%s: message = %q, want %q", tc.host, ve.Issues[0].Message, tc.wantMsg)
+			}
+		})
+	}
+}
+
 func TestLookupsThroughAnOpenVPNTunnelByAddress(t *testing.T) {
 	t.Parallel()
 	cfg := ovpnConfig(t)

@@ -2338,9 +2338,8 @@ func (v *validator) wireguard(c *Config, path string, in Interface) {
 			host, port, err := net.SplitHostPort(p.Endpoint)
 			if n, perr := strconv.Atoi(port); err != nil || host == "" || perr != nil || n < 1 || n > 65535 {
 				v.add(ppath+".endpoint", "%q must be host:port or [IPv6]:port", p.Endpoint)
-			} else if addr, aerr := netip.ParseAddr(host); aerr == nil && p.Enabled &&
-				slices.ContainsFunc(routed, func(r netip.Prefix) bool { return r.Contains(addr.Unmap()) }) {
-				v.add(ppath+".endpoint", "%s is routed into this tunnel; the tunnel's own packets would be routed into it", host)
+			} else if addr, aerr := netip.ParseAddr(host); aerr == nil && p.Enabled {
+				v.checkTunnelPeerAddr(ppath+".endpoint", host, addr, in.Name, routed)
 			}
 		}
 		if p.Keepalive < 0 || p.Keepalive > 65535 {
@@ -2350,6 +2349,21 @@ func (v *validator) wireguard(c *Config, path string, in Interface) {
 			v.translate(ppath+".masquerade", in, p)
 		}
 		v.netMaps(c, ppath, in, p)
+	}
+}
+
+// A zone pins a link-local destination to that interface; a zone on any other
+// address is not trusted to keep it out of the tunnel.
+func (v *validator) checkTunnelPeerAddr(path, raw string, addr netip.Addr, iface string, routed []netip.Prefix) {
+	if z := addr.Zone(); z != "" && addr.Is6() && !addr.Is4In6() && addr.IsLinkLocalUnicast() {
+		if z == iface {
+			v.add(path, "%s names this tunnel as its interface; the tunnel's own packets would go into it", raw)
+		}
+		return
+	}
+	bare := addr.WithZone("").Unmap()
+	if slices.ContainsFunc(routed, func(p netip.Prefix) bool { return p.Contains(bare) }) {
+		v.add(path, "%s is routed into this tunnel; the tunnel's own packets would be routed into it", raw)
 	}
 }
 
