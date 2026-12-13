@@ -47,6 +47,9 @@ async function logIn(key?: string) {
   via.value = ''
 }
 
+/** Why the login form is off to an operator. */
+const LOGIN_DENIED = adminOnly('log', 'the router in')
+
 const logout = useAsync(async () => {
   status.value = await api.tailscale.logout()
   authUrl.value = ''
@@ -274,7 +277,8 @@ const removalWord = computed(() => {
               label="Log in"
               busy-label="Logging in…"
               :busy="via === 'link'"
-              :disabled="login.busy.value"
+              :disabled="!auth.isAdmin || login.busy.value"
+              :title="auth.isAdmin ? undefined : LOGIN_DENIED"
               @click="logIn('')"
             />
             <label for="ts-auth-key" class="text-ink-muted">or with an auth key</label>
@@ -285,13 +289,16 @@ const removalWord = computed(() => {
               class="input w-48 font-mono max-sm:w-full"
               autocomplete="off"
               spellcheck="false"
+              :disabled="!auth.isAdmin"
+              :title="auth.isAdmin ? undefined : LOGIN_DENIED"
             />
             <ActionButton
               type="submit"
               label="Log in with key"
               busy-label="Logging in…"
               :busy="via === 'key'"
-              :disabled="!authKey || login.busy.value"
+              :disabled="!auth.isAdmin || !authKey || login.busy.value"
+              :title="auth.isAdmin ? undefined : LOGIN_DENIED"
             />
           </form>
           <p class="text-ink-muted">A key is used once and not kept.</p>

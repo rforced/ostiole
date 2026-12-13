@@ -202,6 +202,22 @@ describe('TailscaleStatus', () => {
     expect(wrapper.find<HTMLInputElement>('#ts-auth-key').element.value).toBe('')
   })
 
+  it('leaves the login to an administrator', async () => {
+    useAuthStore().user = { username: 'ops', role: 'operator' } as Session
+    const both = config({ interfaces: [node()] })
+    const wrapper = await strip(status({ state: 'NeedsLogin' }), { draft: both, saved: both })
+    const denied = 'Only an admin can log the router in.'
+    for (const label of ['Log in', 'Log in with key']) {
+      const b = must(wrapper.findAll('button').find((x) => x.text() === label))
+      expect(b.attributes('disabled'), label).toBeDefined()
+      expect(b.attributes('title'), label).toBe(denied)
+    }
+    const key = wrapper.get('#ts-auth-key')
+    expect(key.attributes('disabled')).toBeDefined()
+    expect(key.attributes('title')).toBe(denied)
+    expect(api.tailscale.login).not.toHaveBeenCalled()
+  })
+
   it('logs out through the confirmation', async () => {
     const both = config({ interfaces: [node()] })
     const wrapper = await strip(status({ dnsName: 'fw.tail1.ts.net.' }), {

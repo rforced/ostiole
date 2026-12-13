@@ -332,6 +332,31 @@ func waitFor(t *testing.T, cond func() bool, msg string) {
 	t.Error(msg)
 }
 
+// A login joins the router to a tailnet of the caller's choosing, so it is the
+// administrator's, like a logout.
+func TestTailscaleLoginIsAdminOnly(t *testing.T) {
+	t.Parallel()
+	cli := &tsCLI{
+		status: tsRunningStatus,
+		stream: `{"AuthURL":"https://login.tailscale.com/a/abc"}` + "\n",
+	}
+	srv, as := newTailscaleServer(t, tsUnit{installed: true, active: true}, cli, tailscaleConfig())
+	if err := as.CreateUser("hand", testPassword, auth.RoleOperator); err != nil {
+		t.Fatal(err)
+	}
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/auth/login",
+		credentials{Username: "hand", Password: testPassword}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("sign in as the operator: %d %s", resp.StatusCode, raw)
+	}
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/tailscale/login", map[string]string{"authKey": "tskey-x"})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("login as an operator: %d %s", resp.StatusCode, raw)
+	}
+	if _, ok := cli.ran("up"); ok {
+		t.Error("an operator's login reached tailscale up")
+	}
+}
+
 // Nothing to log in until the interface is in the saved configuration.
 func TestTailscaleLoginNeedsAnAppliedInterface(t *testing.T) {
 	t.Parallel()
