@@ -232,6 +232,37 @@ func TestTailscaleLoginOutlastsUpsOwnTimeout(t *testing.T) {
 	pushed(t, cli)
 }
 
+// BeginLogin can wait for the prefs lock behind a push or an apply. The login's
+// time starts once it has the lock, so up still gets all of its own.
+func TestTailscaleLoginTimeStartsOnceTheLockIsHad(t *testing.T) {
+	t.Parallel()
+	cli := &tsCLI{status: tsRunningStatus, stream: `{"AuthURL":"https://login.tailscale.com/a/abc"}` + "\n"}
+	rig := loginRig(t, cli)
+	lock, err := os.OpenFile(filepath.Join(rig.backend.Dir, "prefs.lock"), os.O_CREATE|os.O_RDONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		_ = lock.Close()
+	}()
+	rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
+	cli.mu.Lock()
+	ctx, at := cli.upCtx, cli.upAt
+	cli.mu.Unlock()
+	if ctx == nil {
+		t.Fatal("up was never run")
+	}
+	want := tailscale.UpTimeout + 15*time.Second - 200*time.Millisecond
+	if deadline, ok := ctx.Deadline(); !ok || deadline.Sub(at) < want {
+		t.Errorf("up had %v of the login's time left, want at least %v", deadline.Sub(at), want)
+	}
+	pushed(t, cli)
+}
+
 // Once Tailscale is off a login does not start, whatever the configuration
 // still says while the turn-off waits for its confirm.
 func TestTailscaleLoginNeedsTailscaleApplied(t *testing.T) {

@@ -78,6 +78,8 @@ type tsCLI struct {
 	mu    sync.Mutex
 	calls [][]string
 	upCtx context.Context
+	// upAt is when up was run.
+	upAt time.Time
 	// key is what the key file up was pointed at held when up started.
 	key string
 }
@@ -127,7 +129,7 @@ func (c *tsCLI) Run(_ context.Context, name string, args ...string) ([]byte, err
 func (c *tsCLI) Stream(ctx context.Context, name string, args ...string) (io.ReadCloser, func() error, error) {
 	c.note(name, args)
 	c.mu.Lock()
-	c.upCtx = ctx
+	c.upCtx, c.upAt = ctx, time.Now()
 	for _, arg := range args {
 		if path, ok := strings.CutPrefix(arg, "--auth-key=file:"); ok {
 			raw, _ := os.ReadFile(path)

@@ -222,17 +222,20 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 
 	// The login is the operator's, not the request's: a browser that gives
 	// up must not take the attempt with it. A turn-off ends it. The time runs
-	// past up's own, so a link nobody opened ends in up's words, not a kill.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), tailscale.UpTimeout+15*time.Second)
+	// past up's own, so a link nobody opened ends in up's words, not a kill,
+	// and starts once BeginLogin has the prefs lock, which it can wait for.
+	base, end := context.WithCancel(context.WithoutCancel(r.Context()))
 	var turnedOff atomic.Bool
-	exited, err := a.tailscale.BeginLogin(r.Context(), func() { turnedOff.Store(true); cancel() })
+	exited, err := a.tailscale.BeginLogin(r.Context(), func() { turnedOff.Store(true); end() })
 	if err != nil {
-		cancel()
+		end()
 		if errors.Is(err, services.ErrTailscaleOff) {
 			return &badRequest{errors.New("apply the Tailscale interface first")}
 		}
 		return err
 	}
+	ctx, stopTimer := context.WithTimeout(base, tailscale.UpTimeout+15*time.Second)
+	cancel := func() { stopTimer(); end() }
 	url, done, err := a.tsClient.Login(ctx, tailscale.UpArgs(settings, exitNode), settings.LoginServer, authKey, a.tailscale.Dir)
 	// A login a turn-off ended failed for that reason, whatever the kill said.
 	detail := func(why error) string {
