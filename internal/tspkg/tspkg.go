@@ -108,6 +108,8 @@ type Backend interface {
 	// Push makes the push an apply skipped, restart included, and says
 	// whether one was owed.
 	Push(ctx context.Context) (bool, error)
+	// Owed reports whether an apply left a push owed, from its word alone.
+	Owed() bool
 	// OrderInstall writes an install order by hand. The caller holds the
 	// store's lock.
 	OrderInstall(by string) error
@@ -539,14 +541,14 @@ func (r *Runner) act(ctx context.Context) error {
 // not read a job unit, now that no job runs, and says whether it tried. That
 // covers the start of a stopped daemon too, so nothing else is done this
 // pass. A failure is tried again, a little later each time, and a pass that
-// comes before then does nothing else either: a start would make the same
-// push without the wait.
+// comes before then does nothing else either while the push is still owed: a
+// start would make the same push without the wait.
 func (r *Runner) pushOwed(ctx context.Context) bool {
 	r.mu.Lock()
 	held := r.now().Before(r.pushAt)
 	r.mu.Unlock()
 	if held {
-		return true
+		return r.Backend.Owed()
 	}
 	sctx, cancel := context.WithTimeout(ctx, startTimeout)
 	defer cancel()
@@ -566,11 +568,12 @@ func (r *Runner) pushOwed(ctx context.Context) bool {
 }
 
 // wantStart has the next pass start tailscaled if it is on, here and not
-// running. A start that failed before is forgotten.
+// running. A start or a push that failed before is forgotten.
 func (r *Runner) wantStart() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.startDue, r.startAt, r.startFails = true, time.Time{}, 0
+	r.pushAt, r.pushFails = time.Time{}, 0
 }
 
 // startBackoff is how long after its nth failure Start waits: ten seconds,
@@ -794,6 +797,7 @@ func (r *Runner) finish(run *running, out string, jerr error) {
 		}
 	}
 	r.startDue, r.startAt, r.startFails = true, time.Time{}, 0
+	r.pushAt, r.pushFails = time.Time{}, 0
 	r.mu.Unlock()
 	r.record(run, why)
 	r.mu.Lock()
@@ -871,9 +875,10 @@ func (r *Runner) record(run *running, why string) {
 	r.Audit.Add(audit.Event{Action: action, Target: run.by, Detail: detail})
 }
 
-// Retry clears the backoff and wakes the loop. On a router whose package went
-// missing it first writes an install order in the administrator's name, and
-// says so. ErrNotIdle while an apply is pending or unfinished.
+// Retry clears the backoffs of the jobs, the start and the push, and wakes the
+// loop. On a router whose package went missing it first writes an install
+// order in the administrator's name, and says so. ErrNotIdle while an apply is
+// pending or unfinished.
 func (r *Runner) Retry(by string) (ordered bool, err error) {
 	r.init()
 	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
@@ -884,6 +889,8 @@ func (r *Runner) Retry(by string) (ordered bool, err error) {
 			// A unit a start may have queued is still that order's run.
 			*h = hold{queued: h.queued}
 		}
+		r.startAt, r.startFails = time.Time{}, 0
+		r.pushAt, r.pushFails = time.Time{}, 0
 		r.mu.Unlock()
 		orders, err := services.LoadTailscaleOrders(r.dir())
 		if err != nil {

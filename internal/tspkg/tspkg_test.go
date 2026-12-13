@@ -162,6 +162,12 @@ func (b *fakeBackend) Push(context.Context) (bool, error) {
 	return true, nil
 }
 
+func (b *fakeBackend) Owed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.owed
+}
+
 func (b *fakeBackend) OrderInstall(by string) error {
 	b.mu.Lock()
 	b.ordered = append(b.ordered, by)
@@ -1090,6 +1096,52 @@ func TestAPushOwedIsMadeByAPassWithNoJobAtWork(t *testing.T) {
 			t.Errorf("Push asked %d times and Start %d times inside the wait, want the one push", n, starts)
 		}
 	})
+	t.Run("its wait holds back nothing once the push is not owed", func(t *testing.T) {
+		t.Parallel()
+		g := newRig(t)
+		owe(g)
+		g.be.with(func() { g.be.active, g.be.pushErr = false, errors.New("tailscale set: no daemon") })
+		g.r.init()
+		g.r.wantStart()
+		g.pass()
+		// An apply pushed, or a turn-off took the word away.
+		g.be.with(func() { g.be.owed = false })
+		g.pass()
+		g.be.mu.Lock()
+		starts := g.be.starts
+		g.be.mu.Unlock()
+		if n := pushes(g); n != 1 || starts != 1 {
+			t.Errorf("Push asked %d times and Start %d times, want the start once nothing is owed", n, starts)
+		}
+	})
+	for _, how := range []string{"a finished job", "a wanted start", "a Retry"} {
+		t.Run("its wait ends with "+how, func(t *testing.T) {
+			t.Parallel()
+			g := newRig(t)
+			owe(g)
+			g.be.with(func() { g.be.pushErr = errors.New("tailscale set: no daemon") })
+			g.pass()
+			switch how {
+			case "a finished job":
+				job := newJob()
+				g.jobs.attach[InstallUnit] = job
+				g.pass()
+				g.tracked(InstallUnit)
+				job.end("", nil)
+				g.ended(InstallUnit)
+			case "a wanted start":
+				g.r.wantStart()
+			case "a Retry":
+				if _, err := g.r.Retry("carol"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			g.pass()
+			if n := pushes(g); n != 2 {
+				t.Errorf("Push was asked %d times, want it tried again at once", n)
+			}
+		})
+	}
 	t.Run("it stands in for the start of a stopped daemon", func(t *testing.T) {
 		t.Parallel()
 		g := newRig(t)
@@ -1126,7 +1178,7 @@ func TestAPassPushesWhatASkippedApplyLeftWithItsRestart(t *testing.T) {
 	if err := ts.Apply(g.ctx, files); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(g.dir, "push-owed")); err != nil {
+	if _, err := os.Stat(filepath.Join(g.dir, "push-owed")); err != nil || !ts.Owed() {
 		t.Fatalf("the skipped apply left no word: %v", err)
 	}
 	if slices.Contains(cmd.log(), "restart") {
@@ -1137,7 +1189,7 @@ func TestAPassPushesWhatASkippedApplyLeftWithItsRestart(t *testing.T) {
 	if !slices.Contains(cmd.log(), "restart") {
 		t.Errorf("the pass did not restart the daemon: %v", cmd.log())
 	}
-	if _, err := os.Stat(filepath.Join(g.dir, "push-owed")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(g.dir, "push-owed")); !errors.Is(err, os.ErrNotExist) || ts.Owed() {
 		t.Errorf("the word is still there: %v", err)
 	}
 	if set.n != 1 {
@@ -1582,6 +1634,17 @@ func TestAFailedStartIsTriedAgainWhileTailscaleIsOnAndNotRunning(t *testing.T) {
 	g.be.with(func() { g.be.applied = true })
 	g.pass()
 	starts(5, "after Tailscale was turned off")
+
+	g.r.wantStart()
+	g.pass()
+	starts(6, "a fourth want")
+	g.pass()
+	starts(6, "inside its backoff")
+	if _, err := g.r.Retry("carol"); err != nil {
+		t.Fatal(err)
+	}
+	g.pass()
+	starts(7, "after a Retry")
 }
 
 func TestTheRepositoryJobComesFromTheHostAndLeavesTheState(t *testing.T) {

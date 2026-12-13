@@ -242,6 +242,12 @@ func (t *Tailscale) pushOwed() (owed, restart bool) {
 	return true, strings.TrimSpace(string(raw)) == "restart"
 }
 
+// Owed reports whether an apply left a push owed, from its word alone.
+func (t *Tailscale) Owed() bool {
+	owed, _ := t.pushOwed()
+	return owed
+}
+
 func (t *Tailscale) restartOwed() bool {
 	_, restart := t.pushOwed()
 	return restart
