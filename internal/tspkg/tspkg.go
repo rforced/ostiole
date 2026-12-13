@@ -533,13 +533,15 @@ func (r *Runner) act(ctx context.Context) error {
 // pushOwed has the backend make the push an apply skipped because it could
 // not read a job unit, now that no job runs, and says whether it tried. That
 // covers the start of a stopped daemon too, so nothing else is done this
-// pass. A failure is tried again, a little later each time.
+// pass. A failure is tried again, a little later each time, and a pass that
+// comes before then does nothing else either: a start would make the same
+// push without the wait.
 func (r *Runner) pushOwed(ctx context.Context) bool {
 	r.mu.Lock()
 	held := r.now().Before(r.pushAt)
 	r.mu.Unlock()
 	if held {
-		return false
+		return true
 	}
 	sctx, cancel := context.WithTimeout(ctx, startTimeout)
 	defer cancel()

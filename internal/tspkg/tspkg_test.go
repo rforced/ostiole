@@ -1074,6 +1074,22 @@ func TestAPushOwedIsMadeByAPassWithNoJobAtWork(t *testing.T) {
 			t.Error("the push was not made once it could be")
 		}
 	})
+	t.Run("its wait holds back the start of a stopped daemon", func(t *testing.T) {
+		t.Parallel()
+		g := newRig(t)
+		owe(g)
+		g.be.with(func() { g.be.active, g.be.pushErr = false, errors.New("tailscale set: no daemon") })
+		g.r.init()
+		g.r.wantStart()
+		g.pass()
+		g.pass()
+		g.be.mu.Lock()
+		starts := g.be.starts
+		g.be.mu.Unlock()
+		if n := pushes(g); n != 1 || starts != 0 {
+			t.Errorf("Push asked %d times and Start %d times inside the wait, want the one push", n, starts)
+		}
+	})
 	t.Run("it stands in for the start of a stopped daemon", func(t *testing.T) {
 		t.Parallel()
 		g := newRig(t)
