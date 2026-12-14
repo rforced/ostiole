@@ -85,11 +85,11 @@ func TestRunningManagersAreTheOnesNotKnownToBeStopped(t *testing.T) {
 		"dhcpcd.service":         "failed",
 		"connman.service":        "refreshing",
 	}
-	got := RunningManagers(t.Context(), states, []string{"NetworkManager", "dhcpcd", "connman", "ifupdown"})
+	got := RunningManagers(t.Context(), states, []string{"NetworkManager", "dhcpcd", "connman", "networking"})
 	if want := []string{"NetworkManager", "connman"}; !slices.Equal(got, want) {
 		t.Errorf("RunningManagers = %v, want %v", got, want)
 	}
-	if got := RunningManagers(t.Context(), silentManager{unitStates{}, "ifupdown.service"}, []string{"ifupdown"}); !slices.Equal(got, []string{"ifupdown"}) {
+	if got := RunningManagers(t.Context(), silentManager{unitStates{}, "networking.service"}, []string{"networking"}); !slices.Equal(got, []string{"networking"}) {
 		t.Errorf("a manager with no answer = %v, want it counted as running", got)
 	}
 	if got := RunningManagers(t.Context(), states, nil); len(got) != 0 {

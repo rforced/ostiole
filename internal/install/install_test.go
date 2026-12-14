@@ -769,11 +769,11 @@ func TestNetworkRevertKeepsNetworkdWhenTheOldManagerIsGone(t *testing.T) {
 }
 
 func TestRestorableChecksMaskedUnitsOnDisk(t *testing.T) {
-	saved := systemUnitDirs
-	t.Cleanup(func() { systemUnitDirs = saved })
+	saved := SystemUnitDirs
+	t.Cleanup(func() { SystemUnitDirs = saved })
 
 	t.Run("unmasked unit counts", func(t *testing.T) {
-		systemUnitDirs = []string{t.TempDir()}
+		SystemUnitDirs = []string{t.TempDir()}
 		sc := &fakeSystemctl{enabled: map[string]string{"NetworkManager.service": "enabled"}}
 		if got := Restorable(t.Context(), sc, []string{"NetworkManager"}); !slices.Equal(got, []string{"NetworkManager"}) {
 			t.Errorf("Restorable = %v, want [NetworkManager]", got)
@@ -783,7 +783,7 @@ func TestRestorableChecksMaskedUnitsOnDisk(t *testing.T) {
 	t.Run("masked with a regular unit file in a vendor dir counts", func(t *testing.T) {
 		vendorDir := t.TempDir()
 		etcDir := t.TempDir()
-		systemUnitDirs = []string{vendorDir, etcDir}
+		SystemUnitDirs = []string{vendorDir, etcDir}
 		if err := os.WriteFile(filepath.Join(vendorDir, "NetworkManager.service"), []byte("[Unit]\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -797,7 +797,7 @@ func TestRestorableChecksMaskedUnitsOnDisk(t *testing.T) {
 	})
 
 	t.Run("masked with no unit file anywhere does not count", func(t *testing.T) {
-		systemUnitDirs = []string{t.TempDir(), t.TempDir()}
+		SystemUnitDirs = []string{t.TempDir(), t.TempDir()}
 		sc := &fakeSystemctl{enabled: map[string]string{"NetworkManager.service": "masked"}}
 		if got := Restorable(t.Context(), sc, []string{"NetworkManager"}); len(got) != 0 {
 			t.Errorf("Restorable = %v, want empty", got)
@@ -807,7 +807,7 @@ func TestRestorableChecksMaskedUnitsOnDisk(t *testing.T) {
 	t.Run("masked with only a /dev/null link does not count", func(t *testing.T) {
 		vendorDir := t.TempDir()
 		etcDir := t.TempDir()
-		systemUnitDirs = []string{vendorDir, etcDir}
+		SystemUnitDirs = []string{vendorDir, etcDir}
 		if err := os.Symlink("/dev/null", filepath.Join(etcDir, "NetworkManager.service")); err != nil {
 			t.Fatal(err)
 		}
@@ -819,7 +819,7 @@ func TestRestorableChecksMaskedUnitsOnDisk(t *testing.T) {
 
 	t.Run("cat failure does not count", func(t *testing.T) {
 		vendorDir := t.TempDir()
-		systemUnitDirs = []string{vendorDir}
+		SystemUnitDirs = []string{vendorDir}
 		if err := os.WriteFile(filepath.Join(vendorDir, "NetworkManager.service"), []byte("[Unit]\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -1307,5 +1307,707 @@ func TestUninstallMovesConfirmedWithConfig(t *testing.T) {
 		if _, err := os.Stat(orig + ".bak"); err != nil {
 			t.Errorf("%s.bak missing after uninstall: %v", name, err)
 		}
+	}
+}
+
+func tempNetworkingUnit(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "networking.service"), []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	saved := SystemUnitDirs
+	SystemUnitDirs = []string{dir}
+	t.Cleanup(func() { SystemUnitDirs = saved })
+}
+
+func tempIfupStateFile(t *testing.T, content string) {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "ifstate")
+	if content != "" {
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := IfupStateFile
+	IfupStateFile = p
+	t.Cleanup(func() { IfupStateFile = saved })
+}
+
+func tempIfupInterfaces(t *testing.T, files map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	for rel, body := range files {
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mainFile := filepath.Join(root, "interfaces")
+	saved := IfupInterfacesFile
+	IfupInterfacesFile = mainFile
+	t.Cleanup(func() { IfupInterfacesFile = saved })
+	return mainFile
+}
+
+func tempIfupdown2Dir(t *testing.T, present bool) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "ifupdown2")
+	if present {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := Ifupdown2Dir
+	Ifupdown2Dir = dir
+	t.Cleanup(func() { Ifupdown2Dir = saved })
+}
+
+func TestIfupdownInterfacesParser(t *testing.T) {
+	t.Run("missing root file is not a manager", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "interfaces")
+		cfg := readIfupInterfaces(p)
+		if cfg.hasLinks() || cfg.uncertain {
+			t.Errorf("cfg = %+v, want empty non-uncertain", cfg)
+		}
+	})
+
+	t.Run("lo only is not a manager", func(t *testing.T) {
+		p := tempIfupInterfaces(t, map[string]string{
+			"interfaces": "# loopback only\nauto lo\niface lo inet loopback\nsource interfaces.d/*\n",
+		})
+		cfg := readIfupInterfaces(p)
+		if cfg.hasLinks() || cfg.uncertain {
+			t.Errorf("cfg = %+v, want no non-lo links", cfg)
+		}
+	})
+
+	t.Run("stanzas aliases comments and line continuations", func(t *testing.T) {
+		p := tempIfupInterfaces(t, map[string]string{
+			"interfaces": "# comment \\\n" +
+				"auto lo dum0 \\\n" +
+				"  dum1\n" +
+				"allow-auto wan0\n" +
+				"allow-hotplug vc lan0:0\n" +
+				"allow-ovs br0\n" +
+				"iface opt0 inet static\n" +
+				"  address 192.0.2.10/24\n",
+		})
+		cfg := readIfupInterfaces(p)
+		if cfg.uncertain || !cfg.hasOther {
+			t.Errorf("cfg = %+v, want uncertain=false hasOther=true", cfg)
+		}
+		wantUp := []string{"dum0", "dum1", "wan0", "vc", "lan0"}
+		if !slices.Equal(cfg.up, wantUp) {
+			t.Errorf("up = %v, want %v", cfg.up, wantUp)
+		}
+		wantHotplug := []string{"vc", "lan0"}
+		if !slices.Equal(cfg.hotplug, wantHotplug) {
+			t.Errorf("hotplug = %v, want %v", cfg.hotplug, wantHotplug)
+		}
+	})
+
+	t.Run("iface-only and other allow classes count as links without entering flush list", func(t *testing.T) {
+		p := tempIfupInterfaces(t, map[string]string{
+			"interfaces": "allow-ovs br0\niface opt0 inet manual\n",
+		})
+		cfg := readIfupInterfaces(p)
+		if !cfg.hasLinks() || !cfg.hasOther || len(cfg.up) != 0 || cfg.uncertain {
+			t.Errorf("cfg = %+v, want hasLinks=true hasOther=true up=[] uncertain=false", cfg)
+		}
+	})
+
+	t.Run("source glob source-dir prefix wildcard dirs and run-parts filtering", func(t *testing.T) {
+		p := tempIfupInterfaces(t, map[string]string{
+			"interfaces":          "source interfaces.d/*\nsource empty.d/*\nsource-dir dirs.d\nsource-directory conf.d/*\n",
+			"interfaces.d/10-lan": "auto dum0\n",
+			"dirs.d/20-wan":       "allow-hotplug vc\n",
+			"dirs.d/skip.bak":     "auto bad0\n",
+			"dirs.d/.hidden":      "auto bad1\n",
+			"conf.d/sub1/30-dmz":  "auto dum1\n",
+			"conf.d/readme":       "auto bad2\n",
+		})
+		cfg := readIfupInterfaces(p)
+		if cfg.uncertain {
+			t.Errorf("unexpected uncertain: %+v", cfg)
+		}
+		if want := []string{"dum0", "vc", "dum1"}; !slices.Equal(cfg.up, want) {
+			t.Errorf("up = %v, want %v", cfg.up, want)
+		}
+		if want := []string{"vc"}; !slices.Equal(cfg.hotplug, want) {
+			t.Errorf("hotplug = %v, want %v", cfg.hotplug, want)
+		}
+	})
+
+	t.Run("shell expansions in source and source-dir paths mark uncertain", func(t *testing.T) {
+		for _, line := range []string{
+			"source $IFUP_DIR/lan\n",
+			"source-dir ~/ifaces.d\n",
+			"source interfaces.d/{a,b}\n",
+		} {
+			p := tempIfupInterfaces(t, map[string]string{"interfaces": line})
+			cfg := readIfupInterfaces(p)
+			if !cfg.uncertain || !cfg.hasLinks() {
+				t.Errorf("%q -> cfg = %+v, want uncertain=true", line, cfg)
+			}
+		}
+	})
+
+	t.Run("include cycle terminates cleanly", func(t *testing.T) {
+		p := tempIfupInterfaces(t, map[string]string{
+			"interfaces": "source b.cfg\nauto dum0\n",
+			"b.cfg":      "source interfaces\nallow-hotplug dum1\n",
+		})
+		cfg := readIfupInterfaces(p)
+		if cfg.uncertain || !slices.Equal(cfg.up, []string{"dum1", "dum0"}) {
+			t.Errorf("cfg = %+v", cfg)
+		}
+	})
+
+	t.Run("depth limit marks uncertain", func(t *testing.T) {
+		files := map[string]string{}
+		for i := range ifupMaxDepth + 2 {
+			name := "f" + string(rune('a'+i))
+			if i == 0 {
+				name = "interfaces"
+			}
+			next := "f" + string(rune('a'+i+1))
+			files[name] = "source " + next + "\n"
+		}
+		p := tempIfupInterfaces(t, files)
+		cfg := readIfupInterfaces(p)
+		if !cfg.uncertain || !cfg.hasLinks() {
+			t.Errorf("cfg = %+v, want uncertain=true", cfg)
+		}
+	})
+
+	t.Run("unreadable file marks uncertain", func(t *testing.T) {
+		dirPath := filepath.Join(t.TempDir(), "interfaces")
+		if err := os.MkdirAll(dirPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg := readIfupInterfaces(dirPath)
+		if !cfg.uncertain || !cfg.hasLinks() {
+			t.Errorf("cfg = %+v, want uncertain=true", cfg)
+		}
+	})
+
+	t.Run("mapping and glob or unsafe tokens mark uncertain without recording raw names", func(t *testing.T) {
+		p := tempIfupInterfaces(t, map[string]string{
+			"interfaces": "mapping eth*\nauto eth[0-3] -bad dum0\n",
+		})
+		cfg := readIfupInterfaces(p)
+		if !cfg.uncertain || !cfg.hasLinks() {
+			t.Errorf("cfg = %+v, want uncertain=true", cfg)
+		}
+		if !slices.Equal(cfg.up, []string{"dum0"}) {
+			t.Errorf("up = %v, want [dum0]", cfg.up)
+		}
+	})
+}
+
+func TestNetworkTakeoverTargetsIfupdown(t *testing.T) {
+	t.Run("detects networking when interfaces configures a non-lo link", func(t *testing.T) {
+		tempIfupInterfaces(t, map[string]string{
+			"interfaces": "auto lo dum0\niface dum0 inet static\n  address 192.0.2.10/24\n",
+		})
+		sc := &fakeSystemctl{
+			enabled: map[string]string{
+				"networking.service":           "enabled",
+				"ifupdown-wait-online.service": "disabled",
+			},
+			active: map[string]string{
+				"networking.service":           "active",
+				"ifupdown-wait-online.service": "inactive",
+			},
+		}
+		comp, err := Competitors(t.Context(), sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(comp) != 1 || comp[0].Name != IfupManager || comp[0].Kind != "network" {
+			t.Errorf("Competitors = %+v, want networking", comp)
+		}
+		if got := NetworkTakeoverTargets(t.Context(), sc); !slices.Equal(got, []string{IfupManager}) {
+			t.Errorf("NetworkTakeoverTargets = %v, want [networking]", got)
+		}
+	})
+
+	t.Run("includes enabled ifupdown-wait-online beside a non-lo link", func(t *testing.T) {
+		tempIfupInterfaces(t, map[string]string{
+			"interfaces": "allow-hotplug vc\niface vc inet dhcp\n",
+		})
+		sc := &fakeSystemctl{
+			enabled: map[string]string{
+				"networking.service":           "enabled",
+				"ifupdown-wait-online.service": "enabled",
+			},
+			active: map[string]string{"networking.service": "active"},
+		}
+		want := []string{IfupManager, ifupWaitOnline}
+		if got := NetworkTakeoverTargets(t.Context(), sc); !slices.Equal(got, want) {
+			t.Errorf("NetworkTakeoverTargets = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("skips networking and wait-online when interfaces is lo-only or missing", func(t *testing.T) {
+		sc := &fakeSystemctl{
+			enabled: map[string]string{
+				"networking.service":           "enabled",
+				"ifupdown-wait-online.service": "enabled",
+			},
+			active: map[string]string{"networking.service": "active"},
+		}
+		tempIfupInterfaces(t, map[string]string{
+			"interfaces": "auto lo\niface lo inet loopback\n",
+		})
+		if got := NetworkTakeoverTargets(t.Context(), sc); len(got) != 0 {
+			t.Errorf("lo-only targets = %v, want empty", got)
+		}
+		tempIfupInterfaces(t, nil)
+		if got := NetworkTakeoverTargets(t.Context(), sc); len(got) != 0 {
+			t.Errorf("missing-file targets = %v, want empty", got)
+		}
+	})
+
+	t.Run("treats unparseable interfaces conservatively as a target", func(t *testing.T) {
+		tempIfupInterfaces(t, map[string]string{
+			"interfaces": "mapping eth*\n",
+		})
+		sc := &fakeSystemctl{
+			enabled: map[string]string{"networking.service": "enabled"},
+			active:  map[string]string{"networking.service": "active"},
+		}
+		if got := NetworkTakeoverTargets(t.Context(), sc); !slices.Equal(got, []string{IfupManager}) {
+			t.Errorf("NetworkTakeoverTargets = %v, want [networking]", got)
+		}
+	})
+}
+
+func TestNetworkTakeoverIfupdownMasksTemplate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("masks template beside networking without stop", func(t *testing.T) {
+		t.Parallel()
+		sc := &fakeSystemctl{
+			enabled: map[string]string{ifupTemplate: "static"},
+		}
+		if err := NetworkTakeover(t.Context(), sc, []string{IfupManager}, slog.New(slog.DiscardHandler)); err != nil {
+			t.Fatal(err)
+		}
+		want := [][]string{
+			{"mask", "--now", "networking.service"},
+			{"disable", "networking.service"},
+			{"list-unit-files", "--no-legend", "--plain", ifupTemplate},
+			{"mask", "--now", ifupTemplate},
+			{"enable", "--now", NetworkdSocket, NetworkdUnit},
+		}
+		if !slices.EqualFunc(sc.calls, want, slices.Equal) {
+			t.Errorf("calls = %v, want %v", sc.calls, want)
+		}
+		if sc.has("stop", "networking.service") || sc.has("disable", ifupTemplate) {
+			t.Errorf("unexpected stop or template disable in %v", sc.calls)
+		}
+	})
+
+	t.Run("skips template when absent", func(t *testing.T) {
+		t.Parallel()
+		sc := &fakeSystemctl{}
+		if err := NetworkTakeover(t.Context(), sc, []string{IfupManager}, slog.New(slog.DiscardHandler)); err != nil {
+			t.Fatal(err)
+		}
+		if sc.has("mask", "--now", ifupTemplate) {
+			t.Errorf("masked absent template: %v", sc.calls)
+		}
+		if !sc.has("enable", "--now", NetworkdSocket, NetworkdUnit) {
+			t.Errorf("networkd was not started: %v", sc.calls)
+		}
+	})
+
+	t.Run("warns and starts networkd when template probe or mask fails", func(t *testing.T) {
+		t.Parallel()
+		for _, c := range []struct {
+			name    string
+			enabled map[string]string
+			fail    map[string]error
+			wantLog string
+		}{
+			{
+				name:    "probe failure",
+				fail:    map[string]error{"list-unit-files --no-legend --plain ifup@.service": errors.New("dbus error")},
+				wantLog: "could not check for ifup@.service",
+			},
+			{
+				name:    "mask failure",
+				enabled: map[string]string{ifupTemplate: "static"},
+				fail:    map[string]error{"mask --now ifup@.service": errors.New("mask failed")},
+				wantLog: "could not mask ifup@.service",
+			},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				t.Parallel()
+				sc := &fakeSystemctl{enabled: c.enabled, fail: c.fail}
+				var logged strings.Builder
+				err := NetworkTakeover(t.Context(), sc, []string{IfupManager}, slog.New(slog.NewTextHandler(&logged, nil)))
+				if err != nil {
+					t.Fatalf("NetworkTakeover returned error: %v", err)
+				}
+				if !sc.has("enable", "--now", NetworkdSocket, NetworkdUnit) {
+					t.Errorf("networkd was not started: %v", sc.calls)
+				}
+				if !strings.Contains(logged.String(), c.wantLog) {
+					t.Errorf("log = %q, want %q", logged.String(), c.wantLog)
+				}
+			})
+		}
+	})
+}
+
+func TestIfupdownAutoRevertibleAndManualCommand(t *testing.T) {
+	t.Run("auto-revertible check", func(t *testing.T) {
+		tempIfupdown2Dir(t, false)
+		tempIfupStateFile(t, "lo=lo\ndum0=dum0\n")
+		if !IfupdownCanAutoRevert() {
+			t.Error("expected plain ifupdown with dum0 in ifstate to be auto-revertible")
+		}
+		if got := AutoRevertible([]string{IfupManager}); !slices.Equal(got, []string{IfupManager}) {
+			t.Errorf("AutoRevertible = %v, want [networking]", got)
+		}
+
+		tempIfupStateFile(t, "lo=lo\n")
+		if IfupdownCanAutoRevert() {
+			t.Error("lo-only ifstate must not be auto-revertible")
+		}
+		if got := AutoRevertible([]string{IfupManager, ifupWaitOnline}); len(got) != 0 {
+			t.Errorf("AutoRevertible(lo-only) = %v, want empty", got)
+		}
+
+		tempIfupStateFile(t, "")
+		if IfupdownCanAutoRevert() {
+			t.Error("missing ifstate must not be auto-revertible")
+		}
+		if got := AutoRevertible([]string{"NetworkManager", IfupManager}); !slices.Equal(got, []string{"NetworkManager"}) {
+			t.Errorf("AutoRevertible(mixed) = %v, want [NetworkManager]", got)
+		}
+
+		tempIfupStateFile(t, "lo=lo\ndum0=dum0\n")
+		tempIfupdown2Dir(t, true)
+		if IfupdownCanAutoRevert() {
+			t.Error("ifupdown2 must not be auto-revertible even with an ifstate file")
+		}
+	})
+
+	t.Run("manual command with static and hotplug links", func(t *testing.T) {
+		tempIfupdown2Dir(t, false)
+		tempIfupInterfaces(t, map[string]string{
+			"interfaces": "auto lo dum0 eth0:0\nallow-hotplug dum1 vc\nallow-ovs br0\niface opt0 inet static\nauto eth[0-3]\n",
+		})
+		cmd := IfupdownManualRevertCommand([]string{IfupManager, ifupWaitOnline})
+		for _, want := range []string{
+			"systemd-run --unit=ifupdown-restore --collect /bin/sh -c '",
+			"systemctl disable --now systemd-networkd.socket systemd-networkd.service",
+			"ip addr flush dev dum0 scope global",
+			"ip -4 route flush dev dum0",
+			"ip addr flush dev eth0 scope global",
+			"ip addr flush dev dum1 scope global",
+			"ip addr flush dev vc scope global",
+			"systemctl unmask networking.service ifup@.service ifupdown-wait-online.service",
+			"mkdir -p /run/network && touch /run/network/restart-hotplug",
+			"systemctl enable --now networking.service",
+			"systemctl enable ifupdown-wait-online.service",
+		} {
+			if !strings.Contains(cmd, want) {
+				t.Errorf("cmd = %q, missing %q", cmd, want)
+			}
+		}
+		if strings.Index(cmd, "restart-hotplug") > strings.Index(cmd, "systemctl enable --now networking.service") {
+			t.Errorf("restart-hotplug must come before enable --now networking.service: %q", cmd)
+		}
+		for _, forbidden := range []string{"ifup -a --allow=hotplug", "eth[0-3]", "dev lo", "dev br0", "dev opt0"} {
+			if strings.Contains(cmd, forbidden) {
+				t.Errorf("cmd unexpectedly contained %q: %q", forbidden, cmd)
+			}
+		}
+		notice := IfupdownManualRevertNotice([]string{IfupManager})
+		if !strings.Contains(notice, "drops your SSH session") || !strings.Contains(notice, "could not be parsed") {
+			t.Errorf("notice = %q, want SSH drop warning and partial-parse note", notice)
+		}
+	})
+
+	t.Run("manual command omits hotplug marker for static-only and ifupdown2", func(t *testing.T) {
+		tempIfupdown2Dir(t, false)
+		tempIfupInterfaces(t, map[string]string{
+			"interfaces": "auto dum0\niface dum0 inet static\n",
+		})
+		if cmd := IfupdownManualRevertCommand([]string{IfupManager}); strings.Contains(cmd, "restart-hotplug") || strings.Contains(cmd, "ifup -a --allow=hotplug") {
+			t.Errorf("static-only cmd included hotplug step: %q", cmd)
+		}
+
+		tempIfupdown2Dir(t, true)
+		tempIfupInterfaces(t, map[string]string{
+			"interfaces": "allow-hotplug dum1\n",
+		})
+		if cmd := IfupdownManualRevertCommand([]string{IfupManager}); strings.Contains(cmd, "restart-hotplug") || strings.Contains(cmd, "ifup -a --allow=hotplug") {
+			t.Errorf("ifupdown2 cmd included hotplug step: %q", cmd)
+		}
+	})
+
+	t.Run("manual notice falls back when no interface names are readable", func(t *testing.T) {
+		tempIfupdown2Dir(t, false)
+		tempIfupInterfaces(t, nil)
+		notice := IfupdownManualRevertNotice([]string{IfupManager})
+		if !strings.Contains(notice, "dev IFACE") || strings.Contains(notice, "<iface>") || !strings.Contains(notice, "could not read interface names") {
+			t.Errorf("notice = %q, want IFACE fallback template", notice)
+		}
+	})
+}
+
+func TestNetworkRevertIfupdownSameBootRestartsAndUnmasksTemplate(t *testing.T) {
+	tempNetworkingUnit(t)
+	tempCloudInitDropIn(t)
+	tempIfupdown2Dir(t, false)
+	tempIfupStateFile(t, "lo=lo\ndum0=dum0\n")
+
+	t.Run("networking alone", func(t *testing.T) {
+		sc := &fakeSystemctl{
+			enabled: map[string]string{
+				"networking.service": "masked",
+				ifupTemplate:         "masked",
+			},
+			active: map[string]string{"networking.service": "inactive"},
+		}
+		sweeper := &fakeRoutes{}
+		if err := NetworkRevert(t.Context(), sc, sweeper, []string{IfupManager}, slog.New(slog.DiscardHandler)); err != nil {
+			t.Fatal(err)
+		}
+		want := [][]string{
+			{"cat", "networking.service"},
+			{"list-unit-files", "--no-legend", "--plain", "networking.service"},
+			{"is-active", "networking.service"},
+			{"disable", "--now", NetworkdSocket, NetworkdUnit},
+			{"unmask", "networking.service"},
+			{"enable", "--now", "networking.service"},
+			{"restart", "networking.service"},
+			{"list-unit-files", "--no-legend", "--plain", ifupTemplate},
+			{"unmask", ifupTemplate},
+		}
+		if !slices.EqualFunc(sc.calls, want, slices.Equal) {
+			t.Errorf("calls = %v, want %v", sc.calls, want)
+		}
+		if !sweeper.swept {
+			t.Error("routes were not swept after same-boot ifupdown revert")
+		}
+	})
+
+	t.Run("with enabled ifupdown-wait-online", func(t *testing.T) {
+		sc := &fakeSystemctl{
+			enabled: map[string]string{
+				"networking.service":           "masked",
+				"ifupdown-wait-online.service": "enabled",
+				ifupTemplate:                   "masked",
+			},
+			active: map[string]string{"networking.service": "inactive"},
+		}
+		sweeper := &fakeRoutes{}
+		if err := NetworkRevert(t.Context(), sc, sweeper, []string{IfupManager, ifupWaitOnline}, slog.New(slog.DiscardHandler)); err != nil {
+			t.Fatal(err)
+		}
+		if !sc.has("enable", "ifupdown-wait-online.service") || sc.has("enable", "--now", "ifupdown-wait-online.service") {
+			t.Errorf("wait-online calls wrong: %v", sc.calls)
+		}
+	})
+}
+
+func TestNetworkRevertIfupdownSameBootRollsBackWhenRestartFails(t *testing.T) {
+	tempNetworkingUnit(t)
+	dropIn := tempCloudInitDropIn(t)
+	if err := os.WriteFile(dropIn, []byte("seeded\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tempIfupdown2Dir(t, false)
+	tempIfupStateFile(t, "lo=lo\ndum0=dum0\n")
+
+	sc := &fakeSystemctl{
+		enabled: map[string]string{
+			"networking.service": "masked",
+			ifupTemplate:         "masked",
+		},
+		active: map[string]string{"networking.service": "inactive"},
+		fail: map[string]error{
+			"restart networking.service": errors.New("ifup failed"),
+		},
+	}
+	sweeper := &fakeRoutes{}
+	err := NetworkRevert(t.Context(), sc, sweeper, []string{IfupManager}, slog.New(slog.DiscardHandler))
+	if err == nil || !strings.Contains(err.Error(), "restart networking.service") {
+		t.Fatalf("err = %v, want restart error", err)
+	}
+	if sc.has("unmask", ifupTemplate) {
+		t.Errorf("unmasked template despite failed restart: %v", sc.calls)
+	}
+	if !sc.has("mask", "--now", "networking.service") || !sc.has("enable", "--now", NetworkdSocket, NetworkdUnit) {
+		t.Errorf("rollback did not re-mask networking and restart networkd: %v", sc.calls)
+	}
+	if raw, err := os.ReadFile(dropIn); err != nil || !strings.Contains(string(raw), "Written by ostiole") {
+		t.Errorf("cloud-init drop-in not restored: %q, %v", raw, err)
+	}
+	if sweeper.swept {
+		t.Error("routes were swept after rollback")
+	}
+}
+
+func TestNetworkRevertIfupdownManualPathLeavesNetworkdAlone(t *testing.T) {
+	tempNetworkingUnit(t)
+	dropIn := tempCloudInitDropIn(t)
+	if err := os.WriteFile(dropIn, []byte("seeded\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tempIfupInterfaces(t, map[string]string{
+		"interfaces": "auto dum0\nallow-hotplug vc\n",
+	})
+
+	for _, c := range []struct {
+		name      string
+		ifstate   string
+		ifupdown2 bool
+	}{
+		{"missing ifstate", "", false},
+		{"lo-only ifstate", "lo=lo\n", false},
+		{"ifupdown2", "lo=lo\ndum0=dum0\n", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tempIfupStateFile(t, c.ifstate)
+			tempIfupdown2Dir(t, c.ifupdown2)
+			sc := &fakeSystemctl{
+				enabled: map[string]string{
+					"networking.service":           "masked",
+					"ifupdown-wait-online.service": "enabled",
+				},
+				active: map[string]string{"networking.service": "inactive"},
+			}
+			auto, manual := SplitManualRevert(t.Context(), sc, []string{IfupManager, ifupWaitOnline})
+			if len(auto) != 0 || !slices.Equal(manual, []string{IfupManager, ifupWaitOnline}) {
+				t.Fatalf("SplitManualRevert = (%v, %v)", auto, manual)
+			}
+			sweeper := &fakeRoutes{}
+			var logged strings.Builder
+			err := NetworkRevert(t.Context(), sc, sweeper, []string{IfupManager, ifupWaitOnline},
+				slog.New(slog.NewTextHandler(&logged, nil)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sc.has("disable", "--now", NetworkdSocket, NetworkdUnit) || sc.has("unmask", "networking.service") || sweeper.swept {
+				t.Errorf("touched networkd or unmasked networking on manual path: %v", sc.calls)
+			}
+			if _, err := os.Stat(dropIn); err != nil {
+				t.Errorf("cloud-init drop-in removed on manual path: %v", err)
+			}
+			if !strings.Contains(logged.String(), "systemd-run --unit=ifupdown-restore") {
+				t.Errorf("log = %q, want detached manual command", logged.String())
+			}
+		})
+	}
+
+	t.Run("mixed managers revert auto and keep networking masked", func(t *testing.T) {
+		tempIfupStateFile(t, "")
+		tempIfupdown2Dir(t, false)
+		sc := &fakeSystemctl{
+			enabled: map[string]string{
+				"NetworkManager.service": "enabled",
+				"networking.service":     "masked",
+			},
+			active: map[string]string{"networking.service": "inactive"},
+		}
+		sweeper := &fakeRoutes{}
+		if err := NetworkRevert(t.Context(), sc, sweeper, []string{"NetworkManager", IfupManager}, slog.New(slog.DiscardHandler)); err != nil {
+			t.Fatal(err)
+		}
+		if !sc.has("enable", "--now", "NetworkManager.service") || sc.has("unmask", "networking.service") || !sweeper.swept {
+			t.Errorf("calls = %v, swept = %v", sc.calls, sweeper.swept)
+		}
+	})
+}
+
+func TestNetworkRevertIfupdownAlreadyRestoredIsNoOp(t *testing.T) {
+	tempCloudInitDropIn(t)
+	tempIfupdown2Dir(t, false)
+	tempIfupStateFile(t, "")
+
+	for _, active := range []string{"active", "failed"} {
+		t.Run("enabled and "+active, func(t *testing.T) {
+			sc := &fakeSystemctl{
+				enabled: map[string]string{
+					"networking.service": "enabled",
+					ifupTemplate:         "masked",
+				},
+				active: map[string]string{"networking.service": active},
+			}
+			sweeper := &fakeRoutes{}
+			if err := NetworkRevert(t.Context(), sc, sweeper, []string{IfupManager}, slog.New(slog.DiscardHandler)); err != nil {
+				t.Fatal(err)
+			}
+			if sc.has("unmask", "networking.service") || sc.has("enable", "--now", "networking.service") || sc.has("restart", "networking.service") {
+				t.Errorf("touched already-restored networking.service: %v", sc.calls)
+			}
+			if sc.has("mask", "--now", "networking.service") || sc.has("enable", "--now", NetworkdSocket, NetworkdUnit) {
+				t.Errorf("rolled back already-restored networking.service: %v", sc.calls)
+			}
+			if !sc.has("unmask", ifupTemplate) {
+				t.Errorf("did not unmask still-masked template: %v", sc.calls)
+			}
+			if sweeper.swept {
+				t.Error("swept routes on already-restored no-op")
+			}
+		})
+	}
+}
+
+func TestNetworkRevertIfupdownUnmaskedInactiveIsNotRestored(t *testing.T) {
+	tempCloudInitDropIn(t)
+	tempIfupdown2Dir(t, false)
+	tempIfupInterfaces(t, map[string]string{
+		"interfaces": "auto dum0\n",
+	})
+
+	for _, active := range []string{"inactive", "activating"} {
+		t.Run("same boot with "+active+" takes Case A", func(t *testing.T) {
+			tempIfupStateFile(t, "lo=lo\ndum0=dum0\n")
+			sc := &fakeSystemctl{
+				enabled: map[string]string{
+					"networking.service": "enabled",
+					ifupTemplate:         "static",
+				},
+				active: map[string]string{"networking.service": active},
+			}
+			sweeper := &fakeRoutes{}
+			if err := NetworkRevert(t.Context(), sc, sweeper, []string{IfupManager}, slog.New(slog.DiscardHandler)); err != nil {
+				t.Fatal(err)
+			}
+			if !sc.has("enable", "--now", "networking.service") || !sc.has("restart", "networking.service") || !sweeper.swept {
+				t.Errorf("unmasked %s unit did not take Case A: calls=%v swept=%v", active, sc.calls, sweeper.swept)
+			}
+		})
+
+		t.Run("missing ifstate with "+active+" takes Case B", func(t *testing.T) {
+			tempIfupStateFile(t, "")
+			sc := &fakeSystemctl{
+				enabled: map[string]string{"networking.service": "enabled"},
+				active:  map[string]string{"networking.service": active},
+			}
+			auto, manual := SplitManualRevert(t.Context(), sc, []string{IfupManager})
+			if len(auto) != 0 || !slices.Equal(manual, []string{IfupManager}) {
+				t.Fatalf("SplitManualRevert = (%v, %v), want manual=[networking]", auto, manual)
+			}
+			sweeper := &fakeRoutes{}
+			if err := NetworkRevert(t.Context(), sc, sweeper, []string{IfupManager}, slog.New(slog.DiscardHandler)); err != nil {
+				t.Fatal(err)
+			}
+			if sc.has("disable", "--now", NetworkdSocket, NetworkdUnit) || sc.has("restart", "networking.service") || sweeper.swept {
+				t.Errorf("unmasked %s unit without ifstate touched networkd: %v", active, sc.calls)
+			}
+		})
 	}
 }

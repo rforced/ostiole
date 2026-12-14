@@ -574,7 +574,7 @@ func (s Service) Conflicts() bool {
 // disable them until its own network backend is in place on the host.
 var (
 	FirewallServices = []string{"firewalld", "ufw", "nftables", "iptables", "ip6tables", "netfilter-persistent", "shorewall", "shorewall6"}
-	NetworkServices  = []string{"NetworkManager", "netplan", "dhcpcd", "connman", "ifupdown"}
+	NetworkServices  = []string{"NetworkManager", "netplan", "dhcpcd", "connman", "networking"}
 )
 
 // CompetitorUnits are the units Competitors asks about.
@@ -1082,10 +1082,409 @@ func HasNetworkd(ctx context.Context, sc Systemctl) bool {
 	return err == nil
 }
 
+// IfupManager is the systemd service name Debian's ifupdown and ifupdown2 use.
+const IfupManager = "networking"
+
+const (
+	ifupTemplate     = "ifup@.service"
+	ifupWaitOnline   = "ifupdown-wait-online"
+	ifupMaxDepth     = 8
+	linuxIfaceMaxLen = 15
+)
+
+// IfupInterfacesFile is the ifupdown configuration file; swapped in tests.
+var IfupInterfacesFile = "/etc/network/interfaces"
+
+// IfupStateFile is plain ifupdown's runtime link state; swapped in tests.
+var IfupStateFile = "/run/network/ifstate"
+
+// Ifupdown2Dir is the directory ifupdown2 installs; swapped in tests.
+var Ifupdown2Dir = "/usr/share/ifupdown2"
+
+type ifupConfig struct {
+	up        []string
+	hotplug   []string
+	hasOther  bool
+	uncertain bool
+}
+
+func (c ifupConfig) hasLinks() bool {
+	return len(c.up) > 0 || c.hasOther || c.uncertain
+}
+
+func (c *ifupConfig) addUp(tok string, hotplug bool) {
+	base, _, _ := strings.Cut(tok, ":")
+	if base == "lo" {
+		return
+	}
+	if !isSafeIfaceName(base) {
+		c.uncertain = true
+		return
+	}
+	if !slices.Contains(c.up, base) {
+		c.up = append(c.up, base)
+	}
+	if hotplug && !slices.Contains(c.hotplug, base) {
+		c.hotplug = append(c.hotplug, base)
+	}
+}
+
+func (c *ifupConfig) addOther(tok string) {
+	base, _, _ := strings.Cut(tok, ":")
+	if base == "lo" {
+		return
+	}
+	if !isSafeIfaceName(base) {
+		c.uncertain = true
+		return
+	}
+	c.hasOther = true
+}
+
+func hasShellExpand(s string) bool {
+	return strings.ContainsAny(s, "$~{`")
+}
+
+func isSafeIfaceName(name string) bool {
+	if name == "" || len(name) > linuxIfaceMaxLen || name == "lo" || name == "." || name == ".." || name[0] == '-' {
+		return false
+	}
+	for i := range len(name) {
+		b := name[i]
+		ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isRunPartsName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		b := name[i]
+		ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func joinIfupLines(content string) []string {
+	var lines []string
+	var cur strings.Builder
+	for raw := range strings.SplitSeq(content, "\n") {
+		raw = strings.TrimSuffix(raw, "\r")
+		trimmed := strings.TrimSpace(raw)
+		if cur.Len() == 0 && (trimmed == "" || strings.HasPrefix(trimmed, "#")) {
+			continue
+		}
+		if before, ok := strings.CutSuffix(raw, `\`); ok {
+			cur.WriteString(before)
+			continue
+		}
+		cur.WriteString(raw)
+		if line := strings.TrimSpace(cur.String()); line != "" {
+			lines = append(lines, line)
+		}
+		cur.Reset()
+	}
+	if line := strings.TrimSpace(cur.String()); line != "" {
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+func readIfupInterfaces(root string) ifupConfig {
+	var cfg ifupConfig
+	visited := map[string]bool{}
+	parseIfupFile(root, 0, visited, &cfg)
+	return cfg
+}
+
+func parseIfupFile(path string, depth int, visited map[string]bool, cfg *ifupConfig) {
+	if depth > ifupMaxDepth {
+		cfg.uncertain = true
+		return
+	}
+	clean := filepath.Clean(path)
+	if visited[clean] {
+		return
+	}
+	visited[clean] = true
+
+	raw, err := os.ReadFile(clean)
+	if err != nil {
+		if depth == 0 && errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		cfg.uncertain = true
+		return
+	}
+
+	dir := filepath.Dir(clean)
+	for _, line := range joinIfupLines(string(raw)) {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		kw := fields[0]
+		switch {
+		case kw == "auto" || kw == "allow-auto":
+			for _, tok := range fields[1:] {
+				cfg.addUp(tok, false)
+			}
+		case kw == "allow-hotplug":
+			for _, tok := range fields[1:] {
+				cfg.addUp(tok, true)
+			}
+		case strings.HasPrefix(kw, "allow-"):
+			for _, tok := range fields[1:] {
+				cfg.addOther(tok)
+			}
+		case kw == "iface":
+			if len(fields) >= 2 {
+				cfg.addOther(fields[1])
+			}
+		case kw == "mapping":
+			for _, tok := range fields[1:] {
+				if tok != "lo" {
+					cfg.uncertain = true
+				}
+			}
+		case kw == "source":
+			for _, pat := range fields[1:] {
+				if hasShellExpand(pat) {
+					cfg.uncertain = true
+					continue
+				}
+				if !filepath.IsAbs(pat) {
+					pat = filepath.Join(dir, pat)
+				}
+				matches, err := filepath.Glob(pat)
+				if err != nil {
+					cfg.uncertain = true
+					continue
+				}
+				for _, m := range matches {
+					info, err := os.Stat(m)
+					if err != nil {
+						if !errors.Is(err, os.ErrNotExist) {
+							cfg.uncertain = true
+						}
+						continue
+					}
+					if !info.Mode().IsRegular() {
+						continue
+					}
+					parseIfupFile(m, depth+1, visited, cfg)
+				}
+			}
+		case strings.HasPrefix(kw, "source-dir"):
+			for _, pat := range fields[1:] {
+				if hasShellExpand(pat) {
+					cfg.uncertain = true
+					continue
+				}
+				if !filepath.IsAbs(pat) {
+					pat = filepath.Join(dir, pat)
+				}
+				dirs, err := filepath.Glob(pat)
+				if err != nil {
+					cfg.uncertain = true
+					continue
+				}
+				for _, sub := range dirs {
+					subInfo, err := os.Stat(sub)
+					if err != nil {
+						if !errors.Is(err, os.ErrNotExist) {
+							cfg.uncertain = true
+						}
+						continue
+					}
+					if !subInfo.IsDir() {
+						continue
+					}
+					entries, err := os.ReadDir(sub)
+					if err != nil {
+						if !errors.Is(err, os.ErrNotExist) {
+							cfg.uncertain = true
+						}
+						continue
+					}
+					for _, e := range entries {
+						if !isRunPartsName(e.Name()) {
+							continue
+						}
+						full := filepath.Join(sub, e.Name())
+						info, err := os.Stat(full)
+						if err != nil {
+							if !errors.Is(err, os.ErrNotExist) {
+								cfg.uncertain = true
+							}
+							continue
+						}
+						if !info.Mode().IsRegular() {
+							continue
+						}
+						parseIfupFile(full, depth+1, visited, cfg)
+					}
+				}
+			}
+		}
+	}
+}
+
+// IsIfupdown2 reports whether the ifupdown2 package is installed on this host.
+func IsIfupdown2() bool {
+	info, err := os.Stat(Ifupdown2Dir)
+	return err == nil && info.IsDir()
+}
+
+func ifupStateHasLinks() bool {
+	raw, err := os.ReadFile(IfupStateFile)
+	if err != nil {
+		return false
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		iface, logical, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok && iface != "" && logical != "" && iface != "lo" {
+			return true
+		}
+	}
+	return false
+}
+
+// IfupdownCanAutoRevert reports whether networking.service can be reverted
+// automatically in this boot.
+func IfupdownCanAutoRevert() bool {
+	return !IsIfupdown2() && ifupStateHasLinks()
+}
+
+// AutoRevertible returns the subset of managers a revert timer can restore
+// automatically.
+func AutoRevertible(managers []string) []string {
+	if !slices.Contains(managers, IfupManager) || IfupdownCanAutoRevert() {
+		return managers
+	}
+	var out []string
+	for _, m := range managers {
+		if m == IfupManager || m == ifupWaitOnline {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// IfupdownAlreadyRestored reports whether networking.service is unmasked and
+// in active or failed state, meaning ifupdown has already been restored.
+func IfupdownAlreadyRestored(ctx context.Context, sc Systemctl) bool {
+	unit := UnitName(IfupManager)
+	u := ReadUnits(ctx, sc, unit)
+	state, ok := u.File(unit)
+	if !ok || state == "masked" {
+		return false
+	}
+	active := u.Active(unit)
+	return active == "active" || active == "failed"
+}
+
+// SplitManualRevert separates managers that can be reverted automatically
+// from ifupdown units that require manual restoration.
+func SplitManualRevert(ctx context.Context, sc Systemctl, managers []string) (auto, manual []string) {
+	auto, manual, _ = splitManualRevert(ctx, sc, managers)
+	return auto, manual
+}
+
+func splitManualRevert(ctx context.Context, sc Systemctl, managers []string) (auto, manual []string, ifupRestored bool) {
+	if !slices.Contains(managers, IfupManager) {
+		return managers, nil, false
+	}
+	if IfupdownAlreadyRestored(ctx, sc) {
+		return managers, nil, true
+	}
+	if IfupdownCanAutoRevert() {
+		return managers, nil, false
+	}
+	for _, m := range managers {
+		if m == IfupManager || m == ifupWaitOnline {
+			manual = append(manual, m)
+		} else {
+			auto = append(auto, m)
+		}
+	}
+	return auto, manual, false
+}
+
+func ifupdownManualRevertCommand(cfg ifupConfig, manual []string) string {
+	hasWaitOnline := slices.Contains(manual, ifupWaitOnline)
+	steps := []string{
+		"systemctl disable --now " + NetworkdSocket + " " + NetworkdUnit,
+	}
+	if len(cfg.up) > 0 {
+		for _, iface := range cfg.up {
+			steps = append(steps,
+				"ip addr flush dev "+iface+" scope global",
+				"ip -4 route flush dev "+iface,
+			)
+		}
+	} else {
+		steps = append(steps,
+			"ip addr flush dev IFACE scope global",
+			"ip -4 route flush dev IFACE",
+		)
+	}
+	unmask := "systemctl unmask " + UnitName(IfupManager) + " " + ifupTemplate
+	if hasWaitOnline {
+		unmask += " " + UnitName(ifupWaitOnline)
+	}
+	steps = append(steps, unmask)
+	// Running ifup --allow=hotplug inside systemd-run's transient unit leaves
+	// dhcpcd in that unit's cgroup, where systemd kills it when sh exits.
+	// Touching restart-hotplug lets networking.service's second ExecStart
+	// raise hotplug links inside its own cgroup.
+	if len(cfg.hotplug) > 0 && !IsIfupdown2() {
+		steps = append(steps, "mkdir -p /run/network && touch /run/network/restart-hotplug")
+	}
+	steps = append(steps, "systemctl enable --now "+UnitName(IfupManager))
+	if hasWaitOnline {
+		steps = append(steps, "systemctl enable "+UnitName(ifupWaitOnline))
+	}
+	return "systemd-run --unit=ifupdown-restore --collect /bin/sh -c '" + strings.Join(steps, "; ") + "'"
+}
+
+// IfupdownManualRevertCommand returns one detached systemd-run command that
+// stops systemd-networkd, flushes ifupdown's links, and restores
+// networking.service.
+func IfupdownManualRevertCommand(manual []string) string {
+	return ifupdownManualRevertCommand(readIfupInterfaces(IfupInterfacesFile), manual)
+}
+
+// IfupdownManualRevertNotice formats the warning and detached command for
+// restoring ifupdown by hand.
+func IfupdownManualRevertNotice(manual []string) string {
+	cfg := readIfupInterfaces(IfupInterfacesFile)
+	cmd := ifupdownManualRevertCommand(cfg, manual)
+	var b strings.Builder
+	switch {
+	case len(cfg.up) == 0:
+		b.WriteString("could not read interface names from " + IfupInterfacesFile + "; replace IFACE with each configured link (never lo) before running:\n")
+	case cfg.uncertain:
+		b.WriteString("note: some entries in " + IfupInterfacesFile + " could not be parsed; check that every link is listed before running\n")
+	}
+	b.WriteString("warning: this command drops your SSH session briefly while interfaces are flushed and reconfigured; systemd-run keeps it running to completion\n")
+	b.WriteString("  " + cmd + "\n")
+	return b.String()
+}
+
 // NetworkManagers are the units the network takeover disables.
 // cockpit.socket is not a network manager, but it answers on the same
 // router and offers to reconfigure the network from a browser of its own.
-var NetworkManagers = []string{"NetworkManager", "NetworkManager-wait-online", "netplan", "dhcpcd", "connman", "ifupdown", "cockpit.socket"}
+var NetworkManagers = []string{"NetworkManager", "NetworkManager-wait-online", "netplan", "dhcpcd", "connman", "networking", "ifupdown-wait-online", "cockpit.socket"}
 
 // NetworkTakeoverTargets are the managers on this router worth retiring:
 // the ones that are running or would start at boot. A manager that is
@@ -1097,8 +1496,15 @@ func NetworkTakeoverTargets(ctx context.Context, sc Systemctl) []string {
 		units = append(units, UnitName(name))
 	}
 	u := ReadUnits(ctx, sc, units...)
+	hasIfupLinks := false
+	if enabled, ok := u.File(UnitName(IfupManager)); ok && (Service{Active: u.Active(UnitName(IfupManager)), Enabled: enabled}).Conflicts() {
+		hasIfupLinks = readIfupInterfaces(IfupInterfacesFile).hasLinks()
+	}
 	var out []string
 	for _, name := range NetworkManagers {
+		if (name == IfupManager || name == ifupWaitOnline) && !hasIfupLinks {
+			continue
+		}
 		unit := UnitName(name)
 		if enabled, ok := u.File(unit); ok && (Service{Active: u.Active(unit), Enabled: enabled}).Conflicts() {
 			out = append(out, name)
@@ -1120,12 +1526,31 @@ func NetworkTakeover(ctx context.Context, sc Systemctl, managers []string, log *
 			log.Warn("network manager is masked and stopped but could not be disabled", "unit", unit, "err", err, "out", out)
 		}
 		log.Info("network manager masked and stopped", "unit", unit)
+		if name == IfupManager {
+			maskIfupTemplate(ctx, sc, log)
+		}
 	}
 	if out, err := sc.Run(ctx, "enable", "--now", NetworkdSocket, NetworkdUnit); err != nil {
 		return fmt.Errorf("enable %s: %w: %s", NetworkdUnit, err, out)
 	}
 	log.Info("systemd-networkd enabled and started")
 	return nil
+}
+
+func maskIfupTemplate(ctx context.Context, sc Systemctl, log *slog.Logger) {
+	u := ReadUnits(ctx, sc, ifupTemplate)
+	if !u.Read() {
+		log.Warn("could not check for ifup@.service; hotplug instances may still start", "unit", ifupTemplate)
+		return
+	}
+	if _, ok := u.File(ifupTemplate); !ok {
+		return
+	}
+	if out, err := sc.Run(ctx, "mask", "--now", ifupTemplate); err != nil {
+		log.Warn("could not mask ifup@.service; hotplug instances may still start", "unit", ifupTemplate, "err", err, "out", out)
+		return
+	}
+	log.Info("hotplug template masked and stopped", "unit", ifupTemplate)
 }
 
 func tail(out []byte) string {
@@ -1256,8 +1681,8 @@ type RouteSweeper interface {
 	SweepStale(ctx context.Context, before []network.DefaultRoute, wait time.Duration) ([]network.DefaultRoute, error)
 }
 
-// systemUnitDirs are the directories systemd searches for unit files.
-var systemUnitDirs = []string{
+// SystemUnitDirs are the directories systemd searches for unit files; swapped in tests.
+var SystemUnitDirs = []string{
 	"/usr/lib/systemd/system",
 	"/lib/systemd/system",
 	"/usr/local/lib/systemd/system",
@@ -1301,7 +1726,7 @@ func isMaskedCat(out, unit string) bool {
 }
 
 func hasUnitFile(unit string) bool {
-	for _, dir := range systemUnitDirs {
+	for _, dir := range SystemUnitDirs {
 		info, err := os.Stat(filepath.Join(dir, unit))
 		if err == nil && info.Mode().IsRegular() && info.Size() > 0 {
 			return true
@@ -1318,9 +1743,15 @@ func hasUnitFile(unit string) bool {
 // routes it had are noted first and swept once the old manager has
 // installed its own. A sweep that finds no replacement removes nothing.
 func NetworkRevert(ctx context.Context, sc Systemctl, routes RouteSweeper, managers []string, log *slog.Logger) error {
-	managers = Restorable(ctx, sc, managers)
-	if !slices.ContainsFunc(managers, IsAddressingManager) {
-		log.Warn("no previous network manager is left on this router; systemd-networkd stays in charge")
+	auto, manual, ifupRestored := splitManualRevert(ctx, sc, Restorable(ctx, sc, managers))
+	if len(manual) > 0 {
+		log.Warn("networking.service cannot be reverted automatically; run this detached command to restore it",
+			"managers", manual, "command", IfupdownManualRevertCommand(manual))
+	}
+	if !slices.ContainsFunc(auto, IsAddressingManager) {
+		if len(manual) == 0 {
+			log.Warn("no previous network manager is left on this router; systemd-networkd stays in charge")
+		}
 		return nil
 	}
 	// Taken while networkd still owns the addressing, so every default
@@ -1340,8 +1771,42 @@ func NetworkRevert(ctx context.Context, sc Systemctl, routes RouteSweeper, manag
 	var errs []error
 	var unmasked []string
 	restoredAddressing := false
-	for _, name := range managers {
+	startedAny := false
+	for _, name := range auto {
 		unit := UnitName(name)
+		if name == IfupManager {
+			if ifupRestored {
+				log.Info("network manager is already restored", "unit", unit)
+				if err := unmaskIfupTemplate(ctx, sc); err != nil {
+					errs = append(errs, err)
+				}
+				restoredAddressing = true
+				continue
+			}
+			if out, err := sc.Run(ctx, "unmask", unit); err != nil {
+				errs = append(errs, fmt.Errorf("unmask %s: %w: %s", unit, err, out))
+				continue
+			}
+			unmasked = append(unmasked, unit)
+			// enable --now moves networking.service from inactive to active
+			// while ifup -a skips stale ifstate; restart then runs ExecStop
+			// (ifdown -a), ExecStopPost (restart-hotplug), and both ExecStarts.
+			if out, err := sc.Run(ctx, "enable", "--now", unit); err != nil {
+				errs = append(errs, fmt.Errorf("enable --now %s: %w: %s", unit, err, out))
+				continue
+			}
+			if out, err := sc.Run(ctx, "restart", unit); err != nil {
+				errs = append(errs, fmt.Errorf("restart %s: %w: %s", unit, err, out))
+				continue
+			}
+			restoredAddressing = true
+			startedAny = true
+			if err := unmaskIfupTemplate(ctx, sc); err != nil {
+				errs = append(errs, err)
+			}
+			log.Info("network manager restored", "unit", unit)
+			continue
+		}
 		if out, err := sc.Run(ctx, "unmask", unit); err != nil {
 			errs = append(errs, fmt.Errorf("unmask %s: %w: %s", unit, err, out))
 			continue
@@ -1357,6 +1822,7 @@ func NetworkRevert(ctx context.Context, sc Systemctl, routes RouteSweeper, manag
 		}
 		if IsAddressingManager(name) {
 			restoredAddressing = true
+			startedAny = true
 		}
 		log.Info("network manager restored", "unit", unit)
 	}
@@ -1385,15 +1851,27 @@ func NetworkRevert(ctx context.Context, sc Systemctl, routes RouteSweeper, manag
 		}
 		return errors.Join(errs...)
 	}
-	removed, err := routes.SweepStale(ctx, before, network.StaleRouteWait)
-	if err != nil {
-		log.Warn("could not sweep the routes systemd-networkd left behind", "err", err)
-	}
-	for _, r := range removed {
-		log.Info("removed a default route systemd-networkd left behind",
-			"interface", r.Interface, "gateway", r.Gateway, "metric", r.Metric, "protocol", r.Protocol)
+	if startedAny {
+		removed, err := routes.SweepStale(ctx, before, network.StaleRouteWait)
+		if err != nil {
+			log.Warn("could not sweep the routes systemd-networkd left behind", "err", err)
+		}
+		for _, r := range removed {
+			log.Info("removed a default route systemd-networkd left behind",
+				"interface", r.Interface, "gateway", r.Gateway, "metric", r.Metric, "protocol", r.Protocol)
+		}
 	}
 	return errors.Join(errs...)
+}
+
+func unmaskIfupTemplate(ctx context.Context, sc Systemctl) error {
+	u := ReadUnits(ctx, sc, ifupTemplate)
+	if state, ok := u.File(ifupTemplate); ok && state == "masked" {
+		if out, err := sc.Run(ctx, "unmask", ifupTemplate); err != nil {
+			return fmt.Errorf("unmask %s: %w: %s", ifupTemplate, err, out)
+		}
+	}
+	return nil
 }
 
 // ScheduleNetworkRevert arms a transient systemd timer that runs

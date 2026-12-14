@@ -609,6 +609,8 @@ var (
 	handoverSystemctl install.Systemctl = install.ExecSystemctl{}
 	handoverRunner    install.Runner    = install.ExecRunner{}
 	handoverScript                      = runScript
+	purgeTailscale                      = purgeTailscaleRepoOnSignal
+	uninstallHost                       = install.Uninstall
 )
 
 // Transient unit names for the detached switch.
@@ -697,7 +699,7 @@ func addressingManagers(managers []string) []string {
 	return out
 }
 
-func printMaskedNonManagers(ctx context.Context, sc install.Systemctl, out io.Writer, managers []string) {
+func printMaskedNonManagers(ctx context.Context, out io.Writer, managers []string) {
 	var units []string
 	for _, name := range managers {
 		if !isAddressingManager(name) {
@@ -707,7 +709,7 @@ func printMaskedNonManagers(ctx context.Context, sc install.Systemctl, out io.Wr
 	if len(units) == 0 {
 		return
 	}
-	u := install.ReadUnits(ctx, sc, units...)
+	u := install.ReadUnits(ctx, handoverSystemctl, units...)
 	for _, unit := range units {
 		if state, _ := u.File(unit); state != "masked" {
 			continue
@@ -717,10 +719,65 @@ func printMaskedNonManagers(ctx context.Context, sc install.Systemctl, out io.Wr
 }
 
 func takeoverRevertWindow(asked time.Duration, managers []string) time.Duration {
-	if !restoresAddressing(managers) {
+	if !restoresAddressing(install.AutoRevertible(managers)) {
 		return 0
 	}
 	return asked
+}
+
+func noTimerReason(managers []string) string {
+	if slices.Contains(managers, install.IfupManager) && !install.IfupdownCanAutoRevert() {
+		if install.IsIfupdown2() {
+			return "networking (ifupdown2) has no automatic revert; confirm, or revert by hand"
+		}
+		return "networking has no active " + install.IfupStateFile + " for automatic revert; confirm, or revert by hand"
+	}
+	return "Ostiole found no other network manager to restore"
+}
+
+func confirmNoTimerReason() string {
+	if install.IsIfupdown2() {
+		return "ifupdown2 has no automatic revert"
+	}
+	return "networking has no active " + install.IfupStateFile
+}
+
+func withoutIfup(names []string) []string {
+	var out []string
+	for _, n := range names {
+		if n != install.IfupManager {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// carryOverMaskedManagers preserves managers from an earlier takeover record
+// whose unit files are still masked and restorable, so re-running takeover
+// does not erase them from the record.
+func carryOverMaskedManagers(ctx context.Context, sc install.Systemctl, current, prev []string) []string {
+	out := append([]string(nil), current...)
+	if len(prev) == 0 {
+		return out
+	}
+	restorable := install.Restorable(ctx, sc, prev)
+	if len(restorable) == 0 {
+		return out
+	}
+	var units []string
+	for _, name := range restorable {
+		units = append(units, install.UnitName(name))
+	}
+	u := install.ReadUnits(ctx, sc, units...)
+	for _, name := range restorable {
+		if slices.Contains(out, name) {
+			continue
+		}
+		if state, ok := u.File(install.UnitName(name)); ok && state == "masked" {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func checkTakeoverClear(ctx context.Context, sc install.Systemctl) error {
@@ -739,8 +796,8 @@ func checkTakeoverClear(ctx context.Context, sc install.Systemctl) error {
 func networkTakeover(cmd *cobra.Command, g *globals, o networkTakeoverOptions) error {
 	ctx := cmd.Context()
 	out := cmd.OutOrStdout()
-	sc := install.ExecSystemctl{}
-	run := install.ExecRunner{}
+	sc := handoverSystemctl
+	run := handoverRunner
 
 	if o.confirm {
 		return confirmHandover(cmd, g)
@@ -759,35 +816,73 @@ func networkTakeover(cmd *cobra.Command, g *globals, o networkTakeoverOptions) e
 		if !o.inUnit {
 			if !restoresAddressing(rec.Managers) {
 				fmt.Fprintln(out, "nothing to revert to: no other network manager was replaced; systemd-networkd stays in charge")
-				printMaskedNonManagers(ctx, sc, out, rec.Managers)
+				printMaskedNonManagers(ctx, out, rec.Managers)
 				return nil
 			}
 			restorable := install.Restorable(ctx, sc, rec.Managers)
 			if !restoresAddressing(restorable) {
 				fmt.Fprintln(out, "nothing to revert to: the previous network manager is gone from this router; systemd-networkd stays in charge")
-				printMaskedNonManagers(ctx, sc, out, rec.Managers)
+				printMaskedNonManagers(ctx, out, rec.Managers)
 				return nil
+			}
+			auto, manual := install.SplitManualRevert(ctx, sc, restorable)
+			if !restoresAddressing(auto) && len(manual) > 0 {
+				install.CancelNetworkRevert(ctx, run)
+				fmt.Fprintln(out, "cannot revert networking.service automatically; systemd-networkd stays in charge")
+				fmt.Fprint(out, install.IfupdownManualRevertNotice(manual))
+				printMaskedNonManagers(ctx, out, rec.Managers)
+				return nil
+			}
+			ifupAlready := slices.Contains(auto, install.IfupManager) && install.IfupdownAlreadyRestored(ctx, sc)
+			reverted := auto
+			if ifupAlready {
+				reverted = withoutIfup(auto)
 			}
 			install.CancelNetworkRevert(ctx, run)
 			if err := install.AwaitRevert(ctx, run); err != nil {
 				return err
 			}
+			if ifupAlready && !restoresAddressing(reverted) {
+				if err := detach(ctx, g, revertUnit, "--revert"); err != nil {
+					return err
+				}
+				fmt.Fprintln(out, "networking was already restored")
+				return nil
+			}
 			fmt.Fprintf(out, "reverting in unit %s; if this session drops, it still completes (journalctl -u %s)\n", revertUnit, revertUnit)
 			if err := detach(ctx, g, revertUnit, "--revert"); err != nil {
 				return err
 			}
-			fmt.Fprintf(out, "reverted: %s restored, systemd-networkd stopped\n", strings.Join(restorable, ", "))
+			fmt.Fprintf(out, "reverted: %s restored, systemd-networkd stopped\n", strings.Join(reverted, ", "))
+			if ifupAlready {
+				fmt.Fprintln(out, "networking was already restored")
+			}
+			if len(manual) > 0 {
+				fmt.Fprint(out, install.IfupdownManualRevertNotice(manual))
+			}
 			return nil
 		}
 		install.CancelNetworkRevert(ctx, run)
-		if !restoresAddressing(install.Restorable(ctx, sc, rec.Managers)) {
+		restorable := install.Restorable(ctx, sc, rec.Managers)
+		if !restoresAddressing(restorable) {
 			slog.Warn("no previous network manager that owns addresses is left on this router; systemd-networkd stays in charge", "recorded", rec.Managers)
 			return nil
+		}
+		auto, _ := install.SplitManualRevert(ctx, sc, restorable)
+		ifupAlready := slices.Contains(auto, install.IfupManager) && install.IfupdownAlreadyRestored(ctx, sc)
+		reverted := auto
+		if ifupAlready {
+			reverted = withoutIfup(auto)
 		}
 		if err := install.NetworkRevert(ctx, sc, network.KernelRoutes{}, rec.Managers, slog.Default()); err != nil {
 			return err
 		}
-		slog.Info("network takeover reverted", "restored", rec.Managers)
+		switch {
+		case restoresAddressing(reverted):
+			slog.Info("network takeover reverted", "restored", reverted)
+		case ifupAlready:
+			slog.Info("networking was already restored")
+		}
 		return nil
 	}
 	if !o.dryRun {
@@ -852,6 +947,11 @@ func networkTakeover(cmd *cobra.Command, g *globals, o networkTakeoverOptions) e
 
 	managers := install.NetworkTakeoverTargets(ctx, sc)
 	window := takeoverRevertWindow(o.window, managers)
+	ifupFailed := slices.Contains(managers, install.IfupManager) &&
+		install.ActiveState(ctx, sc, install.UnitName(install.IfupManager)) == "failed"
+	if !o.inUnit && ifupFailed {
+		fmt.Fprintln(out, "  warning: networking.service is failed (check `systemctl status networking`); an automatic revert will fail on the broken stanza and roll back to systemd-networkd")
+	}
 	fmt.Fprintf(out, "\nplan:\n")
 	fmt.Fprintf(out, "  - write %d unit(s) to %s: %s\n", len(files), install.NetworkdUnitDir, strings.Join(files.Names(), ", "))
 	if _, err := os.Stat("/etc/cloud"); err == nil {
@@ -864,8 +964,11 @@ func networkTakeover(cmd *cobra.Command, g *globals, o networkTakeoverOptions) e
 	switch {
 	case window > 0:
 		fmt.Fprintf(out, "  - arm a timer that restores the old manager after %s unless `ostiole takeover --network --confirm` runs\n", window)
+		if slices.Contains(managers, install.IfupManager) && !install.IfupdownCanAutoRevert() {
+			fmt.Fprintf(out, "  - note: the timer will not restore networking (%s)\n", noTimerReason(managers))
+		}
 	case o.window > 0:
-		fmt.Fprintln(out, "  - no revert timer is armed: Ostiole found no other network manager to restore")
+		fmt.Fprintf(out, "  - no revert timer is armed: %s\n", noTimerReason(managers))
 	}
 	if o.dryRun {
 		return nil
@@ -914,12 +1017,19 @@ func networkTakeover(cmd *cobra.Command, g *globals, o networkTakeoverOptions) e
 			return err
 		}
 		rec := install.TakeoverRecord{Managers: managers, At: time.Now(), Remove: o.removeOnConfirm}
-		// What an earlier install left waits for this handover instead.
-		if prev, err := install.LoadTakeoverRecord(g.configDir); err == nil && prev != nil && len(rec.Remove) == 0 {
-			rec.Remove = prev.Remove
+		// Keep packages and still-masked managers from an earlier takeover
+		// so re-running takeover does not drop them from the record.
+		if prev, err := install.LoadTakeoverRecord(g.configDir); err == nil && prev != nil {
+			if len(rec.Remove) == 0 {
+				rec.Remove = prev.Remove
+			}
+			rec.Managers = carryOverMaskedManagers(ctx, sc, rec.Managers, prev.Managers)
 		}
 		if err := install.SaveTakeoverRecord(g.configDir, rec); err != nil {
 			return err
+		}
+		if ifupFailed {
+			slog.Warn("networking.service is failed; an automatic revert will roll back to systemd-networkd", "unit", install.UnitName(install.IfupManager))
 		}
 		if window > 0 {
 			exe, err := install.ServiceBinary(install.DefaultLayout())
@@ -929,6 +1039,8 @@ func networkTakeover(cmd *cobra.Command, g *globals, o networkTakeoverOptions) e
 			if err := install.ScheduleNetworkRevert(ctx, run, exe, g.configDir, window); err != nil {
 				return err
 			}
+		} else if o.window > 0 && slices.Contains(managers, install.IfupManager) && !install.IfupdownCanAutoRevert() {
+			slog.Warn("no revert timer armed: networking has no automatic revert on this router", "ifupdown2", install.IsIfupdown2())
 		}
 		if err := install.NetworkTakeover(ctx, sc, managers, slog.Default()); err != nil {
 			return err
@@ -1038,6 +1150,31 @@ func settleInstallHandover(ctx context.Context, g *globals, out io.Writer, kept 
 		}
 		return nil
 	}
+	// When networking has no automatic revert (ifupdown2 or no ifstate), keep
+	// its packages pending until an explicit confirm so a manual revert stays
+	// possible.
+	if rec != nil && !restoresAddressing(install.AutoRevertible(rec.Managers)) {
+		if kept {
+			if !host.NetworkdRuns(ctx, handoverSystemctl) {
+				fmt.Fprintln(out, "addresses kept, but systemd-networkd is stopped and no old manager is back")
+				return nil
+			}
+			fmt.Fprintln(out, "addresses kept, systemd-networkd in charge")
+			fmt.Fprintf(out, "no revert timer was armed: %s\n", noTimerReason(rec.Managers))
+			if len(rec.Remove) > 0 {
+				fmt.Fprintf(out, "%s stays until `ostiole takeover --network --confirm` runs\n", strings.Join(rec.Remove, " "))
+			}
+			return nil
+		}
+		if len(missing) > 0 {
+			fmt.Fprintf(out, "still missing: %s\n", strings.Join(missing, ", "))
+		}
+		fmt.Fprintf(out, "no revert timer was armed: %s\n", noTimerReason(rec.Managers))
+		if len(rec.Remove) > 0 {
+			fmt.Fprintln(out, "`ostiole takeover --network --confirm` finishes the install once the addresses are right")
+		}
+		return nil
+	}
 	if kept {
 		return keepHandover(ctx, g, out)
 	}
@@ -1142,6 +1279,8 @@ func confirmHandover(cmd *cobra.Command, g *globals) error {
 			}
 			fmt.Fprintf(out, "systemd-networkd does not have the network, so %s stays\n", strings.Join(rec.Remove, " "))
 			return nil
+		case !restoresAddressing(install.AutoRevertible(rec.Managers)):
+			fmt.Fprintf(out, "no revert timer was armed (%s); systemd-networkd holds the network, so the handover is kept\n", confirmNoTimerReason())
 		default:
 			fmt.Fprintln(out, "no revert timer was armed (a reboot or a stop dropped it); systemd-networkd holds the network, so the handover is kept")
 		}
@@ -1255,6 +1394,77 @@ func printStaysMasked(out io.Writer, units []string) {
 	}
 }
 
+// checkPurgeManualRevert refuses a purge while a takeover record still has
+// an ifupdown manager that cannot be reverted automatically, so networkd's
+// units are not deleted out from under the router.
+func checkPurgeManualRevert(ctx context.Context, sc install.Systemctl, configDir string, out io.Writer) error {
+	rec, err := install.LoadTakeoverRecord(configDir)
+	if err != nil || rec == nil {
+		return nil
+	}
+	restorable := install.Restorable(ctx, sc, rec.Managers)
+	_, manual := install.SplitManualRevert(ctx, sc, restorable)
+	if len(manual) == 0 {
+		return nil
+	}
+	fmt.Fprint(out, install.IfupdownManualRevertNotice(manual))
+	return errors.New("refusing to purge while networking.service cannot be reverted automatically; run the command above first (or revert in the same boot), then re-run `ostiole uninstall --purge`")
+}
+
+// purgeRouter undoes a network takeover and removes Ostiole, refusing before
+// any side effect when a masked ifupdown unit requires manual restoration.
+func purgeRouter(ctx context.Context, g *globals, lay install.Layout, opts install.UninstallOptions, out, errOut io.Writer) error {
+	if err := checkPurgeManualRevert(ctx, handoverSystemctl, g.configDir, out); err != nil {
+		return err
+	}
+	if err := purgeTailscale(ctx, out, errOut); err != nil {
+		return err
+	}
+	// Undo a network takeover first, detached, so the router keeps its
+	// addressing even if this session drops during the switch.
+	var maskedNonManagers []string
+	if rec, err := install.LoadTakeoverRecord(g.configDir); err == nil && rec != nil {
+		restorable := install.Restorable(ctx, handoverSystemctl, rec.Managers)
+		if restoresAddressing(restorable) {
+			install.CancelNetworkRevert(ctx, handoverRunner)
+			if err := install.AwaitRevert(ctx, handoverRunner); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "restoring %s in unit %s\n", strings.Join(restorable, ", "), revertUnit)
+			if err := detach(ctx, g, revertUnit, "--revert"); err != nil {
+				return err
+			}
+		} else {
+			maskedNonManagers = rec.Managers
+			install.CancelNetworkRevert(ctx, handoverRunner)
+			if err := install.RestoreCloudInitNetwork(); err != nil {
+				fmt.Fprintf(errOut, "warning: could not remove the cloud-init drop-in: %v\n", err)
+			}
+		}
+		_ = os.Remove(filepath.Join(g.configDir, install.TakeoverRecordFile))
+	}
+	stays := lay.Leftovers.StaysMasked(lay.UnitDir)
+	if err := uninstallHost(ctx, handoverSystemctl, handoverRunner, lay, opts, slog.Default()); err != nil {
+		return err
+	}
+	// The queues and ip rules come off before the table does: they
+	// hang off the kernel rather than off anything the uninstall
+	// removes, so nobody else would ever take them away.
+	if err := g.shaper().Clear(ctx); err != nil {
+		fmt.Fprintf(errOut, "warning: could not remove traffic shaping: %v\n", err)
+	}
+	if err := policy.NewInstaller(slog.Default()).Clear(); err != nil {
+		fmt.Fprintf(errOut, "warning: could not remove policy routing: %v\n", err)
+	}
+	if err := (&nft.Exec{Bin: g.nftBin}).Apply(ctx, nft.EmptyRuleset()); err != nil {
+		return fmt.Errorf("remove nftables table: %w", err)
+	}
+	fmt.Fprintln(out, "uninstalled")
+	printStaysMasked(out, stays)
+	printMaskedNonManagers(ctx, out, maskedNonManagers)
+	return nil
+}
+
 func newUninstallCmd(g *globals) *cobra.Command {
 	var purge, yes bool
 	cmd := &cobra.Command{
@@ -1325,52 +1535,7 @@ masked are not restored; run for example
 				}
 				return nil
 			}
-			if err := purgeTailscaleRepoOnSignal(cmd.Context(), out, cmd.ErrOrStderr()); err != nil {
-				return err
-			}
-			// Undo a network takeover first, detached, so the router keeps its
-			// addressing even if this session drops during the switch.
-			var maskedNonManagers []string
-			if rec, err := install.LoadTakeoverRecord(g.configDir); err == nil && rec != nil {
-				restorable := install.Restorable(cmd.Context(), install.ExecSystemctl{}, rec.Managers)
-				if restoresAddressing(restorable) {
-					install.CancelNetworkRevert(cmd.Context(), install.ExecRunner{})
-					if err := install.AwaitRevert(cmd.Context(), install.ExecRunner{}); err != nil {
-						return err
-					}
-					fmt.Fprintf(out, "restoring %s in unit %s\n", strings.Join(restorable, ", "), revertUnit)
-					if err := detach(cmd.Context(), g, revertUnit, "--revert"); err != nil {
-						return err
-					}
-				} else {
-					maskedNonManagers = rec.Managers
-					install.CancelNetworkRevert(cmd.Context(), install.ExecRunner{})
-					if err := install.RestoreCloudInitNetwork(); err != nil {
-						fmt.Fprintf(cmd.ErrOrStderr(), "warning: could not remove the cloud-init drop-in: %v\n", err)
-					}
-				}
-				_ = os.Remove(filepath.Join(g.configDir, install.TakeoverRecordFile))
-			}
-			stays := lay.Leftovers.StaysMasked(lay.UnitDir)
-			if err := install.Uninstall(cmd.Context(), install.ExecSystemctl{}, install.ExecRunner{}, lay, opts, slog.Default()); err != nil {
-				return err
-			}
-			// The queues and ip rules come off before the table does: they
-			// hang off the kernel rather than off anything the uninstall
-			// removes, so nobody else would ever take them away.
-			if err := g.shaper().Clear(cmd.Context()); err != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "warning: could not remove traffic shaping: %v\n", err)
-			}
-			if err := policy.NewInstaller(slog.Default()).Clear(); err != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "warning: could not remove policy routing: %v\n", err)
-			}
-			if err := (&nft.Exec{Bin: g.nftBin}).Apply(cmd.Context(), nft.EmptyRuleset()); err != nil {
-				return fmt.Errorf("remove nftables table: %w", err)
-			}
-			fmt.Fprintln(out, "uninstalled")
-			printStaysMasked(out, stays)
-			printMaskedNonManagers(cmd.Context(), install.ExecSystemctl{}, out, maskedNonManagers)
-			return nil
+			return purgeRouter(cmd.Context(), g, lay, opts, out, cmd.ErrOrStderr())
 		},
 	}
 	cmd.Flags().BoolVar(&purge, "purge", false, "remove everything instead: the network takeover, the services, the nftables table, the configuration directory, the log files, the services' state, the binaries and the proxy's account, keeping the backups")

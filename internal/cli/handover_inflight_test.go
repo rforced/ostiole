@@ -5,8 +5,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -342,4 +347,446 @@ func TestConfirmHandoverAfterDroppedTimer(t *testing.T) {
 			t.Errorf("started %v, want nothing started", w.started)
 		}
 	})
+}
+
+type ifupSystemctl struct {
+	enabled map[string]string
+	active  map[string]string
+}
+
+func (s ifupSystemctl) Run(_ context.Context, args ...string) (string, error) {
+	switch {
+	case len(args) > 3 && args[0] == "list-unit-files":
+		var lines []string
+		for _, u := range args[3:] {
+			if v, ok := s.enabled[u]; ok {
+				lines = append(lines, u+" "+v+" enabled")
+			}
+		}
+		if len(lines) == 0 {
+			return "", errors.New("exit status 1")
+		}
+		return strings.Join(lines, "\n"), nil
+	case len(args) == 2 && args[0] == "cat":
+		switch s.enabled[args[1]] {
+		case "":
+			return "", os.ErrNotExist
+		case "masked":
+			return "# Unit " + args[1] + " is masked.", nil
+		default:
+			return "[Unit]", nil
+		}
+	case len(args) > 2 && args[0] == "is-active":
+		var lines []string
+		for _, u := range args[1:] {
+			if v, ok := s.active[u]; ok {
+				lines = append(lines, v)
+			} else {
+				lines = append(lines, "inactive")
+			}
+		}
+		return strings.Join(lines, "\n"), nil
+	case len(args) == 2 && args[0] == "is-active":
+		if v, ok := s.active[args[1]]; ok {
+			return v, nil
+		}
+		return "inactive", nil
+	}
+	return "", nil
+}
+
+func TestTakeoverRevertWindowIfupdown(t *testing.T) {
+	savedState, savedDir := install.IfupStateFile, install.Ifupdown2Dir
+	t.Cleanup(func() {
+		install.IfupStateFile = savedState
+		install.Ifupdown2Dir = savedDir
+	})
+
+	const asked = 3 * time.Minute
+	missingDir := filepath.Join(t.TempDir(), "no-ifupdown2")
+	install.Ifupdown2Dir = missingDir
+
+	install.IfupStateFile = filepath.Join(t.TempDir(), "missing-ifstate")
+	if got := takeoverRevertWindow(asked, []string{install.IfupManager}); got != 0 {
+		t.Errorf("missing ifstate window = %s, want 0", got)
+	}
+	if reason := noTimerReason([]string{install.IfupManager}); !strings.Contains(reason, install.IfupStateFile) {
+		t.Errorf("reason = %q, want ifstate path", reason)
+	}
+	if got := takeoverRevertWindow(asked, []string{"NetworkManager", install.IfupManager}); got != asked {
+		t.Errorf("mixed managers window = %s, want %s", got, asked)
+	}
+
+	loOnly := filepath.Join(t.TempDir(), "ifstate-lo")
+	if err := os.WriteFile(loOnly, []byte("lo=lo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	install.IfupStateFile = loOnly
+	if got := takeoverRevertWindow(asked, []string{install.IfupManager}); got != 0 {
+		t.Errorf("lo-only ifstate window = %s, want 0", got)
+	}
+
+	withLink := filepath.Join(t.TempDir(), "ifstate-link")
+	if err := os.WriteFile(withLink, []byte("lo=lo\ndum0=dum0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	install.IfupStateFile = withLink
+	if got := takeoverRevertWindow(asked, []string{install.IfupManager}); got != asked {
+		t.Errorf("plain ifupdown window = %s, want %s", got, asked)
+	}
+
+	install.Ifupdown2Dir = t.TempDir()
+	if got := takeoverRevertWindow(asked, []string{install.IfupManager}); got != 0 {
+		t.Errorf("ifupdown2 window = %s, want 0", got)
+	}
+	if reason := noTimerReason([]string{install.IfupManager}); !strings.Contains(reason, "ifupdown2") {
+		t.Errorf("reason = %q, want ifupdown2", reason)
+	}
+}
+
+func TestCheckPurgeManualRevertRefusesMaskedIfupdown(t *testing.T) {
+	savedUnits, savedState, savedDir, savedIfaces := install.SystemUnitDirs, install.IfupStateFile, install.Ifupdown2Dir, install.IfupInterfacesFile
+	t.Cleanup(func() {
+		install.SystemUnitDirs = savedUnits
+		install.IfupStateFile = savedState
+		install.Ifupdown2Dir = savedDir
+		install.IfupInterfacesFile = savedIfaces
+	})
+
+	vendorDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(vendorDir, "networking.service"), []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	install.SystemUnitDirs = []string{vendorDir}
+	install.IfupStateFile = filepath.Join(t.TempDir(), "missing-ifstate")
+	install.Ifupdown2Dir = filepath.Join(t.TempDir(), "no-ifupdown2")
+	ifacesFile := filepath.Join(t.TempDir(), "interfaces")
+	if err := os.WriteFile(ifacesFile, []byte("auto dum0\nallow-hotplug vc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	install.IfupInterfacesFile = ifacesFile
+
+	cfgDir := t.TempDir()
+	if err := install.SaveTakeoverRecord(cfgDir, install.TakeoverRecord{Managers: []string{install.IfupManager}}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("refuses when networking is masked after reboot", func(t *testing.T) {
+		var out bytes.Buffer
+		sc := ifupSystemctl{
+			enabled: map[string]string{"networking.service": "masked"},
+			active:  map[string]string{"networking.service": "inactive"},
+		}
+		err := checkPurgeManualRevert(t.Context(), sc, cfgDir, &out)
+		if err == nil || !strings.Contains(err.Error(), "refusing to purge") {
+			t.Fatalf("err = %v, want purge refusal", err)
+		}
+		if !strings.Contains(out.String(), "systemd-run --unit=ifupdown-restore") || !strings.Contains(out.String(), "dev dum0") {
+			t.Errorf("output = %q, want detached command with dum0", out.String())
+		}
+	})
+
+	t.Run("refuses when networking is unmasked but inactive after reboot", func(t *testing.T) {
+		var out bytes.Buffer
+		sc := ifupSystemctl{
+			enabled: map[string]string{"networking.service": "enabled"},
+			active:  map[string]string{"networking.service": "inactive"},
+		}
+		err := checkPurgeManualRevert(t.Context(), sc, cfgDir, &out)
+		if err == nil || !strings.Contains(err.Error(), "refusing to purge") {
+			t.Fatalf("err = %v, want purge refusal for unmasked inactive unit", err)
+		}
+	})
+
+	for _, active := range []string{"active", "failed"} {
+		t.Run("allows purge when networking is unmasked and "+active, func(t *testing.T) {
+			var out bytes.Buffer
+			sc := ifupSystemctl{
+				enabled: map[string]string{"networking.service": "enabled"},
+				active:  map[string]string{"networking.service": active},
+			}
+			if err := checkPurgeManualRevert(t.Context(), sc, cfgDir, &out); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if out.Len() != 0 {
+				t.Errorf("unexpected output: %q", out.String())
+			}
+		})
+	}
+
+	t.Run("allows purge when ifupdown package is already gone", func(t *testing.T) {
+		install.SystemUnitDirs = []string{t.TempDir()}
+		var out bytes.Buffer
+		sc := ifupSystemctl{
+			enabled: map[string]string{"networking.service": "masked"},
+			active:  map[string]string{"networking.service": "inactive"},
+		}
+		if err := checkPurgeManualRevert(t.Context(), sc, cfgDir, &out); err != nil {
+			t.Fatalf("unexpected error when unit is gone: %v", err)
+		}
+	})
+}
+
+func TestCarryOverMaskedManagers(t *testing.T) {
+	savedUnits := install.SystemUnitDirs
+	t.Cleanup(func() { install.SystemUnitDirs = savedUnits })
+
+	vendorDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(vendorDir, "networking.service"), []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	install.SystemUnitDirs = []string{vendorDir}
+
+	t.Run("keeps masked restorable manager on rerun without duplicates", func(t *testing.T) {
+		sc := ifupSystemctl{
+			enabled: map[string]string{
+				"networking.service":     "masked",
+				"NetworkManager.service": "enabled",
+			},
+		}
+		got := carryOverMaskedManagers(t.Context(), sc, nil, []string{install.IfupManager, "NetworkManager"})
+		if !slices.Equal(got, []string{install.IfupManager}) {
+			t.Errorf("carryOverMaskedManagers = %v, want [networking]", got)
+		}
+		got = carryOverMaskedManagers(t.Context(), sc, []string{install.IfupManager}, []string{install.IfupManager})
+		if !slices.Equal(got, []string{install.IfupManager}) {
+			t.Errorf("carryOverMaskedManagers(dup) = %v, want [networking]", got)
+		}
+	})
+
+	t.Run("drops purged masked manager with no vendor unit", func(t *testing.T) {
+		install.SystemUnitDirs = []string{t.TempDir()}
+		sc := ifupSystemctl{
+			enabled: map[string]string{"networking.service": "masked"},
+		}
+		if got := carryOverMaskedManagers(t.Context(), sc, nil, []string{install.IfupManager}); len(got) != 0 {
+			t.Errorf("carryOverMaskedManagers(purged) = %v, want empty", got)
+		}
+	})
+}
+
+func TestInstallHandoverAndConfirmWithNonAutoRevertibleIfupdown(t *testing.T) {
+	savedState, savedDir := install.IfupStateFile, install.Ifupdown2Dir
+	t.Cleanup(func() {
+		install.IfupStateFile = savedState
+		install.Ifupdown2Dir = savedDir
+	})
+
+	for _, c := range []struct {
+		name       string
+		ifupdown2  bool
+		wantReason string
+	}{
+		{"ifupdown2", true, "ifupdown2 has no automatic revert"},
+		{"no ifstate", false, "networking has no active"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			asTerminal(t, false)
+			install.IfupStateFile = filepath.Join(t.TempDir(), "missing-ifstate")
+			if c.ifupdown2 {
+				install.Ifupdown2Dir = t.TempDir()
+			} else {
+				install.Ifupdown2Dir = filepath.Join(t.TempDir(), "no-ifupdown2")
+			}
+			w := &handoverWorld{active: map[string]bool{install.NetworkdUnit: true}}
+			g := handoverRouter(t, w)
+			rec := install.TakeoverRecord{Managers: []string{install.IfupManager}, Remove: []string{"ifupdown2"}}
+			if err := install.SaveTakeoverRecord(g.configDir, rec); err != nil {
+				t.Fatal(err)
+			}
+
+			var settleOut bytes.Buffer
+			if err := settleInstallHandover(t.Context(), g, &settleOut, true, nil); err != nil {
+				t.Fatal(err)
+			}
+			if len(w.started) != 0 {
+				t.Errorf("install finished without confirm: started %v", w.started)
+			}
+			if !strings.Contains(settleOut.String(), "ifupdown2 stays until `ostiole takeover --network --confirm` runs") {
+				t.Errorf("settle output = %q", settleOut.String())
+			}
+			if gotRec, _ := install.LoadTakeoverRecord(g.configDir); gotRec == nil || !slices.Equal(gotRec.Remove, []string{"ifupdown2"}) {
+				t.Errorf("record = %+v, want Remove kept pending", gotRec)
+			}
+
+			cmd, confirmOut := handoverCmd()
+			if err := confirmHandover(cmd, g); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(confirmOut.String(), c.wantReason) || strings.Contains(confirmOut.String(), "a reboot or a stop dropped it") {
+				t.Errorf("confirm output = %q, want %q", confirmOut.String(), c.wantReason)
+			}
+			if len(w.started) != 1 || w.started[0] != install.FinishUnit {
+				t.Errorf("started = %v, want [%s]", w.started, install.FinishUnit)
+			}
+		})
+	}
+}
+
+func TestPurgeRouterRefusesBeforeAnySideEffect(t *testing.T) {
+	savedUnits, savedState, savedDir, savedIfaces := install.SystemUnitDirs, install.IfupStateFile, install.Ifupdown2Dir, install.IfupInterfacesFile
+	savedSC, savedRun, savedTS, savedUninstall := handoverSystemctl, handoverRunner, purgeTailscale, uninstallHost
+	t.Cleanup(func() {
+		install.SystemUnitDirs = savedUnits
+		install.IfupStateFile = savedState
+		install.Ifupdown2Dir = savedDir
+		install.IfupInterfacesFile = savedIfaces
+		handoverSystemctl = savedSC
+		handoverRunner = savedRun
+		purgeTailscale = savedTS
+		uninstallHost = savedUninstall
+	})
+
+	vendorDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(vendorDir, "networking.service"), []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	install.SystemUnitDirs = []string{vendorDir}
+	install.IfupStateFile = filepath.Join(t.TempDir(), "missing-ifstate")
+	install.Ifupdown2Dir = filepath.Join(t.TempDir(), "no-ifupdown2")
+	ifacesFile := filepath.Join(t.TempDir(), "interfaces")
+	if err := os.WriteFile(ifacesFile, []byte("auto dum0\nallow-hotplug vc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	install.IfupInterfacesFile = ifacesFile
+
+	cfgDir := t.TempDir()
+	if err := install.SaveTakeoverRecord(cfgDir, install.TakeoverRecord{Managers: []string{install.IfupManager}}); err != nil {
+		t.Fatal(err)
+	}
+
+	handoverSystemctl = ifupSystemctl{
+		enabled: map[string]string{"networking.service": "masked"},
+		active:  map[string]string{"networking.service": "inactive"},
+	}
+	w := &handoverWorld{}
+	handoverRunner = worldRunner{w}
+
+	tailscaleCalled, uninstallCalled := false, false
+	purgeTailscale = func(context.Context, io.Writer, io.Writer) error {
+		tailscaleCalled = true
+		return nil
+	}
+	uninstallHost = func(context.Context, install.Systemctl, install.Runner, install.Layout, install.UninstallOptions, *slog.Logger) error {
+		uninstallCalled = true
+		return nil
+	}
+
+	var out, errOut bytes.Buffer
+	lay := install.Layout{ConfigDir: cfgDir, UnitDir: t.TempDir()}
+	err := purgeRouter(t.Context(), &globals{configDir: cfgDir}, lay, install.UninstallOptions{Purge: true}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "refusing to purge") {
+		t.Fatalf("err = %v, want purge refusal", err)
+	}
+	if tailscaleCalled || uninstallCalled || len(w.started) != 0 {
+		t.Errorf("side effects ran: tailscale=%v uninstall=%v started=%v", tailscaleCalled, uninstallCalled, w.started)
+	}
+	if _, statErr := os.Stat(filepath.Join(cfgDir, install.TakeoverRecordFile)); statErr != nil {
+		t.Errorf("takeover record was removed on refused purge: %v", statErr)
+	}
+	if !strings.Contains(out.String(), "systemd-run --unit=ifupdown-restore") || !strings.Contains(out.String(), "restart-hotplug") {
+		t.Errorf("output = %q, want detached command with restart-hotplug", out.String())
+	}
+}
+
+func TestForegroundRevertCaseBCancelsTimerAndPrintsCommand(t *testing.T) {
+	savedUnits, savedState, savedDir, savedIfaces := install.SystemUnitDirs, install.IfupStateFile, install.Ifupdown2Dir, install.IfupInterfacesFile
+	savedSC, savedRun := handoverSystemctl, handoverRunner
+	t.Cleanup(func() {
+		install.SystemUnitDirs = savedUnits
+		install.IfupStateFile = savedState
+		install.Ifupdown2Dir = savedDir
+		install.IfupInterfacesFile = savedIfaces
+		handoverSystemctl = savedSC
+		handoverRunner = savedRun
+	})
+
+	vendorDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(vendorDir, "networking.service"), []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	install.SystemUnitDirs = []string{vendorDir}
+	install.IfupStateFile = filepath.Join(t.TempDir(), "missing-ifstate")
+	install.Ifupdown2Dir = filepath.Join(t.TempDir(), "no-ifupdown2")
+	ifacesFile := filepath.Join(t.TempDir(), "interfaces")
+	if err := os.WriteFile(ifacesFile, []byte("auto dum0\nallow-hotplug vc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	install.IfupInterfacesFile = ifacesFile
+
+	cfgDir := t.TempDir()
+	if err := install.SaveTakeoverRecord(cfgDir, install.TakeoverRecord{Managers: []string{install.IfupManager, "cockpit.socket"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	handoverSystemctl = ifupSystemctl{
+		enabled: map[string]string{
+			"networking.service": "masked",
+			"cockpit.socket":     "masked",
+		},
+		active: map[string]string{"networking.service": "inactive"},
+	}
+	w := &handoverWorld{active: map[string]bool{revertTimer: true}}
+	handoverRunner = worldRunner{w}
+
+	cmd, out := handoverCmd()
+	if err := networkTakeover(cmd, &globals{configDir: cfgDir}, networkTakeoverOptions{revert: true}); err != nil {
+		t.Fatal(err)
+	}
+	if w.active[revertTimer] {
+		t.Error("revert timer was not cancelled in Case B")
+	}
+	if len(w.started) != 0 {
+		t.Errorf("Case B detached unexpectedly: %v", w.started)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"cannot revert networking.service automatically",
+		"systemd-run --unit=ifupdown-restore",
+		"dev dum0",
+		"restart-hotplug",
+		"cockpit.socket stays masked",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("output = %q, missing %q", text, want)
+		}
+	}
+}
+
+func TestForegroundRevertCaseCAlreadyRestoredMessage(t *testing.T) {
+	savedState, savedDir := install.IfupStateFile, install.Ifupdown2Dir
+	savedSC, savedRun := handoverSystemctl, handoverRunner
+	t.Cleanup(func() {
+		install.IfupStateFile = savedState
+		install.Ifupdown2Dir = savedDir
+		handoverSystemctl = savedSC
+		handoverRunner = savedRun
+	})
+
+	install.IfupStateFile = filepath.Join(t.TempDir(), "missing-ifstate")
+	install.Ifupdown2Dir = filepath.Join(t.TempDir(), "no-ifupdown2")
+
+	cfgDir := t.TempDir()
+	if err := install.SaveTakeoverRecord(cfgDir, install.TakeoverRecord{Managers: []string{install.IfupManager}}); err != nil {
+		t.Fatal(err)
+	}
+
+	handoverSystemctl = ifupSystemctl{
+		enabled: map[string]string{"networking.service": "enabled"},
+		active:  map[string]string{"networking.service": "active"},
+	}
+	w := &handoverWorld{}
+	handoverRunner = worldRunner{w}
+
+	cmd, out := handoverCmd()
+	if err := networkTakeover(cmd, &globals{configDir: cfgDir}, networkTakeoverOptions{revert: true}); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	if !strings.Contains(text, "networking was already restored") {
+		t.Errorf("output = %q, want already-restored message", text)
+	}
+	if strings.Contains(text, "reverted:") || strings.Contains(text, "systemd-networkd stopped") {
+		t.Errorf("output = %q, must not say networking was reverted", text)
+	}
 }
