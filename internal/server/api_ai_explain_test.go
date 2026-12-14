@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -265,10 +266,15 @@ func TestAIExplainSendsWhatWasPreviewedAndRecordsLittle(t *testing.T) {
 			t.Errorf("log line %q lacks %q", lines[0], want)
 		}
 	}
-	for _, s := range append([]string{explainRuleID, "Print from the lan", "lets the lan", "Subject", "631", aiKeyGood, "reason="}, askPrivate...) {
+	for _, s := range append([]string{explainRuleID, "Print from the lan", "lets the lan", "Subject", aiKeyGood, "reason="}, askPrivate...) {
 		if strings.Contains(h.log.String(), s) {
 			t.Errorf("the log holds %q:\n%s", s, h.log.String())
 		}
+	}
+	// The fake server's own port can hold the digits, so the rule's port is
+	// matched as a whole number.
+	if regexp.MustCompile(`\b631\b`).MatchString(h.log.String()) {
+		t.Errorf("the log holds the rule's port:\n%s", h.log.String())
 	}
 }
 
