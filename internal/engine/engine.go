@@ -1418,6 +1418,10 @@ type LoadResult struct {
 // fallback without the configuration. The error is set only when not even
 // that loaded.
 func (e *Engine) Load(ctx context.Context) (LoadResult, error) {
+	// Best effort: early boot still loads a firewall if locking fails.
+	if unlock, err := e.store.Lock(); err == nil {
+		defer unlock()
+	}
 	cfg, err := e.store.Load()
 	if err != nil || cfg.Validate() != nil {
 		cfg = nil
