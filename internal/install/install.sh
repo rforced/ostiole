@@ -234,7 +234,7 @@ esac
 # matched against the package database, so the names that do not exist on
 # this distribution cost nothing.
 UNWANTED="bluez firewalld ufw iptables-services iptables-persistent netfilter-persistent shorewall shorewall6
-NetworkManager network-manager networkmanager cockpit* netplan.io dhcpcd dhcpcd-base connman ifupdown
+NetworkManager network-manager networkmanager cockpit* netplan.io dhcpcd dhcpcd-base connman ifupdown ifupdown2
 unattended-upgrades dnf-automatic yum-cron PackageKit packagekit
 snapd ModemManager modemmanager udisks2 upower fwupd multipath-tools device-mapper-multipath lxd-installer
 rsyslog syslog-ng apport whoopsie popularity-contest abrt* kdump-tools kdump-utils kexec-tools avahi avahi-daemon geoclue geoclue2 geoclue-2.0 reportbug
@@ -257,7 +257,7 @@ esac
 # addresses, which a handover not yet confirmed brings back.
 network_manager() {
 	case "$1" in
-	NetworkManager | network-manager | networkmanager | netplan.io | dhcpcd | dhcpcd-base | connman | ifupdown) return 0 ;;
+	NetworkManager | network-manager | networkmanager | netplan.io | dhcpcd | dhcpcd-base | connman | ifupdown | ifupdown2) return 0 ;;
 	esac
 	return 1
 }
@@ -277,7 +277,8 @@ units_for() {
 	cockpit*) echo "cockpit.socket" ;;
 	dhcpcd | dhcpcd-base) echo "dhcpcd.service" ;;
 	connman) echo "connman.service" ;;
-	ifupdown) echo "" ;;
+	ifupdown) echo "networking.service ifup@.service ifupdown-wait-online.service" ;;
+	ifupdown2) echo "networking.service ifup@.service" ;;
 	netplan.io) echo "" ;;
 	unattended-upgrades) echo "unattended-upgrades.service" ;;
 	dnf-automatic) echo "dnf-automatic.timer dnf-automatic-install.timer" ;;

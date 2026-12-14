@@ -270,6 +270,23 @@ printf 'tailscale:\n  Installed: 1.0\n  Candidate: 1.2\n  Version table:\n     1
 	fail "a version that is not the installed one is taken for the installed one"
 rm -rf "$policy_dir"
 
+step "install.sh recognizes ifupdown and ifupdown2 as network managers and names their units"
+ifup_dir=$(mktemp -d)
+sed -n '/^network_manager() {$/,/^}$/p; /^units_for() {$/,/^}$/p' /tmp/install.sh >"$ifup_dir/functions.sh"
+grep -q '^network_manager() {$' "$ifup_dir/functions.sh" || fail "install.sh has no network_manager"
+grep -q '^units_for() {$' "$ifup_dir/functions.sh" || fail "install.sh has no units_for"
+for pkg in ifupdown ifupdown2; do
+	sh -c '. "$1" && network_manager "$2"' sh "$ifup_dir/functions.sh" "$pkg" ||
+		fail "network_manager did not recognize $pkg"
+done
+out=$(sh -c '. "$1" && units_for ifupdown' sh "$ifup_dir/functions.sh")
+[ "$out" = "networking.service ifup@.service ifupdown-wait-online.service" ] ||
+	fail "units_for ifupdown said '$out', want 'networking.service ifup@.service ifupdown-wait-online.service'"
+out=$(sh -c '. "$1" && units_for ifupdown2' sh "$ifup_dir/functions.sh")
+[ "$out" = "networking.service ifup@.service" ] ||
+	fail "units_for ifupdown2 said '$out', want 'networking.service ifup@.service'"
+rm -rf "$ifup_dir"
+
 step "an unknown OSTIOLE_TAILSCALE mode is refused without running the installer"
 if ts_mode bogus >/tmp/ts-bogus.out 2>/tmp/ts-bogus.err; then
 	cat /tmp/ts-bogus.out /tmp/ts-bogus.err
