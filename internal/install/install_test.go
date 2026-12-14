@@ -1726,8 +1726,8 @@ func TestIfupdownAutoRevertibleAndManualCommand(t *testing.T) {
 			"systemctl unmask networking.service ifup@.service ifupdown-wait-online.service",
 			"mkdir -p /run/network && touch /run/network/restart-hotplug",
 			"systemctl enable --now networking.service",
-			"systemctl start ifup@dum1.service",
-			"systemctl start ifup@vc.service",
+			"systemctl start --no-block \"ifup@dum1.service\"",
+			"systemctl start --no-block \"ifup@vc.service\"",
 			"systemctl enable ifupdown-wait-online.service",
 		} {
 			if !strings.Contains(cmd, want) {
@@ -1738,8 +1738,8 @@ func TestIfupdownAutoRevertibleAndManualCommand(t *testing.T) {
 		if strings.Index(cmd, "restart-hotplug") > enableIdx {
 			t.Errorf("restart-hotplug must come before enable --now networking.service: %q", cmd)
 		}
-		if strings.Index(cmd, "systemctl start ifup@dum1.service") < enableIdx ||
-			strings.Index(cmd, "systemctl start ifup@vc.service") < enableIdx {
+		if strings.Index(cmd, "systemctl start --no-block \"ifup@dum1.service\"") < enableIdx ||
+			strings.Index(cmd, "systemctl start --no-block \"ifup@vc.service\"") < enableIdx {
 			t.Errorf("ifup@ starts must come after enable --now networking.service: %q", cmd)
 		}
 		for _, forbidden := range []string{"ifup -a --allow=hotplug", "eth[0-3]", "dev lo", "dev br0", "dev opt0", "ifup@dum0.service"} {
@@ -1789,7 +1789,7 @@ func TestIfupdownAutoRevertibleAndManualCommand(t *testing.T) {
 			"systemctl disable --now systemd-networkd.socket systemd-networkd.service",
 			"ip addr flush dev IFACE scope global",
 			"systemctl enable --now networking.service",
-			"systemctl start ifup@IFACE.service",
+			"systemctl start --no-block ifup@IFACE.service",
 		} {
 			if !strings.Contains(notice, want) {
 				t.Errorf("notice = %q, missing %q", notice, want)
@@ -2048,5 +2048,18 @@ func TestNetworkRevertIfupdownUnmaskedInactiveIsNotRestored(t *testing.T) {
 				t.Errorf("unmasked %s unit without ifstate touched networkd: %v", active, sc.calls)
 			}
 		})
+	}
+}
+
+func TestIfupUnitEscapesLikeSystemdEscape(t *testing.T) {
+	for in, want := range map[string]string{
+		"eth0":    "ifup@eth0.service",
+		"lan-1":   `ifup@lan\x2d1.service`,
+		".hidden": `ifup@\x2ehidden.service`,
+		"br.10":   "ifup@br.10.service",
+	} {
+		if got := ifupUnit(in); got != want {
+			t.Errorf("ifupUnit(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

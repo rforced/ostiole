@@ -745,7 +745,7 @@ func TestForegroundRevertCaseBCancelsTimerAndPrintsCommand(t *testing.T) {
 		"systemd-run --unit=ifupdown-restore",
 		"dev dum0",
 		"restart-hotplug",
-		"systemctl start ifup@vc.service",
+		"systemctl start --no-block \"ifup@vc.service\"",
 		"cockpit.socket stays masked",
 	} {
 		if !strings.Contains(text, want) {

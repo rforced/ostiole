@@ -1430,13 +1430,28 @@ func ifupdownManualRevertCommand(cfg ifupConfig, manual []string) string {
 	steps = append(steps, "systemctl enable --now "+UnitName(IfupManager))
 	if !ifup2 {
 		for _, iface := range cfg.hotplug {
-			steps = append(steps, "systemctl start ifup@"+iface+".service")
+			steps = append(steps, "systemctl start --no-block \""+ifupUnit(iface)+"\"")
 		}
 	}
 	if hasWaitOnline {
 		steps = append(steps, "systemctl enable "+UnitName(ifupWaitOnline))
 	}
 	return "systemd-run --unit=ifupdown-restore --collect /bin/sh -c '" + strings.Join(steps, "; ") + "'"
+}
+
+// ifupUnit escapes a validated interface name the way systemd-escape
+// --template does, as Debian's udev hotplug helper names the unit.
+func ifupUnit(iface string) string {
+	var b strings.Builder
+	for i := 0; i < len(iface); i++ {
+		c := iface[i]
+		if c == '-' || (c == '.' && i == 0) {
+			fmt.Fprintf(&b, `\x%02x`, c)
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return "ifup@" + b.String() + ".service"
 }
 
 func ifupdownManualRevertSteps(manual []string) string {
@@ -1460,7 +1475,7 @@ func ifupdownManualRevertSteps(manual []string) string {
 	b.WriteString("  systemctl enable --now " + UnitName(IfupManager) + "\n")
 	if !ifup2 {
 		b.WriteString("  # for each allow-hotplug interface:\n")
-		b.WriteString("  systemctl start ifup@IFACE.service\n")
+		b.WriteString("  systemctl start --no-block ifup@IFACE.service\n")
 	}
 	if hasWaitOnline {
 		b.WriteString("  systemctl enable " + UnitName(ifupWaitOnline) + "\n")
