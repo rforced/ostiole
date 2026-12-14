@@ -560,20 +560,34 @@ fi
 # script gets here before `ostiole install` has made the directory.
 ADDED_REPOS=/etc/ostiole/added-repos
 
-added_repo() {
-	[ -d "${ADDED_REPOS%/*}" ] || (umask 077 && mkdir -p "${ADDED_REPOS%/*}") || return 1
+# Locking the directory avoids leaving a lock file beside the registry that
+# uninstall purge would fail to remove. Without flock(1) there is no lock.
+added_repos_locked() {
+	(
+		if command -v flock >/dev/null 2>&1; then
+			flock 9 || exit 1
+		fi
+		"$@"
+	) 9<"${ADDED_REPOS%/*}"
+}
+
+added_repo_append() {
 	if [ -f "$ADDED_REPOS" ] && grep -qxF "$1" "$ADDED_REPOS"; then
 		return 0
 	fi
 	(umask 077 && echo "$1" >>"$ADDED_REPOS") && chmod 0600 "$ADDED_REPOS"
 }
 
-# added_repo_remove drops one id; an emptied file goes with it. The new list
+added_repo() {
+	[ -d "${ADDED_REPOS%/*}" ] || (umask 077 && mkdir -p "${ADDED_REPOS%/*}") || return 1
+	added_repos_locked added_repo_append "$1"
+}
+
+# added_repo_drop drops one id; an emptied file goes with it. The new list
 # replaces the file in one step, so a crash keeps the ids that stay.
-added_repo_remove() {
+added_repo_drop() {
 	[ -f "$ADDED_REPOS" ] || return 0
-	ar_new="$ADDED_REPOS.new"
-	(umask 077 && : >"$ar_new") || return 1
+	ar_new="$(umask 077 && mktemp "$ADDED_REPOS.XXXXXX")" || return 1
 	ar_rc=0
 	grep -vxF "$1" "$ADDED_REPOS" >"$ar_new" || ar_rc=$?
 	if [ "$ar_rc" -gt 1 ]; then
@@ -581,10 +595,18 @@ added_repo_remove() {
 		return 1
 	fi
 	if [ -s "$ar_new" ]; then
-		chmod 0600 "$ar_new" && mv -f "$ar_new" "$ADDED_REPOS"
+		if ! { chmod 0600 "$ar_new" && mv -f "$ar_new" "$ADDED_REPOS"; }; then
+			rm -f "$ar_new"
+			return 1
+		fi
 	else
 		rm -f "$ar_new" "$ADDED_REPOS"
 	fi
+}
+
+added_repo_remove() {
+	[ -d "${ADDED_REPOS%/*}" ] || return 0
+	added_repos_locked added_repo_drop "$1"
 }
 
 ### Tailscale

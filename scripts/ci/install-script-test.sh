@@ -207,8 +207,41 @@ ts_mode repo-remove >/dev/null 2>/tmp/ts-repo-remove.err ||
 [ "$(stat -c %a "$registry")" = 600 ] || fail "the registry is mode $(stat -c %a "$registry"), want 600"
 grep -qxF ostiole-tailscale "$registry.link" ||
 	fail "repo-remove rewrote the registry in place: a crash in the middle would lose the other repositories"
-[ ! -e "$registry.new" ] || fail "repo-remove left $registry.new"
-rm -f "$registry" "$registry.link"
+rm -f "$registry.link"
+( set -- "$registry".*; [ ! -e "$1" ] ) || fail "repo-remove left temp files beside the registry"
+rm -f "$registry"
+
+step "two writers of the registry do not lose each other's lines"
+reg_dir=$(mktemp -d)
+sed -n '/^ADDED_REPOS=/,/^### Tailscale$/p' /tmp/install.sh >"$reg_dir/functions.sh"
+grep -q '^added_repo_drop() {$' "$reg_dir/functions.sh" || fail "install.sh has no added_repo_drop"
+sh -c '. "$1/functions.sh"; ADDED_REPOS="$1/missing/added-repos"; added_repo_remove ostiole-tailscale' sh "$reg_dir" ||
+	fail "added_repo_remove failed when the registry directory was missing"
+cat >"$reg_dir/race.sh" <<'EOF'
+. "$1/functions.sh"
+ADDED_REPOS=$1/added-repos
+i=0
+while [ "$i" -lt 150 ]; do
+	i=$((i + 1))
+	case "$2" in
+	add) added_repo "id$i" ;;
+	drop) added_repo_remove none ;;
+	esac
+done
+EOF
+sh "$reg_dir/race.sh" "$reg_dir" add &
+adder=$!
+sh "$reg_dir/race.sh" "$reg_dir" drop &
+dropper=$!
+race_rc=0
+wait "$adder" || race_rc=1
+wait "$dropper" || race_rc=1
+[ "$race_rc" -eq 0 ] || fail "a writer of the registry failed"
+[ "$(grep -c . "$reg_dir/added-repos")" = 150 ] ||
+	fail "the registry holds $(grep -c . "$reg_dir/added-repos") of the 150 ids added: a writer lost the others'"
+[ "$(stat -c %a "$reg_dir/added-repos")" = 600 ] || fail "the registry is mode $(stat -c %a "$reg_dir/added-repos"), want 600"
+( set -- "$reg_dir"/*; [ "$#" = 3 ] ) || fail "the writers left files beside the registry"
+rm -rf "$reg_dir"
 
 step "install.sh reads where the installed tailscale came from by the shape of apt's lines"
 # The function out of the script, over a stand-in for apt-cache that prints
