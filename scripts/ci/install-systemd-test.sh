@@ -949,7 +949,7 @@ echo ran >>$fake/ran
 case "\$*" in
 *'%{RELEASE}'*)
 	$(command -v rpm) "\$@"
-	printf 'gpg-pubkey-1111111111111111111111111111111111957f5868-aaaaaaaa\t1111111111111111111111111111111111957f5868\tAnother key <another@example.com> public key\n'
+	printf 'gpg-pubkey-11111111111111111111111111111111957f5868-aaaaaaaa\t11111111111111111111111111111111957f5868\tAnother key <another@example.com> public key\n'
 	;;
 '-e gpg-pubkey-1111'*) echo "\$2" >>$fake/asked ;;
 *) exec $(command -v rpm) "\$@" ;;
