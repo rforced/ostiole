@@ -138,7 +138,8 @@ var reportUplinkKinds = map[string]string{
 func (a *api) reportUplinks(in *report.Input) {
 	for _, g := range a.gatewayStatuses() {
 		in.Uplinks.List = append(in.Uplinks.List, report.Uplink{
-			Name: g.Name, Online: g.Online, Unknown: g.Unknown, Since: g.Since, Slow: len(g.Slow) > 0, Lossy: len(g.Lossy) > 0,
+			Name: g.Name, Online: g.Online, Unknown: g.Unknown, Quiet: g.QuietNever,
+			Since: g.Since, Slow: len(g.Slow) > 0, Lossy: len(g.Lossy) > 0,
 		})
 	}
 	if a.gatewayHistory == nil || a.gatewayHistory.Events == nil {

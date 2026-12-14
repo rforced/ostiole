@@ -305,7 +305,7 @@ func (b *builder) uplinks(s *secb) {
 				restored++
 			}
 		}
-		still := known && !st.Online && !st.Unknown
+		still := known && !st.Online && !st.Unknown && !st.Quiet
 		upNow := known && st.Online
 		down := b.downTime(events[name], still, st.Since)
 		said := false
@@ -319,6 +319,10 @@ func (b *builder) uplinks(s *secb) {
 			said = true
 		case known && st.Unknown:
 			s.add("uplinks.unknown", LevelInfo, gateway(name))
+			said = true
+		}
+		if known && st.Quiet {
+			s.add("uplinks.never", LevelInfo, gateway(name))
 			said = true
 		}
 		if demoted+restored > 0 {

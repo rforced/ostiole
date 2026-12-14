@@ -258,6 +258,9 @@ type Uplink struct {
 	Name    string
 	Online  bool
 	Unknown bool
+	// Quiet is true for a sole unmonitored gateway that has never answered its
+	// probes while its next hop has a live neighbour entry.
+	Quiet bool
 	// Slow and Lossy say the gateway is over its latency or loss limit now,
 	// even when it crossed the limit before the window began.
 	Slow  bool

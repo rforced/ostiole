@@ -291,6 +291,7 @@ var templates = compile([]tmplSrc{
 
 	{id: "uplinks.down", args: []argKind{aName, aNum, aDur, aFlag, aFlag},
 		full: "gateway {0} {1?went down {1#time|times}, }{1!was }down {2} in the window{3?, down now}{4?, up now}"},
+	{id: "uplinks.never", args: []argKind{aName}, full: "gateway {0} has never answered its probes"},
 	{id: "uplinks.unknown", args: []argKind{aName}, full: "gateway {0} has not been probed yet"},
 	{id: "uplinks.failover", args: []argKind{aName, aNum, aNum},
 		full: "default route of {0} set aside {1#time|times} and put back {2#time|times}"},

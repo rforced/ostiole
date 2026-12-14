@@ -235,6 +235,44 @@ func TestUplinkItems(t *testing.T) {
 	wantLine(t, u, "this section counts only since 23:00 yesterday")
 }
 
+func TestUplinkQuietNeverAndNonQuietWarn(t *testing.T) {
+	// A sole unmonitored quiet gateway with EvNever stays LevelInfo and all quiet.
+	r := Build(Input{Uplinks: Uplinks{
+		List:   []Uplink{{Name: "wan", Quiet: true, Since: ago(3 * time.Hour)}},
+		Events: []UplinkEvent{{Gateway: "wan", Kind: EvNever, At: ago(3 * time.Hour)}},
+	}}, ago(24*time.Hour), at(9, 0))
+	u := section(t, r, SecUplinks)
+	wantLine(t, u, "gateway wan has never answered its probes")
+	if r.Level != LevelInfo || len(r.Attention) != 0 || r.Title != "Status report: all quiet" {
+		t.Errorf("quiet never report: level=%s attention=%v title=%q", r.Level, r.Attention, r.Title)
+	}
+
+	// A non-quiet never-answered gateway (tunnel, failover, dead at boot) stays Warn.
+	r = Build(Input{Uplinks: Uplinks{
+		List:   []Uplink{{Name: "vpn", Quiet: false, Since: ago(2 * time.Hour)}},
+		Events: []UplinkEvent{{Gateway: "vpn", Kind: EvNever, At: ago(2 * time.Hour)}},
+	}}, ago(24*time.Hour), at(9, 0))
+	if r.Level != LevelWarn || len(r.Attention) == 0 {
+		t.Errorf("non-quiet never report: level=%s attention=%v, want warn with attention", r.Level, r.Attention)
+	}
+
+	// Earlier outage + now quiet-never emits both lines and does not say "up now".
+	r = Build(Input{Uplinks: Uplinks{
+		List: []Uplink{{Name: "wan", Quiet: true, Since: ago(time.Hour)}},
+		Events: []UplinkEvent{
+			{Gateway: "wan", Kind: EvDown, At: ago(5 * time.Hour)},
+			{Gateway: "wan", Kind: EvUp, At: ago(4 * time.Hour), For: 5 * time.Minute},
+			{Gateway: "wan", Kind: EvNever, At: ago(time.Hour)},
+		},
+	}}, ago(24*time.Hour), at(9, 0))
+	u = section(t, r, SecUplinks)
+	wantLine(t, u, "gateway wan went down 1 time, down 5 min in the window")
+	wantLine(t, u, "gateway wan has never answered its probes")
+	if r.Level != LevelInfo {
+		t.Errorf("earlier outage + quiet never: level=%s, want info", r.Level)
+	}
+}
+
 func TestWAFSection(t *testing.T) {
 	base := func() Input { return Input{WAF: WAF{Present: true}} }
 	build := func(in Input, d time.Duration) Section {

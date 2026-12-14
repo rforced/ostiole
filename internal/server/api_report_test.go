@@ -498,6 +498,19 @@ func TestReportUplinks(t *testing.T) {
 	}
 }
 
+func TestReportUplinksCarriesQuietNever(t *testing.T) {
+	t.Parallel()
+	a := &api{gateways: fixedGateways{
+		{Name: "wan", NeverAnswered: true, QuietNever: true},
+		{Name: "vpn", Tunnel: true, NeverAnswered: true, QuietNever: false},
+	}}
+	var in report.Input
+	a.reportUplinks(&in)
+	if len(in.Uplinks.List) != 2 || !in.Uplinks.List[0].Quiet || in.Uplinks.List[1].Quiet {
+		t.Errorf("uplinks = %+v, want wan Quiet=true and vpn Quiet=false", in.Uplinks.List)
+	}
+}
+
 // A report asked for off the hour counts whole hours, from the one that holds
 // its start to the open one, says where it starts, and compares with as many
 // whole hours just before.
