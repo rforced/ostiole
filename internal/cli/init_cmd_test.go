@@ -419,6 +419,39 @@ func TestInitSSHPortFlagAndDetection(t *testing.T) {
 	})
 }
 
+func TestInitRefusesWhileAnApplyIsPending(t *testing.T) {
+	in, gws := cloudLink()
+	seedWith(t, in, gws, nil)
+	dir := t.TempDir()
+	st := store.New(dir)
+	committed := model.Starter(model.StarterOptions{Hostname: "committed", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	if _, err := st.Save(committed, "table inet ostiole {}\n", store.Author{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"active", `{"id":"p1","pid":1,"boot":"now","config":"c1"}`},
+		{"dead-owner", `{"id":"p2","pid":999999,"boot":"old","config":"c2"}`},
+		{"unsettled-committed", `{"id":"p3","pid":999999,"boot":"old","config":"c3","confirmed":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := st.WriteState(store.PendingFile, []byte(tc.raw)); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.RemoveState(store.PendingFile) })
+			_, err := runInit(t, dir, "--wan", "eth0", "--force")
+			if err == nil || !strings.Contains(err.Error(), "pending") || !strings.Contains(err.Error(), "daemon") {
+				t.Fatalf("init --force with %s pending = %v, want refusal naming pending and daemon", tc.name, err)
+			}
+			if got := savedConfig(st); got == nil || got.System.Hostname != "committed" {
+				t.Errorf("the store changed under a pending apply: %v", got)
+			}
+		})
+	}
+}
+
 func TestInitForceMarksTheStoreUnapplied(t *testing.T) {
 	in, gws := cloudLink()
 	seedWith(t, in, gws, nil)

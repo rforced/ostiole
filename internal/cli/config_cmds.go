@@ -438,6 +438,16 @@ session comes from (tmux, screen, mosh, run0), unless --allow-lockout is given.`
 				return err
 			}
 			st := g.store()
+			unlock, err := st.Lock()
+			if err != nil {
+				return err
+			}
+			defer unlock()
+			if _, err := st.ReadState(store.PendingFile); err == nil {
+				return errors.New("an apply is pending or unfinished; finish or revert it where it was started, or wait for the daemon to undo it before running init")
+			} else if !errors.Is(err, store.ErrNotFound) {
+				return fmt.Errorf("check pending apply: %w", err)
+			}
 			if st.Exists() && !force {
 				return fmt.Errorf("%s already has a configuration (use --force to overwrite)", st.Dir)
 			}
