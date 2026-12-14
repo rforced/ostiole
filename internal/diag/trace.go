@@ -214,9 +214,11 @@ func protocolNumber(v4 bool) int {
 	return 58
 }
 
-// stripIPv4Header drops the leading IP header of a raw IPv4 read.
+// stripIPv4Header drops a leading IPv4 header. Go's IPConn already strips
+// it from raw reads, so the version check keeps an ICMP message whose type
+// byte reads as a header length (Time Exceeded, 11) whole.
 func stripIPv4Header(b []byte) []byte {
-	if len(b) < 20 {
+	if len(b) < 20 || b[0]>>4 != 4 {
 		return b
 	}
 	hdr := int(b[0]&0x0f) * 4
