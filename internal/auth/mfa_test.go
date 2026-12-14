@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -38,6 +39,21 @@ func openPending(t *testing.T, s *Service, username string) string {
 		t.Fatalf("no account %q", username)
 	}
 	return s.pendingFor(u)
+}
+
+func startPasskey(s *Service, addr string) string {
+	token := s.StartPasskeyLogin(addr)
+	s.SetChallenge(token, []byte("challenge"))
+	return token
+}
+
+func failPendingAttempt(t *testing.T, s *Service, token, addr string) {
+	t.Helper()
+	attempt, err := s.BeginPending(token, addr)
+	if err != nil {
+		t.Fatalf("BeginPending(%q): %v", addr, err)
+	}
+	attempt.Fail()
 }
 
 func testPasskey(name string) Passkey {
@@ -641,20 +657,25 @@ func TestPendingSignInResolvesOnce(t *testing.T) {
 		}
 	}
 
-	sess, err := s.ResolvePending(token, "192.0.2.1")
+	attempt, err := s.BeginPending(token, "192.0.2.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer attempt.Fail()
+	sess, err := attempt.Resolve("")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got, ok := s.Session(sess.ID); !ok || got.Username != "admin" {
-		t.Errorf("the session ResolvePending made: %+v, %v", got, ok)
+		t.Errorf("the session Resolve made: %+v, %v", got, ok)
 	}
 	if _, _, ok := s.PendingUser(token); ok {
 		t.Error("the sign-in outlived its session")
 	}
-	if _, err := s.ResolvePending(token, "192.0.2.1"); !errors.Is(err, ErrPendingGone) {
+	if _, err := s.BeginPending(token, "192.0.2.1"); !errors.Is(err, ErrPendingGone) {
 		t.Errorf("resolving twice: %v, want ErrPendingGone", err)
 	}
-	if _, err := s.ResolvePending("", "192.0.2.1"); !errors.Is(err, ErrPendingGone) {
+	if _, err := s.BeginPending("", "192.0.2.1"); !errors.Is(err, ErrPendingGone) {
 		t.Errorf("resolving no token: %v, want ErrPendingGone", err)
 	}
 
@@ -663,7 +684,7 @@ func TestPendingSignInResolvesOnce(t *testing.T) {
 	if err := s.DeleteUser("temp"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ResolvePending(gone, "192.0.2.1"); !errors.Is(err, ErrPendingGone) {
+	if _, err := s.BeginPending(gone, "192.0.2.1"); !errors.Is(err, ErrPendingGone) {
 		t.Errorf("resolving for a deleted account: %v, want ErrPendingGone", err)
 	}
 }
@@ -683,7 +704,7 @@ func TestPendingSignInsExpire(t *testing.T) {
 	if _, _, ok := s.PendingUser(late); ok {
 		t.Error("a sign-in outlived its five minutes")
 	}
-	if _, err := s.ResolvePending(late, "192.0.2.1"); !errors.Is(err, ErrPendingGone) {
+	if _, err := s.BeginPending(late, "192.0.2.1"); !errors.Is(err, ErrPendingGone) {
 		t.Errorf("resolving an expired sign-in: %v, want ErrPendingGone", err)
 	}
 	if _, _, ok := s.PendingUser(early); !ok {
@@ -702,12 +723,12 @@ func TestFiveWrongCodesEndASignIn(t *testing.T) {
 		if _, _, ok := s.PendingUser(many); !ok {
 			t.Fatalf("sign-in ended after %d wrong codes", i)
 		}
-		s.FailPending(many, fmt.Sprintf("198.51.100.%d", i+1))
+		failPendingAttempt(t, s, many, fmt.Sprintf("198.51.100.%d", i+1))
 	}
 	if _, _, ok := s.PendingUser(many); ok {
 		t.Error("sign-in still open after five wrong codes")
 	}
-	if _, err := s.ResolvePending(many, "192.0.2.1"); !errors.Is(err, ErrPendingGone) {
+	if _, err := s.BeginPending(many, "192.0.2.1"); !errors.Is(err, ErrPendingGone) {
 		t.Errorf("resolving it: %v, want ErrPendingGone", err)
 	}
 	if s.limiter.blocked("198.51.100.1") {
@@ -720,7 +741,7 @@ func TestFiveWrongCodesEndASignIn(t *testing.T) {
 		if _, _, ok := s.PendingUser(one); !ok {
 			t.Fatalf("sign-in ended after %d wrong codes", i)
 		}
-		s.FailPending(one, addr)
+		failPendingAttempt(t, s, one, addr)
 	}
 	if _, _, ok := s.PendingUser(one); ok {
 		t.Error("sign-in still open after five wrong codes from one address")
@@ -744,14 +765,14 @@ func TestAShutOutAddressEndsTheAccountsSignIns(t *testing.T) {
 	bystander := openPending(t, s, "watcher")
 
 	for i := range MaxFailures - 1 {
-		s.FailPending(open[i%len(open)], addr)
+		failPendingAttempt(t, s, open[i%len(open)], addr)
 	}
 	for i, token := range open {
 		if _, _, ok := s.PendingUser(token); !ok {
 			t.Fatalf("sign-in %d ended with tries left", i)
 		}
 	}
-	s.FailPending(open[0], addr)
+	failPendingAttempt(t, s, open[0], addr)
 	for i, token := range open {
 		if _, _, ok := s.PendingUser(token); ok {
 			t.Errorf("sign-in %d outlived the shut-out address", i)
@@ -779,7 +800,7 @@ func TestAPasswordCheckDoesNotForgiveWrongCodes(t *testing.T) {
 		if err := s.Authenticate("admin", goodPassword, addr); err != nil {
 			t.Fatal(err)
 		}
-		s.FailPending(openPending(t, s, "admin"), addr)
+		failPendingAttempt(t, s, openPending(t, s, "admin"), addr)
 	}
 	if err := s.Authenticate("admin", goodPassword, addr); !errors.Is(err, ErrRateLimited) {
 		t.Errorf("password after %d wrong codes: %v, want ErrRateLimited", MaxFailures, err)
@@ -1096,7 +1117,7 @@ func TestPasswordlessSignIns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token := s.StartPasskeyLogin("192.0.2.9")
+	token := startPasskey(s, "192.0.2.9")
 	if raw, err := base64.RawURLEncoding.DecodeString(token); err != nil || len(raw) != 32 {
 		t.Fatalf("token %q is not 32 bytes of base64url (%v)", token, err)
 	}
@@ -1106,27 +1127,43 @@ func TestPasswordlessSignIns(t *testing.T) {
 
 	// Neither kind of sign-in finishes as the other.
 	afterPassword := openPending(t, s, "admin")
-	if _, err := s.ResolvePendingFrom(token, Client{}); !errors.Is(err, ErrPendingGone) {
-		t.Errorf("resolving it as a step after the password: %v, want ErrPendingGone", err)
+	if _, err := s.BeginPending(token, "192.0.2.9"); !errors.Is(err, ErrPendingGone) {
+		t.Errorf("beginning passwordless token as a step after the password: %v, want ErrPendingGone", err)
 	}
-	if _, err := s.ResolvePasskeyFrom(afterPassword, "admin", handle, phone.ID, Client{}); !errors.Is(err, ErrPendingGone) {
+	s.SetChallenge(afterPassword, []byte("challenge"))
+	wrongKind, _, err := s.BeginPasskey(afterPassword, "192.0.2.9")
+	if err != nil {
+		t.Fatalf("BeginPasskey(afterPassword): %v", err)
+	}
+	if _, err := wrongKind.ResolvePasskey("admin", handle, phone.ID, ""); !errors.Is(err, ErrPendingGone) {
 		t.Errorf("resolving a step after the password as a passkey alone: %v, want ErrPendingGone", err)
 	}
+	wrongKind.Fail()
 	if _, _, ok := s.PendingUser(afterPassword); !ok {
 		t.Error("resolving it as the wrong kind ended the sign-in")
 	}
 
-	sess, err := s.ResolvePasskeyFrom(token, "admin", handle, phone.ID, Client{Address: "192.0.2.9", Agent: "Testbrowser/1.0"})
+	attempt, _, err := s.BeginPasskey(token, "192.0.2.9")
+	if err != nil {
+		t.Fatalf("BeginPasskey: %v", err)
+	}
+	defer attempt.Fail()
+	sess, err := attempt.ResolvePasskey("admin", handle, phone.ID, "Testbrowser/1.0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if sess.Username != "admin" || sess.Address != "192.0.2.9" || sess.Agent != "Testbrowser/1.0" {
 		t.Errorf("the session is %q from %q, %q", sess.Username, sess.Address, sess.Agent)
 	}
-	if _, err := s.ResolvePasskeyFrom(token, "admin", handle, phone.ID, Client{}); !errors.Is(err, ErrPendingGone) {
+	if _, _, err := s.BeginPasskey(token, "192.0.2.9"); !errors.Is(err, ErrPendingGone) {
 		t.Errorf("resolving twice: %v, want ErrPendingGone", err)
 	}
-	if _, err := s.ResolvePasskeyFrom(s.StartPasskeyLogin("192.0.2.9"), "ghost", handle, phone.ID, Client{}); !errors.Is(err, ErrNoSuchUser) {
+	ghostAttempt, _, err := s.BeginPasskey(startPasskey(s, "192.0.2.9"), "192.0.2.9")
+	if err != nil {
+		t.Fatalf("BeginPasskey(ghost): %v", err)
+	}
+	defer ghostAttempt.Fail()
+	if _, err := ghostAttempt.ResolvePasskey("ghost", handle, phone.ID, ""); !errors.Is(err, ErrNoSuchUser) {
 		t.Errorf("resolving for an account that is gone: %v, want ErrNoSuchUser", err)
 	}
 }
@@ -1137,15 +1174,23 @@ func TestAPasswordlessSignInEndsAtItsFirstFailure(t *testing.T) {
 	t.Parallel()
 	s, _ := withAccounts(t, "admin")
 	const addr = "192.0.2.7"
-	failed, beside, elsewhere := s.StartPasskeyLogin(addr), s.StartPasskeyLogin(addr), s.StartPasskeyLogin("192.0.2.8")
+	failed, beside, elsewhere := startPasskey(s, addr), s.StartPasskeyLogin(addr), s.StartPasskeyLogin("192.0.2.8")
 	afterPassword := openPending(t, s, "admin")
 
-	s.FailPending(failed, addr)
+	first, _, err := s.BeginPasskey(failed, addr)
+	if err != nil {
+		t.Fatalf("BeginPasskey(failed): %v", err)
+	}
+	first.Fail()
 	if _, _, ok := s.PendingUser(failed); ok {
 		t.Error("the sign-in outlived its failure")
 	}
 	for range MaxFailures - 1 {
-		s.FailPending(s.StartPasskeyLogin(addr), addr)
+		attempt, _, err := s.BeginPasskey(startPasskey(s, addr), addr)
+		if err != nil {
+			t.Fatalf("BeginPasskey: %v", err)
+		}
+		attempt.Fail()
 	}
 	if !s.Blocked(addr) {
 		t.Error("failed passkeys did not shut the address out")
@@ -1233,7 +1278,12 @@ func TestResolvingASignInForgivesTheAddress(t *testing.T) {
 	for range MaxFailures - 1 {
 		s.limiter.failure(addr, "admin")
 	}
-	if _, err := s.ResolvePending(openPending(t, s, "admin"), addr); err != nil {
+	attempt, err := s.BeginPending(openPending(t, s, "admin"), addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer attempt.Fail()
+	if _, err := attempt.Resolve(""); err != nil {
 		t.Fatal(err)
 	}
 	for range MaxFailures - 1 {
@@ -1271,4 +1321,235 @@ func TestLoginKeepsTheClient(t *testing.T) {
 	if _, err := s.LoginFrom("admin", "wrong password here", Client{Address: "198.51.100.6"}); !errors.Is(err, ErrInvalidCredentials) {
 		t.Errorf("a wrong password: %v, want ErrInvalidCredentials", err)
 	}
+}
+
+func TestBeginPendingCapsConcurrentAttemptsPerAddress(t *testing.T) {
+	t.Parallel()
+	bucketCounts := func(s *Service, addr string) (failures, inflight int) {
+		s.limiter.mu.Lock()
+		defer s.limiter.mu.Unlock()
+		if b, ok := s.limiter.hits[limitKey(addr)]; ok {
+			return b.failures, b.inflight
+		}
+		return 0, 0
+	}
+
+	t.Run("cap and resolve fifth", func(t *testing.T) {
+		t.Parallel()
+		s, _ := withAccounts(t, "admin")
+		const addr = "192.0.2.21"
+		token := openPending(t, s, "admin")
+
+		const total = 12
+		start := make(chan struct{})
+		var mu sync.Mutex
+		var held []*PendingAttempt
+		limited := 0
+		var wg sync.WaitGroup
+		for range total {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				attempt, err := s.BeginPending(token, addr)
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case err == nil:
+					held = append(held, attempt)
+				case errors.Is(err, ErrRateLimited):
+					limited++
+				default:
+					t.Errorf("BeginPending: %v", err)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		if len(held) != MaxFailures || limited != total-MaxFailures {
+			t.Fatalf("held=%d limited=%d, want %d and %d", len(held), limited, MaxFailures, total-MaxFailures)
+		}
+		for _, a := range held[:MaxFailures-1] {
+			a.Fail()
+		}
+		if _, _, ok := s.PendingUser(token); !ok {
+			t.Fatal("token dropped with one try left")
+		}
+		sess, err := held[MaxFailures-1].Resolve("Testbrowser/1.0")
+		if err != nil || sess == nil {
+			t.Fatalf("fifth attempt Resolve = %v, %v", sess, err)
+		}
+		held[MaxFailures-1].Fail()
+		if f, in := bucketCounts(s, addr); f != 0 || in != 0 {
+			t.Errorf("after resolve: failures=%d inflight=%d, want 0, 0", f, in)
+		}
+	})
+
+	t.Run("all five fail drops account tokens", func(t *testing.T) {
+		t.Parallel()
+		s, _ := withAccounts(t, "admin")
+		const addr = "192.0.2.22"
+		first := openPending(t, s, "admin")
+		second := openPending(t, s, "admin")
+		held := make([]*PendingAttempt, 0, MaxFailures)
+		for range MaxFailures {
+			attempt, err := s.BeginPending(first, addr)
+			if err != nil {
+				t.Fatalf("BeginPending: %v", err)
+			}
+			held = append(held, attempt)
+		}
+		if _, err := s.BeginPending(second, addr); !errors.Is(err, ErrRateLimited) {
+			t.Fatalf("sixth attempt across second token: %v, want ErrRateLimited", err)
+		}
+		for _, a := range held {
+			a.Fail()
+		}
+		if _, _, ok := s.PendingUser(first); ok {
+			t.Error("first token survived fifth failure")
+		}
+		if _, _, ok := s.PendingUser(second); ok {
+			t.Error("second token survived shut-out")
+		}
+		if f, in := bucketCounts(s, addr); f != MaxFailures || in != 0 {
+			t.Errorf("after five failures: failures=%d inflight=%d, want %d, 0", f, in, MaxFailures)
+		}
+	})
+
+	t.Run("second resolve refunds inflight", func(t *testing.T) {
+		t.Parallel()
+		s, _ := withAccounts(t, "admin")
+		const addr = "192.0.2.23"
+		token := openPending(t, s, "admin")
+		a1, err := s.BeginPending(token, addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a2, err := s.BeginPending(token, addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a1.Resolve(""); err != nil {
+			t.Fatalf("first Resolve: %v", err)
+		}
+		a1.Fail()
+		if _, err := a2.Resolve(""); !errors.Is(err, ErrPendingGone) {
+			t.Errorf("second Resolve = %v, want ErrPendingGone", err)
+		}
+		a2.Fail()
+		if f, in := bucketCounts(s, addr); f != 0 || in != 0 {
+			t.Errorf("after losing race to first Resolve: failures=%d inflight=%d, want 0, 0", f, in)
+		}
+	})
+
+	t.Run("panic commits reservation via defer", func(t *testing.T) {
+		t.Parallel()
+		s, _ := withAccounts(t, "admin")
+		const addr = "192.0.2.24"
+		token := openPending(t, s, "admin")
+		func() {
+			defer func() { _ = recover() }()
+			attempt, err := s.BeginPending(token, addr)
+			if err != nil {
+				t.Fatalf("BeginPending: %v", err)
+			}
+			defer attempt.Fail()
+			panic("boom")
+		}()
+		if f, in := bucketCounts(s, addr); f != 1 || in != 0 {
+			t.Errorf("after panic: failures=%d inflight=%d, want 1, 0", f, in)
+		}
+	})
+
+	t.Run("resolve after fail or cancel returns ErrPendingGone", func(t *testing.T) {
+		t.Parallel()
+		s, now := withAccounts(t, "admin")
+		if err := s.EnableTOTP("admin", testSecret, *now); err != nil {
+			t.Fatal(err)
+		}
+		phone := testPasskey("phone")
+		if err := s.AddPasskey("admin", phone); err != nil {
+			t.Fatal(err)
+		}
+		handle, err := s.UserID("admin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		const addr = "192.0.2.25"
+		token := openPending(t, s, "admin")
+
+		failed, err := s.BeginPending(token, addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		failed.Fail()
+		if sess, err := failed.Resolve("Testbrowser/1.0"); !errors.Is(err, ErrPendingGone) || sess != nil {
+			t.Errorf("Resolve after Fail = %v, %v; want nil, ErrPendingGone", sess, err)
+		}
+		if f, in := bucketCounts(s, addr); f != 1 || in != 0 {
+			t.Errorf("after Resolve following Fail: failures=%d inflight=%d, want 1, 0", f, in)
+		}
+		if len(s.limiter.trusted) != 0 {
+			t.Errorf("trusted = %v, want empty", s.limiter.trusted)
+		}
+		if n := len(s.sessions.list("admin")); n != 0 {
+			t.Errorf("%d sessions for admin, want 0", n)
+		}
+		if _, _, ok := s.PendingUser(token); !ok {
+			t.Error("Resolve after Fail spent the live pending token")
+		}
+		s.mfa.mu.Lock()
+		step := s.mfa.pending[token]
+		s.mfa.mu.Unlock()
+		if step == nil {
+			t.Fatal("the pending step is gone")
+		}
+		if stepFailures := step.failures; stepFailures != 1 {
+			t.Errorf("pending step failures = %d, want 1", stepFailures)
+		}
+
+		cancelled, err := s.BeginPending(token, addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cancelled.Cancel()
+		if sess, err := cancelled.Resolve("Testbrowser/1.0"); !errors.Is(err, ErrPendingGone) || sess != nil {
+			t.Errorf("Resolve after Cancel = %v, %v; want nil, ErrPendingGone", sess, err)
+		}
+		if f, in := bucketCounts(s, addr); f != 1 || in != 0 {
+			t.Errorf("after Resolve following Cancel: failures=%d inflight=%d, want 1, 0", f, in)
+		}
+		if len(s.limiter.trusted) != 0 {
+			t.Errorf("trusted after Cancel = %v, want empty", s.limiter.trusted)
+		}
+
+		pkTok := startPasskey(s, addr)
+		pkCancelled, _, err := s.BeginPasskey(pkTok, addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkCancelled.Cancel()
+		if sess, err := pkCancelled.ResolvePasskey("admin", handle, phone.ID, "Testbrowser/1.0"); !errors.Is(err, ErrPendingGone) || sess != nil {
+			t.Errorf("ResolvePasskey after Cancel = %v, %v; want nil, ErrPendingGone", sess, err)
+		}
+		if _, _, ok := s.PendingUser(pkTok); !ok {
+			t.Error("ResolvePasskey after Cancel spent the live passkey token")
+		}
+
+		pkFailed, _, err := s.BeginPasskey(startPasskey(s, addr), addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkFailed.Fail()
+		if sess, err := pkFailed.ResolvePasskey("admin", handle, phone.ID, "Testbrowser/1.0"); !errors.Is(err, ErrPendingGone) || sess != nil {
+			t.Errorf("ResolvePasskey after Fail = %v, %v; want nil, ErrPendingGone", sess, err)
+		}
+		if f, in := bucketCounts(s, addr); f != 2 || in != 0 {
+			t.Errorf("after ResolvePasskey following Fail: failures=%d inflight=%d, want 2, 0", f, in)
+		}
+		if len(s.limiter.trusted) != 0 || len(s.sessions.list("admin")) != 0 {
+			t.Errorf("trusted=%v sessions=%d, want none", s.limiter.trusted, len(s.sessions.list("admin")))
+		}
+	})
 }

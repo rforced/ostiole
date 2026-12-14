@@ -53,8 +53,8 @@ func TestChangePasswordDeletedDuringTheNewHash(t *testing.T) {
 	if n := len(s.sessions.list("bob")); n != 0 {
 		t.Errorf("%d sessions for bob", n)
 	}
-	if got := failuresOf(s); got != 1 {
-		t.Errorf("counted failures = %d, want 1", got)
+	if got := failuresOf(s); got != 0 {
+		t.Errorf("counted failures = %d, want 0", got)
 	}
 }
 
@@ -81,8 +81,8 @@ func TestChangePasswordRenamedDuringTheNewHash(t *testing.T) {
 	if _, err := s.Login("robert", goodPassword, "192.0.2.77"); err != nil {
 		t.Errorf("robert with the old password: %v", err)
 	}
-	if got := failuresOf(s); got != 1 {
-		t.Errorf("counted failures = %d, want 1", got)
+	if got := failuresOf(s); got != 0 {
+		t.Errorf("counted failures = %d, want 0", got)
 	}
 }
 
@@ -113,8 +113,8 @@ func TestChangePasswordResetDuringTheNewHash(t *testing.T) {
 	if _, err := s.Login("bob", reset, "192.0.2.77"); err != nil {
 		t.Errorf("bob with the reset password: %v", err)
 	}
-	if got := failuresOf(s); got != 1 {
-		t.Errorf("counted failures = %d, want 1", got)
+	if got := failuresOf(s); got != 0 {
+		t.Errorf("counted failures = %d, want 0", got)
 	}
 }
 
@@ -411,8 +411,8 @@ func TestChangePasswordNeedsTheSessionThatAskedToStillBeLive(t *testing.T) {
 			if n := len(s.sessions.list("bob")); n != 0 {
 				t.Errorf("%d sessions for bob, want none", n)
 			}
-			if got := failuresOf(s); got != 1 {
-				t.Errorf("counted failures = %d, want 1", got)
+			if got := failuresOf(s); got != 0 {
+				t.Errorf("counted failures = %d, want 0", got)
 			}
 			if _, err := s.Login("bob", nextPassword, "192.0.2.77"); !errors.Is(err, ErrInvalidCredentials) {
 				t.Errorf("bob with the new password: %v", err)

@@ -381,11 +381,13 @@ var (
 	errNotItsHandle  = errors.New("the passkey answered for another account")
 )
 
-// The writes a second step ends with, as variables so that a test can change
-// the account after the handler's checks and before the write.
+// The checks and writes a second step runs, as variables so that a test can
+// hold checks in flight or change the account before the write.
 var (
-	passkeyUsed = (*auth.Service).PasskeyUsed
-	useTOTPStep = (*auth.Service).UseTOTPStep
+	passkeyUsed     = (*auth.Service).PasskeyUsed
+	useTOTPStep     = (*auth.Service).UseTOTPStep
+	verifyTOTP      = totp.Verify
+	verifyAssertion = webauthn.VerifyAssertion
 )
 
 // refusal is a sign-in step turned down in its own words. It answers 401 as
@@ -467,15 +469,15 @@ func (a *api) current(r *http.Request) (*auth.Session, error) {
 }
 
 // finishSignIn ends a pending sign-in whose MFA checked out.
-func (a *api) finishSignIn(w http.ResponseWriter, r *http.Request, pending, how string) error {
-	sess, err := a.auth.ResolvePendingFrom(pending, clientOf(r))
+func (a *api) finishSignIn(w http.ResponseWriter, r *http.Request, attempt *auth.PendingAttempt) error {
+	sess, err := attempt.Resolve(r.UserAgent())
 	if err != nil {
 		if errors.Is(err, auth.ErrPendingGone) {
 			return errUnauthorized
 		}
 		return err
 	}
-	a.startSession(w, r, sess, how)
+	a.startSession(w, r, sess, "")
 	return nil
 }
 
@@ -531,44 +533,47 @@ func (a *api) loginTOTP(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeJSON(r, &req); err != nil {
 		return err
 	}
-	if a.auth.Blocked(remoteIP(r)) {
-		return auth.ErrRateLimited
+	attempt, err := a.auth.BeginPending(req.Pending, remoteIP(r))
+	if err != nil {
+		if errors.Is(err, auth.ErrPendingGone) {
+			return errUnauthorized
+		}
+		return err
 	}
-	user, checked, ok := a.auth.PendingUser(req.Pending)
-	if !ok || !checked {
-		return errUnauthorized
-	}
-	if a.auth.BlockedFor(remoteIP(r), user) {
-		return auth.ErrRateLimited
-	}
+	defer attempt.Fail()
+	user := attempt.Username()
 	secret, ok := a.auth.TOTPSecret(user)
 	if !ok {
+		attempt.Cancel()
 		return errUnauthorized
 	}
-	step, match, err := totp.Verify(secret, req.Code, time.Now(), 1)
+	step, match, err := verifyTOTP(secret, req.Code, time.Now(), 1)
 	if err != nil {
+		attempt.Cancel()
 		return err
 	}
 	if !match {
-		a.auth.FailPending(req.Pending, remoteIP(r))
+		attempt.Fail()
 		return a.refused(r, user, &refusal{errInvalidCode})
 	}
 	switch err := useTOTPStep(a.auth, user, secret, step); {
 	case errors.Is(err, auth.ErrCodeUsed):
-		a.auth.FailPending(req.Pending, remoteIP(r))
+		attempt.Fail()
 		return a.refused(r, user, &refusal{err})
 	case errors.Is(err, auth.ErrNoMFA):
-		a.auth.FailPending(req.Pending, remoteIP(r))
+		attempt.Fail()
 		return a.refused(r, user, &refusal{errInvalidCode})
 	case errors.Is(err, auth.ErrNoSuchUser):
+		attempt.Cancel()
 		return errUnauthorized
 	case err != nil:
+		attempt.Cancel()
 		if storeUnreadable(w, err) {
 			return nil
 		}
 		return err
 	}
-	return a.finishSignIn(w, r, req.Pending, "")
+	return a.finishSignIn(w, r, attempt)
 }
 
 // loginPasskeyOptionsRequest names the sign-in a challenge is for.
@@ -642,98 +647,106 @@ func (a *api) loginPasskey(w http.ResponseWriter, r *http.Request) error {
 	if a.auth.Blocked(remoteIP(r)) {
 		return auth.ErrRateLimited
 	}
-	user, checked, ok := a.auth.PendingUser(req.Pending)
-	if !ok {
-		return errUnauthorized
-	}
-	if checked && a.auth.BlockedFor(remoteIP(r), user) {
-		return auth.ErrRateLimited
-	}
 	rp := relyingParty(r)
 	if rp.ID == "" {
 		return &badRequest{errNeedsAName}
 	}
-	challenge, ok := a.auth.TakeChallenge(req.Pending)
-	if !ok {
-		return &badRequest{errors.New("that passkey request timed out; try again")}
+	attempt, challenge, err := a.auth.BeginPasskey(req.Pending, remoteIP(r))
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrPendingGone):
+			return errUnauthorized
+		case errors.Is(err, auth.ErrNoChallenge):
+			return &badRequest{err}
+		}
+		return err
 	}
+	defer attempt.Fail()
 	id := strings.TrimRight(cmp.Or(req.Credential.RawID, req.Credential.ID), "=")
-	if !checked {
-		return a.passkeyAlone(w, r, req.Pending, id, req.Credential, challenge)
+	if !attempt.PasswordChecked() {
+		return a.passkeyAlone(w, r, attempt, id, req.Credential, challenge)
 	}
+	user := attempt.Username()
 	keys := passkeysOn(a.auth.Passkeys(user), rp.ID)
 	i := slices.IndexFunc(keys, func(k auth.Passkey) bool { return k.ID == id })
 	if i < 0 {
-		a.auth.FailPending(req.Pending, remoteIP(r))
+		attempt.Fail()
 		return a.refused(r, user, &refusal{auth.ErrNoSuchPasskey})
 	}
 	key := keys[i]
 	cred, err := credentialOf(key)
 	if err != nil {
+		attempt.Cancel()
 		return err
 	}
-	got, err := webauthn.VerifyAssertion(req.Credential, cred, challenge, rp, originOf(r))
+	got, err := verifyAssertion(req.Credential, cred, challenge, rp, originOf(r))
 	if err != nil {
-		a.auth.FailPending(req.Pending, remoteIP(r))
+		attempt.Fail()
 		return a.refused(r, user, &refusal{fmt.Errorf("passkey refused: %w", err)})
 	}
 	if err := passkeyUsed(a.auth, user, key.ID, got.SignCount, time.Now()); err != nil {
-		return a.passkeyNotRecorded(w, r, req.Pending, user, err)
+		return a.passkeyNotRecorded(w, r, attempt, user, err)
 	}
-	return a.finishSignIn(w, r, req.Pending, "")
+	return a.finishSignIn(w, r, attempt)
 }
 
 // passkeyNotRecorded answers a passkey whose use the store would not take. A
 // count that did not rise lost a race with another sign-in, and is refused as
 // VerifyAssertion refuses a counter that stood still.
-func (a *api) passkeyNotRecorded(w http.ResponseWriter, r *http.Request, pending, user string, err error) error {
+func (a *api) passkeyNotRecorded(w http.ResponseWriter, r *http.Request, attempt *auth.PendingAttempt, user string, err error) error {
 	switch {
 	case errors.Is(err, auth.ErrPasskeyCounter):
-		a.auth.FailPending(pending, remoteIP(r))
+		attempt.Fail()
 		return a.refused(r, user, &refusal{fmt.Errorf("passkey refused: %w", webauthn.ErrCounter)})
 	case errors.Is(err, auth.ErrNoSuchPasskey), errors.Is(err, auth.ErrNoSuchUser):
+		attempt.Cancel()
 		return errUnauthorized
-	case storeUnreadable(w, err):
-		return nil
+	default:
+		attempt.Cancel()
+		if storeUnreadable(w, err) {
+			return nil
+		}
+		return err
 	}
-	return err
 }
 
 // passkeyAlone finishes a sign-in that named no account. The passkey names
 // it, and the user handle the device keeps with the passkey must be that
 // account's (WebAuthn's step for a user not named first). The device must
 // have checked it was the user, by PIN or biometric.
-func (a *api) passkeyAlone(w http.ResponseWriter, r *http.Request, pending, id string, resp webauthn.AssertionResponse, challenge []byte) error {
+func (a *api) passkeyAlone(w http.ResponseWriter, r *http.Request, attempt *auth.PendingAttempt, id string, resp webauthn.AssertionResponse, challenge []byte) error {
 	rp := relyingParty(r)
 	user, handle, key, ok := a.auth.PasskeyOwner(id)
 	if !ok || key.RPID != rp.ID {
-		a.auth.FailPending(pending, remoteIP(r))
+		attempt.Fail()
 		return a.refused(r, "", &refusal{auth.ErrNoSuchPasskey})
 	}
 	held, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(resp.Response.UserHandle, "="))
 	if err != nil || handle == "" || string(held) != handle {
-		a.auth.FailPending(pending, remoteIP(r))
+		attempt.Fail()
 		return a.refused(r, user, &refusal{fmt.Errorf("passkey refused: %w", errNotItsHandle)})
 	}
-	if a.auth.BlockedFor(remoteIP(r), user) {
+	if attempt.BlockedFor(user) {
+		attempt.Cancel()
 		return auth.ErrRateLimited
 	}
 	cred, err := credentialOf(key)
 	if err != nil {
+		attempt.Cancel()
 		return err
 	}
-	got, err := webauthn.VerifyAssertion(resp, cred, challenge, rp, originOf(r))
+	got, err := verifyAssertion(resp, cred, challenge, rp, originOf(r))
 	if err == nil && !got.UserVerified {
 		err = errNotVerified
 	}
 	if err != nil {
-		a.auth.FailPending(pending, remoteIP(r))
+		attempt.Fail()
 		return a.refused(r, user, &refusal{fmt.Errorf("passkey refused: %w", err)})
 	}
 	if err := passkeyUsed(a.auth, user, key.ID, got.SignCount, time.Now()); err != nil {
-		return a.passkeyNotRecorded(w, r, pending, user, err)
+		return a.passkeyNotRecorded(w, r, attempt, user, err)
 	}
-	sess, err := a.auth.ResolvePasskeyFrom(pending, user, handle, key.ID, clientOf(r))
+	sess, err := attempt.ResolvePasskey(user, handle, key.ID, r.UserAgent())
 	if err != nil {
 		if errors.Is(err, auth.ErrPendingGone) || errors.Is(err, auth.ErrNoSuchUser) {
 			return errUnauthorized

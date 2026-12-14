@@ -7,9 +7,29 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// failure seeds a confirmed failure in tests and reports whether confirmed
+// failures now block remote from trying username.
+func (l *limiter) failure(remote, username string) bool {
+	key := limitKey(remote)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.recordFailureLocked(key, username, l.now())
+	return l.confirmedBlockedLocked(key, username)
+}
+
+func admitTest(l *limiter, remote, username string) bool {
+	persist, err := l.admitMemory(nil, remote, username)
+	if persist {
+		l.persist()
+	}
+	return err == nil
+}
 
 // A host picks its IPv6 addresses from a /64, so walking through them is
 // one client failing, not many.
@@ -40,7 +60,7 @@ func TestLimiterShutsOutStrangersDuringAFlood(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
 	l := newLimiter("", func() time.Time { return now })
-	l.admit("192.0.2.1", "admin")
+	admitTest(l, "192.0.2.1", "admin")
 	for i := range MaxFailuresAll {
 		l.failure(fmt.Sprintf("2001:db8:%x::1", i), "admin")
 	}
@@ -53,7 +73,7 @@ func TestLimiterShutsOutStrangersDuringAFlood(t *testing.T) {
 	if !l.blockedFor("192.0.2.1", "viewer") {
 		t.Error("the address may try a name that never signed in from it")
 	}
-	if l.admit("192.0.2.1", "viewer") {
+	if admitTest(l, "192.0.2.1", "viewer") {
 		t.Error("admit trusted the address for a name that never signed in from it")
 	}
 	now = now.Add(FailureWindow + time.Second)
@@ -69,8 +89,8 @@ func TestLimiterTrustOutlivesARestart(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
 	clock := func() time.Time { return now }
-	newLimiter(dir, clock).admit("192.0.2.1", "admin")
-	newLimiter(dir, clock).admit("2001:db8:1:2::7", "admin")
+	admitTest(newLimiter(dir, clock), "192.0.2.1", "admin")
+	admitTest(newLimiter(dir, clock), "2001:db8:1:2::7", "admin")
 	info, err := os.Stat(filepath.Join(dir, SignInsFile))
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("the file: %v, %v", info, err)
@@ -132,7 +152,7 @@ func TestLimiterAdmitForgivesOnlyItsOwnName(t *testing.T) {
 		l.failure(addr, "admin")
 	}
 	l.failure(addr, "viewer")
-	if !l.admit(addr, "viewer") {
+	if !admitTest(l, addr, "viewer") {
 		t.Fatal("admit refused an address that is not blocked")
 	}
 	if l.failure(addr, "admin") {
@@ -141,7 +161,7 @@ func TestLimiterAdmitForgivesOnlyItsOwnName(t *testing.T) {
 	if !l.failure(addr, "admin") || !l.blocked(addr) {
 		t.Error("a sign-in as viewer forgave guesses at admin")
 	}
-	if l.admit(addr, "viewer") || l.admit(addr, "admin") {
+	if admitTest(l, addr, "viewer") || admitTest(l, addr, "admin") {
 		t.Error("admit forgave a blocked address")
 	}
 	if !l.blocked(addr) {
@@ -157,8 +177,8 @@ func TestLimiterAdmitForgivesANameOnce(t *testing.T) {
 	l.failure(addr, "admin")
 	l.failure(addr, "admin")
 	l.failure(addr, "viewer")
-	l.admit(addr, "viewer")
-	l.admit(addr, "viewer")
+	admitTest(l, addr, "viewer")
+	admitTest(l, addr, "viewer")
 	if got := l.hits[addr]; got == nil || got.failures != 2 {
 		t.Errorf("failures left: %+v, want admin's 2", got)
 	}
@@ -172,7 +192,7 @@ func TestLimiterAdmitForgivesYourOwnTypos(t *testing.T) {
 	for range MaxFailures - 1 {
 		l.failure(addr, "admin")
 	}
-	if !l.admit(addr, "admin") {
+	if !admitTest(l, addr, "admin") {
 		t.Fatal("admit refused an address that is not blocked")
 	}
 	for range MaxFailures - 1 {
@@ -192,8 +212,8 @@ func TestLimiterKeepsFailuresNoAccountCanClaim(t *testing.T) {
 	const addr = "192.0.2.22"
 	l.failure(addr, "Admin")
 	l.failure(addr, "")
-	l.admit(addr, "Admin")
-	l.admit(addr, "")
+	admitTest(l, addr, "Admin")
+	admitTest(l, addr, "")
 	if got := l.hits[addr]; got == nil || got.failures != 2 || len(got.names) != 0 || len(l.trusted) != 0 {
 		t.Fatalf("after admitting names no account holds: %+v and trust %v, want 2 failures, no names, no trust", got, l.trusted)
 	}
@@ -229,11 +249,16 @@ func TestSigningInAsYourselfBuysNoGuessesAtAnother(t *testing.T) {
 			t.Fatalf("guess: %v", err)
 		}
 	}
-	s.FailPending(openPending(t, s, "admin"), addr)
+	failPendingAttempt(t, s, openPending(t, s, "admin"), addr)
 	if _, err := s.Login("viewer", goodPassword, addr); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ResolvePending(openPending(t, s, "viewer"), addr); err != nil {
+	viewerAttempt, err := s.BeginPending(openPending(t, s, "viewer"), addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer viewerAttempt.Fail()
+	if _, err := viewerAttempt.Resolve(""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Login("admin", "wrong guess", addr); !errors.Is(err, ErrInvalidCredentials) {
@@ -263,8 +288,13 @@ func TestEverySignInForgivesItsOwnFailures(t *testing.T) {
 			_, _, err := s.PasswordSignIn("bob", goodPassword, Client{Address: signInAddr})
 			return err
 		}},
-		{"ResolvePendingFrom", func(t *testing.T, s *Service) error {
-			_, err := s.ResolvePendingFrom(openPending(t, s, "bob"), Client{Address: signInAddr})
+		{"BeginPending and Resolve", func(t *testing.T, s *Service) error {
+			attempt, err := s.BeginPending(openPending(t, s, "bob"), signInAddr)
+			if err != nil {
+				return err
+			}
+			defer attempt.Fail()
+			_, err = attempt.Resolve("")
 			return err
 		}},
 		{"ChangePassword", func(t *testing.T, s *Service) error {
@@ -275,7 +305,7 @@ func TestEverySignInForgivesItsOwnFailures(t *testing.T) {
 			_, err = s.ChangePassword("bob", asker.ID, goodPassword, "a brand new passphrase", Client{Address: signInAddr})
 			return err
 		}},
-		{"ResolvePasskeyFrom", func(t *testing.T, s *Service) error {
+		{"BeginPasskey and ResolvePasskey", func(t *testing.T, s *Service) error {
 			if err := s.EnableTOTP("bob", testSecret, s.now()); err != nil {
 				t.Fatal(err)
 			}
@@ -287,7 +317,12 @@ func TestEverySignInForgivesItsOwnFailures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = s.ResolvePasskeyFrom(s.StartPasskeyLogin(signInAddr), "bob", handle, phone.ID, Client{Address: signInAddr})
+			attempt, _, err := s.BeginPasskey(startPasskey(s, signInAddr), signInAddr)
+			if err != nil {
+				return err
+			}
+			defer attempt.Fail()
+			_, err = attempt.ResolvePasskey("bob", handle, phone.ID, "")
 			return err
 		}},
 	}
@@ -311,7 +346,7 @@ func TestEverySignInForgivesItsOwnFailures(t *testing.T) {
 			for range MaxFailures - 2 {
 				fail()
 			}
-			s.FailPending(openPending(t, s, "bob"), signInAddr)
+			failPendingAttempt(t, s, openPending(t, s, "bob"), signInAddr)
 			if err := row.signIn(t, s); err != nil {
 				t.Fatal(err)
 			}
@@ -433,7 +468,7 @@ func TestTrustFromOneAccountOpensNoOtherDuringAFlood(t *testing.T) {
 		}
 	}
 	step := openPending(t, s, "admin")
-	if _, err := s.ResolvePending(step, addr); !errors.Is(err, ErrRateLimited) {
+	if _, err := s.BeginPending(step, addr); !errors.Is(err, ErrRateLimited) {
 		t.Errorf("admin's second step: %v, want ErrRateLimited", err)
 	}
 	if _, _, ok := s.PendingUser(step); !ok {
@@ -450,8 +485,16 @@ func TestTrustFromOneAccountOpensNoOtherDuringAFlood(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	alone := s.StartPasskeyLogin(addr)
-	if _, err := s.ResolvePasskeyFrom(alone, "admin", handle, phone.ID, Client{Address: addr}); !errors.Is(err, ErrRateLimited) {
+	alone := startPasskey(s, addr)
+	attempt, _, err := s.BeginPasskey(alone, addr)
+	if err != nil {
+		t.Fatalf("BeginPasskey: %v", err)
+	}
+	defer attempt.Fail()
+	if !attempt.BlockedFor("admin") {
+		t.Error("attempt.BlockedFor(admin) = false during a flood")
+	}
+	if _, err := attempt.ResolvePasskey("admin", handle, phone.ID, ""); !errors.Is(err, ErrRateLimited) {
 		t.Errorf("admin's passkey alone: %v, want ErrRateLimited", err)
 	}
 	if _, _, ok := s.PendingUser(alone); !ok {
@@ -484,7 +527,7 @@ func TestTrustFollowsTheAccountNotTheName(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.limiter.admit("192.0.2.51", "alice")
+	admitTest(s.limiter, "192.0.2.51", "alice")
 	if err := s.Rename("admin", "alice"); err != nil {
 		t.Fatal(err)
 	}
@@ -497,7 +540,7 @@ func TestTrustFollowsTheAccountNotTheName(t *testing.T) {
 	if _, ok := s.limiter.trusted[addr]["viewer"]; ok {
 		t.Error("a deleted name kept its trust")
 	}
-	s.limiter.admit(addr, "viewer")
+	admitTest(s.limiter, addr, "viewer")
 	if err := s.CreateUser("viewer", goodPassword, RoleViewer); err != nil {
 		t.Fatal(err)
 	}
@@ -516,14 +559,24 @@ func TestTrustFollowsTheAccountNotTheName(t *testing.T) {
 	}
 }
 
-// A step that expired counts its failure under no name, so no sign-in
-// forgives it.
+// An expired step cannot begin a reservation and counts nothing; a failed
+// passwordless passkey step counts under no name so no sign-in forgives it.
 func TestAFailureOnAnExpiredStepIsNeverForgiven(t *testing.T) {
 	t.Parallel()
 	s, now := withAccounts(t, "admin")
 	step := openPending(t, s, "admin")
 	*now = now.Add(time.Hour)
-	s.FailPending(step, signInAddr)
+	if _, err := s.BeginPending(step, signInAddr); !errors.Is(err, ErrPendingGone) {
+		t.Errorf("BeginPending on expired step = %v, want ErrPendingGone", err)
+	}
+	if b := s.limiter.hits[signInAddr]; b != nil {
+		t.Errorf("expired step created bucket %+v, want none", b)
+	}
+	attempt, _, err := s.BeginPasskey(startPasskey(s, signInAddr), signInAddr)
+	if err != nil {
+		t.Fatalf("BeginPasskey: %v", err)
+	}
+	attempt.Fail()
 	b := s.limiter.hits[signInAddr]
 	if b == nil || b.failures != 1 || len(b.names) != 0 {
 		t.Errorf("bucket %+v, want 1 failure under no name", b)
@@ -539,7 +592,7 @@ func TestOfflineAccountsLeaveTheSignInsFileAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.limiter.admit("192.0.2.60", "carol")
+	admitTest(s.limiter, "192.0.2.60", "carol")
 	s.limiter.moveName("carol", "dave")
 	if _, err := os.Stat(filepath.Join(dir, SignInsFile)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("signins.json: %v, want none written", err)
@@ -670,10 +723,10 @@ func TestLimiterTrustedPerNameCap(t *testing.T) {
 	l := newLimiter("", func() time.Time { return now })
 
 	const adminAddr = "192.0.2.1"
-	l.admit(adminAddr, "admin")
+	admitTest(l, adminAddr, "admin")
 	for i := range 1000 {
 		now = now.Add(time.Second)
-		l.admit(fmt.Sprintf("2001:db8:1:%x::1", i), "viewer")
+		admitTest(l, fmt.Sprintf("2001:db8:1:%x::1", i), "viewer")
 	}
 	if len(l.trustedByName["viewer"]) != trustedPerNameMax {
 		t.Fatalf("viewer trusted len = %d, want %d", len(l.trustedByName["viewer"]), trustedPerNameMax)
@@ -692,12 +745,12 @@ func TestLimiterTrustedPerNameCap(t *testing.T) {
 	t0 := now
 	for i := range trustedPerNameMax {
 		now = t0.Add(time.Duration(i) * time.Second)
-		l2.admit(fmt.Sprintf("2001:db8:3:%x::1", i), "alice")
+		admitTest(l2, fmt.Sprintf("2001:db8:3:%x::1", i), "alice")
 	}
 	now = t0.Add(time.Duration(trustedPerNameMax) * time.Second)
-	l2.admit("2001:db8:3:0::1", "alice")
+	admitTest(l2, "2001:db8:3:0::1", "alice")
 	now = now.Add(time.Second)
-	l2.admit("2001:db8:3:ffff::1", "alice")
+	admitTest(l2, "2001:db8:3:ffff::1", "alice")
 	if len(l2.trustedByName["alice"]) != trustedPerNameMax || len(l2.trusted) != trustedPerNameMax {
 		t.Fatalf("alice trusted len=%d map=%d, want %d", len(l2.trustedByName["alice"]), len(l2.trusted), trustedPerNameMax)
 	}
@@ -709,7 +762,7 @@ func TestLimiterTrustedPerNameCap(t *testing.T) {
 	}
 
 	now = now.Add(TrustedFor + time.Second)
-	l2.admit("192.0.2.5", "alice")
+	admitTest(l2, "192.0.2.5", "alice")
 	if len(l2.trusted) != 1 || len(l2.trustedByName["alice"]) != 1 {
 		t.Errorf("expired trusted entries were not pruned: map=%d byName=%d", len(l2.trusted), len(l2.trustedByName["alice"]))
 	}
@@ -747,9 +800,9 @@ func TestLimiterTrustedPerNameCap(t *testing.T) {
 	l3 := newLimiter("", func() time.Time { return now })
 	for i := range 5 {
 		now = now.Add(time.Second)
-		l3.admit(fmt.Sprintf("2001:db8:a:%x::1", i), "bob")
+		admitTest(l3, fmt.Sprintf("2001:db8:a:%x::1", i), "bob")
 	}
-	l3.admit("198.51.100.9", "carol")
+	admitTest(l3, "198.51.100.9", "carol")
 	l3.maxTrustedPerName = 3
 	l3.moveName("bob", "carol")
 	if len(l3.trustedByName["bob"]) != 0 {
@@ -771,4 +824,530 @@ func TestLimiterTrustedPerNameCap(t *testing.T) {
 			t.Errorf("newest moved key %s missing after rename", kept)
 		}
 	}
+}
+
+func TestLimiterReserveCommitReleaseCancelAndAdmit(t *testing.T) {
+	t.Parallel()
+
+	t.Run("reserve cap and settle", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		l := newLimiter("", func() time.Time { return now })
+		const addr = "192.0.2.70"
+
+		held := make([]reservation, 0, MaxFailures)
+		for range MaxFailures {
+			res, ok := l.reserve(addr, "admin")
+			if !ok {
+				t.Fatalf("reserve refused at %d", len(held))
+			}
+			held = append(held, res)
+		}
+		if _, ok := l.reserve(addr, "admin"); ok {
+			t.Fatal("sixth reserve succeeded")
+		}
+		if !l.blocked(addr) || !l.blockedFor(addr, "admin") {
+			t.Error("full in-flight bucket did not report blocked")
+		}
+		if l.confirmedBlockedFor(addr, "admin") {
+			t.Error("in-flight only bucket reported confirmed blocked")
+		}
+
+		l.cancel(&held[0])
+		res, ok := l.reserve(addr, "admin")
+		if !ok {
+			t.Fatal("cancel did not reopen a slot")
+		}
+		held[0] = res
+
+		if shut, committed := l.commit(&held[1]); shut || !committed {
+			t.Errorf("first commit = (%v, %v), want (false, true)", shut, committed)
+		}
+		if shut, committed := l.commit(&held[1]); shut || committed {
+			t.Errorf("second commit = (%v, %v), want (false, false)", shut, committed)
+		}
+		if !l.release(&held[2], addr, "admin") {
+			t.Error("release refused an unblocked address")
+		}
+		if _, committed := l.commit(&held[2]); committed {
+			t.Error("commit succeeded after release")
+		}
+
+		for _, i := range []int{0, 3, 4} {
+			l.cancel(&held[i])
+		}
+		b := l.hits[addr]
+		if b == nil || b.failures != 1 || b.inflight != 0 {
+			t.Errorf("bucket = %+v, want 1 failure and 0 inflight", b)
+		}
+	})
+
+	t.Run("admitMemory and release settle reservation before deferred commit", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		l := newLimiter("", func() time.Time { return now })
+		const addr = "192.0.2.71"
+
+		res, ok := l.reserve(addr, "admin")
+		if !ok {
+			t.Fatal("reserve failed")
+		}
+		if _, err := l.admitMemory(&res, addr, "admin"); err != nil {
+			t.Fatalf("admitMemory: %v", err)
+		}
+		if _, committed := l.commit(&res); committed {
+			t.Error("deferred commit counted a failure after admitMemory")
+		}
+		if b := l.hits[addr]; b != nil {
+			t.Errorf("bucket after admitMemory + commit = %+v, want nil (0 failures, 0 inflight)", b)
+		}
+
+		res, ok = l.reserve(addr, "admin")
+		if !ok {
+			t.Fatal("second reserve failed")
+		}
+		if !l.release(&res, addr, "admin") {
+			t.Fatal("release refused")
+		}
+		if _, committed := l.commit(&res); committed {
+			t.Error("deferred commit counted a failure after release")
+		}
+		if b := l.hits[addr]; b != nil {
+			t.Errorf("bucket after release + commit = %+v, want nil (0 failures, 0 inflight)", b)
+		}
+
+		if _, err := l.admitMemory(nil, addr, "admin"); err != nil {
+			t.Errorf("admitMemory(nil): %v", err)
+		}
+		if !l.release(nil, addr, "admin") {
+			t.Error("release(nil) refused")
+		}
+	})
+
+	t.Run("admitMemory refuses a settled non-nil reservation", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		l := newLimiter("", func() time.Time { return now })
+		const addr = "192.0.2.74"
+
+		res, ok := l.reserve(addr, "admin")
+		if !ok {
+			t.Fatal("reserve failed")
+		}
+		l.commit(&res)
+		if persist, err := l.admitMemory(&res, addr, "admin"); !errors.Is(err, errReservationSettled) || persist {
+			t.Errorf("admitMemory after commit = (%v, %v), want (false, errReservationSettled)", persist, err)
+		}
+		if b := l.hits[addr]; b == nil || b.failures != 1 || b.inflight != 0 {
+			t.Errorf("bucket after refused admitMemory = %+v, want 1 failure and 0 inflight", b)
+		}
+		if len(l.trusted) != 0 {
+			t.Errorf("trusted = %v, want empty", l.trusted)
+		}
+
+		res2, ok := l.reserve(addr, "admin")
+		if !ok {
+			t.Fatal("second reserve failed")
+		}
+		l.cancel(&res2)
+		if persist, err := l.admitMemory(&res2, addr, "admin"); !errors.Is(err, errReservationSettled) || persist {
+			t.Errorf("admitMemory after cancel = (%v, %v), want (false, errReservationSettled)", persist, err)
+		}
+		if len(l.trusted) != 0 {
+			t.Errorf("trusted after cancel = %v, want empty", l.trusted)
+		}
+	})
+
+	t.Run("reserveAny records in-flight flood for blockedForReserved", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		l := newLimiter("", func() time.Time { return now })
+		const trustedAddr = "192.0.2.72"
+		admitTest(l, trustedAddr, "alice")
+
+		for i := range MaxFailuresAll - 1 {
+			l.failure(fmt.Sprintf("2001:db8:b:%x::1", i), "bob")
+		}
+		otherRes, ok := l.reserve("198.51.100.1", "bob")
+		if !ok {
+			t.Fatal("expected other address to reserve slot 30")
+		}
+		defer l.cancel(&otherRes)
+
+		if _, ok := l.reserveAny("198.51.100.99"); ok {
+			t.Error("stranger passed reserveAny during in-flight flood")
+		}
+		if _, ok := l.reserve(trustedAddr, "bob"); ok {
+			t.Error("trusted address passed reserve for untrusted name during in-flight flood")
+		}
+		res, ok := l.reserveAny(trustedAddr)
+		if !ok {
+			t.Fatal("address trusted for alice was refused reserveAny")
+		}
+		if l.blockedForReserved(&res, trustedAddr, "alice") {
+			t.Error("blockedForReserved refused trusted name alice")
+		}
+		if !l.blockedForReserved(&res, trustedAddr, "bob") {
+			t.Error("blockedForReserved allowed untrusted name bob during in-flight flood")
+		}
+		l.cancel(&res)
+		if b := l.hits[trustedAddr]; b != nil {
+			t.Errorf("bucket after cancel = %+v, want nil", b)
+		}
+	})
+
+	t.Run("confirmed-only settle when in-flight fills bucket", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		l := newLimiter("", func() time.Time { return now })
+		const addr = "192.0.2.73"
+
+		held := make([]reservation, 0, MaxFailures)
+		for range MaxFailures {
+			res, ok := l.reserve(addr, "admin")
+			if !ok {
+				t.Fatal("reserve failed")
+			}
+			held = append(held, res)
+		}
+		if _, err := l.admitMemory(&held[0], addr, "admin"); err != nil {
+			t.Fatalf("admitMemory refused an address with only in-flight reservations: %v", err)
+		}
+		if b := l.hits[addr]; b == nil || b.inflight != MaxFailures-1 || b.failures != 0 {
+			t.Errorf("bucket = %+v, want 0 failures and %d inflight", b, MaxFailures-1)
+		}
+		for i := 1; i < len(held); i++ {
+			l.cancel(&held[i])
+		}
+		if b := l.hits[addr]; b != nil {
+			t.Errorf("bucket after cancelling rest = %+v, want nil", b)
+		}
+	})
+
+	t.Run("pointer and start identity survive eviction under frozen clock", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		l := newLimiter("", func() time.Time { return now })
+		l.maxHits = 2
+
+		oldRes, ok := l.reserve("192.0.2.80", "admin")
+		if !ok {
+			t.Fatal("first reserve failed")
+		}
+		l.failure("192.0.2.81", "admin")
+		l.failure("192.0.2.82", "admin")
+		if _, still := l.hits["192.0.2.80"]; still {
+			t.Fatal("expected unblocked in-flight bucket to be evicted")
+		}
+		newRes, ok := l.reserve("192.0.2.80", "admin")
+		if !ok {
+			t.Fatal("re-reserve failed")
+		}
+		l.cancel(&oldRes)
+		if b := l.hits["192.0.2.80"]; b == nil || b.inflight != 1 {
+			t.Fatalf("old evicted reservation decremented new bucket: %+v", b)
+		}
+		l.cancel(&newRes)
+		if b := l.hits["192.0.2.80"]; b != nil {
+			t.Errorf("bucket after cancelling new reservation = %+v, want nil", b)
+		}
+	})
+
+	t.Run("open list tracks confirmed blocks only", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		l := newLimiter("", func() time.Time { return now })
+		l.maxHits = 2
+
+		for range MaxFailures {
+			l.failure("192.0.2.85", "admin")
+		}
+		held := make([]reservation, 0, MaxFailures)
+		for range MaxFailures {
+			res, ok := l.reserve("192.0.2.86", "admin")
+			if !ok {
+				t.Fatal("reserve failed")
+			}
+			held = append(held, res)
+		}
+		l.failure("192.0.2.87", "admin")
+		if _, ok := l.hits["192.0.2.85"]; !ok {
+			t.Error("confirmed blocked key was evicted")
+		}
+		if _, ok := l.hits["192.0.2.86"]; ok {
+			t.Error("in-flight-only key was not evicted from open list")
+		}
+		for i := range held {
+			l.cancel(&held[i])
+		}
+	})
+
+	t.Run("concurrent stress leaves zero inflight", func(t *testing.T) {
+		t.Parallel()
+		l := newLimiter("", time.Now)
+		const workers = 32
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				addr := fmt.Sprintf("192.0.2.%d", 100+(i%4))
+				res, ok := l.reserve(addr, "admin")
+				if !ok {
+					return
+				}
+				switch i % 4 {
+				case 0:
+					l.cancel(&res)
+				case 1:
+					l.release(&res, addr, "admin")
+				case 2:
+					_, _ = l.admitMemory(&res, addr, "admin")
+				case 3:
+					l.commit(&res)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.all.inflight != 0 {
+			t.Errorf("l.all.inflight = %d, want 0", l.all.inflight)
+		}
+		for k, b := range l.hits {
+			if b.inflight != 0 {
+				t.Errorf("bucket %s inflight = %d, want 0", k, b.inflight)
+			}
+		}
+	})
+}
+
+func TestLimiterConcurrentPasswordGuessesStopAtMaxFailures(t *testing.T) {
+	t.Parallel()
+
+	t.Run("deterministic barrier at MaxFailures-1", func(t *testing.T) {
+		t.Parallel()
+		rows := []struct {
+			name string
+			mfa  bool
+			call func(s *Service, asker, password, addr string) error
+		}{
+			{"LoginFrom", false, func(s *Service, _, password, addr string) error {
+				_, err := s.LoginFrom("bob", password, Client{Address: addr})
+				return err
+			}},
+			{"PasswordSignIn", false, func(s *Service, _, password, addr string) error {
+				_, _, err := s.PasswordSignIn("bob", password, Client{Address: addr})
+				return err
+			}},
+			{"PasswordSignIn with MFA due", true, func(s *Service, _, password, addr string) error {
+				_, _, err := s.PasswordSignIn("bob", password, Client{Address: addr})
+				return err
+			}},
+			{"Authenticate", false, func(s *Service, _, password, addr string) error {
+				return s.Authenticate("bob", password, addr)
+			}},
+			{"ChangePassword", false, func(s *Service, asker, password, addr string) error {
+				_, err := s.ChangePassword("bob", asker, password, "a brand new passphrase", Client{Address: addr})
+				return err
+			}},
+		}
+		for _, row := range rows {
+			t.Run(row.name, func(t *testing.T) {
+				t.Parallel()
+				s := signInFixture(t)
+				if row.mfa {
+					if err := s.EnableTOTP("bob", testSecret, s.now()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				asker, err := s.SignIn("bob")
+				if err != nil {
+					t.Fatal(err)
+				}
+				const addr = "192.0.2.90"
+				for range MaxFailures - 1 {
+					s.limiter.failure(addr, "bob")
+				}
+
+				var checks atomic.Int32
+				arrived := make(chan struct{}, hashSlots)
+				release := make(chan struct{})
+				s.afterHash = func() {
+					checks.Add(1)
+					arrived <- struct{}{}
+					<-release
+				}
+
+				start := make(chan struct{})
+				doneCh := make(chan error, hashSlots)
+				for range hashSlots {
+					go func() {
+						<-start
+						doneCh <- row.call(s, asker.ID, "wrong password", addr)
+					}()
+				}
+				close(start)
+
+				errs := make([]error, 0, hashSlots)
+				arrivedCount := 0
+				released := false
+				releaseAll := func() {
+					if !released {
+						released = true
+						close(release)
+					}
+				}
+				deadline := time.After(5 * time.Second)
+				for len(errs) < hashSlots {
+					select {
+					case <-arrived:
+						arrivedCount++
+						if arrivedCount == hashSlots {
+							releaseAll()
+						}
+					case err := <-doneCh:
+						errs = append(errs, err)
+						releaseAll()
+					case <-deadline:
+						releaseAll()
+						t.Fatal("timed out waiting for concurrent password checks")
+					}
+				}
+
+				if got := checks.Load(); got != 1 {
+					t.Errorf("checks at MaxFailures-1 = %d (total %d), want 1 (total %d)", got, MaxFailures-1+int(got), MaxFailures)
+				}
+				invalid, limited := 0, 0
+				for _, e := range errs {
+					switch {
+					case errors.Is(e, ErrInvalidCredentials):
+						invalid++
+					case errors.Is(e, ErrRateLimited):
+						limited++
+					default:
+						t.Errorf("unexpected error: %v", e)
+					}
+				}
+				if invalid != 1 || limited != 1 {
+					t.Errorf("invalid=%d limited=%d, want 1 and 1", invalid, limited)
+				}
+				s.afterHash = func() { checks.Add(1) }
+				if err := row.call(s, asker.ID, goodPassword, addr); !errors.Is(err, ErrRateLimited) {
+					t.Errorf("right password once blocked = %v, want ErrRateLimited", err)
+				}
+				if got := checks.Load(); got != 1 {
+					t.Errorf("right password after block ran a check: checks=%d", got)
+				}
+				s.limiter.mu.Lock()
+				b := s.limiter.hits[limitKey(addr)]
+				s.limiter.mu.Unlock()
+				if b == nil || b.failures != MaxFailures || b.inflight != 0 {
+					t.Errorf("bucket = %+v, want failures=%d inflight=0", b, MaxFailures)
+				}
+			})
+		}
+	})
+
+	t.Run("smoke burst from zero", func(t *testing.T) {
+		t.Parallel()
+		s := signInFixture(t)
+		const addr = "192.0.2.91"
+		var checks atomic.Int32
+		s.afterHash = func() { checks.Add(1) }
+
+		const total = 8
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range total {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, _ = s.LoginFrom("bob", "wrong password", Client{Address: addr})
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		if got := checks.Load(); got > MaxFailures {
+			t.Errorf("checks = %d, want <= %d", got, MaxFailures)
+		}
+		if _, err := s.LoginFrom("bob", goodPassword, Client{Address: addr}); !errors.Is(err, ErrRateLimited) {
+			t.Errorf("right password after burst = %v, want ErrRateLimited", err)
+		}
+	})
+
+	t.Run("valid fifth try after four failures succeeds", func(t *testing.T) {
+		t.Parallel()
+		s := signInFixture(t)
+		const addr = "192.0.2.92"
+		for range MaxFailures - 1 {
+			s.limiter.failure(addr, "bob")
+		}
+		if sess, err := s.LoginFrom("bob", goodPassword, Client{Address: addr}); err != nil || sess == nil {
+			t.Fatalf("fifth try = %v, %v; want session", sess, err)
+		}
+		s.limiter.mu.Lock()
+		b := s.limiter.hits[limitKey(addr)]
+		s.limiter.mu.Unlock()
+		if b != nil {
+			t.Errorf("bucket after valid fifth try = %+v, want nil", b)
+		}
+	})
+
+	t.Run("panic in afterHash commits failure and frees hash slot", func(t *testing.T) {
+		t.Parallel()
+		s := signInFixture(t)
+		const addr = "192.0.2.93"
+		panicked := false
+		s.afterHash = func() {
+			if !panicked {
+				panicked = true
+				panic("hash hook panic")
+			}
+		}
+		func() {
+			defer func() { _ = recover() }()
+			_, _ = s.LoginFrom("bob", "wrong password", Client{Address: addr})
+		}()
+		s.limiter.mu.Lock()
+		b := s.limiter.hits[limitKey(addr)]
+		s.limiter.mu.Unlock()
+		if b == nil || b.failures != 1 || b.inflight != 0 {
+			t.Fatalf("bucket after panic = %+v, want failures=1 inflight=0", b)
+		}
+		if len(s.hashing) != 0 {
+			t.Errorf("hash slots still held after panic: %d", len(s.hashing))
+		}
+	})
+
+	t.Run("ChangePassword refunded on ErrBusy during new hash", func(t *testing.T) {
+		t.Parallel()
+		s := signInFixture(t)
+		const addr = "192.0.2.94"
+		asker, err := s.SignIn("bob")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.afterHash = func() {
+			unbuf := make(chan struct{})
+			s.hashing = unbuf
+			s.hashWait = 20 * time.Millisecond
+			go func() { unbuf <- struct{}{} }()
+		}
+		if _, err := s.ChangePassword("bob", asker.ID, goodPassword, "a brand new passphrase", Client{Address: addr}); !errors.Is(err, ErrBusy) {
+			t.Fatalf("ChangePassword = %v, want ErrBusy", err)
+		}
+		s.limiter.mu.Lock()
+		b := s.limiter.hits[limitKey(addr)]
+		s.limiter.mu.Unlock()
+		if b != nil {
+			t.Errorf("bucket after ErrBusy on new hash = %+v, want nil (0 failures, 0 inflight)", b)
+		}
+	})
 }

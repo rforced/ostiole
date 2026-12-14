@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"maps"
@@ -11,6 +13,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -708,12 +712,12 @@ func TestFiveBadPasskeysEndTheSignIn(t *testing.T) {
 func failuresCounted(t *testing.T, as *auth.Service, address string) {
 	t.Helper()
 	for range auth.MaxFailures - 2 {
-		as.FailPending("none", address)
+		_ = as.Authenticate("", "not the password", address)
 	}
 	if as.Blocked(address) {
 		t.Error("the address is blocked with more than one failure counted")
 	}
-	as.FailPending("none", address)
+	_ = as.Authenticate("", "not the password", address)
 	if !as.Blocked(address) {
 		t.Error("the refusal was not counted as a failure")
 	}
@@ -1295,5 +1299,583 @@ func TestTheAppSaysWhenItWasSetUpAndLastUsed(t *testing.T) {
 	}
 	if state, _ := s.state(t, ""); state.TOTP == nil || !state.TOTP.LastUsed.Equal(time.Unix(step*30, 0)) {
 		t.Errorf("an app used at step %d reads %+v", step, state.TOTP)
+	}
+}
+
+func postJSON(client *http.Client, baseURL, host, path string, body any) (int, []byte, []*http.Cookie, error) {
+	rawBody, err := json.Marshal(body)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	req, err := http.NewRequest(http.MethodPost, baseURL+path, bytes.NewReader(rawBody))
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	req.Header.Set(RequestHeader, RequestHeaderValue)
+	if host != "" {
+		req.Host = host
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, raw, resp.Cookies(), err
+}
+
+func hasSessionCookie(cookies []*http.Cookie) bool {
+	for _, c := range cookies {
+		if c.Name == SessionCookie && c.Value != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// Not parallel: swaps verifyTOTP.
+func TestConcurrentTOTPGuessesStopAtMaxFailuresAndDoNotLeakRightCode(t *testing.T) {
+	t.Run("held at cap", func(t *testing.T) {
+		s := newFactorSite(t)
+		secret := s.enableTOTP(t, "admin")
+		s.signOut(t)
+		step := s.asked(t, "")
+		rightCode := codeAt(t, secret, 0)
+		wrong := wrongCode(t, secret)
+
+		var checks atomic.Int32
+		entered := make(chan struct{}, 32)
+		release := make(chan struct{})
+		was := verifyTOTP
+		t.Cleanup(func() { verifyTOTP = was })
+		verifyTOTP = func(sec, given string, at time.Time, skew int) (int64, bool, error) {
+			checks.Add(1)
+			entered <- struct{}{}
+			select {
+			case <-release:
+			case <-time.After(5 * time.Second):
+			}
+			return was(sec, given, at, skew)
+		}
+
+		type outcome struct {
+			status  int
+			raw     []byte
+			session bool
+			err     error
+		}
+		client := s.srv.Client()
+		outcomes := make([]outcome, auth.MaxFailures)
+		var wg sync.WaitGroup
+		for i := range auth.MaxFailures {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				st, raw, cookies, err := postJSON(client, s.srv.URL, "", "/api/v1/auth/login/totp", map[string]string{
+					"pending": step.Token, "code": wrong,
+				})
+				outcomes[i] = outcome{status: st, raw: raw, session: hasSessionCookie(cookies), err: err}
+			}()
+		}
+
+		deadline := time.After(5 * time.Second)
+		for range auth.MaxFailures {
+			select {
+			case <-entered:
+			case <-deadline:
+				close(release)
+				wg.Wait()
+				t.Fatal("timed out waiting for in-flight TOTP checks")
+			}
+		}
+
+		rightStatus, rightRaw, rightCookies, err := postJSON(client, s.srv.URL, "", "/api/v1/auth/login/totp", map[string]string{
+			"pending": step.Token, "code": rightCode,
+		})
+		if err != nil {
+			close(release)
+			wg.Wait()
+			t.Fatal(err)
+		}
+		wrongStatus, wrongRaw, wrongCookies, err := postJSON(client, s.srv.URL, "", "/api/v1/auth/login/totp", map[string]string{
+			"pending": step.Token, "code": wrong,
+		})
+		close(release)
+		wg.Wait()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if rightStatus != http.StatusTooManyRequests || wrongStatus != http.StatusTooManyRequests {
+			t.Errorf("blocked right=%d wrong=%d, want 429 each", rightStatus, wrongStatus)
+		}
+		if string(rightRaw) != string(wrongRaw) || errorOf(rightRaw) != auth.ErrRateLimited.Error() {
+			t.Errorf("blocked bodies differ: right=%s wrong=%s", rightRaw, wrongRaw)
+		}
+		if hasSessionCookie(rightCookies) || hasSessionCookie(wrongCookies) {
+			t.Error("a blocked TOTP request set a session cookie")
+		}
+		for i, o := range outcomes {
+			if o.err != nil {
+				t.Errorf("worker %d: %v", i, o.err)
+			}
+			if o.status != http.StatusUnauthorized || o.session {
+				t.Errorf("worker %d = %d %s (session %v), want 401 and no session", i, o.status, o.raw, o.session)
+			}
+		}
+		if got := checks.Load(); got != auth.MaxFailures {
+			t.Errorf("verifyTOTP calls = %d, want %d", got, auth.MaxFailures)
+		}
+		if totpState, _ := s.as.MFAOf("admin"); totpState == nil || totpState.LastStep != 0 {
+			t.Errorf("TOTP state = %+v, want LastStep 0", totpState)
+		}
+		if n := len(s.events(t, audit.SignIn)); n != 0 {
+			t.Errorf("%d sign-ins recorded, want 0", n)
+		}
+		if !s.as.Blocked("127.0.0.1") {
+			t.Error("address not blocked after five wrong TOTP codes")
+		}
+	})
+
+	t.Run("smoke burst", func(t *testing.T) {
+		s := newFactorSite(t)
+		secret := s.enableTOTP(t, "admin")
+		s.signOut(t)
+		step := s.asked(t, "")
+		wrong := wrongCode(t, secret)
+
+		var checks atomic.Int32
+		was := verifyTOTP
+		t.Cleanup(func() { verifyTOTP = was })
+		verifyTOTP = func(sec, given string, at time.Time, skew int) (int64, bool, error) {
+			checks.Add(1)
+			return was(sec, given, at, skew)
+		}
+
+		const total = 20
+		client := s.srv.Client()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range total {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, _, _, _ = postJSON(client, s.srv.URL, "", "/api/v1/auth/login/totp", map[string]string{
+					"pending": step.Token, "code": wrong,
+				})
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		if got := checks.Load(); got > auth.MaxFailures {
+			t.Errorf("verifyTOTP calls = %d, want <= %d", got, auth.MaxFailures)
+		}
+		if n := len(s.events(t, audit.SignIn)); n != 0 {
+			t.Errorf("%d sign-ins recorded, want 0", n)
+		}
+	})
+}
+
+// Not parallel: swaps useTOTPStep and passkeyUsed.
+func TestRightSecretRefundedOnPostCheckErrors(t *testing.T) {
+	t.Run("TOTP store error refunded", func(t *testing.T) {
+		s := newFactorSite(t)
+		secret := s.enableTOTP(t, "admin")
+		s.signOut(t)
+		step := s.asked(t, "")
+		code := codeAt(t, secret, 0)
+
+		was := useTOTPStep
+		t.Cleanup(func() { useTOTPStep = was })
+		useTOTPStep = func(*auth.Service, string, string, int64) error {
+			return errors.New("disk full")
+		}
+		for i := range auth.MaxFailures {
+			resp, raw := s.codeSignIn(t, step.Token, code)
+			if resp.StatusCode != http.StatusInternalServerError {
+				t.Fatalf("attempt %d: %d %s, want 500", i+1, resp.StatusCode, raw)
+			}
+		}
+		useTOTPStep = was
+		resp, raw := s.codeSignIn(t, step.Token, code)
+		if resp.StatusCode != http.StatusOK || sessionCookieOf(resp) == nil {
+			t.Fatalf("after store recovers: %d %s, want 200 and session", resp.StatusCode, raw)
+		}
+	})
+
+	t.Run("passkey store error refunded", func(t *testing.T) {
+		s := newFactorSite(t)
+		s.enableTOTP(t, "admin")
+		key := webauthntest.New("es256")
+		s.addPasskey(t, "Phone", key)
+		s.signOut(t)
+		step := s.asked(t, passkeyHost)
+
+		was := passkeyUsed
+		t.Cleanup(func() { passkeyUsed = was })
+		passkeyUsed = func(*auth.Service, string, string, uint32, time.Time) error {
+			return errors.New("disk full")
+		}
+		for i := range auth.MaxFailures {
+			key.SignCount++
+			resp, raw := s.passkeySignIn(t, step.Token, passkeyOrigin, key)
+			if resp.StatusCode != http.StatusInternalServerError {
+				t.Fatalf("attempt %d: %d %s, want 500", i+1, resp.StatusCode, raw)
+			}
+		}
+		passkeyUsed = was
+		key.SignCount++
+		resp, raw := s.passkeySignIn(t, step.Token, passkeyOrigin, key)
+		if resp.StatusCode != http.StatusOK || sessionCookieOf(resp) == nil {
+			t.Fatalf("after store recovers: %d %s, want 200 and session", resp.StatusCode, raw)
+		}
+	})
+
+	t.Run("passwordless BlockedFor during flood refunded", func(t *testing.T) {
+		s := newFactorSite(t)
+		s.enableTOTP(t, "admin")
+		key := webauthntest.New("es256")
+		s.addPasskey(t, "Phone", key)
+		if err := s.as.CreateUser("watcher", testPassword, auth.RoleViewer); err != nil {
+			t.Fatal(err)
+		}
+		s.signOut(t)
+		if resp, raw := s.signIn(t, "", "watcher"); resp.StatusCode != http.StatusOK {
+			t.Fatalf("sign in watcher: %d %s", resp.StatusCode, raw)
+		}
+		s.signOut(t)
+		for i := range auth.MaxFailuresAll {
+			_, _ = s.as.Login("watcher", "not the password", fmt.Sprintf("198.51.100.%d", i+1))
+		}
+
+		for i := range auth.MaxFailures {
+			key.SignCount++
+			resp, raw := s.passkeyAloneSignIn(t, s.start(t), key)
+			if resp.StatusCode != http.StatusTooManyRequests || sessionCookieOf(resp) != nil {
+				t.Fatalf("attempt %d: %d %s, want 429 and no session", i+1, resp.StatusCode, raw)
+			}
+		}
+		if _, keys := s.as.MFAOf("admin"); len(keys) != 1 || keys[0].SignCount != 0 {
+			t.Errorf("admin passkey count moved: %+v", keys)
+		}
+		if resp, raw := s.signIn(t, "", "watcher"); resp.StatusCode != http.StatusOK {
+			t.Errorf("watcher blocked after refunded flood refusals: %d %s", resp.StatusCode, raw)
+		}
+	})
+
+	t.Run("passwordless BlockedFor during in-flight flood refunded", func(t *testing.T) {
+		s := newFactorSite(t)
+		s.enableTOTP(t, "admin")
+		key := webauthntest.New("es256")
+		s.addPasskey(t, "Phone", key)
+		if err := s.as.CreateUser("watcher", testPassword, auth.RoleViewer); err != nil {
+			t.Fatal(err)
+		}
+		s.signOut(t)
+		step := s.asked(t, "")
+		if resp, raw := s.signIn(t, "", "watcher"); resp.StatusCode != http.StatusOK {
+			t.Fatalf("sign in watcher: %d %s", resp.StatusCode, raw)
+		}
+		s.signOut(t)
+		for i := range auth.MaxFailuresAll - 1 {
+			_, _ = s.as.Login("watcher", "not the password", fmt.Sprintf("198.51.100.%d", i+1))
+		}
+		other, err := s.as.BeginPending(step.Token, "198.51.100.200")
+		if err != nil {
+			t.Fatalf("BeginPending for other address: %v", err)
+		}
+		defer other.Cancel()
+
+		key.SignCount = 3
+		resp, raw := s.passkeyAloneSignIn(t, s.start(t), key)
+		if resp.StatusCode != http.StatusTooManyRequests || sessionCookieOf(resp) != nil {
+			t.Fatalf("in-flight flood passwordless: %d %s, want 429 and no session", resp.StatusCode, raw)
+		}
+		if _, keys := s.as.MFAOf("admin"); len(keys) != 1 || keys[0].SignCount != 0 {
+			t.Errorf("admin passkey count moved during in-flight flood: %+v", keys)
+		}
+		if resp, raw := s.signIn(t, "", "watcher"); resp.StatusCode != http.StatusOK {
+			t.Errorf("watcher blocked after refunded in-flight flood refusal: %d %s", resp.StatusCode, raw)
+		}
+	})
+}
+
+// Not parallel: swaps verifyAssertion.
+func TestConcurrentNamedPasskeyGuessesStopAtMaxFailures(t *testing.T) {
+	s := newFactorSite(t)
+	s.enableTOTP(t, "admin")
+	key := webauthntest.New("es256")
+	s.addPasskey(t, "Work laptop", key)
+	s.signOut(t)
+
+	type reqBody struct {
+		pending string
+		cred    webauthn.AssertionResponse
+	}
+	prepared := make([]reqBody, auth.MaxFailures+2)
+	for i := range prepared {
+		step := s.asked(t, passkeyHost)
+		raw := s.expect(t, http.StatusOK, passkeyHost, http.MethodPost, "/api/v1/auth/login/passkey/options", map[string]string{"pending": step.Token})
+		opts := jsonOf[map[string]any](t, raw)
+		origin := "http://elsewhere.test"
+		if i == auth.MaxFailures {
+			key.SignCount = 3
+			origin = passkeyOrigin
+		}
+		prepared[i] = reqBody{pending: step.Token, cred: key.Assert(opts, origin)}
+	}
+
+	var checks atomic.Int32
+	entered := make(chan struct{}, 32)
+	release := make(chan struct{})
+	was := verifyAssertion
+	t.Cleanup(func() { verifyAssertion = was })
+	verifyAssertion = func(resp webauthn.AssertionResponse, cred webauthn.Credential, challenge []byte, rp webauthn.RelyingParty, origin string) (webauthn.Assertion, error) {
+		checks.Add(1)
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-time.After(5 * time.Second):
+		}
+		return was(resp, cred, challenge, rp, origin)
+	}
+
+	client := s.srv.Client()
+	var wg sync.WaitGroup
+	for i := range auth.MaxFailures {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, _, _ = postJSON(client, s.srv.URL, passkeyHost, "/api/v1/auth/login/passkey", map[string]any{
+				"pending": prepared[i].pending, "credential": prepared[i].cred,
+			})
+		}()
+	}
+
+	deadline := time.After(5 * time.Second)
+	for range auth.MaxFailures {
+		select {
+		case <-entered:
+		case <-deadline:
+			close(release)
+			wg.Wait()
+			t.Fatal("timed out waiting for in-flight named passkey checks")
+		}
+	}
+
+	validStatus, validRaw, validCookies, err := postJSON(client, s.srv.URL, passkeyHost, "/api/v1/auth/login/passkey", map[string]any{
+		"pending": prepared[auth.MaxFailures].pending, "credential": prepared[auth.MaxFailures].cred,
+	})
+	if err != nil {
+		close(release)
+		wg.Wait()
+		t.Fatal(err)
+	}
+	badStatus, badRaw, badCookies, err := postJSON(client, s.srv.URL, passkeyHost, "/api/v1/auth/login/passkey", map[string]any{
+		"pending": prepared[auth.MaxFailures+1].pending, "credential": prepared[auth.MaxFailures+1].cred,
+	})
+	close(release)
+	wg.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if validStatus != http.StatusTooManyRequests || badStatus != http.StatusTooManyRequests {
+		t.Errorf("blocked valid=%d bad=%d, want 429 each", validStatus, badStatus)
+	}
+	if string(validRaw) != string(badRaw) || errorOf(validRaw) != auth.ErrRateLimited.Error() {
+		t.Errorf("blocked bodies differ: valid=%s bad=%s", validRaw, badRaw)
+	}
+	if hasSessionCookie(validCookies) || hasSessionCookie(badCookies) {
+		t.Error("a blocked named passkey request set a session cookie")
+	}
+	if got := checks.Load(); got != auth.MaxFailures {
+		t.Errorf("verifyAssertion calls = %d, want %d", got, auth.MaxFailures)
+	}
+	if _, keys := s.as.MFAOf("admin"); len(keys) != 1 || keys[0].SignCount != 0 {
+		t.Errorf("admin passkey count moved: %+v", keys)
+	}
+	if n := len(s.events(t, audit.SignIn)); n != 0 {
+		t.Errorf("%d sign-ins recorded, want 0", n)
+	}
+}
+
+// Not parallel: swaps verifyAssertion.
+func TestConcurrentPasswordlessPasskeyGuessesStopAtMaxFailures(t *testing.T) {
+	s := newFactorSite(t)
+	s.enableTOTP(t, "admin")
+	key := webauthntest.New("es256")
+	s.addPasskey(t, "Work laptop", key)
+	s.signOut(t)
+
+	type reqBody struct {
+		pending string
+		cred    webauthn.AssertionResponse
+	}
+	prepared := make([]reqBody, auth.MaxFailures+2)
+	for i := range prepared {
+		offer := s.start(t)
+		origin := "http://elsewhere.test"
+		if i == auth.MaxFailures {
+			key.SignCount = 3
+			origin = passkeyOrigin
+		}
+		prepared[i] = reqBody{
+			pending: offer.Token,
+			cred:    key.Assert(map[string]any{"publicKey": offer.PublicKey}, origin),
+		}
+	}
+
+	var checks atomic.Int32
+	entered := make(chan struct{}, 32)
+	release := make(chan struct{})
+	was := verifyAssertion
+	t.Cleanup(func() { verifyAssertion = was })
+	verifyAssertion = func(resp webauthn.AssertionResponse, cred webauthn.Credential, challenge []byte, rp webauthn.RelyingParty, origin string) (webauthn.Assertion, error) {
+		checks.Add(1)
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-time.After(5 * time.Second):
+		}
+		return was(resp, cred, challenge, rp, origin)
+	}
+
+	client := s.srv.Client()
+	var wg sync.WaitGroup
+	for i := range auth.MaxFailures {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, _, _ = postJSON(client, s.srv.URL, passkeyHost, "/api/v1/auth/login/passkey", map[string]any{
+				"pending": prepared[i].pending, "credential": prepared[i].cred,
+			})
+		}()
+	}
+
+	deadline := time.After(5 * time.Second)
+	for range auth.MaxFailures {
+		select {
+		case <-entered:
+		case <-deadline:
+			close(release)
+			wg.Wait()
+			t.Fatal("timed out waiting for in-flight passwordless passkey checks")
+		}
+	}
+
+	validStatus, validRaw, validCookies, err := postJSON(client, s.srv.URL, passkeyHost, "/api/v1/auth/login/passkey", map[string]any{
+		"pending": prepared[auth.MaxFailures].pending, "credential": prepared[auth.MaxFailures].cred,
+	})
+	if err != nil {
+		close(release)
+		wg.Wait()
+		t.Fatal(err)
+	}
+	badStatus, badRaw, badCookies, err := postJSON(client, s.srv.URL, passkeyHost, "/api/v1/auth/login/passkey", map[string]any{
+		"pending": prepared[auth.MaxFailures+1].pending, "credential": prepared[auth.MaxFailures+1].cred,
+	})
+	close(release)
+	wg.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if validStatus != http.StatusTooManyRequests || badStatus != http.StatusTooManyRequests {
+		t.Errorf("blocked valid=%d bad=%d, want 429 each", validStatus, badStatus)
+	}
+	if string(validRaw) != string(badRaw) || errorOf(validRaw) != auth.ErrRateLimited.Error() {
+		t.Errorf("blocked bodies differ: valid=%s bad=%s", validRaw, badRaw)
+	}
+	if hasSessionCookie(validCookies) || hasSessionCookie(badCookies) {
+		t.Error("a blocked passwordless passkey request set a session cookie")
+	}
+	if got := checks.Load(); got != auth.MaxFailures {
+		t.Errorf("verifyAssertion calls = %d, want %d", got, auth.MaxFailures)
+	}
+	if _, keys := s.as.MFAOf("admin"); len(keys) != 1 || keys[0].SignCount != 0 {
+		t.Errorf("admin passkey count moved: %+v", keys)
+	}
+	if n := len(s.events(t, audit.SignIn)); n != 0 {
+		t.Errorf("%d sign-ins recorded, want 0", n)
+	}
+}
+
+// Smoke test for uniform 429 responses on concurrent password logins.
+// TestLimiterConcurrentPasswordGuessesStopAtMaxFailures in internal/auth proves the bound.
+func TestConcurrentPasswordLoginStopsAtMaxFailures(t *testing.T) {
+	t.Parallel()
+	s := newFactorSite(t)
+	s.signOut(t)
+
+	const total = auth.MaxFailures + 3
+	client := s.srv.Client()
+	type outcome struct {
+		status  int
+		session bool
+		err     error
+	}
+	outcomes := make([]outcome, total)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range total {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			st, _, cookies, err := postJSON(client, s.srv.URL, "", "/api/v1/auth/login", credentials{
+				Username: "admin", Password: "not the password",
+			})
+			outcomes[i] = outcome{status: st, session: hasSessionCookie(cookies), err: err}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	limited := 0
+	for i, o := range outcomes {
+		if o.err != nil {
+			t.Errorf("worker %d: %v", i, o.err)
+		}
+		if o.session {
+			t.Errorf("worker %d set a session cookie", i)
+		}
+		switch o.status {
+		case http.StatusUnauthorized:
+		case http.StatusTooManyRequests:
+			limited++
+		default:
+			t.Errorf("worker %d status = %d, want 401 or 429", i, o.status)
+		}
+	}
+	if limited == 0 {
+		t.Error("none of the concurrent password guesses were rate limited")
+	}
+
+	rightStatus, rightRaw, rightCookies, err := postJSON(client, s.srv.URL, "", "/api/v1/auth/login", credentials{
+		Username: "admin", Password: testPassword,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongStatus, wrongRaw, wrongCookies, err := postJSON(client, s.srv.URL, "", "/api/v1/auth/login", credentials{
+		Username: "admin", Password: "not the password",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rightStatus != http.StatusTooManyRequests || wrongStatus != http.StatusTooManyRequests {
+		t.Errorf("blocked right=%d wrong=%d, want 429 each", rightStatus, wrongStatus)
+	}
+	if string(rightRaw) != string(wrongRaw) || errorOf(rightRaw) != auth.ErrRateLimited.Error() {
+		t.Errorf("blocked bodies differ: right=%s wrong=%s", rightRaw, wrongRaw)
+	}
+	if hasSessionCookie(rightCookies) || hasSessionCookie(wrongCookies) {
+		t.Error("a blocked password login set a session cookie")
+	}
+	if n := len(s.events(t, audit.SignIn)); n != 0 {
+		t.Errorf("%d sign-ins recorded, want 0", n)
 	}
 }

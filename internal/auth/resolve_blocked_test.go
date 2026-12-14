@@ -14,15 +14,16 @@ func blockSignInAddr(s *Service) {
 }
 
 // resolveBlockedRow is one way to finish a second step: it opens the step and
-// returns its token and the call that resolves a token.
+// returns its token, the begin call that reserves it, and the finish call that
+// resolves an attempt.
 type resolveBlockedRow struct {
 	name string
-	open func(t *testing.T, s *Service) (token string, resolve func(token string) (*Session, error))
+	open func(t *testing.T, s *Service) (token string, begin func(token string) (*PendingAttempt, error), finish func(*PendingAttempt) (*Session, error))
 }
 
 func resolveBlockedRows() []resolveBlockedRow {
 	return []resolveBlockedRow{
-		{"after the password", func(t *testing.T, s *Service) (string, func(string) (*Session, error)) {
+		{"after the password", func(t *testing.T, s *Service) (string, func(string) (*PendingAttempt, error), func(*PendingAttempt) (*Session, error)) {
 			if err := s.EnableTOTP("bob", testSecret, s.now()); err != nil {
 				t.Fatal(err)
 			}
@@ -30,11 +31,15 @@ func resolveBlockedRows() []resolveBlockedRow {
 			if err != nil || token == "" {
 				t.Fatalf("first step: %q, %v", token, err)
 			}
-			return token, func(token string) (*Session, error) {
-				return s.ResolvePendingFrom(token, Client{Address: signInAddr})
+			begin := func(token string) (*PendingAttempt, error) {
+				return s.BeginPending(token, signInAddr)
 			}
+			finish := func(attempt *PendingAttempt) (*Session, error) {
+				return attempt.Resolve("")
+			}
+			return token, begin, finish
 		}},
-		{"passkey alone", func(t *testing.T, s *Service) (string, func(string) (*Session, error)) {
+		{"passkey alone", func(t *testing.T, s *Service) (string, func(string) (*PendingAttempt, error), func(*PendingAttempt) (*Session, error)) {
 			if err := s.EnableTOTP("bob", testSecret, s.now()); err != nil {
 				t.Fatal(err)
 			}
@@ -46,9 +51,16 @@ func resolveBlockedRows() []resolveBlockedRow {
 			if err != nil {
 				t.Fatal(err)
 			}
-			return s.StartPasskeyLogin(signInAddr), func(token string) (*Session, error) {
-				return s.ResolvePasskeyFrom(token, "bob", handle, phone.ID, Client{Address: signInAddr})
+			token := s.StartPasskeyLogin(signInAddr)
+			s.SetChallenge(token, []byte("challenge"))
+			begin := func(token string) (*PendingAttempt, error) {
+				attempt, _, err := s.BeginPasskey(token, signInAddr)
+				return attempt, err
 			}
+			finish := func(attempt *PendingAttempt) (*Session, error) {
+				return attempt.ResolvePasskey("bob", handle, phone.ID, "")
+			}
+			return token, begin, finish
 		}},
 	}
 }
@@ -61,12 +73,12 @@ func TestResolvingFromABlockedAddressMakesNoSession(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			t.Parallel()
 			s := signInFixture(t)
-			token, resolve := row.open(t, s)
+			token, begin, _ := row.open(t, s)
 			blockSignInAddr(s)
 
 			for _, given := range []string{token, "no-such-token"} {
-				if sess, err := resolve(given); !errors.Is(err, ErrRateLimited) || sess != nil {
-					t.Errorf("resolve(%q) = %v, %v; want ErrRateLimited and no session", given, sess, err)
+				if attempt, err := begin(given); !errors.Is(err, ErrRateLimited) || attempt != nil {
+					t.Errorf("begin(%q) = %v, %v; want ErrRateLimited and no attempt", given, attempt, err)
 				}
 			}
 			if !s.Blocked(signInAddr) {
@@ -93,7 +105,12 @@ func TestABlockThatLandsWhileAStepIsResolvedHolds(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			t.Parallel()
 			s := signInFixture(t)
-			token, resolve := row.open(t, s)
+			token, begin, finish := row.open(t, s)
+			attempt, err := begin(token)
+			if err != nil {
+				t.Fatalf("begin: %v", err)
+			}
+			defer attempt.Fail()
 			at := s.now()
 			fired := false
 			s.now = func() time.Time {
@@ -107,7 +124,7 @@ func TestABlockThatLandsWhileAStepIsResolvedHolds(t *testing.T) {
 				return at
 			}
 
-			sess, err := resolve(token)
+			sess, err := finish(attempt)
 			if !fired {
 				t.Fatal("the clock was not read while the step was taken")
 			}

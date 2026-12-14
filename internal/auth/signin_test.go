@@ -207,11 +207,11 @@ func TestPendingStepEndsWhenAccountChanges(t *testing.T) {
 			}
 		}},
 	}
-	// Each is asked both ways round: PendingUser looks first and refreshes,
-	// which hides whether the resolve does it too.
+	// Check both BeginPending after the change (with and without a prior
+	// PendingUser refresh) and Resolve after an already-begun attempt.
 	for _, c := range changes {
-		for _, lookFirst := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s, look first %v", c.name, lookFirst), func(t *testing.T) {
+		for _, mode := range []string{"look first", "begin after change", "begin before change"} {
+			t.Run(fmt.Sprintf("%s, %s", c.name, mode), func(t *testing.T) {
 				t.Parallel()
 				s := signInFixture(t)
 				if err := s.EnableTOTP("bob", testSecret, s.now()); err != nil {
@@ -224,17 +224,34 @@ func TestPendingStepEndsWhenAccountChanges(t *testing.T) {
 				if _, _, ok := s.PendingUser(token); !ok {
 					t.Fatal("the step was not open before the change")
 				}
+				var attempt *PendingAttempt
+				if mode == "begin before change" {
+					attempt, err = s.BeginPending(token, signInAddr)
+					if err != nil {
+						t.Fatalf("begin before change: %v", err)
+					}
+					defer attempt.Fail()
+				}
 				c.apply(t, s)
-				if lookFirst {
+				if mode == "look first" {
 					if _, _, ok := s.PendingUser(token); ok {
 						t.Error("PendingUser still knows the step")
 					}
 				}
-				if _, err := s.ResolvePendingFrom(token, Client{Address: signInAddr}); !errors.Is(err, ErrPendingGone) {
-					t.Errorf("resolve = %v, want ErrPendingGone", err)
+				if mode == "begin before change" {
+					if _, err := attempt.Resolve(""); !errors.Is(err, ErrPendingGone) {
+						t.Errorf("resolve = %v, want ErrPendingGone", err)
+					}
+				} else {
+					if _, err := s.BeginPending(token, signInAddr); !errors.Is(err, ErrPendingGone) {
+						t.Errorf("begin = %v, want ErrPendingGone", err)
+					}
 				}
 				if _, _, ok := s.PendingUser(token); ok {
-					t.Error("PendingUser knows the step after the resolve")
+					t.Error("PendingUser knows the step after the change")
+				}
+				if got := failuresOf(s); got != 0 {
+					t.Errorf("counted failures = %d, want 0", got)
 				}
 				for _, name := range []string{"bob", "robert"} {
 					if n := len(s.sessions.list(name)); n != 0 {
@@ -277,12 +294,19 @@ func TestPendingStepOfAnotherPasswordOrRoleIsRefused(t *testing.T) {
 			if _, _, ok := s.PendingUser(token); ok == st.ends {
 				t.Errorf("PendingUser knows the step = %v, want %v", ok, !st.ends)
 			}
-			sess, err := s.ResolvePendingFrom(token, Client{Address: signInAddr})
-			switch {
-			case st.ends && !errors.Is(err, ErrPendingGone):
-				t.Errorf("resolve = %v, %v; want ErrPendingGone", sess, err)
-			case !st.ends && err != nil:
-				t.Errorf("resolve: %v", err)
+			attempt, err := s.BeginPending(token, signInAddr)
+			if st.ends {
+				if !errors.Is(err, ErrPendingGone) || attempt != nil {
+					t.Errorf("begin = %v, %v; want ErrPendingGone", attempt, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("begin: %v", err)
+				}
+				defer attempt.Fail()
+				if _, err := attempt.Resolve(""); err != nil {
+					t.Errorf("resolve: %v", err)
+				}
 			}
 			if n, want := len(s.sessions.list("bob")), map[bool]int{true: 0, false: 1}[st.ends]; n != want {
 				t.Errorf("%d sessions for bob, want %d", n, want)
@@ -351,18 +375,27 @@ func TestPasskeySignInEndsWhenAccountChanges(t *testing.T) {
 				t.Fatal(err)
 			}
 			token := s.StartPasskeyLogin(signInAddr)
+			s.SetChallenge(token, []byte("challenge"))
+			attempt, _, err := s.BeginPasskey(token, signInAddr)
+			if err != nil {
+				t.Fatalf("begin passkey: %v", err)
+			}
+			defer attempt.Fail()
 			other, err := NewService(s.Dir())
 			if err != nil {
 				t.Fatal(err)
 			}
 			c.apply(t, other)
 
-			sess, err := s.ResolvePasskeyFrom(token, "bob", handle, phone.ID, Client{Address: signInAddr})
+			sess, err := attempt.ResolvePasskey("bob", handle, phone.ID, "")
 			switch {
 			case c.ends && !errors.Is(err, c.want):
 				t.Errorf("resolve = %v, %v; want %v", sess, err, c.want)
 			case !c.ends && err != nil:
 				t.Errorf("resolve: %v", err)
+			}
+			if got := failuresOf(s); got != 0 {
+				t.Errorf("counted failures = %d, want 0", got)
 			}
 			if n, want := len(s.sessions.list("bob")), map[bool]int{true: 0, false: 1}[c.ends]; n != want {
 				t.Errorf("%d sessions for bob, want %d", n, want)

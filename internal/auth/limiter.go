@@ -3,6 +3,7 @@ package auth
 import (
 	"container/list"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -37,6 +38,8 @@ const (
 // out with everybody else.
 const SignInsFile = "signins.json"
 
+var errReservationSettled = errors.New("reservation already settled")
+
 type limiter struct {
 	mu   sync.Mutex
 	hits map[string]*bucket
@@ -70,6 +73,7 @@ type signInsFile struct {
 type bucket struct {
 	key      string
 	failures int
+	inflight int
 	start    time.Time
 	// names counts failures by the name typed, for the first MaxFailures
 	// names an account could hold. A failure it leaves out stays in failures
@@ -77,6 +81,18 @@ type bucket struct {
 	names     map[string]int
 	orderElem *list.Element
 	openElem  *list.Element
+}
+
+// reservation holds one in-flight guess against the limiter until it commits
+// as a failure, is admitted, or is refunded.
+type reservation struct {
+	key      string
+	name     string
+	b        *bucket
+	hitStart time.Time
+	allStart time.Time
+	flood    bool
+	active   bool
 }
 
 // newLimiter keeps its sign-ins in dir, or in memory when dir is empty.
@@ -252,19 +268,17 @@ func (l *limiter) blocked(remote string) bool {
 	key := limitKey(remote)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.blockedAnyLocked(key)
+}
+
+func (l *limiter) blockedAnyLocked(key string) bool {
 	if l.bucketFullLocked(key) {
 		return true
 	}
 	if !l.floodLocked() {
 		return false
 	}
-	now := l.now()
-	for _, last := range l.trusted[key] {
-		if now.Sub(last) <= TrustedFor {
-			return false
-		}
-	}
-	return true
+	return !l.trustedAnyLocked(key, l.now())
 }
 
 // blockedFor reports whether remote may not try username now.
@@ -282,8 +296,60 @@ func (l *limiter) blockedLocked(key, username string) bool {
 	if !l.floodLocked() {
 		return false
 	}
+	return !l.trustedForLocked(key, username, l.now())
+}
+
+// confirmedBlockedFor reports whether confirmed failures shut remote out of
+// trying username.
+func (l *limiter) confirmedBlockedFor(remote, username string) bool {
+	key := limitKey(remote)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.confirmedBlockedLocked(key, username)
+}
+
+// blockedForReserved reports whether remote is shut out of trying username,
+// including an in-flight flood recorded when res was reserved via reserveAny.
+func (l *limiter) blockedForReserved(res *reservation, remote, username string) bool {
+	key := limitKey(remote)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.confirmedBlockedLocked(key, username) {
+		return true
+	}
+	if res != nil && res.active && res.flood {
+		return !l.trustedForLocked(key, username, l.now())
+	}
+	return false
+}
+
+func (l *limiter) confirmedBlockedLocked(key, username string) bool {
+	now := l.now()
+	if b, ok := l.hits[key]; ok {
+		if now.Sub(b.start) > FailureWindow {
+			l.dropHitLocked(b)
+		} else if b.failures >= MaxFailures {
+			return true
+		}
+	}
+	if now.Sub(l.all.start) <= FailureWindow && l.all.failures >= MaxFailuresAll {
+		return !l.trustedForLocked(key, username, now)
+	}
+	return false
+}
+
+func (l *limiter) trustedForLocked(key, username string, now time.Time) bool {
 	last, ok := l.trusted[key][username]
-	return !ok || l.now().Sub(last) > TrustedFor
+	return ok && now.Sub(last) <= TrustedFor
+}
+
+func (l *limiter) trustedAnyLocked(key string, now time.Time) bool {
+	for _, last := range l.trusted[key] {
+		if now.Sub(last) <= TrustedFor {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *limiter) bucketFullLocked(key string) bool {
@@ -291,7 +357,7 @@ func (l *limiter) bucketFullLocked(key string) bool {
 	if b, ok := l.hits[key]; ok {
 		if now.Sub(b.start) > FailureWindow {
 			l.dropHitLocked(b)
-		} else if b.failures >= MaxFailures {
+		} else if b.failures+b.inflight >= MaxFailures {
 			return true
 		}
 	}
@@ -325,31 +391,20 @@ func (l *limiter) sweepHitsLocked(now time.Time) {
 }
 
 func (l *limiter) floodLocked() bool {
-	return l.now().Sub(l.all.start) <= FailureWindow && l.all.failures >= MaxFailuresAll
+	return l.now().Sub(l.all.start) <= FailureWindow && l.all.failures+l.all.inflight >= MaxFailuresAll
 }
 
-// failure counts a failed attempt and reports whether remote is now blocked
-// from trying username.
-func (l *limiter) failure(remote, username string) bool {
-	key := limitKey(remote)
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := l.now()
-	if now.Sub(l.all.start) > FailureWindow {
-		l.all = bucket{start: now}
-	}
-	l.all.failures++
-
+// ensureBucketLocked returns the live bucket for key, resetting an expired
+// entry or allocating one under maxHits. It returns nil when every slot holds
+// a live block.
+func (l *limiter) ensureBucketLocked(key string, now time.Time) *bucket {
 	b, ok := l.hits[key]
 	switch {
 	case ok && now.Sub(b.start) <= FailureWindow:
-		b.failures++
-		if b.failures >= MaxFailures && b.openElem != nil {
-			l.open.Remove(b.openElem)
-			b.openElem = nil
-		}
+		return b
 	case ok:
-		b.failures = 1
+		b.failures = 0
+		b.inflight = 0
 		b.start = now
 		b.names = map[string]int{}
 		l.hitsOrder.MoveToBack(b.orderElem)
@@ -358,6 +413,7 @@ func (l *limiter) failure(remote, username string) bool {
 		} else {
 			b.openElem = l.open.PushBack(b)
 		}
+		return b
 	default:
 		l.sweepHitsLocked(now)
 		if l.maxHits > 0 && len(l.hits) >= l.maxHits {
@@ -369,49 +425,182 @@ func (l *limiter) failure(remote, username string) bool {
 				// Every slot holds a live block; refuse to track the new key
 				// rather than lifting an existing block. l.all still counts it
 				// for the flood guard.
-				return l.blockedLocked(key, username)
+				return nil
 			}
 		}
-		b = &bucket{key: key, failures: 1, start: now, names: map[string]int{}}
+		b = &bucket{key: key, start: now, names: map[string]int{}}
 		b.orderElem = l.hitsOrder.PushBack(b)
 		b.openElem = l.open.PushBack(b)
 		l.hits[key] = b
+		return b
+	}
+}
+
+// reserve claims one in-flight guess for remote against username, refusing if
+// the address is already at its limit or flood-gated for username.
+func (l *limiter) reserve(remote, username string) (reservation, bool) {
+	return l.reserveLocked(limitKey(remote), username, false)
+}
+
+// reserveAny claims one in-flight guess for remote before the account name is
+// known (passwordless passkey), allowing any address trusted for at least one
+// account during a flood and recording the flood state for the later name look.
+func (l *limiter) reserveAny(remote string) (reservation, bool) {
+	return l.reserveLocked(limitKey(remote), "", true)
+}
+
+func (l *limiter) reserveLocked(key, username string, anyName bool) (reservation, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if anyName {
+		if l.blockedAnyLocked(key) {
+			return reservation{}, false
+		}
+	} else if l.blockedLocked(key, username) {
+		return reservation{}, false
+	}
+	now := l.now()
+	flood := l.floodLocked()
+	if now.Sub(l.all.start) > FailureWindow {
+		l.all = bucket{start: now}
+	}
+	l.all.inflight++
+	res := reservation{
+		key:      key,
+		name:     username,
+		allStart: l.all.start,
+		flood:    flood,
+		active:   true,
+	}
+	if b := l.ensureBucketLocked(key, now); b != nil {
+		b.inflight++
+		res.b = b
+		res.hitStart = b.start
+	}
+	return res, true
+}
+
+func (l *limiter) releaseCountersLocked(res *reservation) {
+	if res == nil || !res.active {
+		return
+	}
+	res.active = false
+	if l.all.start.Equal(res.allStart) && l.all.inflight > 0 {
+		l.all.inflight--
+	}
+	if res.b != nil && l.hits[res.key] == res.b && res.b.start.Equal(res.hitStart) && res.b.inflight > 0 {
+		res.b.inflight--
+	}
+}
+
+func (l *limiter) unreserveLocked(res *reservation) {
+	if res == nil || !res.active {
+		return
+	}
+	b := res.b
+	key := res.key
+	l.releaseCountersLocked(res)
+	if b != nil && l.hits[key] == b && b.failures <= 0 && b.inflight <= 0 {
+		l.dropHitLocked(b)
+	}
+}
+
+func (l *limiter) recordFailureLocked(key, username string, now time.Time) {
+	if now.Sub(l.all.start) > FailureWindow {
+		l.all = bucket{start: now}
+	}
+	l.all.failures++
+
+	b := l.ensureBucketLocked(key, now)
+	if b == nil {
+		return
+	}
+	b.failures++
+	if b.failures >= MaxFailures && b.openElem != nil {
+		l.open.Remove(b.openElem)
+		b.openElem = nil
 	}
 	if _, held := b.names[username]; usernameRe.MatchString(username) && (held || len(b.names) < MaxFailures) {
 		b.names[username]++
 	}
-	return l.blockedLocked(key, username)
 }
 
-// admit records a sign-in by username from an address that is not blocked,
-// in one hold, so a block that lands meanwhile is not lifted. It forgives
-// the failures typed against username and trusts the address for it. It
-// reports whether it admitted.
-func (l *limiter) admit(remote, username string) bool {
+// isActive reports whether res is still an unsettled reservation.
+func (l *limiter) isActive(res *reservation) bool {
+	if res == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return res.active
+}
+
+// commit settles an active reservation as a confirmed failure and reports
+// whether confirmed failures now shut out the address and whether this call
+// committed the reservation.
+func (l *limiter) commit(res *reservation) (shut, committed bool) {
+	if res == nil {
+		return false, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !res.active {
+		return false, false
+	}
+	l.releaseCountersLocked(res)
+	l.recordFailureLocked(res.key, res.name, l.now())
+	return l.confirmedBlockedLocked(res.key, res.name), true
+}
+
+// cancel refunds an active reservation without counting a failure.
+func (l *limiter) cancel(res *reservation) {
+	if res == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.unreserveLocked(res)
+}
+
+// release refunds res without forgiving earlier failures or recording trust,
+// and reports whether remote is still allowed to proceed for username.
+func (l *limiter) release(res *reservation, remote, username string) bool {
 	key := limitKey(remote)
 	l.mu.Lock()
-	if l.blockedLocked(key, username) {
-		l.mu.Unlock()
-		return false
+	defer l.mu.Unlock()
+	l.unreserveLocked(res)
+	return !l.confirmedBlockedLocked(key, username)
+}
+
+// admitMemory records a sign-in by username from an address that is not
+// blocked, in one hold, settling res if non-nil. A settled non-nil
+// reservation is refused without forgiving or trusting. It reports whether
+// signins.json should be persisted after releasing outer locks and any
+// refusal error.
+func (l *limiter) admitMemory(res *reservation, remote, username string) (persist bool, err error) {
+	key := limitKey(remote)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if res != nil && !res.active {
+		return false, errReservationSettled
+	}
+	l.unreserveLocked(res)
+	if l.confirmedBlockedLocked(key, username) {
+		return false, ErrRateLimited
 	}
 	now := l.now()
 	if b, ok := l.hits[key]; ok && b.names[username] > 0 {
 		b.failures -= b.names[username]
 		delete(b.names, username)
-		if b.failures <= 0 {
+		if b.failures <= 0 && b.inflight <= 0 {
 			l.dropHitLocked(b)
 		}
 	}
-	persist := false
 	if usernameRe.MatchString(username) {
 		l.trustLocked(key, username, now)
 		persist = true
 	}
-	l.mu.Unlock()
-	if persist {
-		l.persist()
-	}
-	return true
+	return persist, nil
 }
 
 // moveName moves the address trust of from onto to, which loses any it had,

@@ -131,9 +131,10 @@ type Service struct {
 	// is waited for, and nothing in Service calls Tokens. The sessions' and the
 	// pending steps' mutexes are taken under mu, never one inside the other,
 	// and nothing takes mu under either. The limiter's mutex is a leaf, taken
-	// under mu or alone, and the limiter calls nothing. Code that holds
-	// mu.RLock (verify's grant, a resolve) calls nothing that takes mu again:
-	// a second read lock behind a waiting writer hangs.
+	// under mu or alone, and the limiter calls nothing. In sign-in paths, the
+	// limiter's persistMu is taken only after mu and file locks are released.
+	// Code that holds mu.RLock (verify's grant, a resolve) calls nothing that
+	// takes mu again: a second read lock behind a waiting writer hangs.
 	mu     sync.RWMutex
 	users  map[string]User
 	loaded stamp
@@ -945,7 +946,7 @@ var dummyHash = sync.OnceValue(func() string {
 // the accounts under the write lock, so a change lands wholly before this
 // look or wholly after the grant, and the writer's own drop ends what grant
 // made. An account that changed during the hash reads as a wrong password.
-func (s *Service) verify(username, password, remote string, afterRefresh func(), grant func(cur User)) (User, error) {
+func (s *Service) verify(username, password, remote string, afterRefresh func(), grant func(cur User, res *reservation) (persist bool)) (User, error) {
 	if s.limiter.blockedFor(remote, username) {
 		return User{}, ErrRateLimited
 	}
@@ -956,11 +957,13 @@ func (s *Service) verify(username, password, remote string, afterRefresh func(),
 	// The slot goes back once this one is counted, so the next sign-in from
 	// the same address to get it sees the failure.
 	defer done()
-	// Failures from the same address may have landed while this waited,
-	// and a burst that all got past the first look must not all be tried.
-	if s.limiter.blockedFor(remote, username) {
+	// Reserve before reading the account so concurrent checks cannot pass the
+	// limit together. The deferred commit runs before done().
+	res, ok := s.limiter.reserve(remote, username)
+	if !ok {
 		return User{}, ErrRateLimited
 	}
+	defer s.limiter.commit(&res)
 	s.refresh()
 	s.mu.RLock()
 	u, ok := s.users[username]
@@ -981,15 +984,20 @@ func (s *Service) verify(username, password, remote string, afterRefresh func(),
 		s.mu.RLock()
 		cur, still := s.users[username]
 		if still && cur.Hash == u.Hash && cur.RoleOf() == u.RoleOf() {
+			var persist bool
 			if grant != nil {
-				grant(cur)
+				persist = grant(cur, &res)
+			} else {
+				s.limiter.cancel(&res)
 			}
 			s.mu.RUnlock()
+			if persist {
+				s.limiter.persist()
+			}
 			return cur, nil
 		}
 		s.mu.RUnlock()
 	}
-	s.limiter.failure(remote, username)
 	return User{}, ErrInvalidCredentials
 }
 
@@ -998,17 +1006,21 @@ func (s *Service) verify(username, password, remote string, afterRefresh func(),
 // earlier failures against the account: a stolen password would otherwise
 // buy fresh tries at the code each time it was entered.
 func (s *Service) Authenticate(username, password, remote string) error {
-	u, err := s.verify(username, password, remote, nil, nil)
+	var bypassed, limited bool
+	readBypass := func() { _, bypassed = s.Bypass() }
+	_, err := s.verify(username, password, remote, readBypass, func(cur User, res *reservation) bool {
+		if hasMFA(cur) && !bypassed {
+			limited = !s.limiter.release(res, remote, username)
+			return false
+		}
+		persist, admitErr := s.limiter.admitMemory(res, remote, username)
+		limited = admitErr != nil
+		return persist
+	})
 	if err != nil {
 		return err
 	}
-	if s.mfaDue(u) {
-		if s.limiter.blockedFor(remote, username) {
-			return ErrRateLimited
-		}
-		return nil
-	}
-	if !s.limiter.admit(remote, username) {
+	if limited {
 		return ErrRateLimited
 	}
 	return nil
@@ -1024,10 +1036,12 @@ func (s *Service) Login(username, password, remote string) (*Session, error) {
 // session keeps.
 func (s *Service) LoginFrom(username, password string, from Client) (*Session, error) {
 	var sess *Session
-	_, err := s.verify(username, password, from.Address, nil, func(cur User) {
-		if s.limiter.admit(from.Address, username) {
+	_, err := s.verify(username, password, from.Address, nil, func(cur User, res *reservation) bool {
+		persist, admitErr := s.limiter.admitMemory(res, from.Address, username)
+		if admitErr == nil {
 			sess = s.sessions.createFrom(cur.Username, from)
 		}
+		return persist
 	})
 	switch {
 	case err != nil:
@@ -1048,17 +1062,22 @@ func (s *Service) PasswordSignIn(username, password string, from Client) (sess *
 	// and outside the lock, which a grant must not take a file under.
 	var bypassed, limited bool
 	readBypass := func() { _, bypassed = s.Bypass() }
-	_, err = s.verify(username, password, from.Address, readBypass, func(cur User) {
-		switch {
-		case hasMFA(cur) && !bypassed && !s.limiter.blockedFor(from.Address, username):
+	_, err = s.verify(username, password, from.Address, readBypass, func(cur User, res *reservation) bool {
+		if hasMFA(cur) && !bypassed {
+			if !s.limiter.release(res, from.Address, username) {
+				limited = true
+				return false
+			}
 			pending = s.pendingFor(cur)
-		case hasMFA(cur) && !bypassed:
-			limited = true
-		case s.limiter.admit(from.Address, username):
-			sess = s.sessions.createFrom(cur.Username, from)
-		default:
-			limited = true
+			return false
 		}
+		persist, admitErr := s.limiter.admitMemory(res, from.Address, username)
+		if admitErr != nil {
+			limited = true
+			return false
+		}
+		sess = s.sessions.createFrom(cur.Username, from)
+		return persist
 	})
 	switch {
 	case err != nil:
@@ -1097,15 +1116,23 @@ func (s *Service) ChangePassword(username, sessionID, current, next string, from
 	s.mu.RLock()
 	epoch := s.epoch
 	s.mu.RUnlock()
-	matched, err := s.verify(username, current, from.Address, nil, nil)
+	var limited bool
+	matched, err := s.verify(username, current, from.Address, nil, func(cur User, res *reservation) bool {
+		limited = !s.limiter.release(res, from.Address, cur.Username)
+		return false
+	})
 	if err != nil {
 		return nil, err
+	}
+	if limited {
+		return nil, ErrRateLimited
 	}
 	hash, err := s.hash(next)
 	if err != nil {
 		return nil, err
 	}
 	var sess *Session
+	var needPersist bool
 	err = s.exclusive(func() error {
 		u, ok := s.users[username]
 		if !ok || u.Hash != matched.Hash || s.epoch != epoch {
@@ -1114,18 +1141,22 @@ func (s *Service) ChangePassword(username, sessionID, current, next string, from
 		if asker, live := s.sessions.peek(sessionID); !live || asker.Username != username {
 			return errChangeLost
 		}
-		if !s.limiter.admit(from.Address, username) {
-			return ErrRateLimited
+		persist, admitErr := s.limiter.admitMemory(nil, from.Address, username)
+		if admitErr != nil {
+			return admitErr
 		}
+		needPersist = persist
 		if err := s.setHashLocked(u, hash); err != nil {
 			return err
 		}
 		sess = s.sessions.createFrom(username, from)
 		return nil
 	})
+	if needPersist {
+		s.limiter.persist()
+	}
 	switch {
 	case errors.Is(err, errChangeLost):
-		s.limiter.failure(from.Address, username)
 		return nil, ErrInvalidCredentials
 	case err != nil:
 		return nil, err
