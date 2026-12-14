@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1381,6 +1382,14 @@ func gatewayState(online, unknown, never bool) string {
 	return "down"
 }
 
+// gatewayProber, gatewayRouter and suggestGatewayMonitor let tests run the
+// gateways commands without raw sockets or netlink.
+var (
+	gatewayProber         = func() gateway.Prober { return gateway.NewICMPProber() }
+	gatewayRouter         = func() gateway.Router { return gateway.ReadOnlyRouter{Router: gateway.NewNetlinkRouter()} }
+	suggestGatewayMonitor = gateway.SuggestMonitor
+)
+
 func newGatewaysCmd(g *globals) *cobra.Command {
 	var count int
 	cmd := &cobra.Command{
@@ -1402,15 +1411,15 @@ moves the default route off a gateway that stops answering.`,
 			}
 			// Probing only: the CLI never moves routes out from under the
 			// daemon.
-			router := gateway.ReadOnlyRouter{Router: gateway.NewNetlinkRouter()}
-			mon := gateway.New(gateway.NewICMPProber(), router, slog.Default())
+			mon := gateway.New(gatewayProber(), gatewayRouter(), slog.Default())
 			mon.Configure(cfg)
 			for i := 0; i < count; i++ {
 				mon.Tick(cmd.Context())
 			}
+			statuses := mon.Statuses()
 			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
 			fmt.Fprintln(w, "NAME\tINTERFACE\tFAMILY\tGATEWAY\tMONITOR\tSTATE\tRTT\tLOSS")
-			for _, s := range mon.Statuses() {
+			for _, s := range statuses {
 				families := s.Families
 				if len(families) == 0 {
 					families = []gateway.FamilyStatus{{
@@ -1431,10 +1440,223 @@ moves the default route off a gateway that stops answering.`,
 						s.Name, s.Interface, f.Family, f.Address, monitor, state, f.LatencyMS, f.LossPercent)
 				}
 			}
-			return w.Flush()
+			if err := w.Flush(); err != nil {
+				return err
+			}
+			if sole, ok := soleUnmonitoredGateway(cfg); ok {
+				for _, s := range statuses {
+					if s.Name == sole.Name && gatewayAllLost(s) {
+						if s.LastError == "no gateway address yet" || s.LastError == "gateway address lost" {
+							fmt.Fprintln(cmd.OutOrStdout(), "\nhint: no next hop yet; check the line or its lease.")
+						} else {
+							fmt.Fprintf(cmd.OutOrStdout(),
+								"\nhint: next hop did not answer ping; run \"ostiole gateways suggest %s\" to look for a nearby monitor address, or set one on the gateway.\n",
+								sole.Name)
+						}
+						break
+					}
+				}
+			}
+			return nil
 		},
 	}
 	cmd.Flags().IntVar(&count, "probes", gateway.RiseAfter,
 		"how many probes to send before reporting; the daemon needs three losses, or the gateway's own count, to call it down")
+	cmd.AddCommand(newGatewaysSuggestCmd(g))
 	return cmd
+}
+
+func isTunnelOrTailscaleGateway(cfg *model.Config, gw model.Gateway) bool {
+	if cfg == nil {
+		return false
+	}
+	if cfg.TunnelGateway(gw) {
+		return true
+	}
+	in, ok := cfg.Interface(gw.Interface)
+	return ok && in.Tailscale != nil
+}
+
+func soleUnmonitoredGateway(cfg *model.Config) (model.Gateway, bool) {
+	var sole model.Gateway
+	count := 0
+	for _, gw := range cfg.Gateways {
+		if !gw.Enabled || isTunnelOrTailscaleGateway(cfg, gw) {
+			continue
+		}
+		count++
+		sole = gw
+	}
+	if count != 1 || strings.TrimSpace(sole.Monitor) != "" {
+		return model.Gateway{}, false
+	}
+	return sole, true
+}
+
+func gatewayAllLost(s gateway.Status) bool {
+	if len(s.Families) == 0 {
+		return s.LossPercent == 100
+	}
+	for _, f := range s.Families {
+		if f.LossPercent == 100 {
+			return true
+		}
+	}
+	return false
+}
+
+func newGatewaysSuggestCmd(g *globals) *cobra.Command {
+	var iface, family, target string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "suggest [name]",
+		Short: "Find a nearby router hop that answers ping for a gateway's monitor address",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := g.store().Load()
+			if err != nil {
+				if iface == "" || len(args) > 0 || !errors.Is(err, store.ErrNotFound) {
+					return err
+				}
+				cfg = nil
+			}
+			var gw *model.Gateway
+			if len(args) == 1 {
+				found, ok := cfg.Gateway(args[0])
+				if !ok {
+					return fmt.Errorf("no gateway named %q", args[0])
+				}
+				gw = found
+			} else if iface == "" {
+				var picked []model.Gateway
+				for _, cand := range cfg.Gateways {
+					if cand.Enabled && !isTunnelOrTailscaleGateway(cfg, cand) {
+						picked = append(picked, cand)
+					}
+				}
+				if len(picked) != 1 {
+					return errors.New("name a gateway or pass --interface")
+				}
+				gw = &picked[0]
+			}
+
+			var gwAddr string
+			if gw != nil {
+				if iface == "" || iface == gw.Interface {
+					iface = gw.Interface
+					gwAddr = gw.Address
+				}
+			}
+			if isTunnelOrTailscaleGateway(cfg, model.Gateway{Interface: iface, Address: gwAddr}) {
+				return errors.New("monitor address suggestion is not available for tunnel gateways")
+			}
+
+			famGW := gw
+			if gw != nil && iface != gw.Interface {
+				famGW = nil
+			}
+			fam, err := resolveSuggestFamily(cmd.Context(), cfg, famGW, iface, gwAddr, family)
+			if err != nil {
+				return err
+			}
+			tgt := strings.TrimSpace(target)
+			if tgt == "" {
+				tgt = gateway.DefaultSuggestTarget(cfg, fam)
+			} else if err := gateway.ValidateSuggestTarget(tgt, fam); err != nil {
+				return err
+			}
+
+			ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
+			defer cancel()
+			res, err := suggestGatewayMonitor(ctx, gateway.SuggestOptions{
+				Interface:      iface,
+				GatewayAddress: gwAddr,
+				Family:         fam,
+				Target:         tgt,
+			})
+			if err != nil {
+				if errors.Is(err, syscall.EPERM) || strings.Contains(err.Error(), "operation not permitted") {
+					return fmt.Errorf("%w (needs root for raw ICMP sockets)", err)
+				}
+				return err
+			}
+			if asJSON {
+				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc.SetIndent("", "  ")
+				return enc.Encode(res)
+			}
+			out := cmd.OutOrStdout()
+			if res.Suggested != nil {
+				fmt.Fprintf(out, "suggested monitor address: %s (hop %d, %.1fms)\n%s\n",
+					res.Suggested.Address, res.Suggested.TTL, res.Suggested.RTTMS, res.Note)
+				return nil
+			}
+			if len(res.Hops) > 0 {
+				w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+				fmt.Fprintln(w, "TTL\tADDRESS\tTRACE\tECHO\tNOTE")
+				for _, h := range res.Hops {
+					echo := "no"
+					if h.EchoOK {
+						echo = fmt.Sprintf("%.1fms", h.RTTMS)
+					}
+					fmt.Fprintf(w, "%d\t%s\t%.1fms\t%s\t%s\n", h.TTL, h.Address, h.TraceRTTMS, echo, h.SkipReason)
+				}
+				_ = w.Flush()
+			}
+			fmt.Fprintln(out, res.Note)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&iface, "interface", "", "interface to probe from")
+	cmd.Flags().StringVar(&family, "family", "", "address family to probe (IPv4 or IPv6)")
+	cmd.Flags().StringVar(&target, "target", "", "literal IP address to trace toward")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "write the result as JSON")
+	return cmd
+}
+
+func resolveSuggestFamily(ctx context.Context, cfg *model.Config, gw *model.Gateway, iface, gwAddr, explicit string) (string, error) {
+	fam := strings.TrimSpace(explicit)
+	switch fam {
+	case gateway.FamilyIPv4, gateway.FamilyIPv6:
+		return fam, nil
+	case "":
+	default:
+		return "", fmt.Errorf("invalid family %q (want IPv4 or IPv6)", explicit)
+	}
+	if gwAddr != "" {
+		a, err := netip.ParseAddr(strings.TrimSpace(gwAddr))
+		if err != nil {
+			return "", fmt.Errorf("invalid gateway address %q", gwAddr)
+		}
+		if a.Is6() {
+			return gateway.FamilyIPv6, nil
+		}
+		return gateway.FamilyIPv4, nil
+	}
+	if gw != nil && cfg != nil {
+		mon := gateway.New(gatewayProber(), gatewayRouter(), slog.New(slog.DiscardHandler))
+		mon.NeighbourAlive = func(string, string) bool { return false }
+		mon.Configure(cfg)
+		mon.Tick(ctx)
+		for _, s := range mon.Statuses() {
+			if s.Name != gw.Name {
+				continue
+			}
+			var lost []string
+			for _, f := range s.Families {
+				if f.LossPercent == 100 {
+					lost = append(lost, f.Family)
+				}
+			}
+			if len(lost) == 1 {
+				return lost[0], nil
+			}
+		}
+	}
+	if cfg != nil {
+		if in, ok := cfg.Interface(iface); ok && in.IPv4.Mode == model.AddrNone && in.IPv6.Mode != model.AddrNone {
+			return gateway.FamilyIPv6, nil
+		}
+	}
+	return gateway.FamilyIPv4, nil
 }
