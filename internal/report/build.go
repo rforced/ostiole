@@ -291,7 +291,7 @@ func (b *builder) uplinks(s *secb) {
 		var downs, slows, lossies, monitors, demoted, restored int
 		for _, e := range events[name] {
 			switch e.Kind {
-			case EvDown, EvNever:
+			case EvDown:
 				downs++
 			case EvSlow:
 				slows++
@@ -351,7 +351,7 @@ func (b *builder) downTime(evs []UplinkEvent, still bool, since time.Time) time.
 	type span struct{ a, z time.Time }
 	var spans []span
 	for _, e := range evs {
-		if (e.Kind == EvUp || e.Kind == EvAnswered) && e.For > 0 {
+		if e.Kind == EvUp && e.For > 0 {
 			spans = append(spans, span{e.At.Add(-e.For), e.At})
 		}
 	}
