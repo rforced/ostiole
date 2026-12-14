@@ -17,6 +17,7 @@ const ai = useAiStore()
 
 const enabled = ref(false)
 const reportOn = ref(false)
+const sendLogsOn = ref(false)
 const endpointInput = ref('')
 const model = ref('')
 const typingModel = ref(false)
@@ -36,6 +37,7 @@ watch(
     if (!s) return
     enabled.value = s.enabled
     reportOn.value = s.report === true
+    sendLogsOn.value = s.sendLogs === true
     if (!was || endpointInput.value === (was.endpoint ?? '')) endpointInput.value = s.endpoint ?? ''
     if (!was || model.value === was.model) model.value = s.model
   },
@@ -81,23 +83,34 @@ const dropsKey = computed(
   () => keySet.value && endpointDirty.value && typedEndpoint.value !== '' && !keyDirty.value,
 )
 const reportSaved = computed(() => ai.settings?.report === true)
+const logsSaved = computed(() => ai.settings?.sendLogs === true)
+const savedSwitches = computed(() => [
+  ...(reportSaved.value ? ['status report summaries'] : []),
+  ...(logsSaved.value ? ['sending firewall log lines'] : []),
+])
+function joinList(items: string[]) {
+  if (items.length <= 1) return items[0] ?? ''
+  return `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`
+}
 const turnsOff = computed(
   () =>
-    (ai.settings?.enabled === true || reportSaved.value) &&
+    (ai.settings?.enabled === true || savedSwitches.value.length > 0) &&
     endpointDirty.value &&
     typedEndpoint.value !== '',
 )
 const turnsOffText = computed(() => {
-  if (ai.settings?.enabled !== true)
-    return 'Saving a new endpoint turns status report summaries off.'
-  return reportSaved.value
-    ? 'Saving a new endpoint turns the assistant and status report summaries off. Then load its models, pick one and turn the assistant on.'
+  const extras = savedSwitches.value
+  if (ai.settings?.enabled !== true) {
+    return `Saving a new endpoint turns ${joinList(extras)} off.`
+  }
+  return extras.length > 0
+    ? `Saving a new endpoint turns ${joinList(['the assistant', ...extras])} off. Then load its models, pick one and turn the assistant on.`
     : 'Saving a new endpoint turns the assistant off. Then load its models, pick one and turn it on.'
 })
-/** What turns off with the assistant: the summaries, when they are switched on. */
+/** What turns off with the assistant: the secondary switches, when they are switched on. */
 const offLead = computed(() =>
-  reportSaved.value
-    ? 'The AI assistant and status report summaries turn off'
+  savedSwitches.value.length > 0
+    ? `${joinList(['The AI assistant', ...savedSwitches.value])} turn off`
     : 'The AI assistant turns off',
 )
 
@@ -244,6 +257,26 @@ async function setReport(on: boolean) {
   if (!(await toggleReport.run())) reportOn.value = ai.settings?.report === true
 }
 
+const toggleLogs = useAsync(
+  told(
+    async () => {
+      await ai.save({
+        enabled: ai.settings?.enabled ?? false,
+        model: savedModel.value,
+        sendLogs: sendLogsOn.value,
+      })
+      keyCleared.value = false
+      return true
+    },
+    { saves: true },
+  ),
+)
+
+async function setSendLogs(on: boolean) {
+  sendLogsOn.value = on
+  if (!(await toggleLogs.run())) sendLogsOn.value = ai.settings?.sendLogs === true
+}
+
 const remove = useAsync(
   told(
     async () => {
@@ -330,6 +363,7 @@ const busy = computed(
     remove.busy.value ||
     removeEndpoint.busy.value ||
     toggleReport.busy.value ||
+    toggleLogs.busy.value ||
     refresh.busy.value ||
     test.busy.value,
 )
@@ -375,6 +409,15 @@ const canSetReport = computed(
 const reportHint = computed(() => {
   if (!reportOn.value && savedEndpoint.value === '') return 'Save an endpoint first.'
   if (!reportOn.value && endpointDirty.value)
+    return cleared.value ? TYPE_BACK : 'Save the changes first.'
+  return ai.settings?.enabled ? '' : 'Takes effect while the AI assistant is on.'
+})
+const canSetLogs = computed(
+  () => sendLogsOn.value || (savedEndpoint.value !== '' && !endpointDirty.value),
+)
+const logsHint = computed(() => {
+  if (!sendLogsOn.value && savedEndpoint.value === '') return 'Save an endpoint first.'
+  if (!sendLogsOn.value && endpointDirty.value)
     return cleared.value ? TYPE_BACK : 'Save the changes first.'
   return ai.settings?.enabled ? '' : 'Takes effect while the AI assistant is on.'
 })
@@ -661,6 +704,28 @@ const removeEndpointText = computed(() => {
           If the endpoint does not answer, the report goes out without a summary. Removing the key
           or changing the endpoint turns this off.
         </p>
+      </fieldset>
+
+      <fieldset v-if="ai.settings" class="field-group max-w-3xl">
+        <legend>Firewall log</legend>
+        <ToggleRow
+          id="ai-send-logs"
+          :model-value="sendLogsOn"
+          label="Send firewall log lines"
+          :hint="logsHint"
+          :disabled="busy || !canSetLogs"
+          @update:model-value="setSendLogs($event as boolean)"
+        />
+        <p class="text-sm">
+          When this is on, pressing Explain in the “Why was this blocked” dialog of a firewall log
+          line sends that line to the endpoint as the Log page shows it: the time, both addresses,
+          the ports, the protocol, the interfaces, and which rule or built-in check matched.
+          Addresses of outside hosts and of your devices go as they are. This router's configuration
+          goes with it, as for a question. Nothing is sent until someone presses Explain in that
+          dialog. Only lines still in memory can be explained. Whoever runs the endpoint can store
+          and read what is sent.
+        </p>
+        <p class="text-sm">Removing the key or changing the endpoint turns this off.</p>
       </fieldset>
 
       <p class="max-w-3xl text-sm text-ink-muted">

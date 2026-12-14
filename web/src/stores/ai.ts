@@ -262,6 +262,8 @@ export const useAiStore = defineStore('ai', () => {
   const ready = computed(() => settings.value?.ready === true)
   /** Ready, with summaries of status reports switched on as well. */
   const reportReady = computed(() => settings.value?.reportReady === true)
+  /** Ready, with sending firewall log lines switched on as well. */
+  const logsReady = computed(() => settings.value?.logsReady === true)
 
   /** The settings read in flight, so pages that mount together share one. */
   let reading: Promise<AiSettingsReply> | null = null
@@ -659,6 +661,7 @@ export const useAiStore = defineStore('ai', () => {
     items,
     ready,
     reportReady,
+    logsReady,
     loadSettings,
     loadModels,
     save,

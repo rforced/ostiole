@@ -96,6 +96,45 @@ func TestStoreRestoreCarriesTheReportSwitch(t *testing.T) {
 	}
 }
 
+// A restore puts the log lines switch back as the backup had it, alone or
+// alongside Report, whether the assistant is on or off.
+func TestStoreRestoreCarriesTheSendLogsSwitch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name             string
+		enabled, rep, lg bool
+	}{
+		{"logs alone, on", true, false, true},
+		{"logs alone, off", false, false, true},
+		{"report alone, on", true, true, false},
+		{"both switches, on", true, true, true},
+		{"both switches, off", false, true, true},
+	} {
+		in := backup.AISettings{Enabled: tc.enabled, Report: tc.rep, SendLogs: tc.lg, Endpoint: testEndpoint, Model: testModel, Mode: endpoint.ModeSchema, Key: testKey}
+		s := NewStore(t.TempDir())
+		if err := s.Restore(&in); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := s.Get(); got.Enabled != tc.enabled || got.Report != tc.rep || got.SendLogs != tc.lg {
+			t.Errorf("%s: restored %+v", tc.name, got)
+		}
+		if got := s.Archive(); got == nil || *got != in {
+			t.Errorf("%s: archive %+v, want %+v", tc.name, got, in)
+		}
+	}
+	// A backup taken with it off puts it off over a router that had it on.
+	s := NewStore(t.TempDir())
+	if err := s.Set(Settings{Endpoint: testEndpoint, SendLogs: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restore(&backup.AISettings{Endpoint: testEndpoint}); err != nil {
+		t.Fatal(err)
+	}
+	if s.Get().SendLogs {
+		t.Error("a restore of a section with sendLogs off left it on")
+	}
+}
+
 func TestStoreRestore(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

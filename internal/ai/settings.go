@@ -31,6 +31,9 @@ type Settings struct {
 	// Report is the second switch: status report data may go to Endpoint. It
 	// is stored as set and takes effect only while Enabled is on.
 	Report bool `json:"report,omitempty"`
+	// SendLogs is the switch for sending firewall log lines to Endpoint. It is
+	// stored as set and takes effect only while Enabled is on.
+	SendLogs bool `json:"sendLogs,omitempty"`
 	// Endpoint is the base URL of an OpenAI-compatible API, in the normal
 	// form endpoint.Parse gives; empty until one is saved.
 	Endpoint string `json:"endpoint"`
@@ -66,19 +69,19 @@ func (s Settings) String() string {
 	if s.Key != "" {
 		key = "set"
 	}
-	return fmt.Sprintf("{enabled:%t report:%t host:%s model:%s mode:%s key:%s}", s.Enabled, s.Report, s.Host(), s.Model, s.Mode, key)
+	return fmt.Sprintf("{enabled:%t report:%t logs:%t host:%s model:%s mode:%s key:%s}", s.Enabled, s.Report, s.SendLogs, s.Host(), s.Model, s.Mode, key)
 }
 
 // GoString is String for %#v.
 func (s Settings) GoString() string { return s.String() }
 
 // check is the invariants of a stored file: the endpoint is a normal form or
-// empty, a key, a model, a mode or the report switch needs an endpoint, the
-// shapes hold, and the feature is not on without a model and a mode. The
-// error never holds a value.
+// empty, a key, a model, a mode, the report switch or the log lines switch
+// needs an endpoint, the shapes hold, and the feature is not on without a
+// model and a mode. The error never holds a value.
 func (s Settings) check() error {
 	if s.Endpoint == "" {
-		if s.Key != "" || s.Model != "" || s.Mode != "" || s.Enabled || s.Report {
+		if s.Key != "" || s.Model != "" || s.Mode != "" || s.Enabled || s.Report || s.SendLogs {
 			return errors.New("settings without an endpoint")
 		}
 		return nil
@@ -250,6 +253,8 @@ type ChangeRequest struct {
 	Model    string
 	// Report sets the report switch; nil keeps the saved one.
 	Report *bool
+	// SendLogs sets the firewall log lines switch; nil keeps the saved one.
+	SendLogs *bool
 	// Key is the key typed in this save, trimmed; empty keeps the saved one.
 	Key string
 	// ClearKey removes the key and turns the assistant off.
@@ -267,17 +272,21 @@ type ChangeRequest struct {
 // only while the key and the model do. ClearKey empties the key and turns the
 // assistant off. An empty endpoint is not set up: nothing is kept.
 //
-// The report switch is carried as it was unless Report sets it, and goes off
-// with the key and Enabled when the endpoint changes, on ClearKey and with an
-// empty endpoint: a new endpoint is a new recipient. A key typed in place of
-// the old one and a model change keep it, as they keep Enabled.
+// The report and log lines switches are carried as they were unless Report or
+// SendLogs sets them, and go off with the key and Enabled when the endpoint
+// changes, on ClearKey and with an empty endpoint: a new endpoint is a new
+// recipient. A key typed in place of the old one and a model change keep them,
+// as they keep Enabled.
 func Change(cur Settings, req ChangeRequest) (next Settings, keyCleared bool) {
 	if req.Endpoint == "" {
 		return Settings{}, false
 	}
-	next = Settings{Enabled: req.Enabled, Report: cur.Report, Endpoint: req.Endpoint, Model: req.Model, Key: req.Key}
+	next = Settings{Enabled: req.Enabled, Report: cur.Report, SendLogs: cur.SendLogs, Endpoint: req.Endpoint, Model: req.Model, Key: req.Key}
 	if req.Report != nil {
 		next.Report = *req.Report
+	}
+	if req.SendLogs != nil {
+		next.SendLogs = *req.SendLogs
 	}
 	if req.Endpoint == cur.Endpoint {
 		next.Mode = cur.Mode
@@ -286,10 +295,10 @@ func Change(cur Settings, req ChangeRequest) (next Settings, keyCleared bool) {
 		}
 	} else {
 		keyCleared = cur.Key != "" && req.Key == ""
-		next.Enabled, next.Report = false, false
+		next.Enabled, next.Report, next.SendLogs = false, false, false
 	}
 	if req.ClearKey {
-		next.Key, next.Enabled, next.Report, keyCleared = "", false, false, false
+		next.Key, next.Enabled, next.Report, next.SendLogs, keyCleared = "", false, false, false, false
 	}
 	if next.Key != cur.Key || next.Model != cur.Model {
 		next.Mode = ""

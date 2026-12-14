@@ -137,3 +137,64 @@ func TestChangeCarriesTheReportSwitch(t *testing.T) {
 		t.Errorf("removing the key left %v", next)
 	}
 }
+
+// The log lines switch follows the same recipient consent rule as Report, and
+// each switch can be set alone without flipping the other.
+func TestChangeCarriesTheSendLogsSwitch(t *testing.T) {
+	t.Parallel()
+	on, off := true, false
+	cur := ready()
+	cur.SendLogs = true
+	same := ChangeRequest{Enabled: true, Endpoint: cur.Endpoint, Model: cur.Model}
+	with := func(f func(*ChangeRequest)) ChangeRequest {
+		r := same
+		f(&r)
+		return r
+	}
+	for name, tc := range map[string]struct {
+		cur  Settings
+		req  ChangeRequest
+		want bool
+	}{
+		"nil keeps it":                     {cur, same, true},
+		"nil keeps it off":                 {ready(), same, false},
+		"set on":                           {ready(), with(func(r *ChangeRequest) { r.SendLogs = &on }), true},
+		"set off":                          {cur, with(func(r *ChangeRequest) { r.SendLogs = &off }), false},
+		"the assistant off keeps it":       {cur, with(func(r *ChangeRequest) { r.Enabled = false }), true},
+		"another model keeps it":           {cur, with(func(r *ChangeRequest) { r.Model = "example-org/model-2" }), true},
+		"a key typed in place keeps it":    {cur, with(func(r *ChangeRequest) { r.Key = "typed-key-1" }), true},
+		"the same key typed keeps it":      {cur, with(func(r *ChangeRequest) { r.Key = testKey }), true},
+		"another host clears it":           {cur, with(func(r *ChangeRequest) { r.Endpoint = "https://api.example.org/v1" }), false},
+		"another path clears it":           {cur, with(func(r *ChangeRequest) { r.Endpoint = "https://api.example.com/v2" }), false},
+		"another port clears it":           {cur, with(func(r *ChangeRequest) { r.Endpoint = "https://api.example.com:8443/v1" }), false},
+		"a new endpoint with a new key":    {cur, with(func(r *ChangeRequest) { r.Endpoint = "https://llm.example.org/v1"; r.Key = "typed-key-2" }), false},
+		"a new endpoint asked to set it":   {cur, with(func(r *ChangeRequest) { r.Endpoint = "https://llm.example.org/v1"; r.SendLogs = &on }), false},
+		"a first endpoint asked to set it": {Settings{}, ChangeRequest{Endpoint: testEndpoint, SendLogs: &on}, false},
+		"remove the key clears it":         {cur, with(func(r *ChangeRequest) { r.ClearKey = true }), false},
+		"remove the key asked to set it":   {cur, with(func(r *ChangeRequest) { r.ClearKey = true; r.SendLogs = &on }), false},
+		"an empty endpoint clears it":      {cur, ChangeRequest{SendLogs: &on}, false},
+	} {
+		next, _ := Change(tc.cur, tc.req)
+		if next.SendLogs != tc.want || next.Report {
+			t.Errorf("%s: sendLogs %t report %t, want %t false (next %v)", name, next.SendLogs, next.Report, tc.want, next)
+		}
+		if next.Endpoint == "" && next != (Settings{}) {
+			t.Errorf("%s: an empty endpoint kept %v", name, next)
+		}
+	}
+	// Each switch alone leaves the other untouched, and ClearKey / endpoint change clear all three.
+	onlyReport, _ := Change(ready(), with(func(r *ChangeRequest) { r.Report = &on }))
+	if !onlyReport.Report || onlyReport.SendLogs {
+		t.Errorf("report alone = %v", onlyReport)
+	}
+	both, _ := Change(onlyReport, with(func(r *ChangeRequest) { r.SendLogs = &on }))
+	if !both.Report || !both.SendLogs {
+		t.Errorf("adding sendLogs = %v", both)
+	}
+	if next, _ := Change(both, with(func(r *ChangeRequest) { r.ClearKey = true })); next.Enabled || next.Report || next.SendLogs {
+		t.Errorf("removing the key left %v", next)
+	}
+	if next, _ := Change(both, with(func(r *ChangeRequest) { r.Endpoint = "https://llm.example.org/v1" })); next.Enabled || next.Report || next.SendLogs {
+		t.Errorf("changing the endpoint left %v", next)
+	}
+}

@@ -92,18 +92,19 @@ func TestStoreSetChecksTheInvariants(t *testing.T) {
 		in   Settings
 		want error
 	}{
-		"bad key":                               {Settings{Endpoint: testEndpoint, Key: "a b"}, backup.ErrAIKeyFormat},
-		"bad model":                             {Settings{Endpoint: testEndpoint, Model: "a b"}, endpoint.ErrModelShape},
-		"a key without an endpoint":             {Settings{Key: testKey}, nil},
-		"a model without an endpoint":           {Settings{Model: testModel}, nil},
-		"a mode without an endpoint":            {Settings{Mode: endpoint.ModeSchema}, nil},
-		"on without an endpoint":                {Settings{Enabled: true}, nil},
-		"an endpoint not in its normal form":    {Settings{Endpoint: "https://API.example.com/v1/"}, nil},
-		"an endpoint with a query":              {Settings{Endpoint: "https://api.example.com/v1?a=b"}, nil},
-		"an unknown mode":                       {Settings{Endpoint: testEndpoint, Mode: "other"}, nil},
-		"on without a model":                    {Settings{Enabled: true, Endpoint: testEndpoint, Mode: endpoint.ModeSchema}, nil},
-		"on without a mode":                     {Settings{Enabled: true, Endpoint: testEndpoint, Model: testModel}, nil},
-		"the report switch without an endpoint": {Settings{Report: true}, nil},
+		"bad key":                                  {Settings{Endpoint: testEndpoint, Key: "a b"}, backup.ErrAIKeyFormat},
+		"bad model":                                {Settings{Endpoint: testEndpoint, Model: "a b"}, endpoint.ErrModelShape},
+		"a key without an endpoint":                {Settings{Key: testKey}, nil},
+		"a model without an endpoint":              {Settings{Model: testModel}, nil},
+		"a mode without an endpoint":               {Settings{Mode: endpoint.ModeSchema}, nil},
+		"on without an endpoint":                   {Settings{Enabled: true}, nil},
+		"an endpoint not in its normal form":       {Settings{Endpoint: "https://API.example.com/v1/"}, nil},
+		"an endpoint with a query":                 {Settings{Endpoint: "https://api.example.com/v1?a=b"}, nil},
+		"an unknown mode":                          {Settings{Endpoint: testEndpoint, Mode: "other"}, nil},
+		"on without a model":                       {Settings{Enabled: true, Endpoint: testEndpoint, Mode: endpoint.ModeSchema}, nil},
+		"on without a mode":                        {Settings{Enabled: true, Endpoint: testEndpoint, Model: testModel}, nil},
+		"the report switch without an endpoint":    {Settings{Report: true}, nil},
+		"the log lines switch without an endpoint": {Settings{SendLogs: true}, nil},
 	} {
 		err := s.Set(tc.in)
 		if err == nil || tc.want != nil && !errors.Is(err, tc.want) {
@@ -118,8 +119,10 @@ func TestStoreSetChecksTheInvariants(t *testing.T) {
 		{Endpoint: testEndpoint},
 		{Endpoint: testEndpoint, Key: testKey},
 		{Endpoint: testEndpoint, Model: testModel, Mode: endpoint.ModeObject},
-		// The report switch is stored as set, with the assistant off too.
+		// The report and log lines switches are stored as set, with the assistant off too.
 		{Endpoint: testEndpoint, Report: true},
+		{Endpoint: testEndpoint, SendLogs: true},
+		{Endpoint: testEndpoint, Report: true, SendLogs: true},
 		ready(),
 		{},
 	} {
@@ -237,6 +240,7 @@ func TestStoreSnapshotTellsAHiddenFileFromAnEmptyOne(t *testing.T) {
 		{"a key and no endpoint", `{"enabled":false,"endpoint":"","key":"` + testKey + `","model":"","mode":""}`, true, true},
 		{"a model and no endpoint", `{"enabled":true,"endpoint":"","key":"","model":"` + testModel + `","mode":""}`, true, false},
 		{"the report switch and no endpoint", `{"enabled":false,"report":true,"endpoint":"","key":"","model":"","mode":""}`, true, false},
+		{"the log lines switch and no endpoint", `{"enabled":false,"sendLogs":true,"endpoint":"","key":"","model":"","mode":""}`, true, false},
 		{"an endpoint that is not normal", `{"endpoint":"https://API.example.com/v1/","key":"` + testKey + `"}`, true, true},
 	} {
 		dir := t.TempDir()
@@ -342,7 +346,7 @@ func TestSettingsNeverPrintTheirKeyOrPath(t *testing.T) {
 			t.Errorf("the key or the path is in %q", got)
 		}
 	}
-	if got := fmt.Sprint(v); got != "{enabled:true report:false host:api.example.com:8443 model:example-org/model-1 mode:schema key:set}" {
+	if got := fmt.Sprint(v); got != "{enabled:true report:false logs:false host:api.example.com:8443 model:example-org/model-1 mode:schema key:set}" {
 		t.Errorf("String = %q", got)
 	}
 }
@@ -397,7 +401,62 @@ func TestTheReportSwitchShowsInTheSettingsString(t *testing.T) {
 		t.Errorf("String = %q", got)
 	}
 	got := backup.AISettings{Enabled: true, Report: true, Endpoint: testEndpoint, Key: testKey}.String()
-	if got != "{enabled:true report:true host:api.example.com model: mode: key:set}" {
+	if got != "{enabled:true report:true logs:false host:api.example.com model: mode: key:set}" {
+		t.Errorf("backup String = %q", got)
+	}
+}
+
+// A file from before the log lines switch has none, and one that sets it reads
+// back as set, off or on with the assistant.
+func TestStoreReadsTheSendLogsSwitch(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		file string
+		want bool
+	}{
+		"an older file": {`{"enabled":false,"endpoint":"` + testEndpoint + `","key":"","model":"","mode":""}`, false},
+		"set":           {`{"enabled":false,"sendLogs":true,"endpoint":"` + testEndpoint + `","key":"","model":"","mode":""}`, true},
+		"unset":         {`{"enabled":false,"sendLogs":false,"endpoint":"` + testEndpoint + `","key":"","model":"","mode":""}`, false},
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "ai.json"), []byte(tc.file), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := NewStore(dir).Get(); got.SendLogs != tc.want || got.Report || got.Endpoint != testEndpoint {
+			t.Errorf("%s: Get = %+v, want sendLogs %t and report false", name, got, tc.want)
+		}
+	}
+}
+
+func TestTheSendLogsSwitchIsWrittenOnlyWhenSet(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s := NewStore(dir)
+	if err := s.Set(Settings{Endpoint: testEndpoint}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(dir, "ai.json"))
+	if bytes.Contains(raw, []byte("sendLogs")) {
+		t.Errorf("an unset switch is in the file: %s", raw)
+	}
+	if err := s.Set(Settings{Endpoint: testEndpoint, SendLogs: true}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = os.ReadFile(filepath.Join(dir, "ai.json"))
+	if !bytes.Contains(raw, []byte(`"sendLogs": true`)) || bytes.Contains(raw, []byte("report")) || !s.Get().SendLogs || s.Get().Report {
+		t.Errorf("a set switch is not kept alone: %s", raw)
+	}
+}
+
+func TestTheSendLogsSwitchShowsInTheSettingsString(t *testing.T) {
+	t.Parallel()
+	v := ready()
+	v.SendLogs = true
+	if got := v.String(); !strings.Contains(got, "report:false logs:true") || strings.Contains(got, testKey) {
+		t.Errorf("String = %q", got)
+	}
+	got := backup.AISettings{Enabled: true, SendLogs: true, Endpoint: testEndpoint, Key: testKey}.String()
+	if got != "{enabled:true report:false logs:true host:api.example.com model: mode: key:set}" {
 		t.Errorf("backup String = %q", got)
 	}
 }

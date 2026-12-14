@@ -150,12 +150,16 @@ func (a *api) aiCallContext(parent context.Context, kind string) (context.Contex
 // aiReply reads the settings. It never calls the endpoint.
 func (a *api) aiReply(admin bool) aiSettingsReply {
 	s, damaged, _ := a.assistant.Store.Snapshot()
-	rep := aiSettingsReply{Enabled: s.Enabled, Ready: s.Enabled, ReportReady: s.Enabled && s.Report, Model: s.Model, Host: s.Host()}
+	rep := aiSettingsReply{
+		Enabled: s.Enabled, Ready: s.Enabled,
+		ReportReady: s.Enabled && s.Report, LogsReady: s.Enabled && s.SendLogs,
+		Model: s.Model, Host: s.Host(),
+	}
 	if !admin {
 		return rep
 	}
-	keySet, plain, updated, ep, report := s.Key != "", strings.HasPrefix(s.Endpoint, "http://"), s.Stamp(), s.Endpoint, s.Report
-	rep.Endpoint, rep.KeySet, rep.PlainHTTP, rep.Updated, rep.Mode, rep.Report = &ep, &keySet, &plain, &updated, s.Mode, &report
+	keySet, plain, updated, ep, report, sendLogs := s.Key != "", strings.HasPrefix(s.Endpoint, "http://"), s.Stamp(), s.Endpoint, s.Report, s.SendLogs
+	rep.Endpoint, rep.KeySet, rep.PlainHTTP, rep.Updated, rep.Mode, rep.Report, rep.SendLogs = &ep, &keySet, &plain, &updated, s.Mode, &report, &sendLogs
 	rep.Damaged = damaged
 	return rep
 }
@@ -228,7 +232,7 @@ func (a *api) putAISettings(w http.ResponseWriter, r *http.Request) error {
 	case next.Endpoint == "":
 		note = "endpoint removed"
 	}
-	a.record(r, audit.AISettings, "", audit.AIDetail(note, next.Enabled, next.Report, next.Host(), next.Model, key))
+	a.record(r, audit.AISettings, "", audit.AIDetail(note, next.Enabled, next.Report, next.SendLogs, next.Host(), next.Model, key))
 	rep := a.aiReply(true)
 	rep.KeyCleared = keyCleared
 	writeJSON(w, http.StatusOK, rep)
@@ -300,6 +304,8 @@ func (a *api) planAISave(cur ai.Settings, req aiSettingsRequest) (next ai.Settin
 			return ai.Settings{}, false, &badRequest{errors.New("a key needs an endpoint")}
 		case req.Report != nil && *req.Report:
 			return ai.Settings{}, false, &badRequest{errors.New("the report switch needs an endpoint")}
+		case req.SendLogs != nil && *req.SendLogs:
+			return ai.Settings{}, false, &badRequest{errors.New("the log lines switch needs an endpoint")}
 		}
 		next, _ = ai.Change(cur, ai.ChangeRequest{})
 		return next, false, nil
@@ -320,7 +326,7 @@ func (a *api) planAISave(cur ai.Settings, req aiSettingsRequest) (next ai.Settin
 		return ai.Settings{}, false, &badRequest{errors.New("send a key or ask for it to be removed, not both")}
 	}
 	next, keyCleared = ai.Change(cur, ai.ChangeRequest{
-		Enabled: req.Enabled, Endpoint: base, Model: strings.TrimSpace(req.Model), Report: req.Report, Key: req.Key, ClearKey: req.ClearKey,
+		Enabled: req.Enabled, Endpoint: base, Model: strings.TrimSpace(req.Model), Report: req.Report, SendLogs: req.SendLogs, Key: req.Key, ClearKey: req.ClearKey,
 	})
 	if next.Key != "" {
 		if err := backup.CheckAIKey(next.Key); err != nil {
@@ -524,7 +530,7 @@ func (a *api) settleTest(r *http.Request, s ai.Settings, mode endpoint.Mode, pro
 			return aiTestReply{}, err
 		}
 		a.keepModels(ai.Settings{Endpoint: s.Endpoint, Key: s.Key, Updated: s.Updated}, a.assistant.Store.Get())
-		a.record(r, audit.AISettings, "", audit.AIDetail("request format found by a test", s.Enabled, s.Report, s.Host(), s.Model, audit.AIKeyState(s.Key != "")))
+		a.record(r, audit.AISettings, "", audit.AIDetail("request format found by a test", s.Enabled, s.Report, s.SendLogs, s.Host(), s.Model, audit.AIKeyState(s.Key != "")))
 	}
 	return aiTestReply{OK: true, Mode: mode}, nil
 }

@@ -327,3 +327,34 @@ func TestAIRestoreDoesNotWaitOnASaveThatWaitsOnTheEndpoint(t *testing.T) {
 		t.Errorf("stored = %v", s)
 	}
 }
+
+func TestAIRestoreCarriesTheSendLogsSwitch(t *testing.T) {
+	t.Parallel()
+	h := newAIHarness(t)
+	archived := &backup.AISettings{
+		Enabled:  true,
+		SendLogs: true,
+		Endpoint: "https://llm.example.org/v1",
+		Model:    aiModelB,
+		Mode:     endpoint.ModeObject,
+		Key:      aiKeyOther,
+	}
+	file := aiBackup(t, archived, "")
+	status, raw := h.restore(t, map[string]any{"data": file})
+	wantStatus(t, "restore sendLogs", status, http.StatusOK, raw)
+	got := fields(t, raw)
+	if got["sendLogs"] != true || got["logsReady"] != true || got["report"] != false {
+		t.Errorf("reply = %s", raw)
+	}
+	if _, ok := got["reportReady"]; ok {
+		t.Errorf("reportReady with only sendLogs restored: %s", raw)
+	}
+	if s := h.settings.Get(); !s.SendLogs || s.Report || !s.Enabled {
+		t.Errorf("stored = %v", s)
+	}
+	_, auditRaw := h.reply(t, http.MethodGet, "/api/v1/audit", nil)
+	want := "restored from a backup, on, log lines on, endpoint llm.example.org, model " + aiModelB + ", key set"
+	if !strings.Contains(string(auditRaw), want) {
+		t.Errorf("audit = %s, want %q", auditRaw, want)
+	}
+}

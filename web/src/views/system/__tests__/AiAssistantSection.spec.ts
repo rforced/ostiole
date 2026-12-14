@@ -759,6 +759,128 @@ describe('AiAssistantSection', () => {
     })
   })
 
+  describe('the firewall log lines switch', () => {
+    const logsSwitch = (wrapper: Wrapper) => wrapper.get<HTMLInputElement>('#ai-send-logs')
+    const logsHint = (wrapper: Wrapper) =>
+      wrapper.get('label[for=ai-send-logs]').text().replace('Send firewall log lines', '').trim()
+
+    it('is its own switch, off by default, with the assistant not required to set it', async () => {
+      const wrapper = await open(saved({ keySet: true, sendLogs: false, logsReady: false }))
+      expect(logsSwitch(wrapper).element.checked).toBe(false)
+      expect(logsSwitch(wrapper).element.disabled).toBe(false)
+      expect(wrapper.text()).toContain('Firewall log')
+      expect(switchOf(wrapper).element.checked).toBe(false)
+    })
+
+    it('is off, and says to save an endpoint first, until one is saved', async () => {
+      const wrapper = await open()
+      expect(logsSwitch(wrapper).element.disabled).toBe(true)
+      expect(logsHint(wrapper)).toBe('Save an endpoint first.')
+    })
+
+    it('says it takes effect only while the assistant is on', async () => {
+      const off = await open(saved({ sendLogs: true, logsReady: false }))
+      expect(logsSwitch(off).element.checked).toBe(true)
+      expect(logsHint(off)).toBe('Takes effect while the AI assistant is on.')
+      const on = await open(saved({ enabled: true, ready: true, sendLogs: true, logsReady: true }))
+      expect(logsHint(on)).toBe('')
+    })
+
+    it('says what is sent and that nothing goes until someone presses Explain in the dialog', async () => {
+      const text = (await open(saved())).text()
+      expect(text).toContain(
+        'When this is on, pressing Explain in the “Why was this blocked” dialog of a firewall log line sends that line to the endpoint as the Log page shows it: the time, both addresses, the ports, the protocol, the interfaces, and which rule or built-in check matched.',
+      )
+      expect(text).toContain('Nothing is sent until someone presses Explain in that dialog.')
+      expect(text).toContain('Only lines still in memory can be explained.')
+      expect(text).toContain('Whoever runs the endpoint can store and read what is sent.')
+      expect(text).toContain('Removing the key or changing the endpoint turns this off.')
+    })
+
+    it('turns on and off by the saved settings alone without touching report or calling test', async () => {
+      const wrapper = await open(saved({ keySet: true }))
+      vi.mocked(api.ai.saveSettings).mockResolvedValue(saved({ keySet: true, sendLogs: true }))
+      await logsSwitch(wrapper).setValue(true)
+      await flushPromises()
+      expect(api.ai.saveSettings).toHaveBeenCalledWith({
+        enabled: false,
+        endpoint: ENDPOINT,
+        model: MODEL,
+        basedOn: STAMP,
+        sendLogs: true,
+      })
+      expect(api.ai.test).not.toHaveBeenCalled()
+      expect(logsSwitch(wrapper).element.checked).toBe(true)
+
+      vi.mocked(api.ai.saveSettings).mockResolvedValue(saved({ keySet: true, sendLogs: false }))
+      await logsSwitch(wrapper).setValue(false)
+      await flushPromises()
+      expect(api.ai.saveSettings).toHaveBeenLastCalledWith({
+        enabled: false,
+        endpoint: ENDPOINT,
+        model: MODEL,
+        basedOn: STAMP,
+        sendLogs: false,
+      })
+      expect(logsSwitch(wrapper).element.checked).toBe(false)
+    })
+
+    it('cannot turn on while the endpoint holds an edit that is not saved, but can turn off', async () => {
+      const wrapper = await open(saved())
+      await field(wrapper, 'ai-endpoint').setValue(OTHER_ENDPOINT)
+      expect(logsSwitch(wrapper).element.disabled).toBe(true)
+      expect(logsHint(wrapper)).toBe('Save the changes first.')
+      const on = await open(saved({ sendLogs: true }))
+      await field(on, 'ai-endpoint').setValue(OTHER_ENDPOINT)
+      expect(logsSwitch(on).element.disabled).toBe(false)
+    })
+
+    it('shows why it was refused and puts the switch back', async () => {
+      const wrapper = await open(saved())
+      vi.mocked(api.ai.saveSettings).mockRejectedValue(
+        new ApiError(409, 'changed', [], 'settings_changed'),
+      )
+      await logsSwitch(wrapper).setValue(true)
+      await flushPromises()
+      expect(wrapper.get('[role=alert]').text()).toBe(
+        'These settings changed elsewhere. Check them and try again.',
+      )
+      expect(logsSwitch(wrapper).element.checked).toBe(false)
+    })
+
+    it('is said to turn off with the key, a new endpoint, and alongside status report summaries', async () => {
+      const ask = vi.spyOn(useConfirmStore(), 'ask').mockResolvedValue(false)
+      const logsOnly = await open(saved({ keySet: true, sendLogs: true }))
+      await button(logsOnly, 'Remove key').trigger('click')
+      expect(ask).toHaveBeenCalledWith(
+        expect.objectContaining({
+          description:
+            'The AI assistant and sending firewall log lines turn off. Older backups still hold the key, so revoke it at its provider too.',
+        }),
+      )
+      await field(logsOnly, 'ai-endpoint').setValue(OTHER_ENDPOINT)
+      expect(logsOnly.text()).toContain(
+        'Saving a new endpoint turns sending firewall log lines off.',
+      )
+
+      const allThree = await open(
+        saved({ keySet: true, enabled: true, ready: true, report: true, sendLogs: true }),
+      )
+      await button(allThree, 'Remove endpoint').trigger('click')
+      expect(ask).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          description: expect.stringContaining(
+            'The AI assistant, status report summaries and sending firewall log lines turn off, and the model and key go with it.',
+          ) as string,
+        }),
+      )
+      await field(allThree, 'ai-endpoint').setValue(OTHER_ENDPOINT)
+      expect(allThree.text()).toContain(
+        'Saving a new endpoint turns the assistant, status report summaries and sending firewall log lines off. Then load its models, pick one and turn the assistant on.',
+      )
+    })
+  })
+
   describe('the model', () => {
     it('is chosen from the list once one is loaded, and the list can be put aside', async () => {
       const wrapper = await open(saved({ keySet: true }), loaded)

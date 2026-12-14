@@ -666,8 +666,52 @@ func TestAISectionCarriesTheReportSwitch(t *testing.T) {
 	// An archive from before the switch reads with it off.
 	old := []byte(`{"enabled":true,"endpoint":"` + aiEndpoint + `","model":"` + aiModel + `","mode":"schema"}`)
 	var section AISettings
-	if err := json.Unmarshal(old, &section); err != nil || section.Report || !section.valid() {
+	if err := json.Unmarshal(old, &section); err != nil || section.Report || section.SendLogs || !section.valid() {
 		t.Errorf("an older section reads as %+v, %v", section, err)
+	}
+}
+
+// The log lines switch travels with the section, shows in the preview's
+// summary, and is written only when set, alone or alongside Report.
+func TestAISectionCarriesTheSendLogsSwitch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name             string
+		enabled, rep, lg bool
+	}{
+		{"logs alone, on", true, false, true},
+		{"logs alone, off", false, false, true},
+		{"report alone, on", true, true, false},
+		{"both switches, on", true, true, true},
+	} {
+		ai := &AISettings{Enabled: tc.enabled, Report: tc.rep, SendLogs: tc.lg, Endpoint: aiEndpoint, Model: aiModel, Mode: endpoint.ModeSchema, Key: "key-one"}
+		a, err := Create(cfg(), Options{AI: ai, Now: at("2026-09-16T10:11:12Z")})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		raw, err := a.Marshal()
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		back, err := Parse(raw)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if back.AI == nil || *back.AI != *ai {
+			t.Fatalf("%s: AI = %+v, want %+v", tc.name, back.AI, ai)
+		}
+		want := AISummary{Enabled: tc.enabled, Report: tc.rep, SendLogs: tc.lg, Host: "api.example.com", Model: aiModel, KeySet: true}
+		if s := back.Summary(); s.AI == nil || *s.AI != want {
+			t.Errorf("%s: summary AI = %+v, want %+v", tc.name, s.AI, want)
+		}
+	}
+
+	plain, err := json.Marshal(AISettings{Endpoint: aiEndpoint})
+	if err != nil || bytes.Contains(plain, []byte("sendLogs")) {
+		t.Errorf("an unset switch is written: %s, %v", plain, err)
+	}
+	if got := (AISettings{Enabled: true, SendLogs: true, Endpoint: aiEndpoint, Key: "key-one"}).String(); !strings.Contains(got, "report:false logs:true") || strings.Contains(got, "key-one") {
+		t.Errorf("String = %q", got)
 	}
 }
 

@@ -110,6 +110,27 @@ describe('RestorePreview AI assistant settings', () => {
     expect(w.text()).not.toContain('with status report summaries on')
   })
 
+  it('names the firewall log lines switch alone and alongside status report summaries', () => {
+    let w = open('admin', pendingOf({ ...held, sendLogs: true }))
+    expect(w.text()).toContain(
+      'This backup also holds AI assistant settings: on, acme/model-a at api.example.com, with a key, with firewall log lines on.',
+    )
+    expect(w.text()).not.toContain('status report')
+
+    w = open('admin', pendingOf({ ...held, enabled: false, sendLogs: true }))
+    expect(w.text()).toContain(
+      'off, acme/model-a at api.example.com, with a key, with the firewall log lines switch on, which takes effect only while the assistant is on.',
+    )
+
+    w = open('admin', pendingOf({ ...held, report: true, sendLogs: true }))
+    expect(w.text()).toContain('with status report summaries and firewall log lines on.')
+
+    w = open('admin', pendingOf({ ...held, enabled: false, report: true, sendLogs: true }))
+    expect(w.text()).toContain(
+      'with the status report summaries and firewall log lines switches on, which take effect only while the assistant is on.',
+    )
+  })
+
   it('restores from the file already chosen, then says it is done', async () => {
     vi.mocked(api.ai.restore).mockResolvedValue(written())
     const source = { file, passphrase: 'pw' }
@@ -234,7 +255,38 @@ describe('RestorePreview AI assistant settings', () => {
       saved({ keySet: true })
       const { ask } = await asked(held)
       expect(described(ask)).not.toContain('Status report summaries')
+      expect(described(ask)).not.toContain('firewall log lines')
     })
+
+    it.each([
+      [
+        'logs alone, assistant on',
+        { ...held, sendLogs: true },
+        'The assistant turns on. Sending firewall log lines turns on with it.',
+      ],
+      [
+        'logs alone, assistant off',
+        { ...held, enabled: false, sendLogs: true },
+        'The assistant turns off. The sending firewall log lines switch is restored on and takes effect only while the assistant is on.',
+      ],
+      [
+        'both switches, assistant on',
+        { ...held, report: true, sendLogs: true },
+        'The assistant turns on. Status report summaries and sending firewall log lines turn on with it.',
+      ],
+      [
+        'both switches, assistant off',
+        { ...held, enabled: false, report: true, sendLogs: true },
+        'The assistant turns off. The status report summaries and sending firewall log lines switches are restored on and take effect only while the assistant is on.',
+      ],
+    ])(
+      'names sending firewall log lines in the overwrite confirm (%s)',
+      async (_, summary, want) => {
+        saved({ keySet: true })
+        const { ask } = await asked(summary)
+        expect(described(ask)).toContain(want)
+      },
+    )
 
     it('writes nothing when the confirm is declined', async () => {
       saved({ keySet: true })

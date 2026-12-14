@@ -578,3 +578,107 @@ func TestRestoreWithUsersConfirmsAndRestoresAccounts(t *testing.T) {
 		t.Errorf("%d owned tokens left, want 0", n)
 	}
 }
+
+func TestAISummaryLineCoversBothSwitches(t *testing.T) {
+	t.Parallel()
+	base := backup.AISummary{Host: "api.example.com", Model: "acme/model-a", KeySet: true}
+	for _, tc := range []struct {
+		name string
+		s    backup.AISummary
+		want string
+	}{
+		{
+			"neither switch, on",
+			backup.AISummary{Enabled: true, Host: base.Host, Model: base.Model, KeySet: true},
+			"AI assistant settings: on, acme/model-a at api.example.com, with a key",
+		},
+		{
+			"report alone, on",
+			backup.AISummary{Enabled: true, Report: true, Host: base.Host, Model: base.Model, KeySet: true},
+			"AI assistant settings: on, acme/model-a at api.example.com, with a key, status report summaries on",
+		},
+		{
+			"report alone, off",
+			backup.AISummary{Enabled: false, Report: true, Host: base.Host, Model: base.Model, KeySet: true},
+			"AI assistant settings: off, acme/model-a at api.example.com, with a key, status report summaries on, effective only while the assistant is on",
+		},
+		{
+			"sendLogs alone, on",
+			backup.AISummary{Enabled: true, SendLogs: true, Host: base.Host, Model: base.Model, KeySet: true},
+			"AI assistant settings: on, acme/model-a at api.example.com, with a key, firewall log lines on",
+		},
+		{
+			"sendLogs alone, off",
+			backup.AISummary{Enabled: false, SendLogs: true, Host: base.Host, Model: base.Model, KeySet: true},
+			"AI assistant settings: off, acme/model-a at api.example.com, with a key, firewall log lines on, effective only while the assistant is on",
+		},
+		{
+			"both switches, on",
+			backup.AISummary{Enabled: true, Report: true, SendLogs: true, Host: base.Host, Model: base.Model, KeySet: true},
+			"AI assistant settings: on, acme/model-a at api.example.com, with a key, status report summaries and firewall log lines on",
+		},
+		{
+			"both switches, off",
+			backup.AISummary{Enabled: false, Report: true, SendLogs: true, Host: base.Host, Model: base.Model, KeySet: true},
+			"AI assistant settings: off, acme/model-a at api.example.com, with a key, status report summaries and firewall log lines on, effective only while the assistant is on",
+		},
+	} {
+		if got := aiSummaryLine(&tc.s); got != tc.want {
+			t.Errorf("%s:\n got %q\nwant %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestRestoreWithAICarriesSendLogs(t *testing.T) {
+	t.Parallel()
+	g := aiRouter(t)
+	g.eng = engine.New(g.store(), &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
+	cfg := model.Starter(model.StarterOptions{Hostname: "gateway", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	a, err := backup.Create(cfg, backup.Options{
+		AI: &backup.AISettings{
+			Enabled:  true,
+			SendLogs: true,
+			Endpoint: "https://api.example.com/v1",
+			Model:    "acme/model-a",
+			Mode:     "schema",
+			Key:      "sk-test-key",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := a.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "ai-logs.json")
+	if err := os.WriteFile(file, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	preview, err := runCmd(t, newRestoreCmd(g), file)
+	if err != nil {
+		t.Fatalf("preview: %v\n%s", err, preview)
+	}
+	if !strings.Contains(preview, "firewall log lines on") {
+		t.Errorf("preview lacks log switch:\n%s", preview)
+	}
+
+	out, err := runCmd(t, newRestoreCmd(g), file, "--apply", "--yes", "--with-ai")
+	if err != nil {
+		t.Fatalf("restore: %v\n%s", err, out)
+	}
+	got := g.aiStore().Get()
+	if !got.Enabled || got.Report || !got.SendLogs {
+		t.Errorf("restored settings = %+v, want enabled and sendLogs only", got)
+	}
+	var found bool
+	for _, e := range eventsOf(t, g.configDir) {
+		if e.Action == audit.AISettings && strings.Contains(e.Detail, "restored from a backup, on, log lines on,") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("audit log lacks restored log lines detail: %+v", eventsOf(t, g.configDir))
+	}
+}

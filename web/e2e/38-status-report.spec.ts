@@ -131,6 +131,8 @@ interface Settings {
   enabled: boolean
   reportReady?: boolean
   report?: boolean
+  logsReady?: boolean
+  sendLogs?: boolean
   keySet?: boolean
   updated?: string
 }
@@ -191,18 +193,56 @@ test('the summaries are switched on beside the assistant, and need it on', async
   const before = await readSettings(page)
   expect(before.enabled).toBe(true)
   expect(before.reportReady ?? false).toBe(false)
+  expect(before.logsReady ?? false).toBe(false)
 
   await page.goto('/system/general')
   const card = page.getByRole('region', { name: 'AI Assistant' })
   await expect(card).toBeVisible()
   await expect(card.getByText('Reading…')).toHaveCount(0)
   const summaries = card.getByRole('checkbox', { name: 'Summarise status reports' })
+  const sendLogs = card.getByRole('checkbox', { name: 'Send firewall log lines' })
   await expect(summaries).not.toBeChecked()
+  await expect(sendLogs).not.toBeChecked()
   await expect(card.getByText("Never sent: this router's name, drive models")).toBeVisible()
+  await expect(
+    card.getByText('Nothing is sent until someone presses Explain in that dialog.'),
+  ).toBeVisible()
 
   await summaries.check()
   await expect.poll(() => readSettings(page)).toMatchObject({ report: true, reportReady: true })
-  expect(await readSettings(page)).toMatchObject({ enabled: true })
+  await sendLogs.check()
+  await expect
+    .poll(() => readSettings(page))
+    .toMatchObject({
+      report: true,
+      reportReady: true,
+      sendLogs: true,
+      logsReady: true,
+    })
+
+  // Both switches stay stored while the assistant is off and take effect only while it is on.
+  const assistant = card.getByRole('switch', { name: 'AI Assistant enabled' })
+  await assistant.uncheck()
+  await expect
+    .poll(() => readSettings(page))
+    .toMatchObject({
+      enabled: false,
+      report: true,
+      sendLogs: true,
+    })
+  const whileOff = await readSettings(page)
+  expect(whileOff.reportReady ?? false).toBe(false)
+  expect(whileOff.logsReady ?? false).toBe(false)
+  await expect(card.getByText('Takes effect while the AI assistant is on.')).toHaveCount(2)
+
+  await assistant.check()
+  await expect
+    .poll(() => readSettings(page))
+    .toMatchObject({
+      enabled: true,
+      reportReady: true,
+      logsReady: true,
+    })
 })
 
 test('a summary is asked for after the exact text is read, and is labelled as the model', async ({
@@ -327,17 +367,23 @@ test('removing the key turns the assistant and the summaries off, and the Dashbo
   await expect(card).toBeVisible()
   await expect(card.getByText('Reading…')).toHaveCount(0)
   await expect(card.getByRole('checkbox', { name: 'Summarise status reports' })).toBeChecked()
+  await expect(card.getByRole('checkbox', { name: 'Send firewall log lines' })).toBeChecked()
 
   await card.getByRole('button', { name: 'Remove key' }).click()
   await expect(
-    page.getByText('The AI assistant and status report summaries turn off.'),
+    page.getByText(
+      'The AI assistant, status report summaries and sending firewall log lines turn off.',
+    ),
   ).toBeVisible()
   await confirmDialog(page, { confirm: 'Remove' })
   await expect(card.getByRole('checkbox', { name: 'Summarise status reports' })).not.toBeChecked()
+  await expect(card.getByRole('checkbox', { name: 'Send firewall log lines' })).not.toBeChecked()
   const after = await readSettings(page)
   expect(after.enabled).toBe(false)
   expect(after.report ?? false).toBe(false)
   expect(after.reportReady ?? false).toBe(false)
+  expect(after.sendLogs ?? false).toBe(false)
+  expect(after.logsReady ?? false).toBe(false)
 
   const dialog = await runReport(page)
   await expect(dialog.getByRole('button', { name: 'Summarise with AI' })).toHaveCount(0)

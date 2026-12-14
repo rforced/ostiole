@@ -2644,6 +2644,7 @@ export interface Summary {
 export interface AISummary {
   enabled: boolean
   report?: boolean
+  sendLogs?: boolean
   host?: string
   model?: string
   keySet: boolean
@@ -3362,7 +3363,9 @@ export interface AiSettingsReply {
   model: string
   host: string
   reportReady?: boolean
+  logsReady?: boolean
   report?: boolean
+  sendLogs?: boolean
   endpoint?: string
   keySet?: boolean
   mode?: Mode
@@ -3382,6 +3385,7 @@ export interface AiSettingsRequest {
   key?: string
   clearKey?: boolean
   report?: boolean
+  sendLogs?: boolean
 }
 
 export interface AiBasedOnRequest {

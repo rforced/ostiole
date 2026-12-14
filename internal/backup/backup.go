@@ -84,7 +84,9 @@ type Archive struct {
 type AISettings struct {
 	Enabled bool `json:"enabled"`
 	// Report is the switch for sending status report data to the endpoint.
-	Report   bool          `json:"report,omitempty"`
+	Report bool `json:"report,omitempty"`
+	// SendLogs is the switch for sending firewall log lines to the endpoint.
+	SendLogs bool          `json:"sendLogs,omitempty"`
 	Endpoint string        `json:"endpoint"`
 	Model    string        `json:"model,omitempty"`
 	Mode     endpoint.Mode `json:"mode,omitempty"`
@@ -98,8 +100,8 @@ func (s AISettings) String() string {
 	if s.Key != "" {
 		key = "set"
 	}
-	return fmt.Sprintf("{enabled:%t report:%t host:%s model:%s mode:%s key:%s}",
-		s.Enabled, s.Report, aiHost(s.Endpoint), s.Model, s.Mode, key)
+	return fmt.Sprintf("{enabled:%t report:%t logs:%t host:%s model:%s mode:%s key:%s}",
+		s.Enabled, s.Report, s.SendLogs, aiHost(s.Endpoint), s.Model, s.Mode, key)
 }
 
 // aiHost is the host of an endpoint that is in its normal form, and
@@ -391,6 +393,8 @@ type AISummary struct {
 	Enabled bool `json:"enabled"`
 	// Report is the switch for status report data, as stored.
 	Report bool `json:"report,omitempty"`
+	// SendLogs is the switch for firewall log lines, as stored.
+	SendLogs bool `json:"sendLogs,omitempty"`
 	// Host is where the endpoint is, without its path.
 	Host   string `json:"host,omitempty"`
 	Model  string `json:"model,omitempty"`
@@ -419,7 +423,7 @@ func (a *Archive) Summary() Summary {
 	}
 	switch {
 	case a.AI != nil:
-		s.AI = &AISummary{Enabled: a.AI.Enabled, Report: a.AI.Report, Host: aiHost(a.AI.Endpoint), Model: a.AI.Model, KeySet: a.AI.Key != ""}
+		s.AI = &AISummary{Enabled: a.AI.Enabled, Report: a.AI.Report, SendLogs: a.AI.SendLogs, Host: aiHost(a.AI.Endpoint), Model: a.AI.Model, KeySet: a.AI.Key != ""}
 	case a.AIInvalid:
 		s.AI = &AISummary{Invalid: true}
 	}

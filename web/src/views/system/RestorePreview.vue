@@ -97,31 +97,44 @@ function overwrite() {
       key,
       unreadable ? '' : `The endpoint and model are replaced${key ? ' too' : ''}.`,
       `The assistant turns ${heldAi.value?.enabled ? 'on' : 'off'}.`,
-      reportWords(),
+      switchWords(),
     ]
       .filter(Boolean)
       .join(' '),
     confirmLabel: 'Restore',
   }
 }
-/** The report switch a backup holds, which takes effect only while the assistant is on. */
-function reportWords() {
-  if (!heldAi.value?.report) return ''
-  return heldAi.value.enabled
-    ? 'Status report summaries turn on with it.'
-    : 'The status report summaries switch is restored on and takes effect only while the assistant is on.'
+/** The switches a backup holds, which take effect only while the assistant is on. */
+function switchWords() {
+  const items: string[] = []
+  if (heldAi.value?.report) items.push('status report summaries')
+  if (heldAi.value?.sendLogs) items.push('sending firewall log lines')
+  if (!items.length) return ''
+  if (heldAi.value?.enabled) {
+    const lead = items.join(' and ')
+    const verb = items.length === 1 && heldAi.value.sendLogs ? 'turns' : 'turn'
+    return `${lead.charAt(0).toUpperCase()}${lead.slice(1)} ${verb} on with it.`
+  }
+  return items.length === 1
+    ? `The ${items[0]} switch is restored on and takes effect only while the assistant is on.`
+    : `The ${items.join(' and ')} switches are restored on and take effect only while the assistant is on.`
 }
 const heldLine = computed(() => {
   const held = heldAi.value
   if (!held || held.invalid) return ''
   const model = held.model ? `, ${held.model}` : ''
   const at = held.host ? `${held.model ? ' at' : ','} ${held.host}` : ''
-  const reports = !held.report
+  const items: string[] = []
+  if (held.report) items.push('status report summaries')
+  if (held.sendLogs) items.push('firewall log lines')
+  const switches = !items.length
     ? ''
     : held.enabled
-      ? ', with status report summaries on'
-      : ', with the status report summaries switch on, which takes effect only while the assistant is on'
-  return `${held.enabled ? 'on' : 'off'}${model}${at}, ${held.keySet ? 'with a key' : 'without a key'}${reports}`
+      ? `, with ${items.join(' and ')} on`
+      : items.length === 1
+        ? `, with the ${items[0]} switch on, which takes effect only while the assistant is on`
+        : `, with the ${items.join(' and ')} switches on, which take effect only while the assistant is on`
+  return `${held.enabled ? 'on' : 'off'}${model}${at}, ${held.keySet ? 'with a key' : 'without a key'}${switches}`
 })
 
 /** "1 rule" or "3 rules"; pass the plural where an -s will not do. */

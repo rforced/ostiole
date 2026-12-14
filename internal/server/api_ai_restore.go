@@ -74,7 +74,7 @@ func (a *api) restoreAISettings(w http.ResponseWriter, r *http.Request) error {
 	}
 	a.assistant.Models.Drop()
 	got := a.assistant.Store.Get()
-	a.record(r, audit.AISettings, "", audit.AIDetail("restored from a backup", got.Enabled, got.Report, got.Host(), got.Model, audit.AIKeyState(got.Key != "")))
+	a.record(r, audit.AISettings, "", audit.AIDetail("restored from a backup", got.Enabled, got.Report, got.SendLogs, got.Host(), got.Model, audit.AIKeyState(got.Key != "")))
 	writeJSON(w, http.StatusOK, a.aiReply(true))
 	return nil
 }

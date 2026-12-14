@@ -148,10 +148,10 @@ func AIKeyState(set bool) string {
 }
 
 // AIDetail is the Detail of an AI settings event: an optional note, the
-// switch, the report switch when it is on, the endpoint's host, the model and
-// what became of the key, left out when key is empty because it could not be
-// told. Neither the key nor the endpoint's path is in it.
-func AIDetail(note string, enabled, report bool, host, model, key string) string {
+// switch, the report and log lines switches when on, the endpoint's host, the
+// model and what became of the key, left out when key is empty because it
+// could not be told. Neither the key nor the endpoint's path is in it.
+func AIDetail(note string, enabled, report, logs bool, host, model, key string) string {
 	state := "off"
 	if enabled {
 		state = "on"
@@ -159,6 +159,9 @@ func AIDetail(note string, enabled, report bool, host, model, key string) string
 	parts := []string{state}
 	if report {
 		parts = append(parts, "report summaries on")
+	}
+	if logs {
+		parts = append(parts, "log lines on")
 	}
 	if host != "" {
 		parts = append(parts, "endpoint "+host)

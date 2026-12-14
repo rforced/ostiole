@@ -1427,3 +1427,50 @@ describe('AI store, status report summaries', () => {
     expect(refused(503, 'unavailable')).toBe('Router words.')
   })
 })
+
+describe('AI store, firewall log lines', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.restoreAllMocks()
+  })
+
+  it('exposes logsReady only when the router says so, independent of reportReady', async () => {
+    const ai = useAiStore()
+    expect(ai.logsReady).toBe(false)
+    vi.spyOn(api.ai, 'settings').mockResolvedValue(
+      reply({ enabled: true, ready: true, report: true, reportReady: true }),
+    )
+    await ai.loadSettings()
+    expect(ai.reportReady).toBe(true)
+    expect(ai.logsReady).toBe(false)
+
+    vi.spyOn(api.ai, 'settings').mockResolvedValue(
+      reply({ enabled: true, ready: true, sendLogs: true, logsReady: true }),
+    )
+    await ai.loadSettings()
+    expect(ai.reportReady).toBe(false)
+    expect(ai.logsReady).toBe(true)
+
+    ai.reset()
+    expect(ai.logsReady).toBe(false)
+  })
+
+  it('sends the sendLogs switch with a save, beside the stamp it read', async () => {
+    const ai = useAiStore()
+    vi.spyOn(api.ai, 'settings').mockResolvedValue(reply())
+    await ai.loadSettings()
+    const put = vi
+      .spyOn(api.ai, 'saveSettings')
+      .mockResolvedValue(reply({ sendLogs: true, updated: 'T2' }))
+    vi.spyOn(api.ai, 'models').mockResolvedValue(list)
+    await ai.save({ enabled: false, model: 'acme/model-a', sendLogs: true })
+    expect(put).toHaveBeenCalledWith({
+      enabled: false,
+      model: 'acme/model-a',
+      sendLogs: true,
+      endpoint: 'https://api.example.com/v1',
+      basedOn: '2026-12-10T09:00:00Z',
+    })
+    expect(ai.settings?.sendLogs).toBe(true)
+  })
+})

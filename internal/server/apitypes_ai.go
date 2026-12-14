@@ -32,9 +32,15 @@ type aiSettingsReply struct {
 	// ReportReady says status reports are summarised: the assistant is on and
 	// so is the report switch. Everyone this answers.
 	ReportReady bool `json:"reportReady,omitempty"`
+	// LogsReady says firewall log lines may be explained: the assistant is on
+	// and so is the sendLogs switch. Everyone this answers.
+	LogsReady bool `json:"logsReady,omitempty"`
 	// Report is the report switch as saved, which counts only while the
 	// assistant is on. Administrators only.
 	Report *bool `json:"report,omitempty"`
+	// SendLogs is the firewall log lines switch as saved, which counts only
+	// while the assistant is on. Administrators only.
+	SendLogs *bool `json:"sendLogs,omitempty"`
 	// Endpoint is the saved base URL, in its normal form; empty before one
 	// is saved. Administrators only.
 	Endpoint *string `json:"endpoint,omitempty"`
@@ -74,6 +80,10 @@ type aiSettingsRequest struct {
 	// Report switches the summary of status reports; absent keeps the saved
 	// one. It needs an endpoint, and works while the assistant is off.
 	Report *bool `json:"report,omitempty"`
+	// SendLogs switches sending firewall log lines to the endpoint; absent
+	// keeps the saved one. It needs an endpoint, and works while the assistant
+	// is off.
+	SendLogs *bool `json:"sendLogs,omitempty"`
 }
 
 // aiBasedOnRequest is the optional body of a Test and of a model refresh:
