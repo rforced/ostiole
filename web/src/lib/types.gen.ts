@@ -965,6 +965,7 @@ export interface Unrecovered {
 export interface UnappliedStatus {
   reason: string
   time: string
+  hasConfirmed?: boolean
 }
 
 export interface DriftStatus {
