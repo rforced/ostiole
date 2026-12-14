@@ -6,10 +6,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
 
+	"ostiole/internal/model"
 	"ostiole/internal/nft"
 	"ostiole/internal/store"
 	"ostiole/internal/timezone"
@@ -28,6 +30,9 @@ type loadedAt struct {
 	// Ruleset is the SHA-256 of the ruleset loaded, which says which of
 	// the ones that could be in force is.
 	Ruleset string `json:"ruleset,omitempty"`
+	// Static is the SHA-256 of the ruleset without fetched set elements, so a
+	// feed refresh does not look like a different ruleset.
+	Static string `json:"static,omitempty"`
 }
 
 // Reload says what Retime put in the kernel again.
@@ -79,11 +84,25 @@ func rulesetDigest(ruleset string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func staticDigest(cfg *model.Config, ruleset string) string {
+	if cfg == nil {
+		return ""
+	}
+	return rulesetDigest(nft.WithoutFetched(cfg, ruleset))
+}
+
+func matchesLoad(at loadedAt, cfg *model.Config, rs string) bool {
+	if at.Ruleset != "" && rulesetDigest(rs) == at.Ruleset {
+		return true
+	}
+	return at.Static != "" && cfg != nil && staticDigest(cfg, rs) == at.Static
+}
+
 func hasHours(ruleset string) bool { return strings.Contains(ruleset, "meta hour") }
 
 // load puts a whole ruleset in the kernel and notes the offset nft read
 // its schedules at.
-func (e *Engine) load(ctx context.Context, ruleset string) error {
+func (e *Engine) load(ctx context.Context, cfg *model.Config, ruleset string) error {
 	o, known := e.offsets()
 	var offset int
 	if known {
@@ -93,7 +112,7 @@ func (e *Engine) load(ctx context.Context, ruleset string) error {
 		return err
 	}
 	if known {
-		e.noteLoad(loadedAt{Offset: offset, Ruleset: rulesetDigest(ruleset)})
+		e.noteLoad(loadedAt{Offset: offset, Ruleset: rulesetDigest(ruleset), Static: staticDigest(cfg, ruleset)})
 	}
 	return nil
 }
@@ -101,7 +120,7 @@ func (e *Engine) load(ctx context.Context, ruleset string) error {
 // reloadSchedules reads the chains of ruleset that keep a schedule's hours
 // again, at the offset the clock has now, and leaves the rest of the table
 // alone. ruleset is the one in the kernel.
-func (e *Engine) reloadSchedules(ctx context.Context, ruleset string) error {
+func (e *Engine) reloadSchedules(ctx context.Context, cfg *model.Config, ruleset string) error {
 	o, known := e.offsets()
 	if !known {
 		return nil
@@ -112,7 +131,7 @@ func (e *Engine) reloadSchedules(ctx context.Context, ruleset string) error {
 			return err
 		}
 	}
-	e.noteLoad(loadedAt{Offset: offset, Ruleset: rulesetDigest(ruleset)})
+	e.noteLoad(loadedAt{Offset: offset, Ruleset: rulesetDigest(ruleset), Static: staticDigest(cfg, ruleset)})
 	return nil
 }
 
@@ -144,7 +163,7 @@ func (e *Engine) readLoad() (loadedAt, bool) {
 // takes the new offset and the chains that keep a schedule's hours are
 // read again at it. The firewall goes in first so nothing slow holds it
 // up.
-func (e *Engine) retime(ctx context.Context, ruleset string) {
+func (e *Engine) retime(ctx context.Context, cfg *model.Config, ruleset string) {
 	o, ok := e.offsets()
 	if !ok {
 		return
@@ -154,13 +173,13 @@ func (e *Engine) retime(ctx context.Context, ruleset string) {
 		return
 	}
 	if !hasHours(ruleset) {
-		e.noteLoad(loadedAt{Offset: now, Ruleset: rulesetDigest(ruleset)})
+		e.noteLoad(loadedAt{Offset: now, Ruleset: rulesetDigest(ruleset), Static: staticDigest(cfg, ruleset)})
 		return
 	}
-	err := e.reloadSchedules(ctx, ruleset)
+	err := e.reloadSchedules(ctx, cfg, ruleset)
 	if err != nil {
 		e.log.Warn("could not read the schedules again in the new zone; loading the whole ruleset", "err", err)
-		err = e.load(ctx, ruleset)
+		err = e.load(ctx, cfg, ruleset)
 	}
 	if err != nil {
 		e.log.Warn("could not load the ruleset again in the new zone; its schedules run that far off", "err", err)
@@ -198,7 +217,7 @@ func (e *Engine) Retime(ctx context.Context) (Reload, error) {
 		return ReloadedNothing, err
 	}
 	defer unlock()
-	rulesets, skip, err := e.inForce()
+	cfg, rulesets, skip, err := e.inForce(at, known, now)
 	if err != nil || skip {
 		return ReloadedNothing, err
 	}
@@ -210,13 +229,13 @@ func (e *Engine) Retime(ctx context.Context) (Reload, error) {
 		e.noteLoad(at)
 		return ReloadedNothing, nil
 	}
-	if i := slices.IndexFunc(rulesets, func(rs string) bool { return rulesetDigest(rs) == at.Ruleset }); i >= 0 {
+	if i := slices.IndexFunc(rulesets, func(rs string) bool { return matchesLoad(at, cfg, rs) }); i >= 0 {
 		if !hasHours(rulesets[i]) {
 			at.Offset = now
 			e.noteLoad(at)
 			return ReloadedNothing, nil
 		}
-		err = e.reloadSchedules(ctx, rulesets[i])
+		err = e.reloadSchedules(ctx, cfg, rulesets[i])
 		if err == nil {
 			e.retimed.Store(&now)
 			e.log.Info("read the schedules again at the new UTC offset", "offset", now)
@@ -225,7 +244,7 @@ func (e *Engine) Retime(ctx context.Context) (Reload, error) {
 		e.log.Warn("could not read the schedules again at the new UTC offset; loading the whole ruleset", "err", err)
 	}
 	for _, ruleset := range rulesets {
-		if err = e.load(ctx, ruleset); err == nil {
+		if err = e.load(ctx, cfg, ruleset); err == nil {
 			e.retimed.Store(&now)
 			e.log.Info("loaded the ruleset again at the new UTC offset, for its schedules", "offset", now)
 			return ReloadedTable, nil
@@ -235,33 +254,79 @@ func (e *Engine) Retime(ctx context.Context) (Reload, error) {
 }
 
 // inForce is what the kernel runs, as the rulesets to try in turn: the
-// pending one, else the saved one and the saved configuration rendered
-// again, which is the order Load tries them in. skip says there is nothing
-// to load: another process is applying, and notes its own offset when it
-// loads, or the fallback is in, which keeps no schedule.
-func (e *Engine) inForce() (rulesets []string, skip bool, err error) {
+// pending one, else the verified copy's or saved ruleset and rendered
+// configuration, which is the order Load tries them in. skip says there is
+// nothing to load: another process is applying, the fallback is in, or the
+// store is unapplied without a copy and the kernel runs a different ruleset.
+func (e *Engine) inForce(at loadedAt, known bool, now int) (cfg *model.Config, rulesets []string, skip bool, err error) {
 	if e.pending != nil {
-		return []string{e.pending.plan.Ruleset}, false, nil
+		return e.pending.cfg, []string{e.pending.plan.Ruleset}, false, nil
 	}
 	if e.readFallback() != nil {
-		return nil, true, nil
+		return nil, nil, true, nil
 	}
 	if r, err := e.readRecord(); err != nil || r != nil {
-		return nil, true, err
+		return nil, nil, true, err
 	}
-	saved, err := e.store.LoadRuleset()
+	cfg, sum, isCopy, unapplied, err := e.activeConfig()
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil, false, nil
+	}
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if isCopy {
+		saved, rerr := e.store.LoadRulesetFor(sum)
+		switch {
+		case rerr == nil:
+			rulesets = append(rulesets, saved)
+		case !errors.Is(rerr, store.ErrNotFound) && !errors.Is(rerr, store.ErrStaleRuleset):
+			return nil, nil, false, rerr
+		}
+		if cfg.Validate() == nil {
+			if rendered, rerr := nft.RenderWithFeeds(cfg, e.FeedEntries(cfg)); rerr == nil && rendered != saved {
+				rulesets = append(rulesets, rendered)
+			}
+		}
+		e.retimeSkipWarned = ""
+		return cfg, rulesets, false, nil
+	}
+	saved, rerr := e.store.LoadRuleset()
 	switch {
-	case err == nil:
+	case rerr == nil:
 		rulesets = append(rulesets, saved)
-	case !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrStaleRuleset):
-		return nil, false, err
+	case !errors.Is(rerr, store.ErrNotFound) && !errors.Is(rerr, store.ErrStaleRuleset):
+		return nil, nil, false, rerr
 	}
-	if cfg, err := e.store.Load(); err == nil && cfg.Validate() == nil {
-		if rendered, err := nft.RenderWithFeeds(cfg, e.FeedEntries(cfg)); err == nil && rendered != saved {
+	if cfg.Validate() == nil {
+		if rendered, rerr := nft.RenderWithFeeds(cfg, e.FeedEntries(cfg)); rerr == nil && rendered != saved {
 			rulesets = append(rulesets, rendered)
 		}
 	}
-	return rulesets, false, nil
+	if unapplied {
+		if !slices.ContainsFunc(rulesets, hasHours) {
+			e.retimeSkipWarned = ""
+			return cfg, nil, false, nil
+		}
+		if known {
+			for _, rs := range rulesets {
+				if matchesLoad(at, cfg, rs) {
+					e.retimeSkipWarned = ""
+					return cfg, []string{rs}, false, nil
+				}
+			}
+		}
+		key := fmt.Sprintf("%d:%s", now, at.Ruleset)
+		if e.retimeSkipWarned != key {
+			e.retimeSkipWarned = key
+			e.log.Warn("skipping schedule reload because the kernel runs a ruleset other than the unapplied saved configuration; run ostiole apply")
+		}
+		at.Offset = now
+		e.noteLoad(at)
+		return nil, nil, true, nil
+	}
+	e.retimeSkipWarned = ""
+	return cfg, rulesets, false, nil
 }
 
 // FollowOffset calls Retime at the start, as the router's UTC offset

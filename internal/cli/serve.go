@@ -142,6 +142,9 @@ at your own.`,
 			}
 			if os.Geteuid() == 0 {
 				ensureRuleset(cmd.Context(), eng)
+				if eng.CheckUnappliedRuleset() {
+					slog.Warn("the kernel appears to run the unapplied saved ruleset rather than the last confirmed configuration; run ostiole load or ostiole apply")
+				}
 				// A router must forward from the moment the daemon is up.
 				if err := (sysctl.Proc{}).Apply(engine.KernelSettings(eng.Effective())); err != nil {
 					slog.Warn("could not apply router sysctls", "err", err)
@@ -1113,6 +1116,11 @@ func ensureRuleset(ctx context.Context, eng *engine.Engine) {
 		slog.Error("no firewall ruleset is loaded and none would load", "err", err)
 	case res.Source == engine.LoadedSaved:
 		slog.Warn("no firewall ruleset was loaded; loaded the saved one")
+	case res.Source == engine.LoadedConfirmed && res.Reason != nil:
+		slog.Error("no firewall ruleset was loaded; loaded the last confirmed configuration rendered again because its saved ruleset would not load",
+			"reason", res.Reason)
+	case res.Source == engine.LoadedConfirmed:
+		slog.Warn("no firewall ruleset was loaded; loaded the last confirmed one because the saved configuration is not applied")
 	default:
 		slog.Error("no firewall ruleset was loaded and the saved one would not load",
 			"loaded", res.Source, "reason", res.Reason)

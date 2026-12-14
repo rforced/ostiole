@@ -54,7 +54,7 @@ func (e *Engine) LoadSets(ctx context.Context, build func(cfg *model.Config) str
 		if r != nil && !e.committed(r) {
 			return fmt.Errorf("%w (ostiole process %d holds an apply)", ErrPending, r.PID)
 		}
-		if cfg, err = e.store.Load(); errors.Is(err, store.ErrNotFound) {
+		if cfg, _, _, _, err = e.activeConfig(); errors.Is(err, store.ErrNotFound) {
 			return nft.ErrNoTable
 		} else if err != nil {
 			return err

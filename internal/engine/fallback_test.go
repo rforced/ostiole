@@ -2,9 +2,13 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -151,6 +155,109 @@ func TestFallbackOpensDefaultAndInjectedSSHDPorts(t *testing.T) {
 		want := nft.Fallback(nil, []uint16{model.DefaultWebPort, model.DefaultSSHPort, 2222, 2201})
 		if fr.last() != want {
 			t.Errorf("reverted:\n%s\nwant:\n%s", fr.last(), want)
+		}
+	})
+
+	t.Run("load unapplied store copy render refused uses copy ports and real error", func(t *testing.T) {
+		t.Parallel()
+		e, fr, st := newEngine(t)
+		confirmed := cfg("confirmed")
+		confirmed.System.Management.SSHPort = 2201
+		if _, err := e.Apply(ctx, confirmed, ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		fromInit := cfg("from-init")
+		fromInit.System.Management.SSHPort = 2299
+		initRS, err := nft.Render(fromInit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Save(fromInit, initRS, store.Author{Unapplied: true}); err != nil {
+			t.Fatal(err)
+		}
+		e.WithSSH(staticSSHReader(2222))
+		fr.refuse = "chain zone_"
+
+		got, err := e.Load(ctx)
+		if err != nil || got.Source != LoadedFallback {
+			t.Fatalf("Load = %+v, %v", got, err)
+		}
+		if got.Reason == nil || !strings.Contains(got.Reason.Error(), "chain zone_") {
+			t.Errorf("fallback reason = %v, want real nft refusal (not ErrStaleRuleset)", got.Reason)
+		}
+		want := nft.Fallback(confirmed, nil)
+		if fr.last() != want {
+			t.Errorf("loaded:\n%s\nwant:\n%s", fr.last(), want)
+		}
+	})
+
+	t.Run("load unapplied store copy fallback refused opens copy and sshd ports", func(t *testing.T) {
+		t.Parallel()
+		e, fr, st := newEngine(t)
+		confirmed := cfg("confirmed")
+		confirmed.System.Management.SSHPort = 2201
+		if _, err := e.Apply(ctx, confirmed, ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		fromInit := cfg("from-init")
+		fromInit.System.Management.SSHPort = 2299
+		initRS, err := nft.Render(fromInit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Save(fromInit, initRS, store.Author{Unapplied: true}); err != nil {
+			t.Fatal(err)
+		}
+		e.WithSSH(staticSSHReader(2222))
+		fr.refuse = `iifname "eth1"`
+
+		got, err := e.Load(ctx)
+		if err != nil || got.Source != LoadedFallback {
+			t.Fatalf("Load = %+v, %v", got, err)
+		}
+		want := nft.Fallback(nil, []uint16{model.DefaultWebPort, model.DefaultSSHPort, 2222, 2201})
+		if fr.last() != want {
+			t.Errorf("loaded:\n%s\nwant:\n%s", fr.last(), want)
+		}
+	})
+
+	t.Run("load unapplied store invalid copy falls back without loading store", func(t *testing.T) {
+		t.Parallel()
+		e, fr, st := newEngine(t)
+		if _, err := e.Apply(ctx, cfg("confirmed"), ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		fromInit := cfg("from-init")
+		initRS, err := nft.Render(fromInit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Save(fromInit, initRS, store.Author{Unapplied: true}); err != nil {
+			t.Fatal(err)
+		}
+		// Replace confirmed.json with valid JSON that fails Validate() and repoint committed to it.
+		bad := cfg("bad")
+		bad.Zones = nil
+		badRaw, err := json.Marshal(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(st.Dir, store.ConfirmedFile), badRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(badRaw)
+		if err := st.RepointCommitted(hex.EncodeToString(sum[:])); err != nil {
+			t.Fatal(err)
+		}
+		e.WithSSH(staticSSHReader(2222))
+
+		got, err := e.Load(ctx)
+		if err != nil || got.Source != LoadedFallback {
+			t.Fatalf("Load = %+v, %v", got, err)
+		}
+		want := nft.Fallback(nil, []uint16{model.DefaultWebPort, model.DefaultSSHPort, 2222})
+		if fr.last() != want {
+			t.Errorf("loaded:\n%s\nwant:\n%s", fr.last(), want)
 		}
 	})
 
@@ -447,4 +554,37 @@ func TestLoadReadsSSHDAtMostOnceWhenBothFallbacksNeedDefaults(t *testing.T) {
 	if fr.last() != want {
 		t.Errorf("loaded:\n%s\nwant:\n%s", fr.last(), want)
 	}
+
+	t.Run("unapplied store copy branch reads sshd once", func(t *testing.T) {
+		t.Parallel()
+		ce, cfr, cst := newEngine(t)
+		zeroCopy := cfg("zero-copy")
+		zeroCopy.System.Management.WebPort = 0
+		zeroCopy.System.Management.SSHPort = 0
+		if _, err := ce.Apply(ctx, zeroCopy, ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		fromInit := cfg("from-init")
+		initRS, err := nft.Render(fromInit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cst.Save(fromInit, initRS, store.Author{Unapplied: true}); err != nil {
+			t.Fatal(err)
+		}
+		cfake := staticSSHReader(2222)
+		ce.WithSSH(cfake)
+		cfr.refuse = `"eth1"`
+
+		got, err := ce.Load(ctx)
+		if err != nil || got.Source != LoadedFallback {
+			t.Fatalf("Load = %+v, %v", got, err)
+		}
+		if cfake.calls.Load() != 1 {
+			t.Errorf("reader calls = %d, want 1", cfake.calls.Load())
+		}
+		if cfr.last() != want {
+			t.Errorf("loaded:\n%s\nwant:\n%s", cfr.last(), want)
+		}
+	})
 }

@@ -126,6 +126,11 @@ type Engine struct {
 	// kernelErr is why the kernel last refused the offset, so that it is
 	// logged once rather than at every look.
 	kernelErr atomic.Pointer[string]
+	// copyReadErr and configReadErr deduplicate Warn logs from activeConfig and Confirmed.
+	copyReadErr   atomic.Pointer[string]
+	configReadErr atomic.Pointer[string]
+	// retimeSkipWarned deduplicates the unapplied no-copy Retime skip warning.
+	retimeSkipWarned string
 	// drifted is what an apply would change, as last worked out.
 	drifted *driftState
 	// refused holds, by backend, the render it last refused to follow, so
@@ -367,7 +372,7 @@ func (e *Engine) HealSysctl() ([]sysctl.Drift, error) {
 		if r != nil && !e.committed(r) {
 			return nil, nil
 		}
-		cfg, err := e.store.Load()
+		cfg, _, _, _, err := e.activeConfig()
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return nil, err
 		}
@@ -653,13 +658,13 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
 	defer cancel()
 
-	if err := e.load(ctx, plan.Ruleset); err != nil {
+	if err := e.load(ctx, cfg, plan.Ruleset); err != nil {
 		// One transaction, so nothing changed.
 		e.keep(base)
 		return nil, err
 	}
 	e.applyHost(ctx, cfg, nil)
-	e.retime(ctx, plan.Ruleset)
+	e.retime(ctx, cfg, plan.Ruleset)
 	rollback := &pendingApply{
 		id: rec.ID, previous: rb.ruleset, previousCfg: rb.cfg,
 		skipHost: rb.skipHost, foreignRollback: rb.foreign, noFirewallRollback: rb.noFirewallRollback,
@@ -1132,7 +1137,7 @@ func (e *Engine) previousRuleset(ctx context.Context) (string, error) {
 // with no "before" was not driven when it was taken and is left alone.
 func (e *Engine) restore(ctx context.Context, p *pendingApply) error {
 	var errs []error
-	if err := e.load(ctx, p.previous); err != nil {
+	if err := e.load(ctx, p.previousCfg, p.previous); err != nil {
 		errs = append(errs, fmt.Errorf("firewall: %w", err))
 	} else if e.onRestore != nil && !p.foreignRollback {
 		// Skipped when restoring a configuration other than the store's:
@@ -1171,7 +1176,7 @@ func (e *Engine) restore(ctx context.Context, p *pendingApply) error {
 				before = &sysctl.Settings{TCPLoose: "1"}
 			}
 			e.applyHost(ctx, confirmed, before)
-			e.retime(ctx, p.previous)
+			e.retime(ctx, confirmed, p.previous)
 		}
 	}
 	return errors.Join(errs...)
@@ -1328,6 +1333,7 @@ func (e *Engine) save(ctx context.Context, cfg *model.Config, plan *Plan, p *pen
 	// The kernel runs a confirmed ruleset again, so neither note applies.
 	e.clearFallback()
 	e.recovered = nil
+	e.retimeSkipWarned = ""
 	// What was just rendered is what runs, so nothing differs.
 	e.drifted = &driftState{at: time.Now(), stamp: e.store.Stamp()}
 	told := e.tellServices(p.previousSvc, plan.Services, author.By.Name)
@@ -1344,11 +1350,104 @@ func joinNotes(notes ...string) string {
 	return strings.Join(slices.DeleteFunc(notes, func(n string) bool { return n == "" }), "; ")
 }
 
-// Effective returns the configuration the kernel is actually running: the
-// pending one while an apply awaits confirmation, otherwise the last saved
-// one. Watchers like the gateway monitor follow it, so a change can be
-// judged inside the confirmation window instead of only after it, and an
-// expiry puts the old one back on the next pass.
+func (e *Engine) warnOnce(slot *atomic.Pointer[string], key, msg string, err error) {
+	if last := slot.Swap(&key); last == nil || *last != key {
+		e.log.Warn(msg, "err", err)
+	}
+}
+
+// activeConfig resolves the baseline configuration outside a pending apply:
+// the verified confirmed copy while the store is unapplied and a copy exists,
+// otherwise the saved configuration.
+func (e *Engine) activeConfig() (cfg *model.Config, sum string, isCopy, unapplied bool, err error) {
+	u, _, err := e.storeUnapplied()
+	if err != nil {
+		return nil, "", false, false, err
+	}
+	if u != nil {
+		unapplied = true
+		confCfg, confSum, cerr := e.store.LoadConfirmed()
+		if cerr == nil {
+			e.copyReadErr.Store(nil)
+			return confCfg, confSum, true, true, nil
+		}
+		if errors.Is(cerr, store.ErrNotFound) {
+			e.copyReadErr.Store(nil)
+		} else {
+			e.warnOnce(&e.copyReadErr, cerr.Error(),
+				"could not read the confirmed configuration copy; falling back to the saved configuration", cerr)
+		}
+	} else {
+		e.copyReadErr.Store(nil)
+	}
+	cfg, err = e.store.Load()
+	return cfg, "", false, unapplied, err
+}
+
+// Confirmed returns the verified copy while the store is unapplied and a copy
+// exists, otherwise the saved configuration.
+func (e *Engine) Confirmed() *model.Config {
+	cfg, _, _, _, err := e.activeConfig()
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			e.configReadErr.Store(nil)
+			return nil
+		}
+		e.warnOnce(&e.configReadErr, err.Error(),
+			"could not read the confirmed configuration", err)
+		// The unapplied check itself can fail; the saved configuration is
+		// still what runs then, as before the copy existed.
+		cfg, err = e.store.Load()
+		if err != nil {
+			return nil
+		}
+		return cfg
+	}
+	e.configReadErr.Store(nil)
+	return cfg
+}
+
+// CheckUnappliedRuleset reports whether the kernel appears to run the unapplied
+// saved ruleset while a verified confirmed copy exists.
+func (e *Engine) CheckUnappliedRuleset() bool {
+	u, _, err := e.storeUnapplied()
+	if err != nil || u == nil {
+		return false
+	}
+	confCfg, confSum, cerr := e.store.LoadConfirmed()
+	if cerr != nil {
+		return false
+	}
+	at, known := e.readLoad()
+	if !known || (at.Ruleset == "" && at.Static == "") {
+		return false
+	}
+	if rs, err := e.store.LoadRulesetFor(confSum); err == nil && matchesLoad(at, confCfg, rs) {
+		return false
+	}
+	if confCfg.Validate() == nil {
+		if rs, err := nft.RenderWithFeeds(confCfg, e.FeedEntries(confCfg)); err == nil && matchesLoad(at, confCfg, rs) {
+			return false
+		}
+	}
+	storeCfg, storeErr := e.store.Load()
+	if rs, err := e.store.LoadRuleset(); err == nil && matchesLoad(at, storeCfg, rs) {
+		return true
+	}
+	if storeErr == nil && storeCfg.Validate() == nil {
+		if rs, err := nft.RenderWithFeeds(storeCfg, e.FeedEntries(storeCfg)); err == nil && matchesLoad(at, storeCfg, rs) {
+			return true
+		}
+	}
+	return false
+}
+
+// Effective returns the configuration the router is running: the pending one
+// while an apply awaits confirmation, else the verified confirmed copy when
+// the store is unapplied and a copy exists, else the saved configuration.
+// Watchers like the gateway monitor follow it, so a change can be judged inside
+// the confirmation window instead of only after it, and an expiry puts the old
+// one back on the next pass.
 func (e *Engine) Effective() *model.Config {
 	e.mu.Lock()
 	pending := e.pending
@@ -1356,11 +1455,7 @@ func (e *Engine) Effective() *model.Config {
 	if pending != nil {
 		return pending.cfg
 	}
-	cfg, err := e.store.Load()
-	if err != nil {
-		return nil
-	}
-	return cfg
+	return e.Confirmed()
 }
 
 // RenewLease asks the network backend for a fresh lease on a configured
@@ -1396,6 +1491,8 @@ type LoadSource string
 const (
 	// LoadedSaved is the last confirmed ruleset, as saved.
 	LoadedSaved LoadSource = "saved"
+	// LoadedConfirmed is the verified confirmed copy loaded because the saved configuration is unapplied.
+	LoadedConfirmed LoadSource = "confirmed"
 	// LoadedRendered is the saved configuration rendered again, because
 	// the saved ruleset was missing or would not load.
 	LoadedRendered LoadSource = "rendered"
@@ -1422,24 +1519,70 @@ func (e *Engine) Load(ctx context.Context) (LoadResult, error) {
 	if unlock, err := e.store.Lock(); err == nil {
 		defer unlock()
 	}
-	cfg, err := e.store.Load()
-	if err != nil || cfg.Validate() != nil {
-		cfg = nil
+	var (
+		cfg      *model.Config
+		ruleset  string
+		why      error
+		fromCopy bool
+	)
+	if u, _, uerr := e.storeUnapplied(); uerr != nil {
+		e.log.Warn("could not check whether the saved configuration is applied; loading the saved ruleset", "err", uerr)
+	} else if u != nil {
+		confCfg, confSum, cerr := e.store.LoadConfirmed()
+		if cerr == nil {
+			fromCopy = true
+			if verr := confCfg.Validate(); verr != nil {
+				why = verr
+			} else {
+				cfg = confCfg
+				ruleset, why = e.store.LoadRulesetFor(confSum)
+				if errors.Is(why, store.ErrNotFound) {
+					why = ErrNoRuleset
+				}
+			}
+		} else if !errors.Is(cerr, store.ErrNotFound) {
+			e.log.Warn("could not read the confirmed configuration copy; falling back to the saved configuration", "err", cerr)
+		}
 	}
-	ruleset, why := e.store.LoadRuleset()
-	if errors.Is(why, store.ErrNotFound) {
-		why = ErrNoRuleset
+	if !fromCopy {
+		var err error
+		cfg, err = e.store.Load()
+		if err != nil || cfg.Validate() != nil {
+			cfg = nil
+		}
+		ruleset, why = e.store.LoadRuleset()
+		if errors.Is(why, store.ErrNotFound) {
+			why = ErrNoRuleset
+		}
 	}
 	if why == nil {
-		if why = e.load(ctx, ruleset); why == nil {
-			return e.loaded(cfg, LoadResult{Source: LoadedSaved}), nil
+		if why = e.load(ctx, cfg, ruleset); why == nil {
+			src := LoadedSaved
+			if fromCopy {
+				src = LoadedConfirmed
+			}
+			return e.loaded(cfg, LoadResult{Source: src}), nil
 		}
 	}
 	if cfg != nil {
-		if rendered, err := nft.RenderWithFeeds(cfg, e.FeedEntries(cfg)); err == nil && rendered != ruleset {
-			if err := e.load(ctx, rendered); err == nil {
+		rendered, rerr := nft.RenderWithFeeds(cfg, e.FeedEntries(cfg))
+		if rerr == nil && rendered != ruleset {
+			lerr := e.load(ctx, cfg, rendered)
+			if lerr == nil {
+				if fromCopy {
+					var reason error
+					if !errors.Is(why, store.ErrStaleRuleset) && !errors.Is(why, ErrNoRuleset) {
+						reason = why
+					}
+					return e.loaded(cfg, LoadResult{Source: LoadedConfirmed, Reason: reason}), nil
+				}
 				return e.loaded(cfg, LoadResult{Source: LoadedRendered, Reason: why}), nil
 			}
+			if fromCopy {
+				why = lerr
+			}
+		} else if fromCopy && rerr != nil {
+			why = rerr
 		}
 	}
 	var defaultPorts []uint16
@@ -1450,7 +1593,7 @@ func (e *Engine) Load(ctx context.Context) (LoadResult, error) {
 		defaultPorts = e.fallbackPorts(ctx)
 		resolved = true
 	}
-	err = e.load(ctx, nft.Fallback(cfg, defaultPorts))
+	err := e.load(ctx, nil, nft.Fallback(cfg, defaultPorts))
 	if err == nil {
 		return e.loaded(cfg, LoadResult{Source: LoadedFallback, Reason: why}), nil
 	}
@@ -1464,7 +1607,7 @@ func (e *Engine) Load(ctx context.Context) (LoadResult, error) {
 		if p := cfg.System.Management.SSHPort; p != 0 {
 			defaultPorts = append(defaultPorts, p)
 		}
-		bare := e.load(ctx, nft.Fallback(nil, defaultPorts))
+		bare := e.load(ctx, nil, nft.Fallback(nil, defaultPorts))
 		if bare == nil {
 			e.log.Error("the fallback for the saved configuration did not load; a minimal one did",
 				"saved", why, "fallback", err)
@@ -1503,8 +1646,9 @@ type PendingStatus struct {
 // UnappliedStatus reports that the saved configuration was not written by an engine commit.
 // Deliberately carries no config.json hash so viewers cannot test guesses against secrets.
 type UnappliedStatus struct {
-	Reason string    `json:"reason"`
-	Time   time.Time `json:"time"`
+	Reason       string    `json:"reason"`
+	Time         time.Time `json:"time"`
+	HasConfirmed bool      `json:"hasConfirmed,omitempty"`
 }
 
 // Status is a point-in-time view of the engine and kernel.
@@ -1554,6 +1698,9 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	}
 
 	unapplied, _, _ := e.storeUnapplied()
+	if unapplied != nil {
+		unapplied.HasConfirmed = e.store.HasConfirmed()
+	}
 	st := Status{
 		Configured: e.store.Exists(), Pending: pending, Network: "none", Fallback: e.readFallback(),
 		Recovered: recovered, Unrecovered: unrecovered, SSH: sshErr, Sysctl: sysctlErr, Unapplied: unapplied,

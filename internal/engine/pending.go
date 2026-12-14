@@ -591,11 +591,16 @@ type Glance struct {
 	// not. One this engine cannot settle is unfinished, as for WhileIdle.
 	Idle Idle
 	// Config is the configuration in force: the pending one while an apply
-	// awaits its confirm, otherwise the saved one, nil when there is none.
+	// awaits its confirm, else the verified confirmed copy when the store is
+	// unapplied and a copy exists, else the saved one, nil when there is none.
 	Config *model.Config
-	// Saved is the saved configuration as the same look read it, nil when
-	// there is none or it cannot be read.
+	// Saved is the confirmed baseline configuration as the same look read it:
+	// the verified copy when unapplied with a copy, else the saved one, nil
+	// when there is none or it cannot be read.
 	Saved *model.Config
+	// Unapplied reports whether the saved configuration was not written by an
+	// engine commit or could not be checked.
+	Unapplied bool
 }
 
 // Glance reads what a status page needs in one look, and writes nothing. It
@@ -644,11 +649,7 @@ func (r *Reader) Glance() Glance {
 }
 
 func (e *Engine) saved() *model.Config {
-	cfg, err := e.store.Load()
-	if err != nil {
-		return nil
-	}
-	return cfg
+	return e.Confirmed()
 }
 
 // look reads the files for a glance, with p as the apply awaiting its
@@ -660,7 +661,8 @@ func (e *Engine) look(p *pendingApply) Glance {
 
 // lookRecord is look, and says whether the record on disk could not be read.
 func (e *Engine) lookRecord(p *pendingApply) (g Glance, unreadable bool) {
-	g = Glance{Saved: e.saved()}
+	_, unapplied, uerr := e.storeUnapplied()
+	g = Glance{Saved: e.saved(), Unapplied: unapplied || uerr != nil}
 	if p != nil {
 		g.Idle, g.Config = IdlePending, p.cfg
 		return g, false

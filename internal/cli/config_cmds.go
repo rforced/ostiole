@@ -419,8 +419,9 @@ func newInitCmd(g *globals) *cobra.Command {
 		Use:   "init",
 		Short: "Write a starter configuration (does not apply it)",
 		Long: `Writes a starter configuration with a lan zone (anti-lockout, allow all)
-and an external wan zone with automatic outbound NAT. The rendered ruleset is
-saved as the boot ruleset; run "ostiole apply" to load it now.
+and an external wan zone with automatic outbound NAT. On a confirmed router a
+reboot keeps the last confirmed configuration until you run "ostiole apply";
+before the first apply the rendered ruleset is saved as the boot ruleset.
 
 With --wan and no --lan it writes the configuration of a router with one
 interface instead: one external wan zone that keeps the address, gateway and
@@ -506,15 +507,25 @@ session comes from (tmux, screen, mosh, run0), unless --allow-lockout is given.`
 			}
 			g.audit().Add(audit.Event{Action: audit.Init, By: by})
 			fmt.Fprintf(cmd.OutOrStdout(), "wrote %s\n", st.Dir)
+			hasCopy := st.HasConfirmed()
 			if force {
-				fmt.Fprintln(cmd.OutOrStdout(), "the running firewall is unchanged until you run ostiole apply; a reboot will load the new ruleset")
+				if hasCopy {
+					fmt.Fprintln(cmd.OutOrStdout(), "the running configuration is unchanged until you run ostiole apply; a reboot keeps the last confirmed configuration")
+				} else {
+					fmt.Fprintln(cmd.OutOrStdout(), "the running firewall is unchanged until you run ostiole apply; a reboot will load the new ruleset")
+				}
 			}
 			if sshPortNote != "" {
 				fmt.Fprintln(cmd.ErrOrStderr(), sshPortNote)
 			}
 			if len(closedSSHPorts) > 0 {
-				fmt.Fprintf(cmd.OutOrStdout(), "SSH stays open on %d only; the next apply or a reboot closes sshd's other ports (%s)\n",
-					opts.SSHPort, joinPorts(closedSSHPorts))
+				if hasCopy {
+					fmt.Fprintf(cmd.OutOrStdout(), "SSH stays open on %d only; the next apply closes sshd's other ports (%s)\n",
+						opts.SSHPort, joinPorts(closedSSHPorts))
+				} else {
+					fmt.Fprintf(cmd.OutOrStdout(), "SSH stays open on %d only; the next apply or a reboot closes sshd's other ports (%s)\n",
+						opts.SSHPort, joinPorts(closedSSHPorts))
+				}
 			}
 			if single {
 				fmt.Fprint(cmd.OutOrStdout(), singleKept(cfg, len(dnsServers) > 0))
@@ -934,10 +945,12 @@ func newLoadCmd(g *globals) *cobra.Command {
 	return &cobra.Command{
 		Use:   "load",
 		Short: "Load the last confirmed ruleset (used at boot)",
-		Long: `Loads the last confirmed ruleset. When it is missing or nft refuses it,
-the saved configuration is rendered again. When that will not load either,
-a fallback goes in that accepts only the management ports and forwards
-nothing, and the command fails so the unit shows it.`,
+		Long: `Loads the last confirmed ruleset. While the saved configuration is unapplied
+and a confirmed copy exists, loads that copy instead of the unapplied store.
+When the ruleset is missing or nft refuses it, the configuration is rendered
+again. When that will not load either, a fallback goes in that accepts only
+the management ports and forwards nothing, and the command fails so the unit
+shows it.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			eng, err := g.engine()
@@ -951,6 +964,12 @@ nothing, and the command fails so the unit shows it.`,
 			switch res.Source {
 			case engine.LoadedSaved:
 				fmt.Fprintln(cmd.OutOrStdout(), "loaded confirmed ruleset")
+			case engine.LoadedConfirmed:
+				if res.Reason != nil {
+					fmt.Fprintf(cmd.OutOrStdout(), "loaded last confirmed configuration, rendered again (saved configuration is not applied; saved ruleset did not load: %v)\n", res.Reason)
+				} else {
+					fmt.Fprintln(cmd.OutOrStdout(), "loaded last confirmed configuration (saved configuration is not applied)")
+				}
 			case engine.LoadedRendered:
 				fmt.Fprintf(cmd.OutOrStdout(), "loaded the confirmed configuration, rendered again: the saved ruleset did not load (%v)\n", res.Reason)
 			default:
@@ -1000,7 +1019,11 @@ func newStatusCmd(g *globals) *cobra.Command {
 				if u.Reason == "init" {
 					how = "written by init"
 				}
-				fmt.Fprintf(w, "saved configuration\t%s on %s, not yet applied\n", how, u.Time.Local().Format("2006-01-02 15:04"))
+				state := "no confirmed copy; following saved"
+				if u.HasConfirmed {
+					state = "running last confirmed"
+				}
+				fmt.Fprintf(w, "saved configuration\t%s on %s, not yet applied (%s)\n", how, u.Time.Local().Format("2006-01-02 15:04"), state)
 			}
 			fmt.Fprintf(w, "network backend\t%s\n", status.Network)
 			drift, driftErr := eng.Drift()

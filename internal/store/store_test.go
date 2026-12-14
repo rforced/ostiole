@@ -917,3 +917,64 @@ func TestLoadConfirmedForAndSaveRestoresAppliedOnWriteFailure(t *testing.T) {
 		t.Errorf("LoadConfirmed after RepointCommitted = %v, %q, %v", got, sum, err)
 	}
 }
+
+func TestStampChangesWithConfirmedFile(t *testing.T) {
+	t.Parallel()
+	s := New(t.TempDir())
+	if _, err := s.Save(starter("one"), "rs-1\n", Author{By: alice}); err != nil {
+		t.Fatal(err)
+	}
+	before := s.Stamp()
+	if err := s.RefreshConfirmed(); err != nil {
+		t.Fatal(err)
+	}
+	withCopy := s.Stamp()
+	if withCopy == before {
+		t.Errorf("Stamp did not change when confirmed.json was written: %q", withCopy)
+	}
+	if err := os.Remove(filepath.Join(s.Dir, ConfirmedFile)); err != nil {
+		t.Fatal(err)
+	}
+	if after := s.Stamp(); after == withCopy {
+		t.Errorf("Stamp did not change when confirmed.json was removed: %q", after)
+	}
+}
+
+func TestHasConfirmedChecksHashWithoutParsing(t *testing.T) {
+	t.Parallel()
+	s := New(t.TempDir())
+	if s.HasConfirmed() {
+		t.Fatal("empty store reported HasConfirmed")
+	}
+	if _, err := s.Save(starter("committed"), "rs-1\n", Author{By: alice}); err != nil {
+		t.Fatal(err)
+	}
+	if s.HasConfirmed() {
+		t.Fatal("store without confirmed.json reported HasConfirmed")
+	}
+	if err := s.RefreshConfirmed(); err != nil {
+		t.Fatal(err)
+	}
+	if !s.HasConfirmed() {
+		t.Fatal("store with verified confirmed.json reported HasConfirmed = false")
+	}
+	// Corrupt bytes mismatch committed hash.
+	if err := os.WriteFile(filepath.Join(s.Dir, ConfirmedFile), []byte("corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if s.HasConfirmed() {
+		t.Fatal("mismatched confirmed.json reported HasConfirmed = true")
+	}
+	// Hash-only check succeeds without parsing JSON when committed matches raw bytes.
+	f := s.readApplied()
+	f.Committed = sumOf([]byte("not-json"))
+	if err := s.writeApplied(f); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Dir, ConfirmedFile), []byte("not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !s.HasConfirmed() {
+		t.Fatal("matching hash reported HasConfirmed = false")
+	}
+}

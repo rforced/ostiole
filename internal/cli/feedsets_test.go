@@ -27,6 +27,7 @@ func TestTheDaemonPrunesOnlyWithNoApplyAround(t *testing.T) {
 		want bool
 	}{
 		{engine.Glance{Idle: engine.IdleRan}, true},
+		{engine.Glance{Idle: engine.IdleRan, Unapplied: true}, false},
 		{engine.Glance{Busy: true}, false},
 		{engine.Glance{Idle: engine.IdlePending}, false},
 		{engine.Glance{Idle: engine.IdleUnfinished}, false},

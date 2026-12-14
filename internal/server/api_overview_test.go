@@ -1538,7 +1538,7 @@ func TestOverviewConfigUnappliedWarningNoticeAndSuppression(t *testing.T) {
 	ov := getOverview(t, srv)
 	w := warning(ov, "config-unapplied")
 	if w == nil || w.Level != "warn" || w.Title != "The saved configuration has not been applied" ||
-		w.Detail != "The saved configuration was written by init and has not been applied; a restart loads its firewall." {
+		w.Detail != "The saved configuration was written by init and has not been applied. The router keeps running the last confirmed configuration, even across a restart, until you run ostiole apply." {
 		t.Fatalf("init warning = %+v", w)
 	}
 
@@ -1586,12 +1586,47 @@ func TestOverviewConfigUnappliedWarningNoticeAndSuppression(t *testing.T) {
 	ov = getOverview(t, srv)
 	w = warning(ov, "config-unapplied")
 	if w == nil || w.Level != "warn" || w.Title != "The saved configuration has not been applied" ||
-		w.Detail != "The saved configuration was changed by hand and has not been applied; a restart loads its firewall." {
+		w.Detail != "The saved configuration was changed by hand and has not been applied. The router keeps running the last confirmed configuration, even across a restart, until you run ostiole apply." {
 		t.Fatalf("outside warning = %+v", w)
 	}
 	handSum, _ := st.Sum()
 	if strings.Contains(w.Detail, handSum) || strings.Contains(w.Title, handSum) {
 		t.Errorf("warning leaked config hash %s", handSum)
+	}
+
+	// Losing the confirmed copy updates wording and re-keys with :nocopy so the tracker notifies again.
+	withCopySt, err := eng.Status(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	withCopyWarn := warning(Overview{Warnings: a.warnings(t.Context(), initCfg, withCopySt, nil, nil, install.UnitStates{})}, "config-unapplied")
+	if err := os.Remove(filepath.Join(st.Dir, store.ConfirmedFile)); err != nil {
+		t.Fatal(err)
+	}
+	noCopyOv := getOverview(t, srv)
+	noCopyW := warning(noCopyOv, "config-unapplied")
+	if noCopyW == nil || noCopyW.Detail != "The saved configuration was changed by hand and has not been applied. No confirmed copy exists, so the router follows the saved configuration until you run ostiole apply." {
+		t.Fatalf("no-copy warning = %+v", noCopyW)
+	}
+	noCopySt, err := eng.Status(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	noCopyRaw := warning(Overview{Warnings: a.warnings(t.Context(), initCfg, noCopySt, nil, nil, install.UnitStates{})}, "config-unapplied")
+	if withCopyWarn == nil || noCopyRaw == nil || !strings.HasSuffix(noCopyRaw.Key, ":nocopy") || noCopyRaw.Key == withCopyWarn.Key {
+		t.Fatalf("copy-loss re-key: with=%+v without=%+v", withCopyWarn, noCopyRaw)
+	}
+	tracker := &notify.Tracker{}
+	t0 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	for range 2 {
+		tracker.Observe(warningConditions([]Warning{*withCopyWarn}), t0)
+	}
+	var notified []notify.Event
+	for range 2 {
+		notified = append(notified, tracker.Observe(warningConditions([]Warning{*noCopyRaw}), t0.Add(time.Minute))...)
+	}
+	if len(notified) != 1 || notified[0].Kind != "config-unapplied" {
+		t.Errorf("events after copy loss = %+v, want one new config-unapplied notice", notified)
 	}
 
 	// Report digest recognises config-unapplied rather than mapping it to other.

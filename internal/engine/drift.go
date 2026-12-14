@@ -191,26 +191,42 @@ func (e *Engine) drift() (*Drift, error) {
 	if r, err := e.readRecord(); err != nil || r != nil {
 		return nil, err
 	}
-	cfg, err := e.store.Load()
+	cfg, sum, isCopy, _, err := e.activeConfig()
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	saved, err := e.store.LoadRuleset()
-	switch {
-	case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrStaleRuleset):
-		return nil, nil
-	case err != nil:
-		return nil, err
-	}
-	ruleset, err := nft.Render(cfg)
-	if err != nil {
-		return nil, err
-	}
 	var d driftBuilder
-	d.file("firewall", "firewall", nft.WithoutFetched(cfg, saved), nft.WithoutFetched(cfg, ruleset))
+	if isCopy {
+		saved, err := e.store.LoadRulesetFor(sum)
+		switch {
+		case err == nil:
+			ruleset, err := nft.Render(cfg)
+			if err != nil {
+				return nil, err
+			}
+			d.file("firewall", "firewall", nft.WithoutFetched(cfg, saved), nft.WithoutFetched(cfg, ruleset))
+		case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrStaleRuleset):
+			// init --force overwrote ruleset.nft; still compare rendered.json backends below.
+		default:
+			return nil, err
+		}
+	} else {
+		saved, err := e.store.LoadRuleset()
+		switch {
+		case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrStaleRuleset):
+			return nil, nil
+		case err != nil:
+			return nil, err
+		}
+		ruleset, err := nft.Render(cfg)
+		if err != nil {
+			return nil, err
+		}
+		d.file("firewall", "firewall", nft.WithoutFetched(cfg, saved), nft.WithoutFetched(cfg, ruleset))
+	}
 	last, err := e.readRendered()
 	if err != nil || last == nil {
 		return d.done(), err
@@ -337,7 +353,7 @@ func (e *Engine) Follow(ctx context.Context, b network.Backend) (bool, error) {
 	if r, err := e.readRecord(); err != nil || r != nil {
 		return false, err
 	}
-	cfg, err := e.store.Load()
+	cfg, _, _, _, err := e.activeConfig()
 	if errors.Is(err, store.ErrNotFound) {
 		return false, nil
 	}

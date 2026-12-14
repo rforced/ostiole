@@ -882,14 +882,21 @@ func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status,
 			idle = !g.Busy && g.Idle == engine.IdleRan
 		}
 		if idle {
-			detail := "The saved configuration was changed by hand and has not been applied; a restart loads its firewall."
+			how := "changed by hand"
 			if u.Reason == "init" {
-				detail = "The saved configuration was written by init and has not been applied; a restart loads its firewall."
+				how = "written by init"
+			}
+			key := u.Reason + ":" + u.Time.UTC().Format(time.RFC3339Nano)
+			detail := "The saved configuration was " + how + " and has not been applied. No confirmed copy exists, so the router follows the saved configuration until you run ostiole apply."
+			if u.HasConfirmed {
+				detail = "The saved configuration was " + how + " and has not been applied. The router keeps running the last confirmed configuration, even across a restart, until you run ostiole apply."
+			} else {
+				key += ":nocopy"
 			}
 			out = append(out, Warning{
 				Kind:   "config-unapplied",
 				Level:  "warn",
-				Key:    u.Reason + ":" + u.Time.UTC().Format(time.RFC3339Nano),
+				Key:    key,
 				Title:  "The saved configuration has not been applied",
 				Detail: detail,
 			})

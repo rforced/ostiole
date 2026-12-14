@@ -19,6 +19,7 @@ import (
 	"ostiole/internal/engine"
 	"ostiole/internal/model"
 	"ostiole/internal/nft"
+	"ostiole/internal/nft/nfttest"
 	"ostiole/internal/services"
 	"ostiole/internal/store"
 	"ostiole/internal/sysupdate"
@@ -2292,5 +2293,72 @@ func TestAJobThatEndedAsTheDaemonStoppedIsSettled(t *testing.T) {
 				t.Errorf("order = %+v, want it kept with its stamp for the next daemon", o.Remove)
 			}
 		})
+	}
+}
+
+type blockingNFT struct {
+	*nfttest.Fake
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingNFT) Apply(ctx context.Context, rs string) error {
+	b.once.Do(func() {
+		close(b.entered)
+		<-b.release
+	})
+	return b.Fake.Apply(ctx, rs)
+}
+
+func TestStatusReflectsConfirmedWhileStoreUnapplied(t *testing.T) {
+	t.Parallel()
+	g := newRig(t)
+	nftFake := &nfttest.Fake{}
+	eng := engine.New(g.st, nftFake, nil, slog.New(slog.DiscardHandler))
+	if _, err := eng.Apply(g.ctx, tailscaleConfig(true), engine.ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.st.Save(tailscaleConfig(false), "# init\n", store.Author{Unapplied: true}); err != nil {
+		t.Fatal(err)
+	}
+	g.be.with(func() { g.be.installed, g.be.applied = true, true })
+	g.r.Engine = eng
+
+	if st := g.r.Status(g.ctx); st.State != StateInstalled {
+		t.Fatalf("idle Status.State = %q, want %q", st.State, StateInstalled)
+	}
+
+	// Busy Glance during an in-flight apply also reads the confirmed copy, not the unapplied store.
+	blocker := &blockingNFT{
+		Fake:    nftFake,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	busyEng := engine.New(g.st, blocker, nil, slog.New(slog.DiscardHandler))
+	g.r.Engine = busyEng
+	done := make(chan struct{})
+	var applyErr error
+	go func() {
+		defer close(done)
+		_, applyErr = busyEng.Apply(g.ctx, tailscaleConfig(false), engine.ApplyOptions{ConfirmTimeout: time.Hour})
+	}()
+	select {
+	case <-blocker.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Apply to enter nft Apply")
+	}
+	if st := g.r.Status(g.ctx); st.State != StateInstalled {
+		close(blocker.release)
+		<-done
+		t.Fatalf("busy Status.State = %q, want %q", st.State, StateInstalled)
+	}
+	close(blocker.release)
+	<-done
+	if applyErr != nil {
+		t.Fatalf("Apply = %v", applyErr)
+	}
+	if err := busyEng.Revert(g.ctx, audit.Actor{Name: "admin"}); err != nil {
+		t.Fatalf("Revert = %v", err)
 	}
 }

@@ -196,8 +196,9 @@ At the console, or over SSH:
 
 The same binary is the command line:
 
-- `ostiole init`: write a starter configuration without applying it. It also saves the ruleset the
-  next boot loads. `--wan eth0` alone writes one for a single interface.
+- `ostiole init`: write a starter configuration without applying it. On an already-applied router,
+  a reboot keeps the last confirmed configuration until you run `ostiole apply`. `--wan eth0` alone
+  writes one for a single interface.
 - `ostiole status`: the configuration and the kernel's state, and what an apply would change
   (`--changes` lists the lines).
 - `ostiole check`: validate the configuration and dry-run the ruleset through nft.

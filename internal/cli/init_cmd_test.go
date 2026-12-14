@@ -478,4 +478,21 @@ func TestInitForceMarksTheStoreUnapplied(t *testing.T) {
 	if got := savedConfig(st); got != nil {
 		t.Errorf("savedConfig after init --force = %+v, want nil", got)
 	}
+
+	// With a verified confirmed copy, init --force tells the admin a reboot keeps the confirmed configuration.
+	dirCopy := t.TempDir()
+	stCopy := store.New(dirCopy)
+	if _, err := stCopy.Save(committed, "table inet ostiole {}\n", store.Author{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stCopy.RefreshConfirmed(); err != nil {
+		t.Fatal(err)
+	}
+	outCopy, err := runInit(t, dirCopy, "--wan", "eth0", "--force")
+	if err != nil {
+		t.Fatalf("init --force with copy: %v\n%s", err, outCopy)
+	}
+	if !strings.Contains(outCopy, "running configuration is unchanged") || !strings.Contains(outCopy, "reboot keeps the last confirmed configuration") {
+		t.Errorf("init --force with copy output lacks confirmed-reboot line:\n%s", outCopy)
+	}
 }

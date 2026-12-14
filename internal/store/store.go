@@ -256,6 +256,16 @@ func (s *Store) LoadConfirmedFor(sum string) (*model.Config, error) {
 	return parseConfig(path, raw)
 }
 
+// HasConfirmed reports whether ConfirmedFile exists and hashes to appliedFile.Committed.
+func (s *Store) HasConfirmed() bool {
+	committed := s.readApplied().Committed
+	if committed == "" {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(s.Dir, ConfirmedFile))
+	return err == nil && sumOf(raw) == committed
+}
+
 // RefreshConfirmed syncs ConfirmedFile and appliedFile.Committed to config.json
 // under the caller's lock when the store reads committed.
 func (s *Store) RefreshConfirmed() error {
@@ -359,11 +369,11 @@ func (s *Store) RemoveState(name string) error {
 	return err
 }
 
-// Stamp changes whenever the configuration, the saved ruleset or the record
-// of what the last commit rendered does: a commit here or in another
-// process, or an edit by hand.
+// Stamp changes whenever the configuration, the saved ruleset, the confirmed
+// copy or the record of what the last commit rendered does: a commit here or
+// in another process, or an edit by hand.
 func (s *Store) Stamp() string {
-	return s.stamp(ConfigFile, RulesetFile, RenderedFile)
+	return s.stamp(ConfigFile, RulesetFile, RenderedFile, ConfirmedFile)
 }
 
 // CommitStamp changes whenever the saved configuration or ruleset does.
