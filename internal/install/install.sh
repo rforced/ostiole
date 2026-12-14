@@ -1011,17 +1011,17 @@ tailscale_dpkg_pending() {
 	return 0
 }
 
-# tailscale_dpkg_clear runs `dpkg --configure -a` while the package is held
-# in such a state: until it has run, apt refuses everything with "dpkg was
-# interrupted". dpkg does not wait for its lock, and its lock is an fcntl
-# one that flock(1) cannot wait for, so a held lock is tried again for about
-# two minutes. A run that fails otherwise is left to what follows.
-tailscale_dpkg_clear() {
-	tailscale_dpkg_pending || return 0
+tailscale_dpkg_journal() {
+	[ -n "$(ls -A /var/lib/dpkg/updates 2>/dev/null)" ]
+}
+
+# dpkg does not wait for its fcntl lock, and flock(1) cannot wait for it, so
+# a held lock is retried for two minutes.
+tailscale_dpkg() {
 	ts_waited=0
 	while :; do
 		ts_rc=0
-		DEBIAN_FRONTEND=noninteractive LC_ALL=C dpkg --configure -a >&2 2>"$TMP/dpkg.err" || ts_rc=$?
+		DEBIAN_FRONTEND=noninteractive LC_ALL=C dpkg "$@" >&2 2>"$TMP/dpkg.err" || ts_rc=$?
 		cat "$TMP/dpkg.err" >&2
 		[ "$ts_rc" -ne 0 ] || return 0
 		grep -q ' locked by ' "$TMP/dpkg.err" && [ "$ts_waited" -lt 120 ] || return 1
@@ -1030,15 +1030,22 @@ tailscale_dpkg_clear() {
 	done
 }
 
+# tailscale_dpkg_clear runs `dpkg --configure -a` when tailscale is pending
+# or any package left an unapplied journal in /var/lib/dpkg/updates.
+tailscale_dpkg_clear() {
+	tailscale_dpkg_pending || tailscale_dpkg_journal || return 0
+	tailscale_dpkg --configure -a
+}
+
 # tailscale_apt_settle finishes a dpkg run a reboot cut short, so that
 # apt can work again and a repeated install does not report success over a
-# half-configured package. A package that is not on the router (a removal
-# or an unpack that was cut short) is left to the install or removal that
-# follows, which dpkg can now do; one that is here must end up configured.
+# half-configured package. A missing binary or half-installed package falls
+# through to the repository write and --reinstall in tailscale_install.
 tailscale_apt_settle() {
 	tailscale_dpkg_clear || true
 	tailscale_dpkg_pending || return 0
 	tailscale_here || return 0
+	[ "$ts_state" != half-installed ] || return 0
 	tailscale_apt install -f -y -q >&2 || true
 	tailscale_dpkg_pending || return 0
 	echo "tailscale is $ts_state, and dpkg could not finish configuring it" >&2
@@ -1056,7 +1063,7 @@ tailscale_install() {
 	if [ "$MANAGER" = apt-get ]; then
 		tailscale_apt_settle || { tailscale_unmask; return 1; }
 	fi
-	if tailscale_here; then
+	if tailscale_here && { [ "$MANAGER" != apt-get ] || ! tailscale_dpkg_pending; }; then
 		pkg_explicit tailscale
 		tailscale_report
 		return 0
@@ -1116,11 +1123,17 @@ tailscale_remove() {
 	if tailscale_known tailscale; then
 		case "$MANAGER" in
 		apt-get)
-			tailscale_apt remove --purge -y -q tailscale >&2 || return 1
-			# A removal that was cut short takes two passes: apt removes the
-			# package, and only the next purges what it left.
-			if [ "$(dpkg-query -W -f '${db:Status-Status}' tailscale 2>/dev/null)" = config-files ]; then
+			# apt refuses to remove a reinstreq package without reinstalling it first.
+			if [ "$(dpkg-query -W -f '${db:Status-Eflag}' tailscale 2>/dev/null)" = reinstreq ]; then
+				tailscale_dpkg --purge --force-remove-reinstreq tailscale || return 1
+			fi
+			if tailscale_known tailscale; then
 				tailscale_apt remove --purge -y -q tailscale >&2 || return 1
+				# A removal that was cut short takes two passes: apt removes the
+				# package, and only the next purges what it left.
+				if [ "$(dpkg-query -W -f '${db:Status-Status}' tailscale 2>/dev/null)" = config-files ]; then
+					tailscale_apt remove --purge -y -q tailscale >&2 || return 1
+				fi
 			fi
 			;;
 		dnf) pkg_dnf -y --setopt=clean_requirements_on_remove=0 remove tailscale >&2 || return 1 ;;

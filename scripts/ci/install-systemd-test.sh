@@ -1038,14 +1038,9 @@ apt-get)
 	tailscale_script install || { cat /tmp/tailscale-script.log; fail "the install did not recover once the package could configure"; }
 	[ "$(dpkg-query -W -f '${db:Status-Status}' tailscale)" = installed ] || fail "tailscale is not configured after the recovery"
 
-	# dpkg_cut kills dpkg while a maintainer script of tailscale runs, as a
-	# reboot does. dpkg then holds the package in a state it was cut short
-	# in, with its journal not applied, and apt refuses to work at all.
-	dpkg_cut() {
-		cut_script=/var/lib/dpkg/info/tailscale.$1
-		shift
-		cp -p "$cut_script" /tmp/tailscale.maint
-		printf '#!/bin/sh\nsleep 600\n' >"$cut_script"
+	# dpkg_killed runs dpkg and kills it once it has an unapplied journal, as a
+	# reboot does.
+	dpkg_killed() {
 		setsid dpkg "$@" >/dev/null 2>&1 &
 		cut_pid=$!
 		n=0
@@ -1056,8 +1051,18 @@ apt-get)
 		sleep 2
 		kill -s KILL -- "-$cut_pid"
 		wait "$cut_pid" 2>/dev/null || true
-		cp -p /tmp/tailscale.maint "$cut_script"
 		[ -n "$(ls -A /var/lib/dpkg/updates)" ] || fail "dpkg left no journal behind, so it was not cut short"
+	}
+	# dpkg_cut kills dpkg while a maintainer script of tailscale runs, as a
+	# reboot does. dpkg then holds the package in a state it was cut short
+	# in, with its journal not applied, and apt refuses to work at all.
+	dpkg_cut() {
+		cut_script=/var/lib/dpkg/info/tailscale.$1
+		shift
+		cp -p "$cut_script" /tmp/tailscale.maint
+		printf '#!/bin/sh\nsleep 600\n' >"$cut_script"
+		dpkg_killed "$@"
+		cp -p /tmp/tailscale.maint "$cut_script"
 	}
 	tailscale_state() { dpkg-query -W -f '${db:Status-Status}' tailscale 2>/dev/null || echo none; }
 
@@ -1107,6 +1112,54 @@ apt-get)
 	hash -r
 	tailscale_script install || { cat /tmp/tailscale-script.log; fail "the install after the hand-made tailscaled went failed"; }
 	[ "$(tailscale_state)" = installed ] || fail "tailscale is $(tailscale_state) after the install, want installed"
+
+	step "an install and a removal recover a half-installed tailscale whose files are still on disk"
+	half_dir=$(mktemp -d /var/tmp/half.XXXXXX)
+	(
+		cd "$half_dir" &&
+			apt-get download tailscale >/dev/null 2>&1 &&
+			dpkg-deb -R tailscale_*.deb pkg &&
+			printf '#!/bin/sh\nsleep 600\n' >pkg/DEBIAN/preinst &&
+			chmod 755 pkg/DEBIAN/preinst &&
+			dpkg-deb -b pkg stuck.deb >/dev/null
+	) || fail "could not make a package that stops in its preinst"
+	dpkg_killed -i "$half_dir/stuck.deb"
+	[ "$(tailscale_state)" = half-installed ] || fail "tailscale is $(tailscale_state), want half-installed"
+	PATH="$PATH:/usr/sbin:/sbin" command -v tailscaled >/dev/null 2>&1 || fail "tailscaled is gone, so the binary-on-disk case was not tested"
+	rm -f /etc/apt/sources.list.d/ostiole-tailscale.sources /var/lib/apt/lists/pkgs.tailscale.com_*
+	tailscale_script install || { cat /tmp/tailscale-script.log; fail "the install did not repair a half-installed tailscale with its source gone"; }
+	[ "$(tailscale_state)" = installed ] || fail "tailscale is $(tailscale_state) after the install, want installed"
+	dpkg_killed -i "$half_dir/stuck.deb"
+	rm -rf "$half_dir"
+	[ "$(tailscale_state)" = half-installed ] || fail "tailscale is $(tailscale_state), want half-installed before removal"
+	rm -f /etc/apt/sources.list.d/ostiole-tailscale.sources /var/lib/apt/lists/pkgs.tailscale.com_*
+	tailscale_script remove || { cat /tmp/tailscale-script.log; fail "the removal did not purge a reinstreq half-installed tailscale"; }
+	[ "$(tailscale_state)" = none ] || fail "tailscale is $(tailscale_state) after the removal, want none"
+	tailscale_script install || { cat /tmp/tailscale-script.log; fail "the install after purging a reinstreq tailscale failed"; }
+	[ "$(tailscale_state)" = installed ] || fail "tailscale is $(tailscale_state) after the reinstall, want installed"
+
+	step "a journal that another package left is applied before a removal and before an install"
+	stub_dir=$(mktemp -d /var/tmp/stub.XXXXXX)
+	mkdir "$stub_dir/pkg" "$stub_dir/pkg/DEBIAN"
+	printf 'Package: ostiole-ci-stub\nVersion: 1\nArchitecture: all\nMaintainer: test <test@example.com>\nDescription: stand-in\n' >"$stub_dir/pkg/DEBIAN/control"
+	printf '#!/bin/sh\n[ -e /var/tmp/ostiole-ci-stub-done ] && exit 0\ntouch /var/tmp/ostiole-ci-stub-done\nsleep 600\n' >"$stub_dir/pkg/DEBIAN/postinst"
+	chmod 755 "$stub_dir/pkg/DEBIAN/postinst"
+	dpkg-deb -b "$stub_dir/pkg" "$stub_dir/stub.deb" >/dev/null
+	stub_cut() {
+		rm -f /var/tmp/ostiole-ci-stub-done
+		dpkg_killed -i "$stub_dir/stub.deb"
+		[ "$(dpkg-query -W -f '${db:Status-Status}' ostiole-ci-stub)" = half-configured ] || fail "the stand-in package was not cut short in its postinst"
+		[ "$(tailscale_state)" != half-configured ] && [ "$(tailscale_state)" != half-installed ] || fail "tailscale is $(tailscale_state), not clean"
+	}
+	stub_cut
+	tailscale_script remove || { cat /tmp/tailscale-script.log; fail "the removal stopped at the journal of another package"; }
+	[ "$(tailscale_state)" = none ] || fail "tailscale is $(tailscale_state) after the removal, want none"
+	dpkg --purge ostiole-ci-stub >/dev/null 2>&1 || fail "could not remove the stand-in package"
+	stub_cut
+	tailscale_script install || { cat /tmp/tailscale-script.log; fail "the install stopped at the journal of another package"; }
+	[ "$(tailscale_state)" = installed ] || fail "tailscale is $(tailscale_state) after the install, want installed"
+	dpkg --purge ostiole-ci-stub >/dev/null 2>&1 || fail "could not remove the stand-in package"
+	rm -rf "$stub_dir" /var/tmp/ostiole-ci-stub-done
 	;;
 esac
 
