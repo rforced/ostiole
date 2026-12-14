@@ -153,10 +153,13 @@ func TestLostAcceptThatNeverReachedTheManagementPorts(t *testing.T) {
 	web.Destination = model.Endpoint{Addresses: []string{"192.0.2.80"}, Ports: []string{"443"}}
 	toSelf := rule("dns", "ops", model.ActionAccept, model.ProtocolUDP)
 	toSelf.Destination = model.Endpoint{Self: true, Ports: []string{"53"}}
-	saved.Rules = []model.Rule{web, toSelf}
+	saved.Aliases = []model.Alias{{Name: "unset", Type: model.AliasPorts}}
+	nullPorts := rule("unset-ports", "ops", model.ActionAccept, model.ProtocolTCP)
+	nullPorts.Destination = model.Endpoint{Self: true, PortAlias: "unset"}
+	saved.Rules = []model.Rule{web, toSelf, nullPorts}
 	got := DraftRisks(saved, draftOf(t, saved, func(c *model.Config) { c.Rules = nil }))
-	if s := summary(got); len(s) != 2 || s[0] != "rule/web:closes" || s[1] != "rule/dns:closes" {
-		t.Errorf("two accepts removed = %v, want a note for each and no lock-out", s)
+	if s := summary(got); len(s) != 3 || s[0] != "rule/web:closes" || s[1] != "rule/dns:closes" || s[2] != "rule/unset-ports:closes" {
+		t.Errorf("three accepts removed = %v, want a closes note for each and no lock-out", s)
 	}
 }
 
@@ -217,6 +220,11 @@ func TestLostAcceptLosingOneOfTheTwoManagementPorts(t *testing.T) {
 		{"a hand-written ports alias with no entries key", func(c *model.Config) {
 			c.Aliases = []model.Alias{{Name: "unset", Type: model.AliasPorts}}
 		}, func(c *model.Config) { c.Rules[0].Destination.Ports, c.Rules[0].Destination.PortAlias = nil, "unset" }, true},
+		{"a hand-written ports alias with no entries key, inverted, which matches every port", func(c *model.Config) {
+			c.Aliases = []model.Alias{{Name: "unset", Type: model.AliasPorts}}
+		}, func(c *model.Config) {
+			c.Rules[0].Destination.Ports, c.Rules[0].Destination.PortAlias, c.Rules[0].Destination.NotPorts = nil, "unset", true
+		}, false},
 		{"a hand-written ports alias with no entries", func(c *model.Config) {
 			c.Aliases = []model.Alias{{Name: "none", Type: model.AliasPorts, Entries: []string{}}}
 		}, func(c *model.Config) { c.Rules[0].Destination.Ports, c.Rules[0].Destination.PortAlias = nil, "none" }, true},
@@ -353,15 +361,16 @@ func TestWideningADestinationKeepsEveryFamily(t *testing.T) {
 	was.Destination = model.Endpoint{Addresses: []string{"192.0.2.1"}, Ports: []string{"22"}}
 	now := was
 	now.Destination = model.Endpoint{Self: true, Ports: []string{"22"}}
-	if destinationNarrowed(cfg, cfg, &was, &now) {
+	pc := newPairCache(newConfigCache(cfg), newConfigCache(cfg))
+	if pc.destinationNarrowed(&was, &now) {
 		t.Error("an address widened to Self narrows it")
 	}
 	now.Source = model.Endpoint{Addresses: []string{"2001:db8::/32"}}
-	if !destinationNarrowed(cfg, cfg, &was, &now) {
+	if !pc.destinationNarrowed(&was, &now) {
 		t.Error("a widened destination with a source that lost its only family does not narrow it")
 	}
 	now.Source = model.Endpoint{}
-	if destinationNarrowed(cfg, cfg, &was, &now) {
+	if pc.destinationNarrowed(&was, &now) {
 		t.Error("a widened destination with an open source narrows it")
 	}
 }

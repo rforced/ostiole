@@ -19,22 +19,24 @@ import "ostiole/internal/model"
 // that did not come before the block's old place (one that followed it, or a
 // new one), or what the zone's chain accepts after its rules (zoneTailAccepts).
 // No overlap is worked out.
-func lostBlocks(saved, draft *model.Config) []hit {
+func lostBlocks(pc *pairCache) []hit {
+	saved, draft := pc.saved.cfg, pc.draft.cfg
 	var out []hit
 	draftRules := ruleIndex(draft)
+	live := newLiveIndex(saved, draft)
 	for i := range saved.Rules {
 		b := &saved.Rules[i]
 		if !b.Enabled || (b.Action != model.ActionDrop && b.Action != model.ActionReject) {
 			continue
 		}
-		if d := draftRules[b.ID]; d != nil && same(blockShape(b), blockShape(d)) && !blockReferencesWeakened(saved, draft, b) {
+		if d := draftRules[b.ID]; d != nil && same(blockShape(b), blockShape(d)) && !pc.blockReferencesWeakened(b) {
 			continue
 		}
-		if !liveAfter(saved, draft, i) {
+		if !live.after(b.Zone, i) {
 			continue
 		}
 		external := false
-		if z, ok := draft.Zone(b.Zone); ok {
+		if z := pc.draft.zones[b.Zone]; z != nil {
 			external = z.External
 		}
 		code := CodeOpens
@@ -56,23 +58,77 @@ func blockShape(r *model.Rule) model.Rule {
 	return c
 }
 
-// liveAfter reports whether something in the draft can become live by the loss
-// of the saved rule at index at.
-func liveAfter(saved, draft *model.Config, at int) bool {
-	b := &saved.Rules[at]
-	before := map[string]bool{}
-	for i := 0; i < at; i++ {
-		if saved.Rules[i].Zone == b.Zone {
-			before[saved.Rules[i].ID] = true
+type zoneLive struct {
+	always       bool
+	tailChecked  bool
+	maxAcceptPos int
+}
+
+// liveIndex answers in O(1) per saved rule whether something in the draft can
+// become live by its loss: a new-to-zone enabled draft accept, an existing
+// enabled draft accept whose first saved position in the zone is strictly
+// after the rule, or zoneTailAccepts.
+type liveIndex struct {
+	draft *model.Config
+	zones map[string]*zoneLive
+}
+
+func newLiveIndex(saved, draft *model.Config) *liveIndex {
+	firstSaved := map[string]map[string]int{}
+	for i := range saved.Rules {
+		r := &saved.Rules[i]
+		m := firstSaved[r.Zone]
+		if m == nil {
+			m = map[string]int{}
+			firstSaved[r.Zone] = m
+		}
+		if _, dup := m[r.ID]; !dup {
+			m[r.ID] = i
 		}
 	}
+	zones := map[string]*zoneLive{}
 	for i := range draft.Rules {
 		a := &draft.Rules[i]
-		if a.Enabled && a.Action == model.ActionAccept && a.Zone == b.Zone && a.ID != b.ID && !before[a.ID] {
+		if !a.Enabled || a.Action != model.ActionAccept {
+			continue
+		}
+		zl := zones[a.Zone]
+		if zl == nil {
+			zl = &zoneLive{maxAcceptPos: -1}
+			zones[a.Zone] = zl
+		}
+		if zl.always {
+			continue
+		}
+		pos, ok := firstSaved[a.Zone][a.ID]
+		if !ok {
+			zl.always = true
+			continue
+		}
+		if pos > zl.maxAcceptPos {
+			zl.maxAcceptPos = pos
+		}
+	}
+	return &liveIndex{draft: draft, zones: zones}
+}
+
+func (l *liveIndex) after(zone string, at int) bool {
+	zl := l.zones[zone]
+	if zl == nil {
+		zl = &zoneLive{maxAcceptPos: -1}
+		l.zones[zone] = zl
+	}
+	if zl.always || zl.maxAcceptPos > at {
+		return true
+	}
+	if !zl.tailChecked {
+		zl.tailChecked = true
+		if zoneTailAccepts(l.draft, zone) {
+			zl.always = true
 			return true
 		}
 	}
-	return zoneTailAccepts(draft, b.Zone)
+	return false
 }
 
 // zoneTailAccepts reports whether the zone's chain accepts something after the

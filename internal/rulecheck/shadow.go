@@ -3,7 +3,6 @@ package rulecheck
 import (
 	"net/netip"
 	"slices"
-	"strings"
 
 	"ostiole/internal/model"
 )
@@ -27,31 +26,17 @@ const (
 type compiledAlias struct {
 	typ          model.AliasType
 	fetched      bool
-	keyed        bool
 	emptyWritten bool
 	v4, v6       []netip.Prefix
 	v4Set, v6Set prefixSet
-	has4, has6   bool
-	zero4, zero6 bool
-	namesRouter  bool
 	unreadable   bool
 	ports        []model.PortRange
 	portsBad     bool
-	portsNil     bool
-	holdsWeb     bool
-	holdsSSH     bool
 }
 
-type compiledPeer struct {
-	hasAllowed   bool
-	mapped       bool
-	has4, has6   bool
-	zero4, zero6 bool
-}
-
-type compiledConfig struct {
-	aliases map[string]compiledAlias
-	peers   map[string]compiledPeer
+type compiledAliases struct {
+	cache  *configCache
+	byName map[string]compiledAlias
 }
 
 type compiledAddr struct {
@@ -82,210 +67,50 @@ type compiledRule struct {
 	live6    bool
 }
 
-// compileAliases parses every alias and WireGuard peer in cfg once so rule
-// checks never re-parse their entries.
-func compileAliases(cfg *model.Config) *compiledConfig {
-	aliases := make(map[string]compiledAlias, len(cfg.Aliases))
-	routers := routerAddrs(cfg)
-	webPort, sshPort := managementPorts(cfg)
+// compileAliases prepares the shadow-proof alias sets and the shared
+// configCache for one Review call.
+func compileAliases(cfg *model.Config) *compiledAliases {
+	cache := newConfigCache(cfg)
+	byName := make(map[string]compiledAlias, len(cfg.Aliases))
 	for i := range cfg.Aliases {
 		a := cfg.Aliases[i]
-		if _, dup := aliases[a.Name]; dup {
+		if _, dup := byName[a.Name]; dup {
 			continue
 		}
-		fetched := a.Fetched()
+		fetched := cache.isFetched(&cfg.Aliases[i])
 		ca := compiledAlias{
 			typ:          a.Type,
 			fetched:      fetched,
-			keyed:        a.Keyed(),
 			emptyWritten: !fetched && len(a.Entries) == 0,
-			portsNil:     true,
 		}
-		written := a.Entries
-		if ca.fetched {
-			written = a.Written()
-		}
-		ca.namesRouter = slices.ContainsFunc(written, func(s string) bool {
-			return addrNamesRouter(s, routers)
-		})
 		switch a.Type {
 		case model.AliasHosts:
 			ca.v4, ca.v6, ca.unreadable = parsePrefixes(a.Entries)
-			switch {
-			case !ca.fetched && !ca.unreadable:
+			if !ca.fetched && !ca.unreadable {
 				ca.v4Set = makePrefixSet(ca.v4)
 				ca.v6Set = makePrefixSet(ca.v6)
-				ca.has4 = len(ca.v4) > 0
-				ca.has6 = len(ca.v6) > 0
-				ca.zero4 = len(ca.v4) > 0 && ca.v4[0].Bits() == 0
-				ca.zero6 = len(ca.v6) > 0 && ca.v6[0].Bits() == 0
-			case !ca.fetched:
-				ca.has4, ca.has6, ca.zero4, ca.zero6 = addrFlags(a.Entries)
-			case !ca.keyed:
-				_, _, ca.zero4, ca.zero6 = addrFlags(written)
 			}
 		case model.AliasPorts:
-			ca.portsNil = a.Entries == nil || slices.ContainsFunc(a.Entries, model.IsURLEntry)
 			if !ca.fetched && len(a.Entries) > 0 {
 				var ok bool
 				ca.ports, ok = parsePortRanges(a.Entries)
 				ca.portsBad = !ok
 			}
-			if !ca.portsNil {
-				if !ca.portsBad && len(ca.ports) > 0 {
-					ca.holdsWeb = portInRanges(ca.ports, webPort)
-					ca.holdsSSH = portInRanges(ca.ports, sshPort)
-				} else if ca.portsBad {
-					ca.holdsWeb = holdsPort(a.Entries, false, webPort)
-					ca.holdsSSH = holdsPort(a.Entries, false, sshPort)
-				}
-			}
 		}
-		aliases[a.Name] = ca
+		byName[a.Name] = ca
 	}
-	peers := map[string]compiledPeer{}
-	for i := range cfg.Interfaces {
-		in := &cfg.Interfaces[i]
-		if in.WireGuard == nil {
-			continue
-		}
-		for j := range in.WireGuard.Peers {
-			p := &in.WireGuard.Peers[j]
-			ref := model.PeerRef(in.Name, p.Name)
-			if _, dup := peers[ref]; dup {
-				continue
-			}
-			cp := compiledPeer{
-				hasAllowed: len(p.AllowedIPs) > 0,
-				mapped:     len(p.Theirs) > 0,
-			}
-			if cp.hasAllowed && !cp.mapped {
-				cp.has4, cp.has6, cp.zero4, cp.zero6 = addrFlags(p.AllowedIPs)
-			}
-			peers[ref] = cp
-		}
-	}
-	return &compiledConfig{aliases: aliases, peers: peers}
-}
-
-func addrNamesRouter(s string, routers []netip.Addr) bool {
-	if len(routers) == 0 || !strings.ContainsAny(s, ".:") || zeroPrefix(s) {
-		return false
-	}
-	if pf, err := netip.ParsePrefix(s); err == nil {
-		return slices.ContainsFunc(routers, pf.Contains)
-	}
-	a, err := netip.ParseAddr(s)
-	return err == nil && slices.Contains(routers, a.WithZone(""))
-}
-
-// anyEndpointCompiled matches AnyEndpoint using the flags precomputed per
-// alias and WireGuard peer in compileAliases.
-func anyEndpointCompiled(cfg *model.Config, compiled *compiledConfig, e model.Endpoint) (v4, v6 bool) {
-	if e.Self {
-		return false, false
-	}
-	if e.Alias != "" {
-		ca, ok := compiled.aliases[e.Alias]
-		if !ok || !ca.typ.HoldsAddresses() {
-			return false, false
-		}
-		if ca.fetched {
-			if e.NotAddresses || ca.keyed {
-				return false, false
-			}
-			return ca.zero4, ca.zero6
-		}
-		if e.NotAddresses {
-			return !ca.has4, !ca.has6
-		}
-		return ca.zero4, ca.zero6
-	}
-	if e.Peer != "" {
-		if cfg == nil {
-			return false, false
-		}
-		cp, ok := compiled.peers[e.Peer]
-		if !ok || !cp.hasAllowed || cp.mapped {
-			return false, false
-		}
-		if e.NotAddresses {
-			if !cp.has4 && !cp.has6 {
-				return false, false
-			}
-			return !cp.has4, !cp.has6
-		}
-		return cp.zero4, cp.zero6
-	}
-	return AnyEndpoint(cfg, nil, e)
-}
-
-// coversManagementCompiled matches CoversManagement using the per-alias and
-// per-peer facts precomputed in compileAliases.
-func coversManagementCompiled(cfg *model.Config, compiled *compiledConfig, r *model.Rule) bool {
-	webPort, sshPort := managementPorts(cfg)
-	return coversManagementWith(cfg, compiled, routerAddrs(cfg), webPort, sshPort, r)
-}
-
-func coversManagementWith(cfg *model.Config, compiled *compiledConfig, routers []netip.Addr, webPort, sshPort uint16, r *model.Rule) bool {
-	if r.DestZone != "" {
-		return false
-	}
-	switch r.Protocol {
-	case model.ProtocolAny, model.ProtocolTCP, model.ProtocolTCPUDP:
-	default:
-		return false
-	}
-	d := r.Destination
-	if !coversRouterCompiled(cfg, compiled, routers, d) {
-		return false
-	}
-	switch {
-	case d.PortAlias != "":
-		ca, ok := compiled.aliases[d.PortAlias]
-		if !ok || ca.portsNil {
-			return true
-		}
-		return ca.holdsWeb != d.NotPorts || ca.holdsSSH != d.NotPorts
-	case len(d.Ports) > 0:
-		return holdsPort(d.Ports, d.NotPorts, webPort) || holdsPort(d.Ports, d.NotPorts, sshPort)
-	}
-	return true
-}
-
-func coversRouterCompiled(cfg *model.Config, compiled *compiledConfig, routers []netip.Addr, d model.Endpoint) bool {
-	any4, any6 := anyEndpointCompiled(cfg, compiled, d)
-	switch {
-	case d.Self:
-		return !d.NotAddresses
-	case d.NotAddresses, any4, any6:
-		return true
-	}
-	if d.Alias != "" {
-		if ca, ok := compiled.aliases[d.Alias]; ok && ca.fetched {
-			return true
-		}
-	}
-	if slices.ContainsFunc(d.Addresses, func(s string) bool { return addrNamesRouter(s, routers) }) {
-		return true
-	}
-	if d.Alias != "" {
-		if ca, ok := compiled.aliases[d.Alias]; ok && ca.namesRouter {
-			return true
-		}
-	}
-	return false
+	return &compiledAliases{cache: cache, byName: byName}
 }
 
 // hasUnreadableAddr reports whether e holds an address the shadowing proof
 // refuses to read, checking only e.Addresses and the entries of a hosts alias
 // e names. GeoIP, ASN and ports aliases are never tested.
-func hasUnreadableAddr(compiled *compiledConfig, e model.Endpoint) bool {
+func hasUnreadableAddr(aliases *compiledAliases, e model.Endpoint) bool {
 	if e.Self {
 		return false
 	}
 	if e.Alias != "" {
-		ca, ok := compiled.aliases[e.Alias]
+		ca, ok := aliases.byName[e.Alias]
 		return ok && ca.typ == model.AliasHosts && ca.unreadable
 	}
 	if e.Peer != "" {
@@ -301,11 +126,11 @@ func hasUnreadableAddr(compiled *compiledConfig, e model.Endpoint) bool {
 
 // compileRule classifies r for the shadowing proof. A non-empty skip reason
 // leaves r out of every pair as both A and B.
-func compileRule(cfg *model.Config, compiled *compiledConfig, r *model.Rule) (compiledRule, string) {
+func compileRule(cfg *model.Config, aliases *compiledAliases, r *model.Rule) (compiledRule, string) {
 	if !r.Enabled {
 		return compiledRule{}, SkipDisabled
 	}
-	if hasUnreadableAddr(compiled, r.Source) || hasUnreadableAddr(compiled, r.Destination) {
+	if hasUnreadableAddr(aliases, r.Source) || hasUnreadableAddr(aliases, r.Destination) {
 		return compiledRule{}, SkipUnreadableAddr
 	}
 	if r.Schedule != "" {
@@ -317,17 +142,17 @@ func compileRule(cfg *model.Config, compiled *compiledConfig, r *model.Rule) (co
 		return compiledRule{}, SkipMatchesNothing
 	}
 
-	srcPorts, skip := compilePorts(compiled, r.Source)
+	srcPorts, skip := compilePorts(aliases, r.Source)
 	if skip != "" {
 		return compiledRule{}, skip
 	}
-	dstPorts, skip := compilePorts(compiled, r.Destination)
+	dstPorts, skip := compilePorts(aliases, r.Destination)
 	if skip != "" {
 		return compiledRule{}, skip
 	}
 
-	src, srcSkip := compileAddr(compiled, r.Source)
-	dst, dstSkip := compileAddr(compiled, r.Destination)
+	src, srcSkip := compileAddr(aliases, r.Source)
+	dst, dstSkip := compileAddr(aliases, r.Destination)
 	for _, s := range []string{srcSkip, dstSkip} {
 		if s == SkipUnreadableAddr || s == SkipMatchesNothing {
 			return compiledRule{}, s
@@ -359,12 +184,12 @@ func compileRule(cfg *model.Config, compiled *compiledConfig, r *model.Rule) (co
 	}, ""
 }
 
-func compileAddr(compiled *compiledConfig, e model.Endpoint) (compiledAddr, string) {
+func compileAddr(aliases *compiledAliases, e model.Endpoint) (compiledAddr, string) {
 	if e.Self {
 		return compiledAddr{kind: addrOpaque, self: true, not: e.NotAddresses, live4: true, live6: true}, ""
 	}
 	if e.Alias != "" {
-		ca, ok := compiled.aliases[e.Alias]
+		ca, ok := aliases.byName[e.Alias]
 		if !ok || !ca.typ.HoldsAddresses() {
 			return compiledAddr{}, SkipUnreadableAddr
 		}
@@ -394,8 +219,7 @@ func compileAddr(compiled *compiledConfig, e model.Endpoint) (compiledAddr, stri
 		return compiledAddr{kind: addrOpaque, not: e.NotAddresses, alias: e.Alias, live4: true, live6: true}, ""
 	}
 	if e.Peer != "" {
-		cp, ok := compiled.peers[e.Peer]
-		if !ok || !cp.hasAllowed {
+		if !aliases.cache.peerHasAllowed(e.Peer) {
 			return compiledAddr{}, SkipMatchesNothing
 		}
 		return compiledAddr{}, SkipPeer
@@ -433,9 +257,9 @@ func compileAddr(compiled *compiledConfig, e model.Endpoint) (compiledAddr, stri
 	}, ""
 }
 
-func compilePorts(compiled *compiledConfig, e model.Endpoint) (compiledPorts, string) {
+func compilePorts(aliases *compiledAliases, e model.Endpoint) (compiledPorts, string) {
 	if e.PortAlias != "" {
-		ca, ok := compiled.aliases[e.PortAlias]
+		ca, ok := aliases.byName[e.PortAlias]
 		if !ok || ca.typ != model.AliasPorts || ca.portsBad {
 			return compiledPorts{}, SkipUnreadablePorts
 		}

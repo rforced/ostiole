@@ -3,7 +3,6 @@ package rulecheck
 import (
 	"bytes"
 	"encoding/json"
-	"slices"
 
 	"ostiole/internal/model"
 )
@@ -35,20 +34,22 @@ func DraftRisks(saved, draft *model.Config) []Risk {
 		saved = &model.Config{}
 	}
 	saved, draft = redacted(saved), redacted(draft)
+	sc, dc := newConfigCache(saved), newConfigCache(draft)
+	pc := newPairCache(sc, dc)
 	known := map[hitKey]bool{}
-	for _, h := range itemHits(saved) {
+	for _, h := range itemHits(saved, sc) {
 		known[h.key()] = true
 	}
-	touched := touchedItems(saved, draft)
+	touched := touchedItems(pc)
 	var hits []hit
-	for _, h := range itemHits(draft) {
+	for _, h := range itemHits(draft, dc) {
 		if !known[h.key()] || touched(h.kind, h.id) {
 			hits = append(hits, h)
 		}
 	}
-	lost, handled := lostAccepts(saved, draft)
+	lost, handled := lostAccepts(pc)
 	hits = append(hits, lost...)
-	hits = append(hits, lostBlocks(saved, draft)...)
+	hits = append(hits, lostBlocks(pc)...)
 	hits = append(hits, settingsHits(saved, draft)...)
 	hits = append(hits, openingHits(saved, draft)...)
 	hits = append(hits, serviceHits(saved, draft)...)
@@ -69,13 +70,14 @@ func redacted(cfg *model.Config) *model.Config {
 // touchedItems answers whether an item of the draft differs from the saved
 // one of the same kind and id, or, for a rule, names an alias, a schedule or a
 // peer that differs. UPnP is one item.
-func touchedItems(saved, draft *model.Config) func(kind, id string) bool {
+func touchedItems(pc *pairCache) func(kind, id string) bool {
+	saved, draft := pc.saved.cfg, pc.draft.cfg
 	savedRules, draftRules := ruleIndex(saved), ruleIndex(draft)
 	return func(kind, id string) bool {
 		switch kind {
 		case KindRule:
 			was, now := savedRules[id], draftRules[id]
-			return was == nil || now == nil || !same(was, now) || referencesChanged(saved, draft, now)
+			return was == nil || now == nil || !same(was, now) || pc.referencesChanged(now)
 		case KindPortForward:
 			was, now := forwardByID(saved, id), forwardByID(draft, id)
 			return was == nil || now == nil || !same(was, now)
@@ -124,26 +126,4 @@ func same(a, b any) bool {
 	x, errA := json.Marshal(a)
 	y, errB := json.Marshal(b)
 	return errA == nil && errB == nil && bytes.Equal(x, y)
-}
-
-// namesChangedAlias reports whether an endpoint names an alias that is not in
-// one of the configurations, or whose type or entries differ.
-func namesChangedAlias(saved, draft *model.Config, ends ...model.Endpoint) bool {
-	for _, e := range ends {
-		for _, name := range []string{e.Alias, e.PortAlias} {
-			if name != "" && aliasChanged(saved, draft, name) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func aliasChanged(saved, draft *model.Config, name string) bool {
-	was, _ := saved.Alias(name)
-	now, _ := draft.Alias(name)
-	if was == nil || now == nil {
-		return was != now
-	}
-	return was.Type != now.Type || !slices.Equal(was.Entries, now.Entries)
 }

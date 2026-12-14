@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"ostiole/internal/auth"
 	"ostiole/internal/engine"
@@ -167,5 +168,73 @@ func TestConfigRisksNeverDependOnASecret(t *testing.T) {
 	status, raw := risksOf(t, saved, configRequest{Config: (*draftConfig)(feedsConfig("https://lists.example.net/other.txt"))})
 	if status != http.StatusOK || !strings.Contains(string(raw), `"id":"wan-web"`) {
 		t.Errorf("a list at another path: %d %s, want the accept in view", status, raw)
+	}
+}
+
+func risksWithAPI(t *testing.T, a *api, body any) (int, http.Header, []byte) {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	if err := a.configRisks(rec, httptest.NewRequest(http.MethodPost, "/api/v1/config/risks", bytes.NewReader(raw))); err != nil {
+		rec = httptest.NewRecorder()
+		writeError(rec, statusFor(err), err)
+	}
+	return rec.Code, rec.Header(), rec.Body.Bytes()
+}
+
+func TestConfigRisksBucketAndHold(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if _, err := store.New(dir).Save(starter(), "", store.Author{}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	a := &api{
+		engine: engine.New(store.New(dir), &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler)),
+		limits: limiter{now: func() time.Time { return now }},
+	}
+	body := configRequest{Config: (*draftConfig)(risksDraft())}
+
+	// One-at-a-time per-caller hold returns 429 risks_busy without blocking
+	// another caller or a concurrent review by the same caller.
+	who := a.limiterKey(httptest.NewRequest(http.MethodPost, "/api/v1/config/risks", nil))
+	release, err := a.limits.holdRisks(who)
+	if err != nil {
+		t.Fatalf("holdRisks: %v", err)
+	}
+	status, hdr, raw := risksWithAPI(t, a, body)
+	if status != http.StatusTooManyRequests || hdr.Get("Retry-After") == "" || !strings.Contains(string(raw), `"code":"risks_busy"`) {
+		t.Errorf("concurrent risks = %d Retry-After=%q body=%s, want 429 risks_busy", status, hdr.Get("Retry-After"), raw)
+	}
+	if relOther, err := a.limits.holdRisks("user:other"); err != nil {
+		t.Errorf("other caller holdRisks = %v, want nil", err)
+	} else {
+		relOther()
+	}
+	if relRev, err := a.limits.holdReview(who); err != nil {
+		t.Errorf("same caller holdReview while risks held = %v, want nil", err)
+	} else {
+		relRev()
+	}
+	release()
+
+	// 60 a minute per caller; runs with no assistant configured.
+	for i := range 60 {
+		status, _, raw := risksWithAPI(t, a, body)
+		if status != http.StatusOK {
+			t.Fatalf("call %d: %d %s", i+1, status, raw)
+		}
+	}
+	status, hdr, raw = risksWithAPI(t, a, body)
+	if status != http.StatusTooManyRequests || hdr.Get("Retry-After") == "" {
+		t.Errorf("call 61: %d Retry-After=%q body=%s, want 429 with Retry-After", status, hdr.Get("Retry-After"), raw)
+	}
+	now = now.Add(time.Minute + time.Second)
+	status, _, raw = risksWithAPI(t, a, body)
+	if status != http.StatusOK {
+		t.Errorf("after window: %d %s, want 200", status, raw)
 	}
 }

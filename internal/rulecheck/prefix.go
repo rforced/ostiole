@@ -177,17 +177,3 @@ func portRangesCovered(outer, inner []model.PortRange, lookups *int, maxLookups 
 	}
 	return true, false
 }
-
-// portInRanges reports whether port lies inside any canonical merged range.
-func portInRanges(ranges []model.PortRange, port uint16) bool {
-	if len(ranges) == 0 {
-		return false
-	}
-	i, found := slices.BinarySearchFunc(ranges, port, func(a model.PortRange, p uint16) int {
-		return cmp.Compare(a.Lo, p)
-	})
-	if !found {
-		i--
-	}
-	return i >= 0 && port <= ranges[i].Hi
-}

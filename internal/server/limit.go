@@ -44,6 +44,7 @@ var aiLimits = map[string][]window{
 	"report":          {{6, time.Minute}, {30, time.Hour}},
 	"report-build":    {{10, time.Minute}},
 	"review":          {{60, time.Minute}},
+	"risks":           {{60, time.Minute}},
 	"test":            {{6, time.Minute}},
 }
 
@@ -188,15 +189,15 @@ func (l *limiter) holdList() (func(), error) {
 	}, nil
 }
 
-// holdReview lets one rule review by who run at a time; the release gives the
-// place back. A second while the first is still running is 429 with the code
-// review_busy.
-func (l *limiter) holdReview(who string) (func(), error) {
-	key := "review|" + who
+// holdOne lets one call of kind by who run at a time; the release gives the
+// place back. A second while the first is still running is 429 with code and
+// msg.
+func (l *limiter) holdOne(kind, who, code, msg string) (func(), error) {
+	key := kind + "|" + who
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.busy[key] {
-		return nil, &rateLimited{wait: aiBusyWait, code: "review_busy", msg: "a rule review from this account is already running; try again shortly"}
+		return nil, &rateLimited{wait: aiBusyWait, code: code, msg: msg}
 	}
 	if l.busy == nil {
 		l.busy = map[string]bool{}
@@ -210,6 +211,18 @@ func (l *limiter) holdReview(who string) (func(), error) {
 			delete(l.busy, key)
 		})
 	}, nil
+}
+
+// holdReview lets one rule review by who run at a time; a second is 429 with
+// the code review_busy.
+func (l *limiter) holdReview(who string) (func(), error) {
+	return l.holdOne("review", who, "review_busy", "a rule review from this account is already running; try again shortly")
+}
+
+// holdRisks lets one draft risk check by who run at a time; a second is 429
+// with the code risks_busy.
+func (l *limiter) holdRisks(who string) (func(), error) {
+	return l.holdOne("risks", who, "risks_busy", "a draft risk check from this account is already running; try again shortly")
 }
 
 // limiterKey names the caller. A personal token counts as its owner, so

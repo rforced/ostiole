@@ -8,6 +8,8 @@ import { useConfigStore } from '@/stores/config'
 
 /** How long after the last edit the risks are read again; the first read goes out at once. */
 const READ_AFTER_MS = 400
+/** Wait before retrying after 429 when Retry-After is absent. */
+const RETRY_FALLBACK_S = 10
 
 export type RisksState = 'idle' | 'reading' | 'ready' | 'failed'
 
@@ -30,6 +32,7 @@ export function useDraftRisks(active: Ref<boolean>) {
 
   function stop() {
     window.clearTimeout(timer)
+    timer = 0
     call?.abort()
     call = null
     latest++
@@ -48,6 +51,16 @@ export function useDraftRisks(active: Ref<boolean>) {
       state.value = 'ready'
     } catch (e) {
       if (mine !== latest || own.signal.aborted) return
+      if (e instanceof ApiError && e.status === 429) {
+        error.value = ''
+        state.value = 'reading'
+        const waitSec = e.retryAfter > 0 ? e.retryAfter : RETRY_FALLBACK_S
+        timer = window.setTimeout(() => {
+          timer = 0
+          void read(mine)
+        }, waitSec * 1000)
+        return
+      }
       risks.value = []
       error.value =
         e instanceof ApiError && e.status === 422

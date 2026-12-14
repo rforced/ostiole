@@ -61,23 +61,22 @@ func (h hit) key() hitKey { return hitKey{h.kind, h.id, h.code} }
 // the management ports, a rule that matches any source and destination or the
 // router itself. A disabled item raises nothing.
 func Risks(cfg *model.Config) []Risk {
-	return merge(itemHits(cfg))
+	return merge(itemHits(cfg, newConfigCache(cfg)))
 }
 
 // itemHits are the risks of each enabled item of cfg, rules first, then
 // forwards, mappings and UPnP, each in the order of the configuration.
-func itemHits(cfg *model.Config) []hit {
+func itemHits(cfg *model.Config, c *configCache) []hit {
 	if cfg == nil {
 		return nil
 	}
 	var out []hit
-	alias := InConfig(cfg)
 	for i := range cfg.Rules {
 		r := &cfg.Rules[i]
 		if !r.Enabled {
 			continue
 		}
-		h := CheckRule(cfg, alias, r)
+		h := c.checkRule(r)
 		add := func(on bool, code, text string) {
 			if on {
 				out = append(out, hit{KindRule, r.ID, r.Zone, code, text})
@@ -111,7 +110,7 @@ func itemHits(cfg *model.Config) []hit {
 		}
 		// A mapping of the router's own address sends every port, the web UI's
 		// and SSH's too, to the host inside.
-		if a, err := model.ParseIP(m.External); err == nil && slices.Contains(routerAddrs(cfg), a.WithZone("")) {
+		if a, err := model.ParseIP(m.External); err == nil && slices.Contains(c.routers, a.WithZone("")) {
 			out = append(out, hit{KindOneToOne, m.ID, m.Zone, CodeMayLockOut, textMappingMayLockOut(m.ID)})
 		}
 	}

@@ -2,56 +2,10 @@ package rulecheck
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"ostiole/internal/model"
 )
-
-// referencesChanged reports whether something a rule names, and so reads its
-// match from, differs between the two configurations while the rule may not:
-// an alias whose type or entries differ, a schedule whose window differs, or a
-// WireGuard peer whose addresses differ.
-func referencesChanged(saved, draft *model.Config, r *model.Rule) bool {
-	return namesChangedAlias(saved, draft, r.Source, r.Destination) ||
-		r.Schedule != "" && scheduleChanged(saved, draft, r.Schedule) ||
-		peerChanged(saved, draft, r.Source, r.Destination)
-}
-
-// peerChanged reports whether an endpoint names a peer that is in one
-// configuration only, or whose allowed addresses or shown networks differ.
-func peerChanged(saved, draft *model.Config, ends ...model.Endpoint) bool {
-	for _, e := range ends {
-		if e.Peer == "" {
-			continue
-		}
-		_, was, okWas := saved.Peer(e.Peer)
-		_, now, okNow := draft.Peer(e.Peer)
-		if okWas != okNow || okWas && (!slices.Equal(was.AllowedIPs, now.AllowedIPs) || !same(was.Theirs, now.Theirs)) {
-			return true
-		}
-	}
-	return false
-}
-
-// blockReferencesWeakened reports whether something a block names changed in a
-// way that lets more through: an alias edited in that direction (aliasWeakened),
-// a schedule whose window differs, or a WireGuard peer whose addresses differ.
-// The last two have no direction to read.
-func blockReferencesWeakened(saved, draft *model.Config, b *model.Rule) bool {
-	for _, e := range []struct {
-		name     string
-		inverted bool
-	}{
-		{b.Source.Alias, b.Source.NotAddresses}, {b.Source.PortAlias, b.Source.NotPorts},
-		{b.Destination.Alias, b.Destination.NotAddresses}, {b.Destination.PortAlias, b.Destination.NotPorts},
-	} {
-		if e.name != "" && aliasWeakened(saved, draft, e.name, e.inverted) {
-			return true
-		}
-	}
-	return b.Schedule != "" && scheduleChanged(saved, draft, b.Schedule) || peerChanged(saved, draft, b.Source, b.Destination)
-}
 
 // aliasWeakened reports whether an edit to an alias a block names makes the
 // block hold less back. A block on a plain alias holds back what the alias

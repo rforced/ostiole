@@ -560,9 +560,9 @@ func TestAnyEndpointCompiledMatchesAnyEndpoint(t *testing.T) {
 	}
 	for _, e := range endpoints {
 		w4, w6 := AnyEndpoint(cfg, lookup, e)
-		g4, g6 := anyEndpointCompiled(cfg, aliases, e)
+		g4, g6 := aliases.cache.anyEndpoint(e)
 		if g4 != w4 || g6 != w6 {
-			t.Errorf("endpoint %+v: anyEndpointCompiled = (%v, %v), want (%v, %v)", e, g4, g6, w4, w6)
+			t.Errorf("endpoint %+v: cache.anyEndpoint = (%v, %v), want (%v, %v)", e, g4, g6, w4, w6)
 		}
 	}
 }
@@ -680,8 +680,8 @@ func TestCoversManagementCompiledMatchesCoversManagement(t *testing.T) {
 					Protocol:    model.ProtocolTCP,
 					Destination: model.Endpoint{Self: true, PortAlias: pa, NotPorts: notPorts},
 				}
-				if got, want := coversManagementCompiled(cfg, aliases, &r), CoversManagement(cfg, lookup, &r); got != want {
-					t.Errorf("mgmt %+v rule %+v: coversManagementCompiled = %v, want %v", mgmt, r, got, want)
+				if got, want := aliases.cache.coversManagement(&r), CoversManagement(cfg, lookup, &r); got != want {
+					t.Errorf("mgmt %+v rule %+v: cache.coversManagement = %v, want %v", mgmt, r, got, want)
 				}
 			}
 		}
@@ -731,9 +731,9 @@ func TestCoversManagementCompiledMatchesCoversManagement(t *testing.T) {
 				Destination: d,
 			}
 			want := CoversManagement(cfg, lookup, &r)
-			got := coversManagementCompiled(cfg, aliases, &r)
+			got := aliases.cache.coversManagement(&r)
 			if got != want {
-				t.Errorf("mgmt %+v rule %+v: coversManagementCompiled = %v, want %v", mgmt, r, got, want)
+				t.Errorf("mgmt %+v rule %+v: cache.coversManagement = %v, want %v", mgmt, r, got, want)
 			}
 		}
 	}

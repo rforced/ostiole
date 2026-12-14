@@ -12,27 +12,27 @@ import "ostiole/internal/model"
 // anti-lockout, with no source list, still keeps every management port it
 // covered open. Over-warning is accepted. The ids it raised something for come
 // back as well.
-func lostAccepts(saved, draft *model.Config) ([]hit, map[string]bool) {
+func lostAccepts(pc *pairCache) ([]hit, map[string]bool) {
+	saved, draft := pc.saved.cfg, pc.draft.cfg
 	var out []hit
 	handled := map[string]bool{}
-	savedAlias, draftAlias := InConfig(saved), InConfig(draft)
 	draftRules := ruleIndex(draft)
 	for i := range saved.Rules {
 		s := &saved.Rules[i]
-		if !s.Enabled || s.Action != model.ActionAccept || handled[s.ID] || !CoversManagement(saved, savedAlias, s) {
+		if !s.Enabled || s.Action != model.ActionAccept || handled[s.ID] || !pc.saved.coversManagement(s) {
 			continue
 		}
 		// A rule that matches no management port, as the renderer reads its
 		// ports alias, never kept anyone in.
-		if web, ssh := acceptPorts(saved, savedAlias, s); !web && !ssh {
+		if web, ssh := pc.saved.acceptPorts(s); !web && !ssh {
 			continue
 		}
 		d := draftRules[s.ID]
-		if d != nil && !acceptNarrowed(saved, draft, savedAlias, draftAlias, s, d) {
+		if d != nil && !acceptNarrowed(pc, s, d) {
 			continue
 		}
 		handled[s.ID] = true
-		if antiLockoutHolds(saved, draft, savedAlias, s) {
+		if antiLockoutHolds(pc, s) {
 			out = append(out, hit{KindRule, s.ID, s.Zone, CodeCloses, textLostAcceptKept(s.ID, s.Zone)})
 			continue
 		}
@@ -43,17 +43,18 @@ func lostAccepts(saved, draft *model.Config) ([]hit, map[string]bool) {
 
 // acceptNarrowed reports whether d, the draft's rule for the saved accept s,
 // is no longer the accept that let management in.
-func acceptNarrowed(saved, draft *model.Config, savedAlias, draftAlias Aliases, s, d *model.Rule) bool {
+func acceptNarrowed(pc *pairCache, s, d *model.Rule) bool {
+	saved, draft := pc.saved.cfg, pc.draft.cfg
 	switch {
 	case !d.Enabled, d.Action != model.ActionAccept, d.Zone != s.Zone:
 		return true
-	case !CoversManagement(draft, draftAlias, d):
+	case !pc.draft.coversManagement(d):
 		return true
-	case losesPort(saved, draft, savedAlias, draftAlias, s, d):
+	case pc.losesPort(s, d):
 		return true
-	case destinationNarrowed(saved, draft, s, d):
+	case pc.destinationNarrowed(s, d):
 		return true
-	case !openSource(d.Source) && (!same(s.Source, d.Source) || namesChangedAlias(saved, draft, s.Source, d.Source) || peerChanged(saved, draft, s.Source, d.Source)):
+	case !openSource(d.Source) && (!same(s.Source, d.Source) || pc.namesChangedAlias(s.Source, d.Source) || pc.namesChangedPeer(s.Source, d.Source)):
 		return true
 	case d.Schedule != "" && (d.Schedule != s.Schedule || scheduleChanged(saved, draft, d.Schedule)):
 		return true
@@ -85,12 +86,13 @@ func scheduleChanged(saved, draft *model.Config, name string) bool {
 // antiLockoutHolds reports whether, in the draft, the zone the saved rule sat in
 // has anti-lockout on with no source list and every management port the rule
 // covered is non-zero, so the built-in accept lets the admin in.
-func antiLockoutHolds(saved, draft *model.Config, savedAlias Aliases, s *model.Rule) bool {
-	z, ok := draft.Zone(s.Zone)
-	if !ok || !z.AntiLockout.Enabled || len(z.AntiLockout.Sources) != 0 {
+func antiLockoutHolds(pc *pairCache, s *model.Rule) bool {
+	draft := pc.draft.cfg
+	z := pc.draft.zones[s.Zone]
+	if z == nil || !z.AntiLockout.Enabled || len(z.AntiLockout.Sources) != 0 {
 		return false
 	}
-	web, ssh := acceptPorts(saved, savedAlias, s)
+	web, ssh := pc.saved.acceptPorts(s)
 	m := draft.System.Management
 	return (!web || m.WebPort != 0) && (!ssh || m.SSHPort != 0)
 }

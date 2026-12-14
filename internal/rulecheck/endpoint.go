@@ -3,6 +3,7 @@ package rulecheck
 import (
 	"net/netip"
 	"slices"
+	"strings"
 
 	"ostiole/internal/model"
 )
@@ -136,15 +137,19 @@ func NamesRouter(cfg *model.Config, alias Aliases, d model.Endpoint) bool {
 	}
 	routers := routerAddrs(cfg)
 	return slices.ContainsFunc(destEntries(alias, d), func(s string) bool {
-		if zeroPrefix(s) {
-			return false
-		}
-		if pf, err := netip.ParsePrefix(s); err == nil {
-			return slices.ContainsFunc(routers, pf.Contains)
-		}
-		a, err := netip.ParseAddr(s)
-		return err == nil && slices.Contains(routers, a.WithZone(""))
+		return entryNamesRouter(s, routers)
 	})
+}
+
+func entryNamesRouter(s string, routers []netip.Addr) bool {
+	if len(routers) == 0 || !strings.ContainsAny(s, ".:") || zeroPrefix(s) {
+		return false
+	}
+	if pf, err := netip.ParsePrefix(s); err == nil {
+		return slices.ContainsFunc(routers, pf.Contains)
+	}
+	a, err := netip.ParseAddr(s)
+	return err == nil && slices.Contains(routers, a.WithZone(""))
 }
 
 // CoversRouter reports whether a destination can include the router: the
@@ -220,18 +225,30 @@ func managementPorts(cfg *model.Config) (web, ssh uint16) {
 // HoldsManagement reports whether the ports hold the web or SSH port, or,
 // inverted, leave one of them out.
 func HoldsManagement(cfg *model.Config, ranges []string, not bool) bool {
-	web, ssh := managementPorts(cfg)
-	return holdsPort(ranges, not, web) || holdsPort(ranges, not, ssh)
+	webPort, sshPort := managementPorts(cfg)
+	web, ssh := holdsWebSSH(ranges, webPort, sshPort)
+	return web != not || ssh != not
 }
 
-// holdsPort reports whether the ranges hold the port, or, inverted, leave it
-// out.
-func holdsPort(ranges []string, not bool, port uint16) bool {
-	in := slices.ContainsFunc(ranges, func(s string) bool {
+// holdsWebSSH reports whether ranges hold the web port and the SSH port in one
+// pass over the entries.
+func holdsWebSSH(ranges []string, webPort, sshPort uint16) (web, ssh bool) {
+	for _, s := range ranges {
 		pr, err := model.ParsePortRange(s)
-		return err == nil && pr.Lo <= port && port <= pr.Hi
-	})
-	return in != not
+		if err != nil {
+			continue
+		}
+		if pr.Lo <= webPort && webPort <= pr.Hi {
+			web = true
+		}
+		if pr.Lo <= sshPort && sshPort <= pr.Hi {
+			ssh = true
+		}
+		if web && ssh {
+			return true, true
+		}
+	}
+	return web, ssh
 }
 
 // aliasPorts finds a ports alias. It is nil when there is none or the alias

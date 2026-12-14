@@ -39,6 +39,15 @@ func (a *api) configRisks(w http.ResponseWriter, r *http.Request) error {
 	if req.Config == nil {
 		return &badRequest{errors.New("config is required")}
 	}
+	who := a.limiterKey(r)
+	release, err := a.limits.holdRisks(who)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := a.limits.take("risks", who); err != nil {
+		return err
+	}
 	draft := req.Config.config()
 	if err := draft.Validate(); err != nil {
 		return err

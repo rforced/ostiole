@@ -204,9 +204,9 @@ afterShadow:
 		}
 		z, _ := cfg.Zone(r.Zone)
 		external := z != nil && z.External
-		wide := isWideRule(cfg, aliases, r)
+		wide := isWideRule(aliases, r)
 		if external {
-			findings = append(findings, taggedFinding{finding: wanRuleFinding(cfg, aliases, r, wide)})
+			findings = append(findings, taggedFinding{finding: wanRuleFinding(aliases, r, wide)})
 		} else if wide {
 			findings = append(findings, taggedFinding{finding: ReviewFinding{
 				Code:    CodeWide,
@@ -269,8 +269,6 @@ finish:
 		findings = findings[:MaxFindings]
 	}
 	if len(findings) > 0 {
-		routers := routerAddrs(cfg)
-		webPort, sshPort := managementPorts(cfg)
 		rep.Findings = make([]ReviewFinding, 0, len(findings))
 		for _, tf := range findings {
 			if ctx != nil && ctx.Err() != nil {
@@ -278,7 +276,7 @@ finish:
 				break
 			}
 			f := tf.finding
-			if tf.moveRule != nil && coversManagementWith(cfg, aliases, routers, webPort, sshPort, tf.moveRule) {
+			if tf.moveRule != nil && aliases.cache.coversManagement(tf.moveRule) {
 				for j := range f.Actions {
 					if f.Actions[j].Action == ActionMoveAbove {
 						f.Actions[j].Warn = CodeMayLockOut
@@ -338,7 +336,7 @@ func shadowedFinding(a, b *model.Rule) taggedFinding {
 	}
 }
 
-func wanRuleFinding(cfg *model.Config, compiled *compiledConfig, r *model.Rule, wide bool) ReviewFinding {
+func wanRuleFinding(aliases *compiledAliases, r *model.Rule, wide bool) ReviewFinding {
 	item := []ReviewItem{{Kind: KindRule, ID: r.ID, Zone: r.Zone}}
 	actions := []ReviewAction{{Action: ActionEdit, Kind: KindRule, ID: r.ID}}
 	if wide {
@@ -351,8 +349,8 @@ func wanRuleFinding(cfg *model.Config, compiled *compiledConfig, r *model.Rule, 
 			Actions: actions,
 		}
 	}
-	sv4, sv6 := anyEndpointCompiled(cfg, compiled, r.Source)
-	if sv4 || sv6 || hasUnreadableAddr(compiled, r.Source) || isInvertedSource(compiled, r.Source) {
+	sv4, sv6 := aliases.cache.anyEndpoint(r.Source)
+	if sv4 || sv6 || hasUnreadableAddr(aliases, r.Source) || isInvertedSource(aliases, r.Source) {
 		return ReviewFinding{
 			Code:    CodeWANOpen,
 			Reason:  ReasonAnySource,
@@ -375,37 +373,37 @@ func wanRuleFinding(cfg *model.Config, compiled *compiledConfig, r *model.Rule, 
 // isInvertedSource reports an inverted source on a WAN accept, whether written
 // addresses, any address alias or a WireGuard peer: matching everything except
 // a listed set is treated as any source on WAN.
-func isInvertedSource(compiled *compiledConfig, e model.Endpoint) bool {
+func isInvertedSource(aliases *compiledAliases, e model.Endpoint) bool {
 	if e.Self || !e.NotAddresses {
 		return false
 	}
 	if e.Alias != "" {
-		ca, ok := compiled.aliases[e.Alias]
+		ca, ok := aliases.byName[e.Alias]
 		return ok && ca.typ.HoldsAddresses()
 	}
 	return e.Peer != "" || len(e.Addresses) > 0
 }
 
-func isWideRule(cfg *model.Config, compiled *compiledConfig, r *model.Rule) bool {
+func isWideRule(aliases *compiledAliases, r *model.Rule) bool {
 	if r.DestZone != "" {
 		return false
 	}
-	sv4, sv6 := anyEndpointCompiled(cfg, compiled, r.Source)
-	dv4, dv6 := anyEndpointCompiled(cfg, compiled, r.Destination)
+	sv4, sv6 := aliases.cache.anyEndpoint(r.Source)
+	dv4, dv6 := aliases.cache.anyEndpoint(r.Destination)
 	if (!sv4 || !dv4) && (!sv6 || !dv6) {
 		return false
 	}
-	return r.Protocol == model.ProtocolAny || (endpointNoPorts(compiled, r.Source) && endpointNoPorts(compiled, r.Destination))
+	return r.Protocol == model.ProtocolAny || (endpointNoPorts(aliases, r.Source) && endpointNoPorts(aliases, r.Destination))
 }
 
-func endpointNoPorts(compiled *compiledConfig, e model.Endpoint) bool {
+func endpointNoPorts(aliases *compiledAliases, e model.Endpoint) bool {
 	if len(e.Ports) > 0 {
 		return false
 	}
 	if e.PortAlias == "" {
 		return true
 	}
-	ca, ok := compiled.aliases[e.PortAlias]
+	ca, ok := aliases.byName[e.PortAlias]
 	return ok && ca.typ == model.AliasPorts && ca.emptyWritten && e.NotPorts
 }
 
