@@ -202,12 +202,9 @@ func portRanges(alias Aliases, d model.Endpoint) (ranges []string, all bool) {
 	return nil, true
 }
 
-// defaultSSHPort is where sshd answers when the configuration names no port.
-// A zero in Management only means there is no anti-lockout entry for the
-// port, so the web UI and sshd still listen on their usual ones.
-const defaultSSHPort = 22
-
-// managementPorts are the web and SSH ports, with the defaults a zero means.
+// managementPorts returns the web and SSH ports, with the defaults a zero
+// means. A zero in Management only means there is no anti-lockout entry for
+// the port, so the web UI and sshd still listen on their usual ones.
 func managementPorts(cfg *model.Config) (web, ssh uint16) {
 	mgmt := cfg.System.Management
 	web, ssh = mgmt.WebPort, mgmt.SSHPort
@@ -215,7 +212,7 @@ func managementPorts(cfg *model.Config) (web, ssh uint16) {
 		web = model.DefaultWebPort
 	}
 	if ssh == 0 {
-		ssh = defaultSSHPort
+		ssh = model.DefaultSSHPort
 	}
 	return web, ssh
 }

@@ -29,7 +29,7 @@ func settingsHits(saved, draft *model.Config) []hit {
 	if text := portChange(was.WebPort, now.WebPort, model.DefaultWebPort, textWebPort, textWebPortZero); text != "" {
 		add(KindManagement, "webPort", "", text)
 	}
-	if text := portChange(was.SSHPort, now.SSHPort, defaultSSHPort, textSSHPort, textSSHPortZero); text != "" {
+	if text := portChange(was.SSHPort, now.SSHPort, model.DefaultSSHPort, textSSHPort, textSSHPortZero); text != "" {
 		add(KindManagement, "sshPort", "", text)
 	}
 	if was.SSHPasswords && !now.SSHPasswords {
