@@ -1,7 +1,6 @@
 package tailscale
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -95,9 +94,46 @@ type upEvent struct {
 	Error        string `json:"Error"`
 }
 
-// upObjectLimit bounds one printed object; the QR code it can carry is a few
-// kilobytes.
+// upObjectLimit bounds the bytes the reader looks at between two decoded
+// objects, skipped text and failed attempts included; the QR code an event
+// can carry is a few kilobytes. Past it, Login stops reading objects and
+// drains stdout.
 const upObjectLimit = 1 << 20
+
+var errObjectTooLarge = errors.New("tailscale up object exceeds limit")
+
+type limitedReader struct {
+	r     io.Reader
+	n     int64
+	limit int64
+}
+
+func (l *limitedReader) Read(p []byte) (int, error) {
+	if l.n >= l.limit {
+		return 0, errObjectTooLarge
+	}
+	if rem := l.limit - l.n; int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := l.r.Read(p)
+	l.n += int64(n)
+	return n, err
+}
+
+func (l *limitedReader) reset() { l.n = 0 }
+
+func skipToBrace(r io.Reader) error {
+	var b [1]byte
+	for {
+		n, err := r.Read(b[:])
+		if n > 0 && b[0] == '{' {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
 
 // Login runs `tailscale up` and returns as soon as it knows whether a
 // browser is needed. authURL is the link to open, empty when the node came
@@ -135,32 +171,39 @@ func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey,
 		defer stdout.Close()
 		var once sync.Once
 		answer := func(r result) { once.Do(func() { first <- r }) }
-		scan := bufio.NewScanner(stdout)
-		scan.Buffer(nil, upObjectLimit)
-		var obj []byte
-		for scan.Scan() {
-			line := scan.Bytes()
-			// up indents what is inside an object, so a line that starts with a
-			// brace is a new one, and an object that never closed ends here.
-			if len(line) > 0 && line[0] == '{' {
-				obj = obj[:0]
+		rest := io.Reader(stdout)
+		limit := &limitedReader{limit: upObjectLimit}
+		for {
+			limit.r = rest
+			if err := skipToBrace(limit); err != nil {
+				break
 			}
-			if len(obj) == 0 && !bytes.HasPrefix(bytes.TrimSpace(line), []byte("{")) {
-				continue
-			}
-			obj = append(append(obj, line...), '\n')
-			if !json.Valid(obj) {
-				if len(obj) > upObjectLimit {
-					obj = obj[:0]
-				}
-				continue
-			}
+			rest = io.MultiReader(strings.NewReader("{"), rest)
+			limit.r = rest
+			dec := json.NewDecoder(limit)
 			var ev upEvent
-			err := json.Unmarshal(obj, &ev)
-			obj = obj[:0]
+			err := dec.Decode(&ev)
 			if err != nil {
-				continue
+				var syntaxErr *json.SyntaxError
+				if errors.As(err, &syntaxErr) || errors.Is(err, io.ErrUnexpectedEOF) {
+					// On a syntax error (or EOF mid-value), dec.Buffered starts
+					// at the opening '{'; step past it so a later object is read.
+					buf := dec.Buffered()
+					var skip [1]byte
+					_, _ = buf.Read(skip[:])
+					rest = io.MultiReader(buf, rest)
+					continue
+				}
+				var typeErr *json.UnmarshalTypeError
+				if errors.As(err, &typeErr) {
+					limit.reset()
+					rest = io.MultiReader(dec.Buffered(), rest)
+					continue
+				}
+				break
 			}
+			limit.reset()
+			rest = io.MultiReader(dec.Buffered(), rest)
 			switch {
 			case ev.Error != "":
 				answer(result{err: redact(errors.New(ev.Error), authKey)})
@@ -170,7 +213,7 @@ func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey,
 				answer(result{})
 			}
 		}
-		// A line past the limit stops the scan; the rest is read so that the
+		// Past the limit the loop stops early; the rest is read so that the
 		// command does not block on a full pipe.
 		_, _ = io.Copy(io.Discard, stdout)
 		err := redact(wait(), authKey)

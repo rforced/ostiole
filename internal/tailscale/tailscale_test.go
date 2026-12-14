@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"ostiole/internal/model"
 )
@@ -322,6 +323,131 @@ func TestLoginSkipsAnObjectThatNeverClosed(t *testing.T) {
 			}
 			if err := <-done; err != nil {
 				t.Errorf("up finished with %v", err)
+			}
+		})
+	}
+}
+
+// Two compact objects printed on one line are both read.
+func TestLoginReadsCompactObjectsOnOneLine(t *testing.T) {
+	t.Parallel()
+	c := &Client{Run: &fakeRunner{stream: `{"BackendState":"NeedsLogin"}{"AuthURL":"https://login.tailscale.com/a/abc123"}` + "\n"}}
+	url, done, err := c.Login(t.Context(), nil, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if url != "https://login.tailscale.com/a/abc123" {
+		t.Errorf("auth URL = %q", url)
+	}
+	if err := <-done; err != nil {
+		t.Errorf("up finished with %v", err)
+	}
+}
+
+// Non-JSON text before or between objects, inline or on its own line, is skipped.
+func TestLoginSkipsNonJSONTextBetweenObjects(t *testing.T) {
+	t.Parallel()
+	stream := "{\"BackendState\":\"NeedsLogin\"} warning: note\n" +
+		"some other line\n" +
+		"warning: x {\"AuthURL\":\"https://login.tailscale.com/a/abc123\"}\n"
+	c := &Client{Run: &fakeRunner{stream: stream}}
+	url, done, err := c.Login(t.Context(), nil, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if url != "https://login.tailscale.com/a/abc123" {
+		t.Errorf("auth URL = %q", url)
+	}
+	if err := <-done; err != nil {
+		t.Errorf("up finished with %v", err)
+	}
+}
+
+// An object past the limit stops reading objects and drains stdout so up exits.
+func TestLoginStopsReadingObjectsPastTheLimit(t *testing.T) {
+	t.Parallel()
+	exit := errors.New("exit status 1")
+	stream := `{"QR":"` + strings.Repeat("a", upObjectLimit+1) + `"}` + "\n" +
+		`{"AuthURL":"https://login.tailscale.com/a/abc123"}` + "\n"
+	c := &Client{Run: &fakeRunner{stream: stream, waitErr: exit}}
+	url, done, err := c.Login(t.Context(), nil, "", "", "")
+	if url != "" {
+		t.Errorf("auth URL = %q, want empty", url)
+	}
+	if !errors.Is(err, exit) {
+		t.Errorf("Login error = %v, want %v", err, exit)
+	}
+	if done == nil {
+		t.Fatal("no done channel")
+	}
+	if got := <-done; !errors.Is(got, exit) {
+		t.Errorf("done = %v, want %v", got, exit)
+	}
+}
+
+// A field of the wrong type skips only that object and leaves the next one intact.
+func TestLoginSkipsAnObjectWithAWrongFieldType(t *testing.T) {
+	t.Parallel()
+	stream := `{"Error":5,"AuthURL":"u"}{"AuthURL":"https://login.tailscale.com/a/abc123"}`
+	c := &Client{Run: &fakeRunner{stream: stream}}
+	url, done, err := c.Login(t.Context(), nil, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if url != "https://login.tailscale.com/a/abc123" {
+		t.Errorf("auth URL = %q", url)
+	}
+	if err := <-done; err != nil {
+		t.Errorf("up finished with %v", err)
+	}
+}
+
+// An outer object that hits EOF without closing still lets an inner object be read.
+func TestLoginReadsAnObjectInsideAnUnclosedOuterObject(t *testing.T) {
+	t.Parallel()
+	stream := `{"QR": {"AuthURL":"https://login.tailscale.com/a/abc123"}`
+	c := &Client{Run: &fakeRunner{stream: stream}}
+	url, done, err := c.Login(t.Context(), nil, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if url != "https://login.tailscale.com/a/abc123" {
+		t.Errorf("auth URL = %q", url)
+	}
+	if err := <-done; err != nil {
+		t.Errorf("up finished with %v", err)
+	}
+}
+
+// Repeated failed decodes spend the same byte budget so truncated nested input stops.
+func TestLoginBoundsRepeatedFailedObjects(t *testing.T) {
+	t.Parallel()
+	for name, n := range map[string]int{
+		"under limit": 200000,
+		"past limit":  300000,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			exit := errors.New("exit status 1")
+			stream := strings.Repeat(`{"":`, n)
+			c := &Client{Run: &fakeRunner{stream: stream, waitErr: exit}}
+			start := time.Now()
+			url, done, err := c.Login(t.Context(), nil, "", "", "")
+			if url != "" {
+				t.Errorf("auth URL = %q, want empty", url)
+			}
+			if !errors.Is(err, exit) {
+				t.Errorf("Login error = %v, want %v", err, exit)
+			}
+			if done == nil {
+				t.Fatal("no done channel")
+			}
+			if got := <-done; !errors.Is(got, exit) {
+				t.Errorf("done = %v, want %v", got, exit)
+			}
+			// Unbounded, the re-reads took minutes.
+			if took := time.Since(start); took > 10*time.Second {
+				t.Errorf("took %v", took)
 			}
 		})
 	}
