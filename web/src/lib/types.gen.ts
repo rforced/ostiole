@@ -2458,6 +2458,7 @@ export interface SysupdateStatus {
   lastMode?: string
   lastError?: string
   lastOutput?: string
+  lastInvocation?: string
   rebootRequired?: boolean
   rebootReason?: string
   manager?: string
