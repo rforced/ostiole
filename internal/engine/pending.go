@@ -457,7 +457,7 @@ func (e *Engine) recover(ctx context.Context, id string, matchID bool) (bool, er
 			return false, nil
 		}
 	}
-	p, err := e.pendingFromRecord(r)
+	p, err := e.pendingFromRecord(ctx, r)
 	if err != nil {
 		e.unrecovered = &Unrecovered{ID: r.ID, Since: r.Since, Error: err.Error()}
 		return false, err
@@ -484,7 +484,7 @@ func (e *Engine) recover(ctx context.Context, id string, matchID bool) (bool, er
 	return true, nil
 }
 
-func (e *Engine) pendingFromRecord(r *record) (*pendingApply, error) {
+func (e *Engine) pendingFromRecord(ctx context.Context, r *record) (*pendingApply, error) {
 	p := &pendingApply{
 		id:             r.ID,
 		previousNet:    r.Network,
@@ -493,7 +493,7 @@ func (e *Engine) pendingFromRecord(r *record) (*pendingApply, error) {
 		previousKernel: r.Kernel,
 	}
 	if r.RollbackSum == "" {
-		previous, err := e.previousRuleset()
+		previous, err := e.previousRuleset(ctx)
 		if err != nil {
 			return nil, err
 		}

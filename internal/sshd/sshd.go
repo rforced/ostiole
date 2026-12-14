@@ -37,6 +37,11 @@ type Applier interface {
 	Apply(ctx context.Context, allowPasswords bool) error
 }
 
+// Reader reads sshd's effective configuration.
+type Reader interface {
+	Read(ctx context.Context) Effective
+}
+
 // Runner runs a command and returns its combined output.
 type Runner interface {
 	Run(ctx context.Context, name string, args ...string) ([]byte, error)

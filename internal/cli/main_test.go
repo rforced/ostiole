@@ -1,14 +1,24 @@
 package cli
 
 import (
+	"os"
 	"testing"
 
 	"ostiole/internal/auth"
+	"ostiole/internal/sshd"
 )
 
 // Under the race detector the router's password hashing costs every
 // command that makes or checks an account.
 func TestMain(m *testing.M) {
 	auth.HashMemory = 64
-	m.Run()
+	// Point hostSSHD at an empty root so no CLI test invokes the host's sshd.
+	dir, err := os.MkdirTemp("", "ostiole-cli-sshd-*")
+	if err != nil {
+		panic(err)
+	}
+	hostSSHD = sshd.System{FS: dir}
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
 }

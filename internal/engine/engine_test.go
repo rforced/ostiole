@@ -583,7 +583,7 @@ func TestLoadRendersTheConfigurationWhenTheRulesetIsStale(t *testing.T) {
 	if fr.last() != res.Ruleset {
 		t.Error("boot did not load the saved configuration rendered again")
 	}
-	if previous, err := e.previousRuleset(); err != nil || previous != res.Ruleset {
+	if previous, err := e.previousRuleset(ctx); err != nil || previous != res.Ruleset {
 		t.Errorf("previousRuleset = %v, want the saved configuration rendered again", err)
 	}
 }

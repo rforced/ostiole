@@ -53,6 +53,10 @@ var (
 // not the caller's to cut short, so something has to.
 const applyTimeout = 5 * time.Minute
 
+// fallbackSSHTimeout bounds how long building a fallback ruleset waits for
+// sshd to report its listening ports.
+const fallbackSSHTimeout = 2 * time.Second
+
 // Engine coordinates the store and the nft runner. One Engine per process
 // holds the pending state in memory; the record in the store keeps another
 // process from applying over it and lets the daemon undo it within seconds.
@@ -68,8 +72,10 @@ type Engine struct {
 	journal journald.Applier
 	// logging caps what each daemon writes; nil leaves them alone.
 	logging logging.Applier
-	// ssh decides whether sshd takes a password; nil leaves it alone.
-	ssh sshd.Applier
+	// ssh sets sshd's password logins and reads its ports for a
+	// fallback; nil leaves both alone.
+	ssh        sshd.Applier
+	sshTimeout time.Duration
 	// feeds supplies the contents of aliases fetched from a URL or a
 	// country list; nil renders them empty.
 	feeds  FeedSource
@@ -195,8 +201,8 @@ func New(st *store.Store, runner nft.Runner, net network.Backend, log *slog.Logg
 	// A minute to put things back: restoring services restarts daemons,
 	// and the proxy alone may take fifteen seconds to settle.
 	return &Engine{
-		store: st, nft: runner, net: net, log: log, revert: time.Minute,
-		defaultPorts: []uint16{model.DefaultWebPort, 22}, alive: ownerAlive,
+		store: st, nft: runner, net: net, log: log, revert: time.Minute, sshTimeout: fallbackSSHTimeout,
+		defaultPorts: []uint16{model.DefaultWebPort, model.DefaultSSHPort}, alive: ownerAlive,
 	}
 }
 
@@ -770,7 +776,7 @@ func (e *Engine) begin(ctx context.Context, cfg *model.Config, from string, by a
 			rb.skipHost = skipHost
 			rb.foreign = foreign
 		} else {
-			rs, err := e.previousRuleset()
+			rs, err := e.previousRuleset(ctx)
 			if err != nil {
 				return nil, nil, "", rollbackPlan{}, fmt.Errorf("load previous ruleset: %w", err)
 			}
@@ -780,7 +786,7 @@ func (e *Engine) begin(ctx context.Context, cfg *model.Config, from string, by a
 	} else {
 		switch {
 		case !e.store.Exists():
-			rs, err := e.previousRuleset()
+			rs, err := e.previousRuleset(ctx)
 			if err != nil {
 				return nil, nil, "", rollbackPlan{}, fmt.Errorf("load previous ruleset: %w", err)
 			}
@@ -804,7 +810,11 @@ func (e *Engine) begin(ctx context.Context, cfg *model.Config, from string, by a
 			rs, err := e.store.LoadRuleset()
 			switch {
 			case errors.Is(err, store.ErrNotFound):
-				rs = nft.Fallback(nil, e.defaultPorts)
+				ports := e.fallbackPorts(ctx)
+				if p := storeCfg.System.Management.SSHPort; p != 0 {
+					ports = append(ports, p)
+				}
+				rs = nft.Fallback(nil, ports)
 			case errors.Is(err, store.ErrStaleRuleset):
 				rs, err = nft.RenderWithFeeds(storeCfg, e.FeedEntries(storeCfg))
 				if err != nil {
@@ -827,7 +837,7 @@ func (e *Engine) begin(ctx context.Context, cfg *model.Config, from string, by a
 				rb.cfg = confCfg
 				rb.foreign = true
 			} else {
-				rs, err := e.previousRuleset()
+				rs, err := e.previousRuleset(ctx)
 				if err != nil {
 					return nil, nil, "", rollbackPlan{}, fmt.Errorf("load previous ruleset: %w", err)
 				}
@@ -1069,20 +1079,38 @@ func (e *Engine) Revert(ctx context.Context, by audit.Actor) error {
 	return nil
 }
 
+func (e *Engine) fallbackPorts(ctx context.Context) []uint16 {
+	ports := slices.Clone(e.defaultPorts)
+	r, ok := e.ssh.(sshd.Reader)
+	if !ok {
+		return ports
+	}
+	// Detach from caller cancellation so a shutting-down daemon still reads
+	// sshd's ports before undoRecord loads the fallback.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.sshTimeout)
+	defer cancel()
+	eff := r.Read(rctx)
+	if !eff.Readable {
+		e.log.Warn("could not read sshd ports for fallback ruleset; using defaults", "ports", ports)
+		return ports
+	}
+	return append(ports, eff.Ports...)
+}
+
 // previousRuleset is what going back puts in the kernel: the last
 // confirmed ruleset, or the fallback when nothing has been confirmed.
 // Never an empty table: a router without one is wide open.
-func (e *Engine) previousRuleset() (string, error) {
+func (e *Engine) previousRuleset(ctx context.Context) (string, error) {
 	ruleset, err := e.store.LoadRuleset()
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		return nft.Fallback(nil, e.defaultPorts), nil
+		return nft.Fallback(nil, e.fallbackPorts(ctx)), nil
 	case errors.Is(err, store.ErrStaleRuleset):
 		// A crash split the last save; the configuration is the half to go
 		// back to.
 		cfg, err := e.store.Load()
 		if errors.Is(err, store.ErrNotFound) {
-			return nft.Fallback(nil, e.defaultPorts), nil
+			return nft.Fallback(nil, e.fallbackPorts(ctx)), nil
 		}
 		if err != nil {
 			return "", err
@@ -1403,15 +1431,29 @@ func (e *Engine) Load(ctx context.Context) (LoadResult, error) {
 			}
 		}
 	}
-	err = e.load(ctx, nft.Fallback(cfg, e.defaultPorts))
+	var defaultPorts []uint16
+	var resolved bool
+	// Mirrors nft.Fallback's port check so sshd is not read when cfg names
+	// its own management ports and loads on the first try.
+	if cfg == nil || (cfg.System.Management.WebPort == 0 && cfg.System.Management.SSHPort == 0) {
+		defaultPorts = e.fallbackPorts(ctx)
+		resolved = true
+	}
+	err = e.load(ctx, nft.Fallback(cfg, defaultPorts))
 	if err == nil {
 		return e.loaded(cfg, LoadResult{Source: LoadedFallback, Reason: why}), nil
 	}
 	if cfg != nil {
 		// The fallback takes its ports and zones from the configuration,
-		// and the kernel may refuse what they add. Without one it is fixed
-		// text and the ports every install opens.
-		bare := e.load(ctx, nft.Fallback(nil, e.defaultPorts))
+		// and the kernel may refuse what they add. Without them it is fixed
+		// text with the default ports, sshd's and the configured SSH port.
+		if !resolved {
+			defaultPorts = e.fallbackPorts(ctx)
+		}
+		if p := cfg.System.Management.SSHPort; p != 0 {
+			defaultPorts = append(defaultPorts, p)
+		}
+		bare := e.load(ctx, nft.Fallback(nil, defaultPorts))
 		if bare == nil {
 			e.log.Error("the fallback for the saved configuration did not load; a minimal one did",
 				"saved", why, "fallback", err)

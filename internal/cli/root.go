@@ -31,7 +31,6 @@ import (
 	"ostiole/internal/nft"
 	"ostiole/internal/services"
 	"ostiole/internal/shaping"
-	"ostiole/internal/sshd"
 	"ostiole/internal/store"
 	"ostiole/internal/sysctl"
 	"ostiole/internal/sysstat"
@@ -282,14 +281,14 @@ func (g *globals) engineWith(ownLevel bool) (*engine.Engine, error) {
 	eng.WithAudit(g.audit())
 	eng.WithFeeds(g.feeds())
 	if port := listenPortOf(installedListen()); port != 0 {
-		eng.WithDefaultPorts(port, 22)
+		eng.WithDefaultPorts(port, model.DefaultSSHPort)
 	}
 	if os.Geteuid() == 0 {
 		eng.WithSysctl(sysctl.Proc{})
 		eng.WithTimezone(timezone.System{})
 		eng.WithJournal(journald.System{Run: install.ExecRunner{}})
 		eng.WithLogging(g.loggingApplier(ownLevel))
-		eng.WithSSH(sshd.System{})
+		eng.WithSSH(hostSSHD)
 		// Shaping needs root but not a managed network: a router whose
 		// interfaces are set up by something else can still have its
 		// queues held here.
