@@ -292,14 +292,8 @@ at your own.`,
 			// holds this and the server attaches itself to it.
 			reports := server.NewReports()
 			actions := &cron.Actions{
-				Config: eng.Effective,
-				Saved: func() *model.Config {
-					cfg, err := eng.Store().Load()
-					if err != nil {
-						return nil
-					}
-					return cfg
-				},
+				Config:            eng.Effective,
+				Saved:             eng.Confirmed,
 				Users:             as.Users,
 				AI:                aiStore.Archive,
 				Version:           version.Version,

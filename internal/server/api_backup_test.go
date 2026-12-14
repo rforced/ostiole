@@ -793,3 +793,94 @@ func TestRestoreResponseCannotHoldTheAIKey(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoteBucketUsesConfirmedCopyWhileStoreUnapplied(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	st := store.New(dir)
+	eng := engine.New(st, &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
+	as, err := auth.NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucket := s3test.New(t, "0055abc", "not-a-real-key")
+	var gotEndpoint, gotBucket string
+	var bucketCalls int
+	srv := httptest.NewServer(Handler(Deps{
+		Engine: eng,
+		Auth:   as,
+		Bucket: func(r model.RemoteBackup, hostname string) (*backup.Remote, error) {
+			bucketCalls++
+			gotEndpoint = r.Endpoint
+			gotBucket = r.Bucket
+			return &backup.Remote{
+				S3:       bucket.Client(),
+				Prefix:   r.PrefixOr(),
+				Hostname: backup.SafeHostname(hostname),
+				Keep:     r.Keep,
+				Days:     r.Days,
+			}, nil
+		},
+	}))
+	jar, _ := cookiejar.New(nil)
+	srv.Client().Jar = jar
+	t.Cleanup(srv.Close)
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir)); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup: %d %s", resp.StatusCode, raw)
+	}
+
+	confirmed := starter()
+	confirmed.Backup.Remote = model.RemoteBackup{
+		Enabled:    true,
+		Endpoint:   "https://confirmed.example.com",
+		Bucket:     bucket.Name,
+		KeyID:      "0055abc",
+		Secret:     "not-a-real-key",
+		Passphrase: "correct horse",
+	}
+	if _, err := eng.Apply(t.Context(), confirmed, engine.ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	unapplied := starter()
+	unapplied.Backup.Remote = model.RemoteBackup{
+		Enabled:    true,
+		Endpoint:   "https://unapplied.example.com",
+		Bucket:     "unapplied-bucket",
+		KeyID:      "0055abc",
+		Secret:     "not-a-real-key",
+		Passphrase: "correct horse",
+	}
+	if _, err := st.Save(unapplied, "# init\n", store.Author{Unapplied: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, raw := do(t, srv, http.MethodGet, "/api/v1/config/backup/remote", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list: %d %s", resp.StatusCode, raw)
+	}
+	if gotEndpoint != "https://confirmed.example.com" || gotBucket != bucket.Name {
+		t.Errorf("bucket called with (%q, %q), want confirmed (%q, %q)", gotEndpoint, gotBucket, "https://confirmed.example.com", bucket.Name)
+	}
+
+	// Confirmed off, unapplied on: must not contact the unapplied bucket.
+	off := starter()
+	if _, err := eng.Apply(t.Context(), off, engine.ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Save(unapplied, "# init\n", store.Author{Unapplied: true}); err != nil {
+		t.Fatal(err)
+	}
+	callsBefore := bucketCalls
+	resp, raw = do(t, srv, http.MethodGet, "/api/v1/config/backup/remote", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list while confirmed off: %d %s", resp.StatusCode, raw)
+	}
+	var res remoteCopiesResponse
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Enabled || bucketCalls != callsBefore {
+		t.Errorf("enabled=%v bucketCalls=%d (was %d); want off and no bucket contact", res.Enabled, bucketCalls, callsBefore)
+	}
+}

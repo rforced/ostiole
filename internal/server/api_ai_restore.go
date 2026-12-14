@@ -79,7 +79,7 @@ func (a *api) restoreAISettings(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// remoteBackup reads one copy out of the bucket the saved configuration
+// remoteBackup reads one copy out of the bucket the running configuration
 // names and opens it, with the configured passphrase unless an older copy
 // was locked with another.
 func (a *api) remoteBackup(ctx context.Context, name, passphrase string) ([]byte, error) {

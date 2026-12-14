@@ -15,6 +15,7 @@ import (
 	"ostiole/internal/cron"
 	"ostiole/internal/diff"
 	"ostiole/internal/model"
+	"ostiole/internal/store"
 	"ostiole/internal/version"
 )
 
@@ -155,13 +156,13 @@ type remoteCopiesResponse struct {
 	Copies  []backup.Copy `json:"copies"`
 }
 
-// remoteBucket builds the bucket from the saved configuration, which is
-// the one the cron reads. A draft that has not been applied does not
-// reach anything. A nil bucket means the copies are switched off.
+// remoteBucket builds the bucket from the confirmed configuration, which is
+// the one the cron reads. A draft or unapplied save does not reach anything.
+// A nil bucket means the copies are switched off.
 func (a *api) remoteBucket() (*backup.Remote, model.RemoteBackup, error) {
-	cfg, err := a.engine.Store().Load()
-	if err != nil {
-		return nil, model.RemoteBackup{}, err
+	cfg := a.engine.Confirmed()
+	if cfg == nil {
+		return nil, model.RemoteBackup{}, store.ErrNotFound
 	}
 	settings := cfg.Backup.Remote
 	if !settings.Enabled {
@@ -266,7 +267,7 @@ func (a *api) forgetCopy(key string, all bool) error {
 	return backup.ClearLast(state)
 }
 
-// removeRemote runs a delete against the bucket the saved configuration
+// removeRemote runs a delete against the bucket the confirmed configuration
 // names and says what went. Whatever went is logged, a delete cut short
 // by a refusal included: it cannot be undone.
 func (a *api) removeRemote(w http.ResponseWriter, r *http.Request, action, target string, keys []string, del func(*backup.Remote) (backup.Removed, error)) error {
