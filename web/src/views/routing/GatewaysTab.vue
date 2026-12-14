@@ -239,7 +239,7 @@ function tierSummary(group: GatewayGroup) {
                 </span>
                 <template v-if="g.live.neverAnswered">
                   <div class="mt-1 max-w-48 text-xs whitespace-normal text-ink-muted">
-                    {{ neverHint(g) }}
+                    {{ neverHint(g, g.live) }}
                   </div>
                 </template>
                 <template v-else>

@@ -123,11 +123,17 @@ export function stateOf(s: { online?: boolean; unknown?: boolean; neverAnswered?
 /**
  * What to do about a gateway that never answered.
  * @param g the configured gateway
+ * @param status the live status when known
  */
-export function neverHint(g: { monitor?: string }) {
-  return g.monitor
-    ? 'Check the monitor address, or remove the gateway.'
-    : 'Set a monitor address, or remove the gateway.'
+export function neverHint(g: { monitor?: string }, status?: { lastError?: string } | null) {
+  if (g.monitor) return 'Check the monitor address, or remove the gateway.'
+  if (
+    status?.lastError === 'no gateway address yet' ||
+    status?.lastError === 'gateway address lost'
+  ) {
+    return 'No next hop yet. Check the line or its lease.'
+  }
+  return 'Next hop does not answer ping. Set a monitor address to track it.'
 }
 
 /**

@@ -99,7 +99,9 @@ test('a gateway that never answered says so, until it has a monitor', async ({ p
   await page.goto('/routing')
   const row = gatewayRow(page, 'lte')
   await expect(row.locator('.badge').first()).toHaveText('never answered', { timeout: 15_000 })
-  await expect(row).toContainText('Set a monitor address, or remove the gateway.')
+  await expect(row).toContainText(
+    'Next hop does not answer ping. Set a monitor address to track it.',
+  )
   await page.getByRole('tab', { name: 'Events' }).click()
   const events = card(page, 'Gateway Events')
   await expect(events.getByRole('row').filter({ hasText: 'Never answered' })).toContainText('lte')

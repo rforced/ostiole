@@ -102,7 +102,16 @@ describe('gateways', () => {
     expect(stateOf({ online: true })).toBe('up')
     expect(stateOf({ neverAnswered: true })).toBe('never answered')
     expect(stateOf({})).toBe('down')
-    expect(neverHint({})).toBe('Set a monitor address, or remove the gateway.')
+    expect(neverHint({})).toBe('Next hop does not answer ping. Set a monitor address to track it.')
+    expect(neverHint({}, { lastError: 'timeout' })).toBe(
+      'Next hop does not answer ping. Set a monitor address to track it.',
+    )
+    expect(neverHint({}, { lastError: 'no gateway address yet' })).toBe(
+      'No next hop yet. Check the line or its lease.',
+    )
+    expect(neverHint({}, { lastError: 'gateway address lost' })).toBe(
+      'No next hop yet. Check the line or its lease.',
+    )
     expect(neverHint({ monitor: '192.0.2.53' })).toBe(
       'Check the monitor address, or remove the gateway.',
     )

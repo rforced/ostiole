@@ -78,7 +78,7 @@ const stripOf = (g: GatewayStatus) => props.strips?.find((s) => s.name === g.nam
                 <span v-if="g.lossy?.length" class="badge badge-warn">losing packets</span>
               </span>
               <div v-if="g.neverAnswered" class="mt-1 text-xs text-ink-muted">
-                {{ neverHint({ monitor: stripOf(g)?.monitor }) }}
+                {{ neverHint({ monitor: stripOf(g)?.monitor }, g) }}
               </div>
             </td>
             <td class="num font-mono text-code">
