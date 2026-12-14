@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"ostiole/internal/auth"
 	"ostiole/internal/engine"
@@ -347,5 +349,102 @@ func TestWirelessRadiosSayWhetherEnhancedOpenWorks(t *testing.T) {
 				t.Errorf("enhancedOpen = %v, want %v", got.EnhancedOpen, *tc.want)
 			}
 		})
+	}
+}
+
+func TestWirelessViewsDoNotWaitForInFlightApply(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	st := store.New(dir)
+	if _, err := st.Save(wirelessAPIConfig(), "table inet ostiole {}\n", store.Author{}); err != nil {
+		t.Fatal(err)
+	}
+	runner := newBlockingApplyNFT()
+	eng := engine.New(st, runner, nil, slog.New(slog.DiscardHandler))
+	as, err := auth.NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := wifiCmd{installed: true, active: true}
+	rawPhy, err := os.ReadFile("../wireless/testdata/ax210-phy.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	phy, err := wireless.ParsePhy(string(rawPhy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	phy.Name, phy.Driver = "phy0", "iwlwifi"
+	srv := httptest.NewServer(Handler(Deps{
+		Engine: eng,
+		Auth:   as,
+		Units:  cmd.systemd(),
+		Wireless: &services.Wireless{
+			Dir: dir, Cmd: cmd,
+			List:  func() []string { return []string{"wlp3s0"} },
+			Probe: func(context.Context, string) (*wireless.Phy, error) { return &phy, nil },
+			OWE:   func(context.Context) bool { return true },
+		},
+	}))
+	jar, _ := cookiejar.New(nil)
+	srv.Client().Jar = jar
+	t.Cleanup(srv.Close)
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir)); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup: %d %s", resp.StatusCode, raw)
+	}
+
+	next := model.Starter(model.StarterOptions{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	var applyErr error
+	applyDone := make(chan struct{})
+	go func() {
+		_, applyErr = eng.Apply(context.Background(), next, engine.ApplyOptions{})
+		close(applyDone)
+	}()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(runner.release) }) }
+	defer func() {
+		release()
+		<-applyDone
+	}()
+	select {
+	case <-runner.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("apply did not enter nft.Apply")
+	}
+
+	code, raw, err := getWithTimeout(srv, "/api/v1/wireless/radios", 2*time.Second)
+	if err != nil {
+		t.Fatalf("radios while apply in flight: %v", err)
+	}
+	if code != http.StatusOK {
+		t.Fatalf("radios = %d %s", code, raw)
+	}
+	var radios wirelessRadios
+	if err := json.Unmarshal(raw, &radios); err != nil {
+		t.Fatal(err)
+	}
+	if len(radios.Radios) != 1 || radios.Radios[0].Running == nil {
+		t.Errorf("radios = %+v, want running wlp3s0", radios)
+	}
+
+	code, raw, err = getWithTimeout(srv, "/api/v1/wireless/clients", 2*time.Second)
+	if err != nil {
+		t.Fatalf("clients while apply in flight: %v", err)
+	}
+	if code != http.StatusOK {
+		t.Fatalf("clients = %d %s", code, raw)
+	}
+	var clients []wirelessClient
+	if err := json.Unmarshal(raw, &clients); err != nil {
+		t.Fatal(err)
+	}
+	if len(clients) != 2 {
+		t.Errorf("clients = %+v, want 2 clients", clients)
+	}
+
+	release()
+	<-applyDone
+	if applyErr != nil {
+		t.Fatalf("apply = %v", applyErr)
 	}
 }

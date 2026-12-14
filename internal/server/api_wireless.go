@@ -115,7 +115,7 @@ func (a *api) readRadios(ctx context.Context) wirelessRadios {
 	owe := a.wireless.HasOWE(ctx)
 	out.EnhancedOpen = &owe
 	global, perPhy := a.wireless.Regulatory(ctx)
-	cfg, _ := a.engine.Store().Load()
+	cfg := a.glanceConfig()
 	for _, radio := range a.wireless.Radios() {
 		phy, err := a.wireless.Phy(ctx, radio)
 		if err != nil {
@@ -224,8 +224,7 @@ func (a *api) runningRadio(ctx context.Context, cfg *model.Config, radio string)
 // wirelessClients lists who is connected, over every network of every
 // radio that is running. Nothing running is an empty list.
 func (a *api) wirelessClients(w http.ResponseWriter, r *http.Request) error {
-	cfg, _ := a.engine.Store().Load()
-	writeJSON(w, http.StatusOK, a.readWirelessClients(r.Context(), cfg))
+	writeJSON(w, http.StatusOK, a.readWirelessClients(r.Context(), a.glanceConfig()))
 	return nil
 }
 

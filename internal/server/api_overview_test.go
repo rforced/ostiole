@@ -1638,3 +1638,84 @@ func TestOverviewConfigUnappliedWarningNoticeAndSuppression(t *testing.T) {
 		t.Errorf("report digest did not recognise config-unapplied:\n%s", got)
 	}
 }
+
+func TestOverviewAndServicesFollowEffectiveWhileStoreUnapplied(t *testing.T) {
+	t.Parallel()
+	var eng *engine.Engine
+	control := &controlCalls{fail: map[string]string{}}
+	srv := newTestServerWith(t, func(d *Deps) {
+		eng = d.Engine
+		d.Services = &services.Dnsmasq{}
+		d.Control = control
+		d.Units = showingUnits{
+			fakeUnits: fakeUnits{state: map[string][2]string{
+				services.Unit:        {"inactive", "enabled"},
+				install.NetworkdUnit: {"active", "enabled"},
+			}},
+		}
+	})
+	st := eng.Store()
+
+	confirmed := starter()
+	if _, err := eng.Apply(t.Context(), confirmed, engine.ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unapplied store enables DHCP/DNS and adds an interface that does not exist on the host.
+	unapplied := model.Starter(model.StarterOptions{
+		Hostname:   "from-init",
+		LAN:        "eth1",
+		LANAddress: "192.0.2.1/24",
+		WAN:        "eth0",
+		Services:   true,
+	})
+	unapplied.Interfaces = append(unapplied.Interfaces, model.Interface{
+		Name:    "eth99",
+		Zone:    "lan",
+		Enabled: true,
+		IPv4:    model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.1/24"},
+		IPv6:    model.IPv6{Mode: model.AddrNone},
+	})
+	initRS, err := nft.Render(unapplied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Save(unapplied, initRS, store.Author{Unapplied: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	ov := getOverview(t, srv)
+	if ov.Status.Hostname != confirmed.System.Hostname {
+		t.Errorf("overview hostname = %q, want confirmed %q", ov.Status.Hostname, confirmed.System.Hostname)
+	}
+	if w := warning(ov, "service-down"); w != nil {
+		t.Errorf("overview warned service-down for unapplied service: %+v", w)
+	}
+	if w := warning(ov, "interface-missing"); w != nil && strings.Contains(w.Detail, "eth99") {
+		t.Errorf("overview warned interface-missing for unapplied interface eth99: %+v", w)
+	}
+	if w := warning(ov, "config-unapplied"); w == nil {
+		t.Error("overview missing config-unapplied warning")
+	}
+
+	resp, raw := do(t, srv, http.MethodGet, "/api/v1/system/services", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("services list: %d %s", resp.StatusCode, raw)
+	}
+	var reply ServicesReply
+	if err := json.Unmarshal(raw, &reply); err != nil {
+		t.Fatal(err)
+	}
+	dnsmasq := unitNamed(t, reply.Units, services.Unit)
+	if dnsmasq.Want || len(dnsmasq.Actions) != 0 {
+		t.Errorf("dnsmasq unit = %+v, want Want=false and no actions", dnsmasq)
+	}
+
+	resp, raw = do(t, srv, http.MethodPost, "/api/v1/system/services/"+services.Unit+"/start", nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("start unapplied service = %d %s, want 400", resp.StatusCode, raw)
+	}
+	if calls := control.seen(); len(calls) != 0 {
+		t.Errorf("systemctl called for unapplied service: %q", calls)
+	}
+}

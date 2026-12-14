@@ -15,7 +15,6 @@ import (
 	"ostiole/internal/install"
 	"ostiole/internal/model"
 	"ostiole/internal/services"
-	"ostiole/internal/store"
 )
 
 // Actions on System › Services.
@@ -70,22 +69,27 @@ func (a *api) registerServices(mux *router) {
 }
 
 func (a *api) serviceList(w http.ResponseWriter, r *http.Request) error {
-	units, err := a.serviceUnits(r.Context())
-	if err != nil {
-		return err
-	}
+	units := a.serviceUnits(r.Context(), a.glanceConfig())
 	writeJSON(w, http.StatusOK, ServicesReply{Units: units, Control: a.control != nil})
 	return nil
+}
+
+// glanceConfig reads the running configuration without waiting out an apply.
+func (a *api) glanceConfig() *model.Config {
+	if a.engine == nil {
+		return nil
+	}
+	g := a.engine.Glance()
+	if g.Busy {
+		return g.Saved
+	}
+	return g.Config
 }
 
 // serviceUnits is the dashboard's list without the firewall log, which is
 // no unit, with Ostiole itself first and the PPPoE sessions, which the
 // dashboard has no tile for, before the network.
-func (a *api) serviceUnits(ctx context.Context) ([]ServiceUnit, error) {
-	cfg, err := a.engine.Store().Load()
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return nil, err
-	}
+func (a *api) serviceUnits(ctx context.Context, cfg *model.Config) []ServiceUnit {
 	units := a.readUnits(ctx, cfg)
 	out := []ServiceUnit{{Name: "Ostiole", Unit: install.DaemonUnit, State: stateActive, Want: true}}
 	for _, s := range a.serviceStates(ctx, cfg, units) {
@@ -103,7 +107,7 @@ func (a *api) serviceUnits(ctx context.Context) ([]ServiceUnit, error) {
 		u.Effect = restartEffect(u.Unit)
 		u.Actions = a.unitActions(*u)
 	}
-	return out, nil
+	return out
 }
 
 // pppoeUnits is a row per dialled session.
@@ -280,10 +284,7 @@ func (a *api) serviceAction(action string) func(w http.ResponseWriter, r *http.R
 			return &unavailable{errors.New("this router cannot restart services from here")}
 		}
 		name := r.PathValue("unit")
-		units, err := a.serviceUnits(r.Context())
-		if err != nil {
-			return err
-		}
+		units := a.serviceUnits(r.Context(), a.engine.Effective())
 		i := slices.IndexFunc(units, func(u ServiceUnit) bool { return u.Unit == name })
 		if i < 0 {
 			return &notFound{fmt.Errorf("%q is not a service this router runs", name)}

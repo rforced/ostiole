@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/cookiejar"
@@ -331,5 +332,115 @@ func TestRestartEffectCoversEveryRestartableUnit(t *testing.T) {
 	}
 	if restartEffect(install.NetworkdUnit) != "" {
 		t.Error("the network service has an effect line")
+	}
+}
+
+// blockingApplyNFT pauses its first Apply call while the engine holds its lock.
+type blockingApplyNFT struct {
+	*nfttest.Fake
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newBlockingApplyNFT() *blockingApplyNFT {
+	return &blockingApplyNFT{
+		Fake:    &nfttest.Fake{},
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (b *blockingApplyNFT) Apply(ctx context.Context, rs string) error {
+	b.once.Do(func() {
+		close(b.entered)
+		<-b.release
+	})
+	return b.Fake.Apply(ctx, rs)
+}
+
+func getWithTimeout(srv *httptest.Server, path string, d time.Duration) (int, []byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+path, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set(RequestHeader, RequestHeaderValue)
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, raw, err
+}
+
+func TestServicesListDoesNotWaitForInFlightApply(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	runner := newBlockingApplyNFT()
+	eng := engine.New(store.New(dir), runner, nil, slog.New(slog.DiscardHandler))
+	cfg := model.Starter(model.StarterOptions{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0", Services: true})
+	if _, err := eng.Store().Save(cfg, "", store.Author{}); err != nil {
+		t.Fatal(err)
+	}
+	as, err := auth.NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(Handler(Deps{
+		Engine:   eng,
+		Auth:     as,
+		Services: &services.Dnsmasq{},
+		Units: fakeUnits{state: map[string][2]string{
+			services.Unit:              {"active", "enabled"},
+			"systemd-networkd.service": {"active", "enabled"},
+		}},
+	}))
+	jar, _ := cookiejar.New(nil)
+	srv.Client().Jar = jar
+	t.Cleanup(srv.Close)
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir)); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup: %d %s", resp.StatusCode, raw)
+	}
+
+	var applyErr error
+	applyDone := make(chan struct{})
+	go func() {
+		_, applyErr = eng.Apply(context.Background(), cfg, engine.ApplyOptions{})
+		close(applyDone)
+	}()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(runner.release) }) }
+	defer func() {
+		release()
+		<-applyDone
+	}()
+	select {
+	case <-runner.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("apply did not enter nft.Apply")
+	}
+
+	code, raw, err := getWithTimeout(srv, "/api/v1/system/services", 2*time.Second)
+	if err != nil {
+		t.Fatalf("services list while apply in flight: %v", err)
+	}
+	if code != http.StatusOK {
+		t.Fatalf("services list = %d %s", code, raw)
+	}
+	var got ServicesReply
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if d := unitNamed(t, got.Units, services.Unit); !d.Want {
+		t.Errorf("dnsmasq = %+v, want Want=true", d)
+	}
+
+	release()
+	<-applyDone
+	if applyErr != nil {
+		t.Fatalf("apply = %v", applyErr)
 	}
 }

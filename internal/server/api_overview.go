@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
@@ -26,7 +25,6 @@ import (
 	"ostiole/internal/nft"
 	"ostiole/internal/notify"
 	"ostiole/internal/services"
-	"ostiole/internal/store"
 	"ostiole/internal/traffic"
 	"ostiole/internal/tspkg"
 )
@@ -267,10 +265,7 @@ func (a *api) overview(w http.ResponseWriter, r *http.Request) error {
 		ov.Gateways = a.gateways.Statuses()
 	}
 
-	cfg, err := a.engine.Store().Load()
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return err
-	}
+	cfg := a.engine.Effective()
 	if cfg != nil {
 		ov.Status.Hostname = cfg.System.Hostname
 		ov.Status.Zones = len(cfg.Zones)
