@@ -780,6 +780,38 @@ func carryOverMaskedManagers(ctx context.Context, sc install.Systemctl, current,
 	return out
 }
 
+// saveTakeoverRecord writes the takeover record while carrying over packages
+// and still-masked managers from any earlier record.
+func saveTakeoverRecord(ctx context.Context, sc install.Systemctl, configDir string, managers, remove []string) error {
+	rec := install.TakeoverRecord{Managers: managers, At: time.Now(), Remove: remove}
+	if prev, err := install.LoadTakeoverRecord(configDir); err == nil && prev != nil {
+		if len(rec.Remove) == 0 {
+			rec.Remove = prev.Remove
+		}
+		rec.Managers = carryOverMaskedManagers(ctx, sc, rec.Managers, prev.Managers)
+	}
+	return install.SaveTakeoverRecord(configDir, rec)
+}
+
+// ifupNeedsManualConfirm reports whether rec includes networking without an
+// automatic revert, so package removal must wait for an explicit --confirm.
+func ifupNeedsManualConfirm(rec *install.TakeoverRecord) bool {
+	return rec != nil && slices.Contains(rec.Managers, install.IfupManager) && !install.IfupdownCanAutoRevert()
+}
+
+// holdIfupRemoval keeps rec.Remove pending until --confirm when networking has
+// no automatic revert, so a manual revert stays possible.
+func holdIfupRemoval(out io.Writer, rec *install.TakeoverRecord) bool {
+	if !ifupNeedsManualConfirm(rec) {
+		return false
+	}
+	if len(rec.Remove) > 0 {
+		fmt.Fprintf(out, "%s stays until `ostiole takeover --network --confirm` runs (%s)\n",
+			strings.Join(rec.Remove, " "), confirmNoTimerReason())
+	}
+	return true
+}
+
 func checkTakeoverClear(ctx context.Context, sc install.Systemctl) error {
 	if install.RevertRunning(ctx, sc) {
 		return errors.New("a revert is under way; wait for it to end, then run `ostiole takeover --network` again")
@@ -885,10 +917,12 @@ func networkTakeover(cmd *cobra.Command, g *globals, o networkTakeoverOptions) e
 		}
 		return nil
 	}
-	if !o.dryRun {
-		if err := checkTakeoverClear(ctx, sc); err != nil {
-			return err
+	if err := checkTakeoverClear(ctx, sc); err != nil {
+		if o.dryRun {
+			fmt.Fprintf(out, "would be refused: %v\n", err)
+			return nil
 		}
+		return err
 	}
 
 	cfg, err := seedOrStored(g)
@@ -946,6 +980,10 @@ func networkTakeover(cmd *cobra.Command, g *globals, o networkTakeoverOptions) e
 	}
 
 	managers := install.NetworkTakeoverTargets(ctx, sc)
+	carried := managers
+	if prev, err := install.LoadTakeoverRecord(g.configDir); err == nil && prev != nil {
+		carried = carryOverMaskedManagers(ctx, sc, managers, prev.Managers)
+	}
 	window := takeoverRevertWindow(o.window, managers)
 	ifupFailed := slices.Contains(managers, install.IfupManager) &&
 		install.ActiveState(ctx, sc, install.UnitName(install.IfupManager)) == "failed"
@@ -967,6 +1005,8 @@ func networkTakeover(cmd *cobra.Command, g *globals, o networkTakeoverOptions) e
 		if slices.Contains(managers, install.IfupManager) && !install.IfupdownCanAutoRevert() {
 			fmt.Fprintf(out, "  - note: the timer will not restore networking (%s)\n", noTimerReason(managers))
 		}
+	case o.window > 0 && len(managers) == 0 && restoresAddressing(carried):
+		fmt.Fprintln(out, "  - no revert timer is armed: systemd-networkd already owns the network")
 	case o.window > 0:
 		fmt.Fprintf(out, "  - no revert timer is armed: %s\n", noTimerReason(managers))
 	}
@@ -1016,16 +1056,7 @@ func networkTakeover(cmd *cobra.Command, g *globals, o networkTakeoverOptions) e
 		if _, err := install.DisableCloudInitNetwork(slog.Default()); err != nil {
 			return err
 		}
-		rec := install.TakeoverRecord{Managers: managers, At: time.Now(), Remove: o.removeOnConfirm}
-		// Keep packages and still-masked managers from an earlier takeover
-		// so re-running takeover does not drop them from the record.
-		if prev, err := install.LoadTakeoverRecord(g.configDir); err == nil && prev != nil {
-			if len(rec.Remove) == 0 {
-				rec.Remove = prev.Remove
-			}
-			rec.Managers = carryOverMaskedManagers(ctx, sc, rec.Managers, prev.Managers)
-		}
-		if err := install.SaveTakeoverRecord(g.configDir, rec); err != nil {
+		if err := saveTakeoverRecord(ctx, sc, g.configDir, managers, o.removeOnConfirm); err != nil {
 			return err
 		}
 		if ifupFailed {
@@ -1109,6 +1140,9 @@ func installHandover(cmd *cobra.Command, g *globals, remove []string) error {
 			return nil
 		}
 		fmt.Fprintln(out, "systemd-networkd already has this router's addresses")
+		if holdIfupRemoval(out, rec) {
+			return nil
+		}
 		return finishHandover(ctx, g, out)
 	}
 	before, err := network.Discover()
@@ -1161,9 +1195,7 @@ func settleInstallHandover(ctx context.Context, g *globals, out io.Writer, kept 
 			}
 			fmt.Fprintln(out, "addresses kept, systemd-networkd in charge")
 			fmt.Fprintf(out, "no revert timer was armed: %s\n", noTimerReason(rec.Managers))
-			if len(rec.Remove) > 0 {
-				fmt.Fprintf(out, "%s stays until `ostiole takeover --network --confirm` runs\n", strings.Join(rec.Remove, " "))
-			}
+			holdIfupRemoval(out, rec)
 			return nil
 		}
 		if len(missing) > 0 {
@@ -1227,6 +1259,13 @@ func keepHandover(ctx context.Context, g *globals, out io.Writer) error {
 		return nil
 	}
 	fmt.Fprintln(out, "addresses kept, systemd-networkd in charge")
+	rec, err := install.LoadTakeoverRecord(g.configDir)
+	if err != nil {
+		return err
+	}
+	if holdIfupRemoval(out, rec) {
+		return nil
+	}
 	return finishHandover(ctx, g, out)
 }
 
@@ -1279,7 +1318,7 @@ func confirmHandover(cmd *cobra.Command, g *globals) error {
 			}
 			fmt.Fprintf(out, "systemd-networkd does not have the network, so %s stays\n", strings.Join(rec.Remove, " "))
 			return nil
-		case !restoresAddressing(install.AutoRevertible(rec.Managers)):
+		case ifupNeedsManualConfirm(rec):
 			fmt.Fprintf(out, "no revert timer was armed (%s); systemd-networkd holds the network, so the handover is kept\n", confirmNoTimerReason())
 		default:
 			fmt.Fprintln(out, "no revert timer was armed (a reboot or a stop dropped it); systemd-networkd holds the network, so the handover is kept")

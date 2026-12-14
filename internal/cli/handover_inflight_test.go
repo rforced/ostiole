@@ -745,6 +745,7 @@ func TestForegroundRevertCaseBCancelsTimerAndPrintsCommand(t *testing.T) {
 		"systemd-run --unit=ifupdown-restore",
 		"dev dum0",
 		"restart-hotplug",
+		"systemctl start ifup@vc.service",
 		"cockpit.socket stays masked",
 	} {
 		if !strings.Contains(text, want) {
@@ -788,5 +789,123 @@ func TestForegroundRevertCaseCAlreadyRestoredMessage(t *testing.T) {
 	}
 	if strings.Contains(text, "reverted:") || strings.Contains(text, "systemd-networkd stopped") {
 		t.Errorf("output = %q, must not say networking was reverted", text)
+	}
+}
+
+func TestSaveTakeoverRecordCarriesOverMaskedManagers(t *testing.T) {
+	savedUnits := install.SystemUnitDirs
+	t.Cleanup(func() { install.SystemUnitDirs = savedUnits })
+
+	vendorDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(vendorDir, "networking.service"), []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	install.SystemUnitDirs = []string{vendorDir}
+
+	cfgDir := t.TempDir()
+	initial := install.TakeoverRecord{
+		Managers: []string{install.IfupManager},
+		Remove:   []string{"ifupdown"},
+	}
+	if err := install.SaveTakeoverRecord(cfgDir, initial); err != nil {
+		t.Fatal(err)
+	}
+	sc := ifupSystemctl{
+		enabled: map[string]string{"networking.service": "masked"},
+	}
+	if err := saveTakeoverRecord(t.Context(), sc, cfgDir, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := install.LoadTakeoverRecord(cfgDir)
+	if err != nil || got == nil {
+		t.Fatalf("LoadTakeoverRecord = %+v, %v", got, err)
+	}
+	if !slices.Equal(got.Managers, []string{install.IfupManager}) || !slices.Equal(got.Remove, []string{"ifupdown"}) {
+		t.Errorf("saved record = %+v, want networking and ifupdown preserved", got)
+	}
+}
+
+func TestInstallRerunAndMixedRecordKeepRemovePendingForIfupdown(t *testing.T) {
+	savedState, savedDir := install.IfupStateFile, install.Ifupdown2Dir
+	t.Cleanup(func() {
+		install.IfupStateFile = savedState
+		install.Ifupdown2Dir = savedDir
+	})
+
+	install.IfupStateFile = filepath.Join(t.TempDir(), "missing-ifstate")
+	install.Ifupdown2Dir = t.TempDir()
+
+	t.Run("install rerun keeps Remove pending until confirm", func(t *testing.T) {
+		w := &handoverWorld{active: map[string]bool{install.NetworkdUnit: true}}
+		g := handoverRouter(t, w)
+		rec := install.TakeoverRecord{Managers: []string{install.IfupManager}, Remove: []string{"ifupdown2"}}
+		if err := install.SaveTakeoverRecord(g.configDir, rec); err != nil {
+			t.Fatal(err)
+		}
+		cmd, out := handoverCmd()
+		if err := installHandover(cmd, g, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(w.started) != 0 {
+			t.Errorf("install rerun started finish without confirm: %v", w.started)
+		}
+		if !strings.Contains(out.String(), "ifupdown2 stays until `ostiole takeover --network --confirm` runs") {
+			t.Errorf("output = %q", out.String())
+		}
+		if gotRec, _ := install.LoadTakeoverRecord(g.configDir); gotRec == nil || !slices.Equal(gotRec.Remove, []string{"ifupdown2"}) {
+			t.Errorf("record = %+v, want Remove kept pending", gotRec)
+		}
+	})
+
+	t.Run("mixed record through keepHandover keeps Remove pending until confirm", func(t *testing.T) {
+		w := &handoverWorld{active: map[string]bool{install.NetworkdUnit: true, revertTimer: true}}
+		g := handoverRouter(t, w)
+		rec := install.TakeoverRecord{
+			Managers: []string{"NetworkManager", install.IfupManager},
+			Remove:   []string{"network-manager", "ifupdown2"},
+		}
+		if err := install.SaveTakeoverRecord(g.configDir, rec); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := keepHandover(t.Context(), g, &out); err != nil {
+			t.Fatal(err)
+		}
+		if w.active[revertTimer] {
+			t.Error("keepHandover did not disarm the revert timer")
+		}
+		if len(w.started) != 0 {
+			t.Errorf("keepHandover started finish without confirm: %v", w.started)
+		}
+		if !strings.Contains(out.String(), "network-manager ifupdown2 stays until `ostiole takeover --network --confirm` runs") {
+			t.Errorf("output = %q", out.String())
+		}
+		if gotRec, _ := install.LoadTakeoverRecord(g.configDir); gotRec == nil || !slices.Equal(gotRec.Remove, []string{"network-manager", "ifupdown2"}) {
+			t.Errorf("record = %+v, want Remove kept pending", gotRec)
+		}
+	})
+}
+
+func TestTakeoverDryRunReportsPendingHandoverRefusal(t *testing.T) {
+	savedSC, savedRun := handoverSystemctl, handoverRunner
+	t.Cleanup(func() {
+		handoverSystemctl = savedSC
+		handoverRunner = savedRun
+	})
+
+	w := &handoverWorld{active: map[string]bool{install.NetworkdUnit: true, revertTimer: true}}
+	handoverSystemctl = worldSystemctl{w}
+	handoverRunner = worldRunner{w}
+
+	cmd, out := handoverCmd()
+	if err := networkTakeover(cmd, &globals{configDir: t.TempDir()}, networkTakeoverOptions{dryRun: true}); err != nil {
+		t.Fatalf("dry-run returned error: %v", err)
+	}
+	text := out.String()
+	if !strings.Contains(text, "would be refused:") || !strings.Contains(text, "waiting to be confirmed") {
+		t.Errorf("output = %q, want refusal notice", text)
+	}
+	if !w.active[revertTimer] || len(w.started) != 0 {
+		t.Errorf("dry-run changed state: timer=%v started=%v", w.active[revertTimer], w.started)
 	}
 }

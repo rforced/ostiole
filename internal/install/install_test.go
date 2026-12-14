@@ -1397,8 +1397,8 @@ func TestIfupdownInterfacesParser(t *testing.T) {
 				"  address 192.0.2.10/24\n",
 		})
 		cfg := readIfupInterfaces(p)
-		if cfg.uncertain || !cfg.hasOther {
-			t.Errorf("cfg = %+v, want uncertain=false hasOther=true", cfg)
+		if cfg.uncertain {
+			t.Errorf("cfg = %+v, want uncertain=false", cfg)
 		}
 		wantUp := []string{"dum0", "dum1", "wan0", "vc", "lan0"}
 		if !slices.Equal(cfg.up, wantUp) {
@@ -1410,13 +1410,13 @@ func TestIfupdownInterfacesParser(t *testing.T) {
 		}
 	})
 
-	t.Run("iface-only and other allow classes count as links without entering flush list", func(t *testing.T) {
+	t.Run("iface-only and other allow classes do not count as links", func(t *testing.T) {
 		p := tempIfupInterfaces(t, map[string]string{
 			"interfaces": "allow-ovs br0\niface opt0 inet manual\n",
 		})
 		cfg := readIfupInterfaces(p)
-		if !cfg.hasLinks() || !cfg.hasOther || len(cfg.up) != 0 || cfg.uncertain {
-			t.Errorf("cfg = %+v, want hasLinks=true hasOther=true up=[] uncertain=false", cfg)
+		if cfg.hasLinks() || len(cfg.up) != 0 || cfg.uncertain {
+			t.Errorf("cfg = %+v, want hasLinks=false up=[] uncertain=false", cfg)
 		}
 	})
 
@@ -1442,11 +1442,14 @@ func TestIfupdownInterfacesParser(t *testing.T) {
 		}
 	})
 
-	t.Run("shell expansions in source and source-dir paths mark uncertain", func(t *testing.T) {
+	t.Run("shell expansions quotes and escapes in source and source-dir paths mark uncertain", func(t *testing.T) {
 		for _, line := range []string{
 			"source $IFUP_DIR/lan\n",
 			"source-dir ~/ifaces.d\n",
 			"source interfaces.d/{a,b}\n",
+			"source \"/etc/network/a b\"\n",
+			"source 'interfaces.d/lan'\n",
+			"source /etc/net\\ work/x\n",
 		} {
 			p := tempIfupInterfaces(t, map[string]string{"interfaces": line})
 			cfg := readIfupInterfaces(p)
@@ -1553,7 +1556,7 @@ func TestNetworkTakeoverTargetsIfupdown(t *testing.T) {
 		}
 	})
 
-	t.Run("skips networking and wait-online when interfaces is lo-only or missing", func(t *testing.T) {
+	t.Run("skips networking and wait-online when interfaces is lo-only iface-only or missing", func(t *testing.T) {
 		sc := &fakeSystemctl{
 			enabled: map[string]string{
 				"networking.service":           "enabled",
@@ -1566,6 +1569,12 @@ func TestNetworkTakeoverTargetsIfupdown(t *testing.T) {
 		})
 		if got := NetworkTakeoverTargets(t.Context(), sc); len(got) != 0 {
 			t.Errorf("lo-only targets = %v, want empty", got)
+		}
+		tempIfupInterfaces(t, map[string]string{
+			"interfaces": "allow-ovs br0\niface opt0 inet manual\n",
+		})
+		if got := NetworkTakeoverTargets(t.Context(), sc); len(got) != 0 {
+			t.Errorf("iface-only targets = %v, want empty", got)
 		}
 		tempIfupInterfaces(t, nil)
 		if got := NetworkTakeoverTargets(t.Context(), sc); len(got) != 0 {
@@ -1717,16 +1726,23 @@ func TestIfupdownAutoRevertibleAndManualCommand(t *testing.T) {
 			"systemctl unmask networking.service ifup@.service ifupdown-wait-online.service",
 			"mkdir -p /run/network && touch /run/network/restart-hotplug",
 			"systemctl enable --now networking.service",
+			"systemctl start ifup@dum1.service",
+			"systemctl start ifup@vc.service",
 			"systemctl enable ifupdown-wait-online.service",
 		} {
 			if !strings.Contains(cmd, want) {
 				t.Errorf("cmd = %q, missing %q", cmd, want)
 			}
 		}
-		if strings.Index(cmd, "restart-hotplug") > strings.Index(cmd, "systemctl enable --now networking.service") {
+		enableIdx := strings.Index(cmd, "systemctl enable --now networking.service")
+		if strings.Index(cmd, "restart-hotplug") > enableIdx {
 			t.Errorf("restart-hotplug must come before enable --now networking.service: %q", cmd)
 		}
-		for _, forbidden := range []string{"ifup -a --allow=hotplug", "eth[0-3]", "dev lo", "dev br0", "dev opt0"} {
+		if strings.Index(cmd, "systemctl start ifup@dum1.service") < enableIdx ||
+			strings.Index(cmd, "systemctl start ifup@vc.service") < enableIdx {
+			t.Errorf("ifup@ starts must come after enable --now networking.service: %q", cmd)
+		}
+		for _, forbidden := range []string{"ifup -a --allow=hotplug", "eth[0-3]", "dev lo", "dev br0", "dev opt0", "ifup@dum0.service"} {
 			if strings.Contains(cmd, forbidden) {
 				t.Errorf("cmd unexpectedly contained %q: %q", forbidden, cmd)
 			}
@@ -1737,12 +1753,12 @@ func TestIfupdownAutoRevertibleAndManualCommand(t *testing.T) {
 		}
 	})
 
-	t.Run("manual command omits hotplug marker for static-only and ifupdown2", func(t *testing.T) {
+	t.Run("manual command omits hotplug steps for static-only and ifupdown2", func(t *testing.T) {
 		tempIfupdown2Dir(t, false)
 		tempIfupInterfaces(t, map[string]string{
 			"interfaces": "auto dum0\niface dum0 inet static\n",
 		})
-		if cmd := IfupdownManualRevertCommand([]string{IfupManager}); strings.Contains(cmd, "restart-hotplug") || strings.Contains(cmd, "ifup -a --allow=hotplug") {
+		if cmd := IfupdownManualRevertCommand([]string{IfupManager}); strings.Contains(cmd, "restart-hotplug") || strings.Contains(cmd, "systemctl start ifup@") {
 			t.Errorf("static-only cmd included hotplug step: %q", cmd)
 		}
 
@@ -1750,17 +1766,40 @@ func TestIfupdownAutoRevertibleAndManualCommand(t *testing.T) {
 		tempIfupInterfaces(t, map[string]string{
 			"interfaces": "allow-hotplug dum1\n",
 		})
-		if cmd := IfupdownManualRevertCommand([]string{IfupManager}); strings.Contains(cmd, "restart-hotplug") || strings.Contains(cmd, "ifup -a --allow=hotplug") {
+		if cmd := IfupdownManualRevertCommand([]string{IfupManager}); strings.Contains(cmd, "restart-hotplug") || strings.Contains(cmd, "systemctl start ifup@") {
 			t.Errorf("ifupdown2 cmd included hotplug step: %q", cmd)
 		}
 	})
 
-	t.Run("manual notice falls back when no interface names are readable", func(t *testing.T) {
+	t.Run("manual notice prints plain steps with no runnable command when no names are known", func(t *testing.T) {
 		tempIfupdown2Dir(t, false)
-		tempIfupInterfaces(t, nil)
+		tempIfupInterfaces(t, map[string]string{
+			"interfaces": "mapping eth*\n",
+		})
+		if cmd := IfupdownManualRevertCommand([]string{IfupManager}); cmd != "" {
+			t.Errorf("cmd = %q, want empty when no interface names are known", cmd)
+		}
 		notice := IfupdownManualRevertNotice([]string{IfupManager})
-		if !strings.Contains(notice, "dev IFACE") || strings.Contains(notice, "<iface>") || !strings.Contains(notice, "could not read interface names") {
-			t.Errorf("notice = %q, want IFACE fallback template", notice)
+		if strings.Contains(notice, "systemd-run") {
+			t.Errorf("notice printed runnable systemd-run without interface names: %q", notice)
+		}
+		for _, want := range []string{
+			"could not read interface names",
+			"drops your session",
+			"systemctl disable --now systemd-networkd.socket systemd-networkd.service",
+			"ip addr flush dev IFACE scope global",
+			"systemctl enable --now networking.service",
+			"systemctl start ifup@IFACE.service",
+		} {
+			if !strings.Contains(notice, want) {
+				t.Errorf("notice = %q, missing %q", notice, want)
+			}
+		}
+
+		tempIfupdown2Dir(t, true)
+		notice2 := IfupdownManualRevertNotice([]string{IfupManager})
+		if strings.Contains(notice2, "systemd-run") || strings.Contains(notice2, "restart-hotplug") || strings.Contains(notice2, "ifup@IFACE") {
+			t.Errorf("ifupdown2 plain notice = %q", notice2)
 		}
 	})
 }

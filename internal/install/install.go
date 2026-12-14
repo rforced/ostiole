@@ -1104,12 +1104,11 @@ var Ifupdown2Dir = "/usr/share/ifupdown2"
 type ifupConfig struct {
 	up        []string
 	hotplug   []string
-	hasOther  bool
 	uncertain bool
 }
 
 func (c ifupConfig) hasLinks() bool {
-	return len(c.up) > 0 || c.hasOther || c.uncertain
+	return len(c.up) > 0 || c.uncertain
 }
 
 func (c *ifupConfig) addUp(tok string, hotplug bool) {
@@ -1129,20 +1128,8 @@ func (c *ifupConfig) addUp(tok string, hotplug bool) {
 	}
 }
 
-func (c *ifupConfig) addOther(tok string) {
-	base, _, _ := strings.Cut(tok, ":")
-	if base == "lo" {
-		return
-	}
-	if !isSafeIfaceName(base) {
-		c.uncertain = true
-		return
-	}
-	c.hasOther = true
-}
-
 func hasShellExpand(s string) bool {
-	return strings.ContainsAny(s, "$~{`")
+	return strings.ContainsAny(s, "$~{`\"'\\")
 }
 
 func isSafeIfaceName(name string) bool {
@@ -1240,14 +1227,6 @@ func parseIfupFile(path string, depth int, visited map[string]bool, cfg *ifupCon
 		case kw == "allow-hotplug":
 			for _, tok := range fields[1:] {
 				cfg.addUp(tok, true)
-			}
-		case strings.HasPrefix(kw, "allow-"):
-			for _, tok := range fields[1:] {
-				cfg.addOther(tok)
-			}
-		case kw == "iface":
-			if len(fields) >= 2 {
-				cfg.addOther(fields[1])
 			}
 		case kw == "mapping":
 			for _, tok := range fields[1:] {
@@ -1421,21 +1400,18 @@ func splitManualRevert(ctx context.Context, sc Systemctl, managers []string) (au
 }
 
 func ifupdownManualRevertCommand(cfg ifupConfig, manual []string) string {
+	if len(cfg.up) == 0 {
+		return ""
+	}
 	hasWaitOnline := slices.Contains(manual, ifupWaitOnline)
+	ifup2 := IsIfupdown2()
 	steps := []string{
 		"systemctl disable --now " + NetworkdSocket + " " + NetworkdUnit,
 	}
-	if len(cfg.up) > 0 {
-		for _, iface := range cfg.up {
-			steps = append(steps,
-				"ip addr flush dev "+iface+" scope global",
-				"ip -4 route flush dev "+iface,
-			)
-		}
-	} else {
+	for _, iface := range cfg.up {
 		steps = append(steps,
-			"ip addr flush dev IFACE scope global",
-			"ip -4 route flush dev IFACE",
+			"ip addr flush dev "+iface+" scope global",
+			"ip -4 route flush dev "+iface,
 		)
 	}
 	unmask := "systemctl unmask " + UnitName(IfupManager) + " " + ifupTemplate
@@ -1446,34 +1422,70 @@ func ifupdownManualRevertCommand(cfg ifupConfig, manual []string) string {
 	// Running ifup --allow=hotplug inside systemd-run's transient unit leaves
 	// dhcpcd in that unit's cgroup, where systemd kills it when sh exits.
 	// Touching restart-hotplug lets networking.service's second ExecStart
-	// raise hotplug links inside its own cgroup.
-	if len(cfg.hotplug) > 0 && !IsIfupdown2() {
+	// raise hotplug links inside its own cgroup; starting ifup@<iface> after
+	// enable --now still raises them if one auto stanza fails.
+	if len(cfg.hotplug) > 0 && !ifup2 {
 		steps = append(steps, "mkdir -p /run/network && touch /run/network/restart-hotplug")
 	}
 	steps = append(steps, "systemctl enable --now "+UnitName(IfupManager))
+	if !ifup2 {
+		for _, iface := range cfg.hotplug {
+			steps = append(steps, "systemctl start ifup@"+iface+".service")
+		}
+	}
 	if hasWaitOnline {
 		steps = append(steps, "systemctl enable "+UnitName(ifupWaitOnline))
 	}
 	return "systemd-run --unit=ifupdown-restore --collect /bin/sh -c '" + strings.Join(steps, "; ") + "'"
 }
 
+func ifupdownManualRevertSteps(manual []string) string {
+	hasWaitOnline := slices.Contains(manual, ifupWaitOnline)
+	ifup2 := IsIfupdown2()
+	unmask := "systemctl unmask " + UnitName(IfupManager) + " " + ifupTemplate
+	if hasWaitOnline {
+		unmask += " " + UnitName(ifupWaitOnline)
+	}
+	var b strings.Builder
+	b.WriteString("could not read interface names from " + IfupInterfacesFile + "; inspect it and run these steps from the local console:\n")
+	b.WriteString("warning: running these over SSH drops your session at the flush and the remaining steps will not run\n")
+	b.WriteString("  systemctl disable --now " + NetworkdSocket + " " + NetworkdUnit + "\n")
+	b.WriteString("  # for each auto or allow-hotplug interface (never lo):\n")
+	b.WriteString("  ip addr flush dev IFACE scope global\n")
+	b.WriteString("  ip -4 route flush dev IFACE\n")
+	b.WriteString("  " + unmask + "\n")
+	if !ifup2 {
+		b.WriteString("  mkdir -p /run/network && touch /run/network/restart-hotplug\n")
+	}
+	b.WriteString("  systemctl enable --now " + UnitName(IfupManager) + "\n")
+	if !ifup2 {
+		b.WriteString("  # for each allow-hotplug interface:\n")
+		b.WriteString("  systemctl start ifup@IFACE.service\n")
+	}
+	if hasWaitOnline {
+		b.WriteString("  systemctl enable " + UnitName(ifupWaitOnline) + "\n")
+	}
+	return b.String()
+}
+
 // IfupdownManualRevertCommand returns one detached systemd-run command that
 // stops systemd-networkd, flushes ifupdown's links, and restores
-// networking.service.
+// networking.service, or "" when no interface names could be parsed.
 func IfupdownManualRevertCommand(manual []string) string {
 	return ifupdownManualRevertCommand(readIfupInterfaces(IfupInterfacesFile), manual)
 }
 
 // IfupdownManualRevertNotice formats the warning and detached command for
-// restoring ifupdown by hand.
+// restoring ifupdown by hand, or plain console steps when no interface names
+// could be parsed.
 func IfupdownManualRevertNotice(manual []string) string {
 	cfg := readIfupInterfaces(IfupInterfacesFile)
 	cmd := ifupdownManualRevertCommand(cfg, manual)
+	if cmd == "" {
+		return ifupdownManualRevertSteps(manual)
+	}
 	var b strings.Builder
-	switch {
-	case len(cfg.up) == 0:
-		b.WriteString("could not read interface names from " + IfupInterfacesFile + "; replace IFACE with each configured link (never lo) before running:\n")
-	case cfg.uncertain:
+	if cfg.uncertain {
 		b.WriteString("note: some entries in " + IfupInterfacesFile + " could not be parsed; check that every link is listed before running\n")
 	}
 	b.WriteString("warning: this command drops your SSH session briefly while interfaces are flushed and reconfigured; systemd-run keeps it running to completion\n")
@@ -1745,8 +1757,13 @@ func hasUnitFile(unit string) bool {
 func NetworkRevert(ctx context.Context, sc Systemctl, routes RouteSweeper, managers []string, log *slog.Logger) error {
 	auto, manual, ifupRestored := splitManualRevert(ctx, sc, Restorable(ctx, sc, managers))
 	if len(manual) > 0 {
-		log.Warn("networking.service cannot be reverted automatically; run this detached command to restore it",
-			"managers", manual, "command", IfupdownManualRevertCommand(manual))
+		if cmd := IfupdownManualRevertCommand(manual); cmd != "" {
+			log.Warn("networking.service cannot be reverted automatically; run this detached command to restore it",
+				"managers", manual, "command", cmd)
+		} else {
+			log.Warn("networking.service cannot be reverted automatically; inspect "+IfupInterfacesFile+" and restore it from the console",
+				"managers", manual)
+		}
 	}
 	if !slices.ContainsFunc(auto, IsAddressingManager) {
 		if len(manual) == 0 {
