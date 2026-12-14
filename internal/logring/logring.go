@@ -83,7 +83,8 @@ type Ring[T any, P Entry[T]] struct {
 	size int
 	keep time.Duration
 	slots[T]
-	seq uint64
+	seq     uint64
+	cleared bool
 
 	subs    map[chan T]struct{}
 	dropped uint64
@@ -283,8 +284,11 @@ func (r *Ring[T, P]) Restore(entries []T, newest uint64) error {
 	return err
 }
 
-// errTaken is why a ring that has taken an entry is not restored.
-var errTaken = errors.New("the log has taken entries already")
+// errTaken and errCleared are why a ring is not restored.
+var (
+	errTaken   = errors.New("the log has taken entries already")
+	errCleared = errors.New("the log was cleared while its files were read back")
+)
 
 // Restorer fills a ring as its files are read back, oldest first, in
 // places of its own that the ring takes over when it is done, so a big log
@@ -326,7 +330,7 @@ func (s *Restorer[T, P]) Push(e T) {
 // Done hands the ring what was pushed, keeping what its size and age
 // allow, and says how many entries it holds. Numbering goes on after the
 // higher of the last number pushed and newest. It refuses once an entry
-// has been added.
+// has been added or the ring has been cleared.
 func (s *Restorer[T, P]) Done(newest uint64) (int, error) {
 	r := s.r
 	r.mu.Lock()
@@ -335,6 +339,9 @@ func (s *Restorer[T, P]) Done(newest uint64) (int, error) {
 		return 0, errTaken
 	}
 	r.seq = max(newest, s.last)
+	if r.cleared {
+		return 0, errCleared
+	}
 	if s.n > 0 {
 		r.slots, s.slots = s.slots, slots[T]{}
 		r.fit()
@@ -349,6 +356,7 @@ func (r *Ring[T, P]) Clear() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.ring, r.start, r.n = nil, 0, 0
+	r.cleared = true
 }
 
 // Subscribe returns a channel of new entries and a cancel function.

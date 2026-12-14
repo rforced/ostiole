@@ -361,3 +361,50 @@ func TestBetweenSaysWhenALogWasCleared(t *testing.T) {
 		t.Error("a count from after the Clear is short")
 	}
 }
+
+func TestRestorerRefusesAfterClearOrEmpty(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+
+	before := New()
+	before.Clear()
+	rs, err := before.Restorer(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs.Push(Entry{Seq: 5, Logged: now, Event: event("old", now)})
+	if n, err := rs.Done(5); err == nil || n != 0 {
+		t.Errorf("done after a Clear before the start: %d, %v", n, err)
+	}
+	if got := before.Recent(0); len(got) != 0 || before.Newest() != 5 {
+		t.Errorf("log holds %v, newest %d after a Clear before the start, want none and 5", got, before.Newest())
+	}
+
+	duringClear := New()
+	rs, err = duringClear.Restorer(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs.Push(Entry{Seq: 5, Logged: now, Event: event("old", now)})
+	duringClear.Clear()
+	if n, err := rs.Done(5); err == nil || n != 0 {
+		t.Errorf("done after Clear: %d, %v", n, err)
+	}
+	if got := duringClear.Recent(0); len(got) != 0 {
+		t.Errorf("log holds %v after Clear", got)
+	}
+
+	duringEmpty := New()
+	rs, err = duringEmpty.Restorer(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs.Push(Entry{Seq: 5, Logged: now, Event: event("old", now)})
+	duringEmpty.Empty()
+	if n, err := rs.Done(5); err == nil || n != 0 {
+		t.Errorf("done after Empty: %d, %v", n, err)
+	}
+	if got := duringEmpty.Recent(0); len(got) != 0 {
+		t.Errorf("log holds %v after Empty", got)
+	}
+}

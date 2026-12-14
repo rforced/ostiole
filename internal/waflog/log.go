@@ -40,10 +40,11 @@ type Log struct {
 	keep time.Duration
 	// ring holds the entries in the order they were logged from start. It
 	// grows towards size as events arrive rather than being allocated whole.
-	ring  []Entry
-	start int
-	n     int
-	seq   uint64
+	ring    []Entry
+	start   int
+	n       int
+	seq     uint64
+	cleared bool
 
 	subs    map[chan Entry]struct{}
 	dropped uint64
@@ -208,7 +209,10 @@ func (l *Log) Restore(entries []Entry, newest uint64) error {
 	return err
 }
 
-var errTaken = errors.New("the WAF events have taken entries already")
+var (
+	errTaken   = errors.New("the WAF events have taken entries already")
+	errCleared = errors.New("the WAF events were cleared while their files were read back")
+)
 
 // Restorer fills a ring of its own from the files, for Done to hand the log whole.
 type Restorer struct {
@@ -273,6 +277,9 @@ func (s *Restorer) Done(newest uint64) (int, error) {
 		return 0, errTaken
 	}
 	l.seq = max(newest, s.last)
+	if l.cleared {
+		return 0, errCleared
+	}
 	l.let(s.lost)
 	l.lostSeq = max(l.lostSeq, s.lostSeq)
 	if s.n > 0 {
@@ -426,6 +433,7 @@ func (l *Log) Empty() (cleared uint64, lost time.Time) {
 		l.letGo(l.at(l.n - 1))
 	}
 	l.ring, l.start, l.n = nil, 0, 0
+	l.cleared = true
 	return l.seq, l.lost
 }
 

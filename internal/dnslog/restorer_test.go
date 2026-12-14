@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"ostiole/internal/dnsblock"
 	"ostiole/internal/model"
 )
 
@@ -207,5 +208,42 @@ func TestAloneLeavesOutWhatOthersBlock(t *testing.T) {
 	}
 	if counts, _ := l.ListCounts(); counts["made-up-list-1"] != (ListCount{Blocked: 3, Alone: 1}) {
 		t.Errorf("counts %v", counts)
+	}
+}
+
+func TestRestorerRefusesAClearBeforeTheStart(t *testing.T) {
+	t.Parallel()
+	l := New()
+	l.Slog = slog.New(slog.DiscardHandler)
+	l.Clear()
+	r, err := l.Restorer(model.QueryLog{Enabled: true}, week, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Push(stored(4, time.Now().Add(-time.Minute), "a.example.test", StatusOK))
+	if n, err := r.Done(4); err == nil || n != 0 {
+		t.Errorf("done after a Clear before the start: %d, %v", n, err)
+	}
+	if total, _, _ := l.Totals(); total != 0 || l.Newest() != 4 {
+		t.Errorf("totals = %d, newest = %d, want 0 and 4", total, l.Newest())
+	}
+}
+
+func TestRestorerAllowsConfigureOffBeforeStart(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	l := New()
+	l.Slog = slog.New(slog.DiscardHandler)
+	l.Configure(model.QueryLog{}, 0, dnsblock.Options{}, nil)
+	r, err := l.Restorer(model.QueryLog{Enabled: true}, week, 1)
+	if err != nil {
+		t.Fatalf("Restorer refused after Configure(off): %v", err)
+	}
+	r.Push(stored(4, now.Add(-time.Minute), "a.example.test", StatusOK))
+	if n := done(t, r, 4); n != 1 {
+		t.Errorf("kept %d, want 1", n)
+	}
+	if total, _, _ := l.Totals(); total != 1 || l.Newest() != 4 {
+		t.Errorf("totals = %d, newest = %d, want 1 and 4", total, l.Newest())
 	}
 }

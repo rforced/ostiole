@@ -43,10 +43,11 @@ type Log struct {
 	// ring holds the entries in time order from start. It is not allocated
 	// whole: it doubles towards size as answers arrive, so a ceiling of a
 	// million costs nothing on a router that has answered a thousand.
-	ring  []Entry
-	start int
-	n     int
-	seq   uint64
+	ring    []Entry
+	start   int
+	n       int
+	seq     uint64
+	cleared bool
 	// total and blocked are kept as answers come and go, so the overview
 	// can be polled without walking a million entries under the lock the
 	// listener needs.
@@ -467,7 +468,7 @@ func (r *Restorer) Done(newest uint64) (int, error) {
 		return 0, errTaken
 	}
 	l.seq = max(newest, r.last)
-	if l.gen != r.gen {
+	if l.cleared || l.gen != r.gen {
 		return 0, errors.New("the query log was cleared or switched off while its files were read back")
 	}
 	size := l.size
@@ -752,6 +753,7 @@ func (l *Log) Clear() {
 	defer l.mu.Unlock()
 	size := l.size
 	l.reset()
+	l.cleared = true
 	if l.on {
 		l.resize(size)
 		l.since = time.Now()

@@ -245,3 +245,36 @@ func TestARestorerRefusesOnceAnEntryCame(t *testing.T) {
 		t.Errorf("holds %s, newest %d", got, r.Newest())
 	}
 }
+
+func TestRestorerRefusesAfterClear(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+
+	before := newRing(5, 0)
+	before.Clear()
+	s, err := before.Restorer(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Push(word{Stamp{Seq: 8, Time: now}, "old"})
+	if n, err := s.Done(8); err == nil || n != 0 {
+		t.Errorf("finished after a Clear before the start: %d, %v", n, err)
+	}
+	if got := before.Recent(0); len(got) != 0 || before.Newest() != 8 {
+		t.Errorf("holds %v, newest %d after a Clear before the start, want none and 8", got, before.Newest())
+	}
+
+	during := newRing(5, 0)
+	s, err = during.Restorer(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Push(word{Stamp{Seq: 8, Time: now}, "old"})
+	during.Clear()
+	if n, err := s.Done(8); err == nil || n != 0 {
+		t.Errorf("finished after Clear: %d, %v", n, err)
+	}
+	if got := during.Recent(0); len(got) != 0 || during.Newest() != 8 {
+		t.Errorf("holds %v, newest %d after a Clear during the read-back, want none and 8", got, during.Newest())
+	}
+}
