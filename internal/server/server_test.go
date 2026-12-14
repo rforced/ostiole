@@ -1000,3 +1000,43 @@ func TestFirewallLogEndpoints(t *testing.T) {
 		t.Errorf("without ring: %d, want 503", resp.StatusCode)
 	}
 }
+
+func interfaceLoopDraft(version int) map[string]any {
+	cfg := model.Starter(model.StarterOptions{
+		Hostname: "fw", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0",
+	})
+	cfg.Version = version
+	cfg.Gateways = nil
+	cfg.Interfaces = append(cfg.Interfaces,
+		model.Interface{
+			Name: "br0", Enabled: true, Zone: "lan",
+			IPv4:   model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.1/24"},
+			IPv6:   model.IPv6{Mode: model.AddrNone},
+			Bridge: &model.Bridge{Members: []string{"eth2", "br0.10"}},
+		},
+		model.Interface{
+			Name: "br0.10", Enabled: true,
+			IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone},
+			VLAN: &model.VLAN{Parent: "br0", ID: 10},
+		},
+	)
+	return map[string]any{"config": cfg}
+}
+
+func TestCheckMigratesVersion18InterfaceLoopDraft(t *testing.T) {
+	t.Parallel()
+	srv, _ := newTestServer(t)
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/check", interfaceLoopDraft(18))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("v18 check: %d %s", resp.StatusCode, raw)
+	}
+}
+
+func TestCheckRefusesVersion19InterfaceLoopDraft(t *testing.T) {
+	t.Parallel()
+	srv, _ := newTestServer(t)
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/check", interfaceLoopDraft(19))
+	if resp.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(string(raw), "interface parent loop") {
+		t.Fatalf("v19 check: %d %s, want 422 with interface parent loop", resp.StatusCode, raw)
+	}
+}

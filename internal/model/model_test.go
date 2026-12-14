@@ -3066,6 +3066,194 @@ func TestAliasURLLines(t *testing.T) {
 	}
 }
 
+func TestInterfaceParentLoops(t *testing.T) {
+	t.Parallel()
+	base := func() *Config {
+		c := Starter(StarterOptions{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+		c.Gateways = nil
+		return c
+	}
+
+	for name, tc := range map[string]struct {
+		extra []Interface
+		want  string
+	}{
+		"bridge holding own vlan": {
+			extra: []Interface{
+				{
+					Name: "br0", Enabled: true, Zone: "lan",
+					IPv4:   IPv4{Mode: AddrStatic, Address: "198.51.100.1/24"},
+					IPv6:   IPv6{Mode: AddrNone},
+					Bridge: &Bridge{Members: []string{"br0.10"}},
+				},
+				{
+					Name: "br0.10", Enabled: true,
+					IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+					VLAN: &VLAN{Parent: "br0", ID: 10},
+				},
+			},
+			want: "interfaces[2].bridge.members[0]: interface parent loop: br0 -> br0.10 -> br0",
+		},
+		"bridge holding own vlan reversed": {
+			extra: []Interface{
+				{
+					Name: "br0.10", Enabled: true,
+					IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+					VLAN: &VLAN{Parent: "br0", ID: 10},
+				},
+				{
+					Name: "br0", Enabled: true, Zone: "lan",
+					IPv4:   IPv4{Mode: AddrStatic, Address: "198.51.100.1/24"},
+					IPv6:   IPv6{Mode: AddrNone},
+					Bridge: &Bridge{Members: []string{"br0.10"}},
+				},
+			},
+			want: "interfaces[2].vlan.parent: interface parent loop: br0.10 -> br0 -> br0.10",
+		},
+		"two vlans parenting each other": {
+			extra: []Interface{
+				{
+					Name: "vlan10", Enabled: true,
+					IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+					VLAN: &VLAN{Parent: "vlan20", ID: 10},
+				},
+				{
+					Name: "vlan20", Enabled: true,
+					IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+					VLAN: &VLAN{Parent: "vlan10", ID: 20},
+				},
+			},
+			want: "interfaces[2].vlan.parent: interface parent loop: vlan10 -> vlan20 -> vlan10",
+		},
+		"longer loop through bond and vlans": {
+			extra: []Interface{
+				{
+					Name: "bond0", Enabled: true,
+					IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+					Bond: &Bond{Mode: BondLACP, Members: []string{"bond0.20"}},
+				},
+				{
+					Name: "bond0.20", Enabled: true,
+					IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+					VLAN: &VLAN{Parent: "bond0.10", ID: 20},
+				},
+				{
+					Name: "bond0.10", Enabled: true,
+					IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+					VLAN: &VLAN{Parent: "bond0", ID: 10},
+				},
+			},
+			want: "interfaces[2].bond.members[0]: interface parent loop: bond0 -> bond0.20 -> bond0.10 -> bond0",
+		},
+		"pppoe in a loop": {
+			extra: []Interface{
+				{
+					Name: "ppp0", Enabled: true, Zone: "wan",
+					IPv4: IPv4{Mode: AddrPPP}, IPv6: IPv6{Mode: AddrNone},
+					PPPoE: &PPPoE{Parent: "ppp0.10", Username: "user@example.com", Password: "secret"},
+				},
+				{
+					Name: "ppp0.10", Enabled: true,
+					IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+					VLAN: &VLAN{Parent: "ppp0", ID: 10},
+				},
+			},
+			want: "interfaces[2].pppoe.parent: interface parent loop: ppp0 -> ppp0.10 -> ppp0",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := base()
+			c.Interfaces = append(c.Interfaces, tc.extra...)
+			if got := issues(t, c); len(got) != 1 || got[0] != tc.want {
+				t.Errorf("issues = %q, want [%q]", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("valid stack passes", func(t *testing.T) {
+		t.Parallel()
+		c := base()
+		c.Interfaces = append(c.Interfaces,
+			Interface{
+				Name: "bond0", Enabled: true,
+				IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+				Bond: &Bond{Mode: BondLACP, Members: []string{"eth2", "eth3"}},
+			},
+			Interface{
+				Name: "bond0.10", Enabled: true, Zone: "lan",
+				IPv4: IPv4{Mode: AddrStatic, Address: "198.51.100.1/25"},
+				IPv6: IPv6{Mode: AddrNone},
+				VLAN: &VLAN{Parent: "bond0", ID: 10},
+			},
+			Interface{
+				Name: "eth4.20", Enabled: true,
+				IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+				VLAN: &VLAN{Parent: "eth4", ID: 20},
+			},
+			Interface{
+				Name: "br0", Enabled: true, Zone: "lan",
+				IPv4:   IPv4{Mode: AddrStatic, Address: "198.51.100.129/25"},
+				IPv6:   IPv6{Mode: AddrNone},
+				Bridge: &Bridge{Members: []string{"eth4.20"}},
+			},
+		)
+		if got := issues(t, c); len(got) != 0 {
+			t.Errorf("valid stack was refused: %v", got)
+		}
+	})
+
+	t.Run("valid pppoe on vlan passes", func(t *testing.T) {
+		t.Parallel()
+		c := base()
+		c.Interfaces = append(c.Interfaces,
+			Interface{
+				Name: "eth5.7", Enabled: true,
+				IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+				VLAN: &VLAN{Parent: "eth5", ID: 7},
+			},
+			Interface{
+				Name: "ppp0", Enabled: true, Zone: "wan",
+				IPv4: IPv4{Mode: AddrPPP}, IPv6: IPv6{Mode: AddrNone},
+				PPPoE: &PPPoE{Parent: "eth5.7", Username: "user@example.com", Password: "secret"},
+			},
+		)
+		if got := issues(t, c); len(got) != 0 {
+			t.Errorf("valid PPPoE on VLAN was refused: %v", got)
+		}
+	})
+
+	t.Run("figure eight reports two cycles", func(t *testing.T) {
+		t.Parallel()
+		c := base()
+		c.Interfaces = append(c.Interfaces,
+			Interface{
+				Name: "br0", Enabled: true, Zone: "lan",
+				IPv4:   IPv4{Mode: AddrStatic, Address: "198.51.100.1/24"},
+				IPv6:   IPv6{Mode: AddrNone},
+				Bridge: &Bridge{Members: []string{"br0.10", "br0.20"}},
+			},
+			Interface{
+				Name: "br0.10", Enabled: true,
+				IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+				VLAN: &VLAN{Parent: "br0", ID: 10},
+			},
+			Interface{
+				Name: "br0.20", Enabled: true,
+				IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+				VLAN: &VLAN{Parent: "br0", ID: 20},
+			},
+		)
+		want := []string{
+			"interfaces[2].bridge.members[0]: interface parent loop: br0 -> br0.10 -> br0",
+			"interfaces[2].bridge.members[1]: interface parent loop: br0 -> br0.20 -> br0",
+		}
+		if got := issues(t, c); !slices.Equal(got, want) {
+			t.Errorf("issues = %q, want %q", got, want)
+		}
+	})
+}
+
 func TestFormatIP(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

@@ -1595,3 +1595,33 @@ func TestMigrateLeavesVersion19LoopUntouched(t *testing.T) {
 		t.Errorf("Migrate modified a version 19 doc:\ngot:  %s\nwant: %s", got, raw)
 	}
 }
+
+func TestValidateRefusesVersion19InterfaceLoop(t *testing.T) {
+	t.Parallel()
+	cfg := v18Config(t,
+		Interface{
+			Name: "br0", Enabled: true, Zone: "lan",
+			IPv4:   IPv4{Mode: AddrStatic, Address: "198.51.100.1/24"},
+			IPv6:   IPv6{Mode: AddrNone},
+			Bridge: &Bridge{Members: []string{"eth2", "br0.10"}},
+		},
+		Interface{
+			Name: "br0.10", Enabled: true,
+			IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+			VLAN: &VLAN{Parent: "br0", ID: 10},
+		},
+	)
+	cfg.Version = 19
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParseConfig(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = parsed.Validate()
+	if err == nil || !strings.Contains(err.Error(), "interface parent loop") {
+		t.Errorf("Validate(v19 loop) = %v, want interface parent loop error", err)
+	}
+}

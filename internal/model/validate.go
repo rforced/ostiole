@@ -162,6 +162,7 @@ func (c *Config) Validate() error {
 	}
 	v.sharedNetworks(c)
 	v.shaping(c, v.enslaved(c, ifaces))
+	v.interfaceCycles(c)
 	v.delegation(c)
 	v.wireless(c, ifaces)
 	v.logKeep("vpn.wireguardLog", c.VPN.WireGuardLog, MaxPeerLogEntries, DefaultPeerLogEntries)
@@ -2046,6 +2047,108 @@ func (v *validator) enslaved(c *Config, ifaces map[string]bool) map[string]strin
 	}
 	_ = ifaces
 	return masters
+}
+
+// interfaceCycles refuses loops in the interface graph (bridge and bond
+// members, VLAN and PPPoE parents), reporting one deterministic error per
+// cycle on its lowest-index interface.
+func (v *validator) interfaceCycles(c *Config) {
+	index := make(map[string]int, len(c.Interfaces))
+	for i, in := range c.Interfaces {
+		if _, dup := index[in.Name]; !dup {
+			index[in.Name] = i
+		}
+	}
+
+	type edge struct {
+		to   int
+		path string
+	}
+	adj := make([][]edge, len(c.Interfaces))
+	for i, in := range c.Interfaces {
+		seen := map[int]bool{}
+		add := func(target, path string) {
+			if target == "" || target == in.Name {
+				return
+			}
+			to, ok := index[target]
+			if !ok || seen[to] {
+				return
+			}
+			seen[to] = true
+			adj[i] = append(adj[i], edge{to: to, path: path})
+		}
+		if in.Bridge != nil {
+			for j, m := range in.Bridge.Members {
+				add(m, fmt.Sprintf("interfaces[%d].bridge.members[%d]", i, j))
+			}
+		}
+		if in.Bond != nil {
+			for j, m := range in.Bond.Members {
+				add(m, fmt.Sprintf("interfaces[%d].bond.members[%d]", i, j))
+			}
+		}
+		if in.VLAN != nil {
+			add(in.VLAN.Parent, fmt.Sprintf("interfaces[%d].vlan.parent", i))
+		}
+		if in.PPPoE != nil {
+			add(in.PPPoE.Parent, fmt.Sprintf("interfaces[%d].pppoe.parent", i))
+		}
+	}
+
+	const (
+		unvisited = 0
+		visiting  = 1
+		done      = 2
+	)
+	state := make([]int, len(c.Interfaces))
+	pos := make([]int, len(c.Interfaces))
+	type step struct {
+		node int
+		path string
+	}
+	var stack []step
+	reported := map[string]bool{}
+
+	var walk func(u int)
+	walk = func(u int) {
+		state[u] = visiting
+		pos[u] = len(stack)
+		stack = append(stack, step{node: u})
+		for _, e := range adj[u] {
+			stack[len(stack)-1].path = e.path
+			switch state[e.to] {
+			case unvisited:
+				walk(e.to)
+			case visiting:
+				cycle := stack[pos[e.to]:]
+				minAt := 0
+				for k := 1; k < len(cycle); k++ {
+					if cycle[k].node < cycle[minAt].node {
+						minAt = k
+					}
+				}
+				names := make([]string, len(cycle)+1)
+				for k := range cycle {
+					names[k] = c.Interfaces[cycle[(minAt+k)%len(cycle)].node].Name
+				}
+				names[len(cycle)] = names[0]
+				loop := strings.Join(names, " -> ")
+				if !reported[loop] {
+					reported[loop] = true
+					v.add(cycle[minAt].path, "interface parent loop: %s", loop)
+				}
+			}
+		}
+		stack = stack[:len(stack)-1]
+		state[u] = done
+	}
+
+	for i := range c.Interfaces {
+		if state[i] == unvisited {
+			walk(i)
+		}
+	}
 }
 
 // MaxManagementSources caps a zone's list of management sources.
