@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestMain points the registry and apt's sources at a directory of their
@@ -188,7 +189,7 @@ func TestDNFMarksWhatComesFromAnOwnRepository(t *testing.T) {
 
 // dnfProbe is the command that asks one repository whether it can be read.
 func dnfProbe(id string) string {
-	return "dnf -q --setopt=*.countme=0 --repo=" + id + " --setopt=" + id + ".skip_if_unavailable=0 --refresh makecache"
+	return "dnf -q --setopt=*.countme=0 --setopt=timeout=10 --repo=" + id + " --setopt=" + id + ".skip_if_unavailable=0 --refresh makecache"
 }
 
 func TestDNFDropsADistributionBuildOfTailscale(t *testing.T) {
@@ -318,6 +319,58 @@ func TestDNFProbeEndsWithTheCheck(t *testing.T) {
 	}}
 	if got, err := (dnf{}).checkOwn(ctx, run, []string{"ostiole-tailscale"}); !errors.Is(err, context.Canceled) {
 		t.Errorf("check cut short in its probe = %+v, %v, want the context's error", got, err)
+	}
+}
+
+type probeBlockRunner struct {
+	inner     Runner
+	blockRepo string
+	deadline  time.Duration
+}
+
+func (r *probeBlockRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if slices.Contains(args, "makecache") {
+		if dl, ok := ctx.Deadline(); ok {
+			r.deadline = time.Until(dl)
+		}
+		if r.blockRepo != "" && slices.Contains(args, "--repo="+r.blockRepo) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+	}
+	return r.inner.Run(ctx, name, args...)
+}
+
+func TestDNFProbeTimeoutSetsNoteAndContinues(t *testing.T) {
+	t.Parallel()
+	both := []string{"ostiole-tailscale", "elrepo"}
+
+	// Default probe deadline stays well inside CheckTimeout.
+	checkBound := &probeBlockRunner{inner: dnfOwn(fixture(t, "dnf-check-update-own.txt"), fixture(t, "dnf-check-update-own-security.txt"))}
+	outer, cancel := context.WithTimeout(t.Context(), CheckTimeout)
+	defer cancel()
+	if _, err := (dnf{}).checkOwn(outer, checkBound, []string{"ostiole-tailscale"}); err != nil {
+		t.Fatalf("checkOwn = %v", err)
+	}
+	if checkBound.deadline <= 0 || checkBound.deadline > dnfProbeTimeout {
+		t.Errorf("probe deadline = %v, want within %v", checkBound.deadline, dnfProbeTimeout)
+	}
+
+	// A blackholed repo times out its own probe, sets the note and lets the check finish.
+	inner := dnfOwn(fixture(t, "dnf-check-update-own.txt"), fixture(t, "dnf-check-update-own-security.txt"))
+	run := &probeBlockRunner{inner: inner, blockRepo: "ostiole-tailscale"}
+	got, err := (dnf{probeTimeout: 10 * time.Millisecond}).checkOwn(outer, run, both)
+	if err != nil {
+		t.Fatalf("checkOwn with timed-out probe = %v", err)
+	}
+	if want := "Tailscale's repository could not be read at the last check, so its updates are not listed."; got.Note != want {
+		t.Errorf("note = %q, want %q", got.Note, want)
+	}
+	if len(got.Packages) != 4 {
+		t.Errorf("packages = %d, want 4", len(got.Packages))
+	}
+	if !slices.Contains(inner.calls, dnfProbe("elrepo")) {
+		t.Errorf("second repository was not probed after the first timed out:\n%s", inner.transcript())
 	}
 }
 

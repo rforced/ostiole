@@ -6,12 +6,16 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 )
 
 // dnf drives Fedora, RHEL and everything rebuilt from it. It is the one
 // manager where the security channel is a flag rather than a trick:
 // `dnf upgrade --security` is exactly what it says.
-type dnf struct{}
+type dnf struct {
+	// probeTimeout overrides dnfProbeTimeout in tests.
+	probeTimeout time.Duration
+}
 
 func (dnf) Name() string          { return "dnf" }
 func (dnf) SecurityCapable() bool { return true }
@@ -25,6 +29,20 @@ const dnfPending = 100
 // routers of this age exist. It is a global option, so it goes before the
 // command, where both dnf 4 and dnf 5 take it.
 const noCountme = "--setopt=*.countme=0"
+
+// Each repository probe has a bound of its own, so a host that drops packets
+// cannot use up the check's time.
+const (
+	dnfProbeOpt     = "--setopt=timeout=10"
+	dnfProbeTimeout = 20 * time.Second
+)
+
+func (d dnf) probeLimit() time.Duration {
+	if d.probeTimeout > 0 {
+		return d.probeTimeout
+	}
+	return dnfProbeTimeout
+}
 
 func (d dnf) Check(ctx context.Context, run Runner) (Pending, error) {
 	return d.checkOwn(ctx, run, nil)
@@ -107,7 +125,9 @@ func (d dnf) unreadable(ctx context.Context, run Runner, ids []string) ([]string
 		if !enabled[id] {
 			continue
 		}
-		_, err := run.Run(ctx, d.Name(), "-q", noCountme, "--repo="+id, "--setopt="+id+".skip_if_unavailable=0", "--refresh", "makecache")
+		pctx, cancel := context.WithTimeout(ctx, d.probeLimit())
+		_, err := run.Run(pctx, d.Name(), "-q", noCountme, dnfProbeOpt, "--repo="+id, "--setopt="+id+".skip_if_unavailable=0", "--refresh", "makecache")
+		cancel()
 		switch {
 		case ctx.Err() != nil:
 			return nil, fmt.Errorf("dnf makecache --repo=%s: %w", id, ctx.Err())
