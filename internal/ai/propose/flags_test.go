@@ -104,6 +104,12 @@ func TestFlagsOnRules(t *testing.T) {
 		{"a negated 0.0.0.0/0 is nothing", "guest", func(r *model.Rule) {
 			r.Source.Addresses, r.Destination.Addresses, r.Destination.NotAddresses = []string{"0.0.0.0/0"}, []string{"0.0.0.0/0"}, true
 		}, nil},
+		{"any to negated 0.0.0.0/0 opens IPv6", "guest", func(r *model.Rule) {
+			r.Destination.Addresses, r.Destination.NotAddresses = []string{"0.0.0.0/0"}, true
+		}, []string{FlagAnyToAny}},
+		{"0.0.0.0/0 to ::/0 never meet", "guest", func(r *model.Rule) {
+			r.Source.Addresses, r.Destination.Addresses = []string{"0.0.0.0/0"}, []string{"::/0"}
+		}, nil},
 		{"drop to a named alias", "guest", func(r *model.Rule) { r.Action = model.ActionDrop; r.Destination.Alias = "printers" }, nil},
 	}
 	for _, c := range cases {
@@ -123,6 +129,7 @@ func TestFlagsAnyToAnyThroughAnInvertedEmptyAlias(t *testing.T) {
 	cfg, devs := fixture(t)
 	cfg.Aliases = append(cfg.Aliases,
 		model.Alias{Name: "nobody", Type: model.AliasHosts},
+		model.Alias{Name: "both_families", Type: model.AliasHosts, Entries: []string{"192.0.2.10", "2001:db8::10"}},
 		model.Alias{Name: "feed", Type: model.AliasHosts, Entries: []string{"https://lists.example.com/x.txt"}},
 		model.Alias{Name: "nowhere", Type: model.AliasGeoIP},
 		model.Alias{Name: "no_ports", Type: model.AliasPorts})
@@ -133,7 +140,8 @@ func TestFlagsAnyToAnyThroughAnInvertedEmptyAlias(t *testing.T) {
 	}{
 		{"nobody", true, []string{FlagAnyToAny}},
 		{"nobody", false, nil},
-		{"printers", true, nil},
+		{"printers", true, []string{FlagAnyToAny}},
+		{"both_families", true, nil},
 		{"feed", true, nil},
 		{"nowhere", true, nil},
 		{"no_ports", true, nil},

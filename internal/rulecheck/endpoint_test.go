@@ -26,40 +26,126 @@ func portsAlias(name string, entries ...string) model.Alias {
 func TestAnyEndpoint(t *testing.T) {
 	t.Parallel()
 	cfg := router()
+	cfg.Interfaces = append(cfg.Interfaces, model.Interface{
+		Name: "wg0", Enabled: true, Zone: "lan",
+		WireGuard: &model.WireGuard{
+			Peers: []model.WireGuardPeer{
+				{Name: "laptop", Enabled: true, AllowedIPs: []string{"198.51.100.2/32"}},
+				{Name: "dual", Enabled: true, AllowedIPs: []string{"198.51.100.3/32", "2001:db8:2::3/128"}},
+				{Name: "mapped", Enabled: true, AllowedIPs: []string{"198.51.100.0/24"}, Theirs: []model.NetMap{{Network: "198.51.100.0/24", As: "203.0.113.0/24"}}},
+				{Name: "empty", Enabled: true},
+			},
+		},
+	})
 	cfg.Aliases = []model.Alias{
 		hostsAlias("everything", "0.0.0.0/0"),
 		hostsAlias("six", "::/0"),
 		hostsAlias("some", "198.51.100.0/24"),
+		hostsAlias("some6", "2001:db8:1::/48"),
+		hostsAlias("both", "198.51.100.0/24", "2001:db8:1::/48"),
 		{Name: "empty", Type: model.AliasHosts},
 		{Name: "fetched", Type: model.AliasHosts, Entries: []string{"https://lists.example.com/a.txt"}},
+		{Name: "fetched_zero", Type: model.AliasHosts, Entries: []string{"0.0.0.0/0", "https://lists.example.com/a.txt"}},
 		{Name: "countries", Type: model.AliasGeoIP, Entries: []string{"NL"}},
+		{Name: "asns", Type: model.AliasASN, Entries: []string{"AS64500"}},
+		portsAlias("web", "80", "443"),
 	}
 	for _, tc := range []struct {
+		name   string
+		e      model.Endpoint
+		v4, v6 bool
+	}{
+		{"nothing set", model.Endpoint{}, true, true},
+		{"a port only", model.Endpoint{Ports: []string{"80"}}, true, true},
+		{"an IPv4 address", model.Endpoint{Addresses: []string{"198.51.100.7"}}, false, false},
+		{"an IPv4 /0", model.Endpoint{Addresses: []string{"0.0.0.0/0"}}, true, false},
+		{"an IPv6 /0", model.Endpoint{Addresses: []string{"::/0"}}, false, true},
+		{"both /0", model.Endpoint{Addresses: []string{"0.0.0.0/0", "::/0"}}, true, true},
+		{"a /0 among others", model.Endpoint{Addresses: []string{"198.51.100.7", "0.0.0.0/0"}}, true, false},
+		{"an inverted IPv4 address", model.Endpoint{Addresses: []string{"198.51.100.7"}, NotAddresses: true}, false, true},
+		{"an inverted IPv4 /0", model.Endpoint{Addresses: []string{"0.0.0.0/0"}, NotAddresses: true}, false, true},
+		{"an inverted IPv6 /0", model.Endpoint{Addresses: []string{"::/0"}, NotAddresses: true}, true, false},
+		{"an inverted IPv4-mapped IPv6 address", model.Endpoint{Addresses: []string{"::ffff:192.0.2.1"}, NotAddresses: true}, true, false},
+		{"an inverted dual-stack list", model.Endpoint{Addresses: []string{"198.51.100.7", "2001:db8::7"}, NotAddresses: true}, false, false},
+		{"unparseable addresses", model.Endpoint{Addresses: []string{"not-an-ip"}, NotAddresses: true}, false, false},
+		{"a /0 in its alias", model.Endpoint{Alias: "everything"}, true, false},
+		{"an IPv6 /0 in its alias", model.Endpoint{Alias: "six"}, false, true},
+		{"an alias of IPv4 networks", model.Endpoint{Alias: "some"}, false, false},
+		{"an inverted IPv4-only alias", model.Endpoint{Alias: "some", NotAddresses: true}, false, true},
+		{"an inverted IPv6-only alias", model.Endpoint{Alias: "some6", NotAddresses: true}, true, false},
+		{"an inverted dual-stack alias", model.Endpoint{Alias: "both", NotAddresses: true}, false, false},
+		{"an empty alias", model.Endpoint{Alias: "empty"}, false, false},
+		{"an inverted empty alias", model.Endpoint{Alias: "empty", NotAddresses: true}, true, true},
+		{"a fetched alias", model.Endpoint{Alias: "fetched"}, false, false},
+		{"an inverted fetched alias", model.Endpoint{Alias: "fetched", NotAddresses: true}, false, false},
+		{"a fetched alias with written /0", model.Endpoint{Alias: "fetched_zero"}, true, false},
+		{"an inverted fetched alias with written /0", model.Endpoint{Alias: "fetched_zero", NotAddresses: true}, false, false},
+		{"an inverted country alias", model.Endpoint{Alias: "countries", NotAddresses: true}, false, false},
+		{"an inverted ASN alias", model.Endpoint{Alias: "asns", NotAddresses: true}, false, false},
+		{"an inverted ports alias", model.Endpoint{Alias: "web", NotAddresses: true}, false, false},
+		{"an alias that is not there", model.Endpoint{Alias: "gone"}, false, false},
+		{"an inverted alias that is not there", model.Endpoint{Alias: "gone", NotAddresses: true}, false, false},
+		{"the router", model.Endpoint{Self: true}, false, false},
+		{"not the router", model.Endpoint{Self: true, NotAddresses: true}, false, false},
+		{"a peer", model.Endpoint{Peer: "wg0/laptop"}, false, false},
+		{"an inverted IPv4-only peer", model.Endpoint{Peer: "wg0/laptop", NotAddresses: true}, false, true},
+		{"an inverted dual-stack peer", model.Endpoint{Peer: "wg0/dual", NotAddresses: true}, false, false},
+		{"an inverted peer with netmap", model.Endpoint{Peer: "wg0/mapped", NotAddresses: true}, false, false},
+		{"an inverted peer with no addresses", model.Endpoint{Peer: "wg0/empty", NotAddresses: true}, false, false},
+		{"an inverted unknown peer", model.Endpoint{Peer: "wg0/gone", NotAddresses: true}, false, false},
+	} {
+		v4, v6 := AnyEndpoint(cfg, InConfig(cfg), tc.e)
+		if v4 != tc.v4 || v6 != tc.v6 {
+			t.Errorf("%s: any = (%v, %v), want (%v, %v)", tc.name, v4, v6, tc.v4, tc.v6)
+		}
+	}
+	if v4, v6 := AnyEndpoint(nil, nil, model.Endpoint{Peer: "wg0/laptop", NotAddresses: true}); v4 || v6 {
+		t.Errorf("nil cfg with peer = (%v, %v), want (false, false)", v4, v6)
+	}
+}
+
+func TestCheckRuleAnyToAnyPerFamily(t *testing.T) {
+	t.Parallel()
+	cfg := router()
+	cfg.Interfaces = append(cfg.Interfaces, model.Interface{
+		Name: "wg0", Enabled: true, Zone: "lan",
+		WireGuard: &model.WireGuard{
+			Peers: []model.WireGuardPeer{
+				{Name: "laptop", Enabled: true, AllowedIPs: []string{"198.51.100.2/32"}},
+			},
+		},
+	})
+	cfg.Aliases = []model.Alias{
+		hostsAlias("v4only", "198.51.100.0/24"),
+		hostsAlias("dualstack", "198.51.100.0/24", "2001:db8:1::/48"),
+	}
+	alias := InConfig(cfg)
+	for _, tc := range []struct {
 		name string
-		e    model.Endpoint
+		r    model.Rule
 		want bool
 	}{
-		{"nothing set", model.Endpoint{}, true},
-		{"a port only", model.Endpoint{Ports: []string{"80"}}, true},
-		{"an address", model.Endpoint{Addresses: []string{"198.51.100.7"}}, false},
-		{"an IPv4 /0", model.Endpoint{Addresses: []string{"0.0.0.0/0"}}, true},
-		{"an IPv6 /0", model.Endpoint{Addresses: []string{"::/0"}}, true},
-		{"a /0 among others", model.Endpoint{Addresses: []string{"198.51.100.7", "0.0.0.0/0"}}, true},
-		{"a /0 in its alias", model.Endpoint{Alias: "everything"}, true},
-		{"an IPv6 /0 in its alias", model.Endpoint{Alias: "six"}, true},
-		{"an alias of networks", model.Endpoint{Alias: "some"}, false},
-		{"an empty alias", model.Endpoint{Alias: "empty"}, false},
-		{"an inverted empty alias", model.Endpoint{Alias: "empty", NotAddresses: true}, true},
-		{"an inverted alias with entries", model.Endpoint{Alias: "some", NotAddresses: true}, false},
-		{"an inverted fetched alias", model.Endpoint{Alias: "fetched", NotAddresses: true}, false},
-		{"an inverted country alias", model.Endpoint{Alias: "countries", NotAddresses: true}, false},
-		{"an alias that is not there", model.Endpoint{Alias: "gone"}, false},
-		{"an inverted alias that is not there", model.Endpoint{Alias: "gone", NotAddresses: true}, false},
-		{"the router", model.Endpoint{Self: true}, false},
-		{"a peer", model.Endpoint{Peer: "wg0/laptop"}, false},
+		{"v4 /0 to v6 /0 never meet", model.Rule{Zone: "lan", Action: model.ActionAccept,
+			Source: model.Endpoint{Addresses: []string{"0.0.0.0/0"}}, Destination: model.Endpoint{Addresses: []string{"::/0"}}}, false},
+		{"not v4-only alias to any opens v6", model.Rule{Zone: "lan", Action: model.ActionAccept,
+			Source: model.Endpoint{Alias: "v4only", NotAddresses: true}}, true},
+		{"not v4-only alias to v4 /0", model.Rule{Zone: "lan", Action: model.ActionAccept,
+			Source: model.Endpoint{Alias: "v4only", NotAddresses: true}, Destination: model.Endpoint{Addresses: []string{"0.0.0.0/0"}}}, false},
+		{"not v4-only alias to v6 /0", model.Rule{Zone: "lan", Action: model.ActionAccept,
+			Source: model.Endpoint{Alias: "v4only", NotAddresses: true}, Destination: model.Endpoint{Addresses: []string{"::/0"}}}, true},
+		{"any to not 0.0.0.0/0 opens v6", model.Rule{Zone: "lan", Action: model.ActionAccept,
+			Destination: model.Endpoint{Addresses: []string{"0.0.0.0/0"}, NotAddresses: true}}, true},
+		{"0.0.0.0/0 to not 0.0.0.0/0", model.Rule{Zone: "lan", Action: model.ActionAccept,
+			Source: model.Endpoint{Addresses: []string{"0.0.0.0/0"}}, Destination: model.Endpoint{Addresses: []string{"0.0.0.0/0"}, NotAddresses: true}}, false},
+		{"not dualstack alias to any", model.Rule{Zone: "lan", Action: model.ActionAccept,
+			Source: model.Endpoint{Alias: "dualstack", NotAddresses: true}}, false},
+		{"not v4-only peer to any opens v6", model.Rule{Zone: "lan", Action: model.ActionAccept,
+			Source: model.Endpoint{Peer: "wg0/laptop", NotAddresses: true}}, true},
+		{"not v4-only alias with destZone", model.Rule{Zone: "lan", DestZone: "wan", Action: model.ActionAccept,
+			Source: model.Endpoint{Alias: "v4only", NotAddresses: true}}, false},
 	} {
-		if got := AnyEndpoint(InConfig(cfg), tc.e); got != tc.want {
-			t.Errorf("%s: any = %v, want %v", tc.name, got, tc.want)
+		if got := CheckRule(cfg, alias, &tc.r).AnyToAny; got != tc.want {
+			t.Errorf("%s: AnyToAny = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

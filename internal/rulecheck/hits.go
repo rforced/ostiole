@@ -23,7 +23,9 @@ func CheckRule(cfg *model.Config, alias Aliases, r *model.Rule) RuleHits {
 	z, _ := cfg.Zone(r.Zone)
 	if r.Action == model.ActionAccept {
 		h.OpensWAN = z != nil && z.External
-		h.AnyToAny = r.DestZone == "" && AnyEndpoint(alias, r.Source) && AnyEndpoint(alias, r.Destination)
+		sv4, sv6 := AnyEndpoint(cfg, alias, r.Source)
+		dv4, dv6 := AnyEndpoint(cfg, alias, r.Destination)
+		h.AnyToAny = r.DestZone == "" && ((sv4 && dv4) || (sv6 && dv6))
 	}
 	h.RouterItself = r.DestZone == "" && NamesRouter(cfg, alias, r.Destination)
 	h.MayLockOut = r.Action != model.ActionAccept && (z != nil && z.AntiLockout.Enabled || CoversManagement(cfg, alias, r))

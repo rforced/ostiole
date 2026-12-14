@@ -97,7 +97,7 @@ func TestEmptyAliasReadingsAgreeWithTheRenderer(t *testing.T) {
 	if lines, skipped := ruleLines(t, cfg, "hosts-none"); len(lines) != 0 || !skipped {
 		t.Errorf("an empty hosts alias: lines %q, skipped %v", lines, skipped)
 	}
-	if AnyEndpoint(alias, ruleNamed(cfg, "hosts-none").Source) {
+	if v4, v6 := AnyEndpoint(cfg, alias, ruleNamed(cfg, "hosts-none").Source); v4 || v6 {
 		t.Error("an empty hosts alias is read as any")
 	}
 	lines, _ = ruleLines(t, cfg, "hosts-none-inverted")
@@ -105,7 +105,7 @@ func TestEmptyAliasReadingsAgreeWithTheRenderer(t *testing.T) {
 		t.Errorf("an inverted empty hosts alias: %q, want one rule with no source match", lines)
 	}
 	inverted := ruleNamed(cfg, "hosts-none-inverted").Source
-	if !AnyEndpoint(alias, inverted) || !CoversRouter(cfg, alias, inverted) {
+	if v4, v6 := AnyEndpoint(cfg, alias, inverted); !v4 || !v6 || !CoversRouter(cfg, alias, inverted) {
 		t.Error("an inverted empty hosts alias is not read as any")
 	}
 
@@ -119,9 +119,10 @@ func TestEmptyAliasReadingsAgreeWithTheRenderer(t *testing.T) {
 	if len(lines) != 1 || !strings.Contains(lines[0], "ip6 saddr ::/0") {
 		t.Errorf("::/0: %q, want one IPv6 rule", lines)
 	}
-	for _, id := range []string{"v4-zero", "v6-zero"} {
-		if !AnyEndpoint(alias, ruleNamed(cfg, id).Source) {
-			t.Errorf("%s is not read as any", id)
-		}
+	if v4, v6 := AnyEndpoint(cfg, alias, ruleNamed(cfg, "v4-zero").Source); !v4 || v6 {
+		t.Errorf("0.0.0.0/0 is read as any in IPv4 %v, IPv6 %v, want IPv4 only", v4, v6)
+	}
+	if v4, v6 := AnyEndpoint(cfg, alias, ruleNamed(cfg, "v6-zero").Source); v4 || !v6 {
+		t.Errorf("::/0 is read as any in IPv4 %v, IPv6 %v, want IPv6 only", v4, v6)
 	}
 }

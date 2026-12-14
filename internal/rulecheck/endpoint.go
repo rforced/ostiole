@@ -26,21 +26,72 @@ func (l Aliases) find(name string) *model.Alias {
 	return l(name)
 }
 
-// AnyEndpoint is an endpoint with no address constraint, which includes a /0
-// prefix, listed directly or in its alias, and addresses not in a
-// hand-written alias with no entries, which the ruleset matches as any.
-func AnyEndpoint(alias Aliases, e model.Endpoint) bool {
-	if e.Self || e.Peer != "" {
-		return false
+// AnyEndpoint reports in which address families e has no address constraint.
+func AnyEndpoint(cfg *model.Config, alias Aliases, e model.Endpoint) (v4, v6 bool) {
+	if e.Self {
+		return false, false
 	}
-	if len(e.Addresses) == 0 && e.Alias == "" {
-		return true
-	}
-	if e.NotAddresses {
+	if e.Alias != "" {
 		a := alias.find(e.Alias)
-		return a != nil && a.Type == model.AliasHosts && !a.Fetched() && len(a.Entries) == 0
+		if a == nil || !a.Type.HoldsAddresses() {
+			return false, false
+		}
+		if a.Fetched() {
+			if e.NotAddresses || a.Keyed() {
+				return false, false
+			}
+			_, _, z4, z6 := addrFlags(a.Written())
+			return z4, z6
+		}
+		h4, h6, z4, z6 := addrFlags(a.Entries)
+		if e.NotAddresses {
+			return !h4, !h6
+		}
+		return z4, z6
 	}
-	return slices.ContainsFunc(destEntries(alias, e), zeroPrefix)
+	addrs := e.Addresses
+	if e.Peer != "" {
+		if cfg == nil {
+			return false, false
+		}
+		_, p, ok := cfg.Peer(e.Peer)
+		if !ok || len(p.AllowedIPs) == 0 || len(p.Theirs) > 0 {
+			return false, false
+		}
+		addrs = p.AllowedIPs
+	}
+	if len(addrs) == 0 {
+		return true, true
+	}
+	h4, h6, z4, z6 := addrFlags(addrs)
+	if e.NotAddresses {
+		if !h4 && !h6 {
+			return false, false
+		}
+		return !h4, !h6
+	}
+	return z4, z6
+}
+
+func addrFlags(addrs []string) (has4, has6, zero4, zero6 bool) {
+	for _, s := range addrs {
+		p, err := model.ParseAddress(s)
+		if err != nil {
+			continue
+		}
+		if p.Addr().Is4() {
+			has4 = true
+			if p.Bits() == 0 {
+				zero4 = true
+			}
+		} else {
+			has6 = true
+			if p.Bits() == 0 {
+				zero6 = true
+			}
+		}
+	}
+	return has4, has6, zero4, zero6
 }
 
 func zeroPrefix(s string) bool {
@@ -101,10 +152,11 @@ func NamesRouter(cfg *model.Config, alias Aliases, d model.Endpoint) bool {
 // router holds, or an alias filled from a URL, a country or an AS number,
 // which nothing here can read.
 func CoversRouter(cfg *model.Config, alias Aliases, d model.Endpoint) bool {
+	any4, any6 := AnyEndpoint(cfg, alias, d)
 	switch {
 	case d.Self:
 		return !d.NotAddresses
-	case d.NotAddresses, AnyEndpoint(alias, d):
+	case d.NotAddresses, any4, any6:
 		return true
 	}
 	if a := alias.find(d.Alias); a != nil && a.Fetched() {
