@@ -994,6 +994,13 @@ func newStatusCmd(g *globals) *cobra.Command {
 			if f := status.Fallback; f != nil {
 				fmt.Fprintf(w, "fallback ruleset\tsince %s: %s\n", f.Since.Local().Format("2006-01-02 15:04"), f.Reason)
 			}
+			if u := status.Unapplied; u != nil {
+				how := "changed outside Ostiole"
+				if u.Reason == "init" {
+					how = "written by init"
+				}
+				fmt.Fprintf(w, "saved configuration\t%s on %s, not yet applied\n", how, u.Time.Local().Format("2006-01-02 15:04"))
+			}
 			fmt.Fprintf(w, "network backend\t%s\n", status.Network)
 			drift, driftErr := eng.Drift()
 			switch {
@@ -1077,6 +1084,8 @@ func newRevisionsCmd(g *globals) *cobra.Command {
 			case cur == nil:
 			case cur.Outside:
 				fmt.Fprintf(out, "changed outside Ostiole on %s\n\n", cur.Time.Local().Format(time.RFC3339))
+			case cur.Unapplied:
+				fmt.Fprintf(out, "written by init on %s, not yet applied\n\n", cur.Time.Local().Format(time.RFC3339))
 			default:
 				fmt.Fprintf(out, "in force since %s, applied by %s\n\n", cur.Time.Local().Format(time.RFC3339), appliedBy(cur))
 			}
@@ -1088,6 +1097,8 @@ func newRevisionsCmd(g *globals) *cobra.Command {
 				case r.Applied == nil:
 				case r.Applied.Outside:
 					by = "changed outside Ostiole"
+				case r.Applied.Unapplied:
+					by = "written by init (not applied)"
 				default:
 					by = appliedBy(r.Applied)
 				}

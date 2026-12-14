@@ -116,6 +116,7 @@ const KINDS = [
       { value: 'apply-reverted', label: 'An apply was not confirmed in time' },
       { value: 'apply-undone', label: 'An unconfirmed apply was undone' },
       { value: 'apply-undo-failed', label: 'An unconfirmed apply could not be undone' },
+      { value: 'config-unapplied', label: 'The saved configuration has not been applied' },
       { value: 'foreign-tables', label: 'Other rulesets are loaded' },
       { value: 'alias-not-loaded', label: 'A fetched list does not reach the firewall' },
     ],

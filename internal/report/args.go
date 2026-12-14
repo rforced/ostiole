@@ -91,7 +91,7 @@ func (l wordList) pick(s string) string {
 
 var (
 	warnKinds = newWordList(
-		"table-missing", "fallback-ruleset", "apply-undone", "apply-undo-failed", "logs", "ssh-settings", "kernel-settings", "foreign-tables",
+		"table-missing", "fallback-ruleset", "apply-undone", "apply-undo-failed", "config-unapplied", "logs", "ssh-settings", "kernel-settings", "foreign-tables",
 		"conflicting-services", "service-down", "interface-missing", "dhcp-interface-off", "keepalive-no-endpoint",
 		"enforce-exempt-outside", "anti-lockout-block-private", "management-public-no-mfa", "alias-empty", "alias-not-loaded", "gateway-down", "gateway-slow",
 		"gateway-lossy", "forwarding-off", "tc-missing", "drive-failing", "remote-backup-failed", "remote-backup-expiry",

@@ -192,6 +192,16 @@ describe('RevisionsSection attribution', () => {
     expect(wrapper.text()).not.toContain('In force since')
   })
 
+  it('says when the configuration was written by init and not yet applied', async () => {
+    vi.mocked(api.config.applied).mockResolvedValue(
+      fixture<Applied>({ time: '2026-10-09T11:00:00Z', by: {}, unapplied: true }),
+    )
+    const wrapper = await as('admin')
+    expect(wrapper.text()).toContain('Written by init on')
+    expect(wrapper.text()).toContain('not yet applied.')
+    expect(wrapper.text()).not.toContain('In force since')
+  })
+
   it('shows no in-force line when nothing recorded it', async () => {
     vi.mocked(api.config.applied).mockResolvedValue(null)
     const wrapper = await as('admin')

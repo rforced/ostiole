@@ -78,6 +78,7 @@ const load = useAsync(async () => {
 /** The line in the card strip for the configuration in force. */
 function inForceLine(a: Applied) {
   if (a.outside) return `Changed outside Ostiole on ${formatWhen(a.time)}.`
+  if (a.unapplied) return `Written by init on ${formatWhen(a.time)}, not yet applied.`
   const from = a.by?.address ? ` from ${a.by.address}` : ''
   const confirmed = a.confirmedBy ? `, confirmed by ${actorText(a.confirmedBy)}` : ''
   return `In force since ${formatWhen(a.time)}, applied by ${actorText(a.by)}${from}${confirmed}.`
@@ -194,6 +195,10 @@ defineExpose({ refresh: load.run })
             <td v-if="auth.isAdmin" data-label="Applied by">
               <template v-if="r.applied?.outside">
                 Changed outside Ostiole
+                <div class="text-xs text-ink-muted">{{ formatWhen(r.applied.time) }}</div>
+              </template>
+              <template v-else-if="r.applied?.unapplied">
+                Written by init (not applied)
                 <div class="text-xs text-ink-muted">{{ formatWhen(r.applied.time) }}</div>
               </template>
               <template v-else-if="r.applied">

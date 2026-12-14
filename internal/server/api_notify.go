@@ -159,8 +159,8 @@ func warningConditions(ws []Warning) []notify.Condition {
 		if w.Level != "warn" || w.Kind == kindNotifyFailed {
 			continue
 		}
-		// The end of an undo, a skipped log read or a release that is now running says nothing.
-		out = append(out, notify.Condition{Kind: w.Kind, Key: w.Key, Title: w.Title, Detail: w.Detail, Once: w.Kind == "apply-undone" || w.Key == "logs-skipped" || w.Kind == notify.KindUpdate})
+		// The end of an undo, a skipped log read, an unapplied config or a release that is now running says nothing.
+		out = append(out, notify.Condition{Kind: w.Kind, Key: w.Key, Title: w.Title, Detail: w.Detail, Once: w.Kind == "apply-undone" || w.Kind == "config-unapplied" || w.Key == "logs-skipped" || w.Kind == notify.KindUpdate})
 	}
 	return out
 }

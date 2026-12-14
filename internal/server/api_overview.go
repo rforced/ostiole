@@ -875,6 +875,26 @@ func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status,
 			Detail: "The apply from " + u.Since.Local().Format("2006-01-02 15:04") + " was never confirmed, and putting the configuration before it back failed: " + u.Error + ". The router may still run it. Ostiole tries again.",
 		})
 	}
+	if u := st.Unapplied; u != nil && st.Pending == nil {
+		idle := a.engine == nil
+		if !idle {
+			g := a.engine.Glance()
+			idle = !g.Busy && g.Idle == engine.IdleRan
+		}
+		if idle {
+			detail := "The saved configuration was changed by hand and has not been applied; a restart loads its firewall."
+			if u.Reason == "init" {
+				detail = "The saved configuration was written by init and has not been applied; a restart loads its firewall."
+			}
+			out = append(out, Warning{
+				Kind:   "config-unapplied",
+				Level:  "warn",
+				Key:    u.Reason + ":" + u.Time.UTC().Format(time.RFC3339Nano),
+				Title:  "The saved configuration has not been applied",
+				Detail: detail,
+			})
+		}
+	}
 	if a.readBackSkipped {
 		out = append(out, Warning{
 			Kind: "logs", Level: "warn", Key: "logs-skipped",

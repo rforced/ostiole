@@ -1475,6 +1475,8 @@ type Status struct {
 	// Sysctl is what the last apply or hourly check could not write into
 	// the kernel.
 	Sysctl string `json:"sysctl,omitempty"`
+	// Unapplied is set when the saved configuration was not written by an engine commit.
+	Unapplied *UnappliedStatus `json:"unapplied,omitempty"`
 }
 
 // Status reports whether configuration exists, whether the table is in the
@@ -1498,9 +1500,10 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 		unrecovered = nil
 	}
 
+	unapplied, _, _ := e.storeUnapplied()
 	st := Status{
 		Configured: e.store.Exists(), Pending: pending, Network: "none", Fallback: e.readFallback(),
-		Recovered: recovered, Unrecovered: unrecovered, SSH: sshErr, Sysctl: sysctlErr,
+		Recovered: recovered, Unrecovered: unrecovered, SSH: sshErr, Sysctl: sysctlErr, Unapplied: unapplied,
 	}
 	if e.net != nil {
 		st.Network = e.net.Name()

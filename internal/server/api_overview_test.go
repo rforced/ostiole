@@ -1496,3 +1496,110 @@ func TestOverviewNetworkTileDetailWhileHandoverInFlight(t *testing.T) {
 		t.Errorf("dev tile = %+v, want takeover advice", dev)
 	}
 }
+
+func TestOverviewConfigUnappliedWarningNoticeAndSuppression(t *testing.T) {
+	t.Parallel()
+	var eng *engine.Engine
+	srv := newTestServerWith(t, func(d *Deps) { eng = d.Engine })
+	st := eng.Store()
+
+	// Commit an initial configuration so confirmed.json exists.
+	if _, err := eng.Apply(t.Context(), starter(), engine.ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if w := warning(getOverview(t, srv), "config-unapplied"); w != nil {
+		t.Fatalf("committed store warned config-unapplied: %+v", w)
+	}
+
+	// Unapplied via init --force.
+	initCfg := starter()
+	initCfg.System.Hostname = "from-init"
+	initRS, err := nft.Render(initCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Save(initCfg, initRS, store.Author{Unapplied: true}); err != nil {
+		t.Fatal(err)
+	}
+	initSum, err := st.Sum()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Status JSON exposes unapplied reason and time, never the config.json hash.
+	resp, raw := do(t, srv, http.MethodGet, "/api/v1/status", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status: %d %s", resp.StatusCode, raw)
+	}
+	if !strings.Contains(string(raw), `"reason":"init"`) || strings.Contains(string(raw), initSum) {
+		t.Errorf("status JSON = %s; want reason init and no config hash %s", raw, initSum)
+	}
+
+	ov := getOverview(t, srv)
+	w := warning(ov, "config-unapplied")
+	if w == nil || w.Level != "warn" || w.Title != "The saved configuration has not been applied" ||
+		w.Detail != "The saved configuration was written by init and has not been applied; a restart loads its firewall." {
+		t.Fatalf("init warning = %+v", w)
+	}
+
+	// Check warningConditions produces Once: true and key includes reason + RFC3339Nano time.
+	engSt, err := eng.Status(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, a := build(Deps{Engine: eng})
+	ws := a.warnings(t.Context(), initCfg, engSt, nil, nil, install.UnitStates{})
+	var rawWarn *Warning
+	for i := range ws {
+		if ws[i].Kind == "config-unapplied" {
+			rawWarn = &ws[i]
+		}
+	}
+	if rawWarn == nil || !strings.HasPrefix(rawWarn.Key, "init:") {
+		t.Fatalf("raw warning = %+v", rawWarn)
+	}
+	conds := warningConditions([]Warning{*rawWarn})
+	if len(conds) != 1 || conds[0].Kind != "config-unapplied" || !conds[0].Once || conds[0].Key != rawWarn.Key {
+		t.Errorf("warningConditions = %+v, want Once=true with key %q", conds, rawWarn.Key)
+	}
+
+	// Suppressed while any pending.json exists on disk.
+	if err := st.WriteState(store.PendingFile, []byte(`{"id":"p1","pid":999999,"boot":"old","config":"other"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if w := warning(getOverview(t, srv), "config-unapplied"); w != nil {
+		t.Errorf("config-unapplied not suppressed while pending.json exists: %+v", w)
+	}
+	if err := st.RemoveState(store.PendingFile); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hand edit (outside) wording.
+	cfgPath := filepath.Join(st.Dir, store.ConfigFile)
+	cfgRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, []byte(strings.Replace(string(cfgRaw), `"from-init"`, `"by-hand"`, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ov = getOverview(t, srv)
+	w = warning(ov, "config-unapplied")
+	if w == nil || w.Level != "warn" || w.Title != "The saved configuration has not been applied" ||
+		w.Detail != "The saved configuration was changed by hand and has not been applied; a restart loads its firewall." {
+		t.Fatalf("outside warning = %+v", w)
+	}
+	handSum, _ := st.Sum()
+	if strings.Contains(w.Detail, handSum) || strings.Contains(w.Title, handSum) {
+		t.Errorf("warning leaked config hash %s", handSum)
+	}
+
+	// Report digest recognises config-unapplied rather than mapping it to other.
+	t1 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	rep := report.Build(report.Input{
+		Warnings: []report.Warning{{Kind: "config-unapplied", Level: "warn", Title: w.Title}},
+	}, t1, t1.Add(24*time.Hour))
+	if got := rep.Digest().Text; !strings.Contains(got, "warning of kind config-unapplied") {
+		t.Errorf("report digest did not recognise config-unapplied:\n%s", got)
+	}
+}

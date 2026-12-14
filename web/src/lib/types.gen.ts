@@ -934,6 +934,7 @@ export interface StatusReply {
   unrecovered?: Unrecovered
   ssh?: string
   sysctl?: string
+  unapplied?: UnappliedStatus
   drift?: DriftStatus
 }
 
@@ -959,6 +960,11 @@ export interface Unrecovered {
   id: string
   since: string
   error: string
+}
+
+export interface UnappliedStatus {
+  reason: string
+  time: string
 }
 
 export interface DriftStatus {
