@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"ostiole/internal/audit"
 	"ostiole/internal/model"
 	"ostiole/internal/nft"
+	"ostiole/internal/rulecheck"
 )
 
 func (a *api) registerAIExplain(mux *router) {
@@ -47,8 +49,8 @@ type explainPlan struct {
 
 // explainRequest reads the body and refuses what no setting could change: a
 // kind that is not one, one that is not built, a body with no draft, and a
-// target that is missing or not for the kind. The draft and the system rules
-// take no target.
+// target that is missing or not for the kind. The draft, the system rules and
+// the rule review take no target.
 func explainRequest(r *http.Request) (aiExplainRequest, explain.Kind, error) {
 	var req aiExplainRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -59,14 +61,14 @@ func explainRequest(r *http.Request) (aiExplainRequest, explain.Kind, error) {
 		return req, "", &badRequest{errors.New("kind must be draft, rule, alias, system, review or log")}
 	}
 	switch kind {
-	case explain.KindDraft, explain.KindRule, explain.KindAlias, explain.KindSystem:
+	case explain.KindDraft, explain.KindRule, explain.KindAlias, explain.KindSystem, explain.KindReview:
 	default:
 		return req, "", &badRequest{errors.New("this kind of explanation is not available")}
 	}
 	if req.Config == nil {
 		return req, "", &badRequest{errors.New("config is required")}
 	}
-	whole := kind == explain.KindDraft || kind == explain.KindSystem
+	whole := kind == explain.KindDraft || kind == explain.KindSystem || kind == explain.KindReview
 	switch {
 	case whole && req.Target != "":
 		return req, "", &badRequest{errors.New("target is for a rule or an alias")}
@@ -80,10 +82,11 @@ func explainRequest(r *http.Request) (aiExplainRequest, explain.Kind, error) {
 // in the request shape mode. The same draft, devices, target and mode give the
 // same text, which is what the hash relies on. It never reads the settings, so
 // the text and the request shape of one call come from one snapshot.
-func (a *api) planExplain(kind explain.Kind, req aiExplainRequest, mode endpoint.Mode) (*explainPlan, error) {
+func (a *api) planExplain(ctx context.Context, who string, kind explain.Kind, req aiExplainRequest, mode endpoint.Mode) (*explainPlan, error) {
 	cfg := req.Config.config()
 	var sub explain.Subject
 	var rows []nft.SystemRule
+	var rep rulecheck.Report
 	var saved *model.Config
 	switch kind {
 	case explain.KindDraft:
@@ -104,22 +107,57 @@ func (a *api) planExplain(kind explain.Kind, req aiExplainRequest, mode endpoint
 		if rows, err = a.engine.SystemRules(cfg); err != nil {
 			return nil, err
 		}
+	case explain.KindReview:
+		var err error
+		rep, err = func() (rulecheck.Report, error) {
+			release, err := a.limits.holdReview(who)
+			if err != nil {
+				return rulecheck.Report{}, err
+			}
+			defer release()
+			if err := a.limits.take("review", who); err != nil {
+				return rulecheck.Report{}, err
+			}
+			if err := cfg.Validate(); err != nil {
+				return rulecheck.Report{}, err
+			}
+			return rulecheck.Review(ctx, cfg)
+		}()
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, &aiRefusal{status: http.StatusBadGateway, code: "canceled", msg: "the request was cancelled"}
+			}
+			return nil, err
+		}
+		if len(rep.Findings) == 0 {
+			return nil, &aiRefusal{status: http.StatusBadRequest, code: "nothing_to_explain",
+				msg: "There are no findings to explain."}
+		}
 	}
-	context, _, truncated := propose.Context(cfg, a.aiDevices())
+	promptCtx, _, truncated := propose.Context(cfg, a.aiDevices())
 	switch kind {
 	case explain.KindSystem:
-		sub = explain.System(rows, len(context) > propose.MaxContext)
+		sub = explain.System(rows, len(promptCtx) > propose.MaxContext)
 	case explain.KindDraft:
 		var err error
-		switch sub, err = explain.Draft(saved, cfg, len(context) > propose.MaxContext); {
+		switch sub, err = explain.Draft(saved, cfg, len(promptCtx) > propose.MaxContext); {
 		case errors.Is(err, explain.ErrNothingToExplain):
 			return nil, &aiRefusal{status: http.StatusBadRequest, code: "nothing_to_explain",
 				msg: "Nothing here can be sent. The draft changes only values that never leave the router, such as a password or a key."}
 		case err != nil:
 			return nil, err
 		}
+	case explain.KindReview:
+		var err error
+		switch sub, err = explain.Review(rep, propose.View(cfg, nil), len(promptCtx) > propose.MaxContext); {
+		case errors.Is(err, explain.ErrNothingToExplain):
+			return nil, &aiRefusal{status: http.StatusBadRequest, code: "nothing_to_explain",
+				msg: "There are no findings to explain."}
+		case err != nil:
+			return nil, err
+		}
 	}
-	system, user := explain.Prompt(kind, context, sub.Text, mode)
+	system, user := explain.Prompt(kind, promptCtx, sub.Text, mode)
 	outgoing := "System:\n" + system + "\n\nUser:\n" + user
 	sum := sha256.Sum256([]byte(outgoing))
 	return &explainPlan{cfg: cfg, saved: saved, system: system, user: user, facts: sub.Facts, preview: aiPreviewReply{
@@ -137,10 +175,11 @@ func (a *api) aiExplainPreview(w http.ResponseWriter, r *http.Request) error {
 	if refusal := aiReady(s); refusal != nil {
 		return refusal
 	}
-	if err := a.limits.take("preview", a.limiterKey(r)); err != nil {
+	who := a.limiterKey(r)
+	if err := a.limits.take("preview", who); err != nil {
 		return err
 	}
-	plan, err := a.planExplain(kind, req, s.Mode)
+	plan, err := a.planExplain(r.Context(), who, kind, req, s.Mode)
 	if err != nil {
 		return err
 	}
@@ -157,13 +196,14 @@ func (a *api) aiExplain(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	who := a.limiterKey(r)
 	var plan *explainPlan
 	reply, log, err := a.aiCall(r.Context(), aiJob{
 		kind: explainCallKind(kind),
-		who:  a.limiterKey(r),
+		who:  who,
 		user: a.actor(r).Name,
 		plan: func(mode endpoint.Mode) (string, string, string, error) {
-			p, err := a.planExplain(kind, req, mode)
+			p, err := a.planExplain(r.Context(), who, kind, req, mode)
 			if err != nil {
 				return "", "", "", err
 			}

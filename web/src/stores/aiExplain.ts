@@ -15,8 +15,8 @@ import { refusal, useAiStore } from '@/stores/ai'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 
-/** What an explanation is about: one rule, one alias, the system rules, or the draft as a whole. */
-export type ExplainKind = 'rule' | 'alias' | 'system' | 'draft'
+/** What an explanation is about: one rule, one alias, the system rules, the draft as a whole, or its rule review. */
+export type ExplainKind = 'rule' | 'alias' | 'system' | 'draft' | 'review'
 
 /** How one explanation ended, as the panel shows it. `facts` are the router's own notes, never the model's. */
 export type ExplainOutcome =
@@ -54,11 +54,17 @@ function refused(e: ApiError, kind: ExplainKind) {
   if (e.status === 404 && e.code === 'no_such_item') {
     return `That ${kind === 'alias' ? 'alias' : 'rule'} is not in the draft.`
   }
-  if (e.status === 400 && e.code === 'nothing_to_explain') return NOTHING
+  if (e.status === 400 && e.code === 'nothing_to_explain') {
+    return kind === 'review' ? 'There are no findings to explain.' : NOTHING
+  }
   if (e.status === 422) {
-    return kind === 'draft'
-      ? 'The draft does not pass the router checks yet, so it cannot be explained.'
-      : 'The draft does not pass the router checks yet, so the system rules cannot be explained.'
+    if (kind === 'draft') {
+      return 'The draft does not pass the router checks yet, so it cannot be explained.'
+    }
+    if (kind === 'review') {
+      return 'The draft does not pass the router checks yet, so the rule review cannot be explained.'
+    }
+    return 'The draft does not pass the router checks yet, so the system rules cannot be explained.'
   }
   return refusal(e)
 }

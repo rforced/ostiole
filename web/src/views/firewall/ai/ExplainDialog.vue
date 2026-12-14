@@ -34,16 +34,23 @@ const title = computed(() => {
       return `Explain Rule ${props.target}`
     case 'alias':
       return `Explain Alias ${props.target}`
+    case 'review':
+      return 'Explain Rule Review'
     default:
       return 'Explain System Rules'
   }
 })
 
-const description = computed(() =>
-  props.kind === 'system'
-    ? 'The system rules the draft would make, for every zone. Nothing in the draft changes.'
-    : 'The model explains it in plain words. Nothing in the draft changes.',
-)
+const description = computed(() => {
+  switch (props.kind) {
+    case 'system':
+      return 'The system rules the draft would make, for every zone. Nothing in the draft changes.'
+    case 'review':
+      return 'The findings Ostiole found in the draft. Nothing in the draft changes.'
+    default:
+      return 'The model explains it in plain words. Nothing in the draft changes.'
+  }
+})
 
 /** The item as the draft holds it: its line, and what else is set on it. */
 const fact = computed(() => {
@@ -100,10 +107,13 @@ watch(
   <AppDialog v-model:open="open" :title="title" :description="description">
     <!-- A link in the answer takes the person to the item, so the dialog steps aside. -->
     <ExplainPanel :kind="kind" :target="target" :active="open" @navigate="open = false">
-      <template v-if="fact" #facts>
-        <p class="font-mono text-code break-words">{{ fact.line }}</p>
-        <p v-if="fact.extras" class="text-sm">{{ fact.extras }}</p>
-        <p v-if="fact.detail" class="text-sm text-ink-muted">{{ fact.detail }}</p>
+      <template v-if="fact || $slots.facts" #facts>
+        <template v-if="fact">
+          <p class="font-mono text-code break-words">{{ fact.line }}</p>
+          <p v-if="fact.extras" class="text-sm">{{ fact.extras }}</p>
+          <p v-if="fact.detail" class="text-sm text-ink-muted">{{ fact.detail }}</p>
+        </template>
+        <slot name="facts" />
       </template>
     </ExplainPanel>
   </AppDialog>

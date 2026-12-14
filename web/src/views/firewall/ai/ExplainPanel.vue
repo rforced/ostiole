@@ -42,6 +42,7 @@ const NOUN: Record<ExplainKind, string> = {
   system: 'the system rules',
   draft:
     "what this draft changes, old values and removed rows included, and Ostiole's risk list for it",
+  review: "Ostiole's rule review findings and the rules they name",
 }
 
 /** A slow model is waited for; the line that says so shows after this many seconds. */

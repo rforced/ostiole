@@ -99,6 +99,7 @@ const REFUSED: Record<string, string> = {
   timeout: 'The endpoint did not answer within three minutes.',
   ask_busy: 'A question from this account is still waiting for its answer.',
   ask_busy_router: 'The assistant is busy with other questions. Try again shortly.',
+  review_busy: 'A rule review is already running. Try again in a moment.',
 }
 
 /** What a refused ask or explanation says, by the code the router answered with. */

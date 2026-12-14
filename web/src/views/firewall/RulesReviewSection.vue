@@ -18,9 +18,11 @@ import {
   useRulesReview,
 } from '@/lib/review'
 import type { OneToOneNAT, PortForward, ReviewAction, ReviewFinding, Rule } from '@/lib/types.gen'
+import { useCanExplain } from '@/stores/aiExplain'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import { useConfirmStore } from '@/stores/confirm'
+import ExplainDialog from '@/views/firewall/ai/ExplainDialog.vue'
 import OneToOneDialog from '@/views/firewall/OneToOneDialog.vue'
 import PortForwardDialog from '@/views/firewall/PortForwardDialog.vue'
 import RuleDialog from '@/views/firewall/RuleDialog.vue'
@@ -44,6 +46,29 @@ const { report, state, error, retrying, draftGen, fetchedGen, actionsReady, rech
 const findings = computed(() => report.value?.findings ?? [])
 const notJudgedText = computed(() => notJudgedSummary(report.value?.notJudged))
 const showActions = computed(() => !auth.readOnly && actionsReady.value)
+const canExplain = useCanExplain()
+
+/** Checked finding counts by level, shown outside the model box in ExplainDialog. */
+const checkedSummary = computed(() => {
+  let warnings = 0
+  let notes = 0
+  for (const f of findings.value) {
+    if (f.level === 'warning') warnings++
+    else notes++
+  }
+  const parts: string[] = []
+  if (warnings > 0) parts.push(`${warnings} ${warnings === 1 ? 'warning' : 'warnings'}`)
+  if (notes > 0) parts.push(`${notes} ${notes === 1 ? 'note' : 'notes'}`)
+  return parts.length ? `${parts.join(', ')}.` : ''
+})
+
+/** Stays mounted once opened so closing keeps its transition. */
+const explaining = ref(false)
+const explainOpen = ref(false)
+function openExplain() {
+  explaining.value = true
+  explainOpen.value = true
+}
 
 /** Rows where an action arrived for an older draft, keyed by the draftGen when it happened. */
 const staleRows = ref<Record<string, number>>({})
@@ -139,6 +164,18 @@ async function runAction(f: ReviewFinding, a: ReviewAction) {
 
 <template>
   <SectionCard title="Rule Review" :count="findings.length" flush data-rules-review>
+    <template #actions>
+      <button
+        v-if="canExplain && findings.length > 0"
+        type="button"
+        class="btn-secondary"
+        :disabled="!actionsReady"
+        data-explain-review
+        @click="openExplain"
+      >
+        Explain all
+      </button>
+    </template>
     <div v-if="state === 'failed'" class="p-4">
       <ErrorLine>{{ error }}</ErrorLine>
     </div>
@@ -270,4 +307,10 @@ async function runAction(f: ReviewFinding, a: ReviewAction) {
   <RuleDialog v-model:open="ruleDialogOpen" :rule="editingRule" :zone="editingRule?.zone ?? ''" />
   <PortForwardDialog v-model:open="pfDialogOpen" :forward="editingPf" />
   <OneToOneDialog v-model:open="oneDialogOpen" :entry="editingOne" />
+  <ExplainDialog v-if="explaining" v-model:open="explainOpen" kind="review">
+    <template v-if="checkedSummary" #facts>
+      <p class="text-sm" data-review-checked>{{ checkedSummary }}</p>
+      <p v-if="notJudgedText" class="text-sm text-ink-muted">{{ notJudgedText }}</p>
+    </template>
+  </ExplainDialog>
 </template>

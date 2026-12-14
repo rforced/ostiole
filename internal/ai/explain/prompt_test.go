@@ -11,7 +11,7 @@ import (
 	"ostiole/internal/ai/propose"
 )
 
-var builtKinds = []Kind{KindDraft, KindRule, KindAlias, KindSystem}
+var builtKinds = []Kind{KindDraft, KindRule, KindAlias, KindSystem, KindReview}
 
 func TestEverySystemTextHoldsTheSharedLinesInOrder(t *testing.T) {
 	for _, kind := range builtKinds {
@@ -49,6 +49,7 @@ func TestEachKindHasItsOwnLines(t *testing.T) {
 		KindRule:   "The subject is one filter rule",
 		KindAlias:  "The subject is one alias",
 		KindSystem: "The subject is the system rules",
+		KindReview: "The subject is Ostiole's rule review",
 	}
 	for _, kind := range builtKinds {
 		for other, line := range own {
@@ -105,9 +106,31 @@ func TestTheDraftTextSaysWhatItsThreePartsAre(t *testing.T) {
 			t.Errorf("the draft's text does not say %q", want)
 		}
 	}
-	for _, kind := range []Kind{KindRule, KindAlias, KindSystem} {
+	for _, kind := range []Kind{KindRule, KindAlias, KindSystem, KindReview} {
 		if strings.Contains(systemText(kind), "sections counts") {
 			t.Errorf("%s: holds the draft's lines", kind)
+		}
+	}
+}
+
+func TestTheReviewTextSaysWhatItsFindingsAre(t *testing.T) {
+	text := systemText(KindReview)
+	for _, want := range []string{
+		"shadowed, wan_open or wide",
+		"the shadowed rule first, then the earlier rule that hides it",
+		"The UPnP finding names no row.",
+		"Explain these findings in plain words. Do not say a rule or configuration is safe. Do not dispute a finding.",
+		"notJudged",
+		"pairBudgetExhausted",
+		"left out counts findings or list values",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the review's text does not say %q", want)
+		}
+	}
+	for _, kind := range []Kind{KindDraft, KindRule, KindAlias, KindSystem} {
+		if strings.Contains(systemText(kind), "pairBudgetExhausted") {
+			t.Errorf("%s: holds the review's lines", kind)
 		}
 	}
 }

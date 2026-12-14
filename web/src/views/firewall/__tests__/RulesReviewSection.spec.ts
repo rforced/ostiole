@@ -11,6 +11,7 @@ import {
   STALE_DRAFT_NOTE,
 } from '@/lib/review'
 import type { ReviewFinding, RulesReviewReply } from '@/lib/types.gen'
+import { useAiStore } from '@/stores/ai'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import { useConfirmStore } from '@/stores/confirm'
@@ -83,11 +84,22 @@ function baseDraft() {
 
 function mountReview({
   role = 'admin',
+  aiReady = false,
   reorder,
-}: { role?: 'admin' | 'operator' | 'viewer'; reorder?: (fn: () => void) => void } = {}) {
+}: {
+  role?: 'admin' | 'operator' | 'viewer'
+  aiReady?: boolean
+  reorder?: (fn: () => void) => void
+} = {}) {
   setActivePinia(createPinia())
   const auth = useAuthStore()
   auth.user = sessionOf({ username: 'u', role })
+  useAiStore().settings = {
+    enabled: aiReady,
+    ready: aiReady,
+    model: aiReady ? 'acme/model-a' : '',
+    host: aiReady ? 'api.example.com' : '',
+  }
   const config = useConfigStore()
   const cfg = baseDraft()
   config.saved = cfg
@@ -97,6 +109,12 @@ function mountReview({
     global: {
       stubs: {
         RouterLink: RouterLinkStub,
+        ExplainDialog: {
+          name: 'ExplainDialog',
+          props: ['open', 'kind', 'target'],
+          template:
+            '<div data-stub="explain-dialog" :data-open="String(open)" :data-kind="kind"><slot name="facts" /></div>',
+        },
         RuleDialog: {
           name: 'RuleDialog',
           props: ['open', 'rule', 'zone'],
@@ -437,5 +455,62 @@ describe('RulesReviewSection', () => {
     await flushPromises()
     expect(wrapper.find('[data-review-retrying]').exists()).toBe(false)
     expect(wrapper.findAll('[data-action]')).toHaveLength(1)
+  })
+
+  it('shows Explain all only when the assistant is ready with findings and passes checked counts', async () => {
+    const findings: ReviewFinding[] = [
+      {
+        code: 'shadowed',
+        reason: 'overridden',
+        level: 'warning',
+        items: [
+          { kind: 'rule', id: 'r-drop', zone: 'lan' },
+          { kind: 'rule', id: 'r-accept', zone: 'lan' },
+        ],
+        text: 'Rule r-drop is shadowed.',
+        actions: [{ action: 'remove', kind: 'rule', id: 'r-drop' }],
+      },
+      {
+        code: 'wide',
+        reason: 'wide',
+        level: 'note',
+        items: [{ kind: 'rule', id: 'r-accept', zone: 'lan' }],
+        text: 'Rule r-accept is wide.',
+        actions: [{ action: 'edit', kind: 'rule', id: 'r-accept' }],
+      },
+    ]
+
+    // Hidden when the assistant is not ready.
+    vi.spyOn(api, 'rulesReview').mockResolvedValueOnce(replyOf(findings))
+    const off = mountReview({ aiReady: false })
+    await flushPromises()
+    expect(off.wrapper.find('[data-explain-review]').exists()).toBe(false)
+
+    // Hidden for viewers even when the assistant is ready.
+    vi.spyOn(api, 'rulesReview').mockResolvedValueOnce(replyOf(findings))
+    const viewer = mountReview({ role: 'viewer', aiReady: true })
+    await flushPromises()
+    expect(viewer.wrapper.find('[data-explain-review]').exists()).toBe(false)
+
+    // Hidden when there are no findings.
+    vi.spyOn(api, 'rulesReview').mockResolvedValueOnce(replyOf([]))
+    const empty = mountReview({ aiReady: true })
+    await flushPromises()
+    expect(empty.wrapper.find('[data-explain-review]').exists()).toBe(false)
+
+    // Shown when ready with findings; opens ExplainDialog for review with counts by level.
+    vi.spyOn(api, 'rulesReview').mockResolvedValueOnce(replyOf(findings, { disabled: 1 }))
+    const ready = mountReview({ role: 'operator', aiReady: true })
+    await flushPromises()
+    const btn = ready.wrapper.get('[data-explain-review]')
+    expect(btn.text()).toBe('Explain all')
+    expect(ready.wrapper.find('[data-stub="explain-dialog"]').exists()).toBe(false)
+
+    await btn.trigger('click')
+    const dialog = ready.wrapper.get('[data-stub="explain-dialog"]')
+    expect(dialog.attributes('data-open')).toBe('true')
+    expect(dialog.attributes('data-kind')).toBe('review')
+    expect(dialog.get('[data-review-checked]').text()).toBe('1 warning, 1 note.')
+    expect(dialog.text()).toContain('1 rule not judged (1 disabled).')
   })
 })

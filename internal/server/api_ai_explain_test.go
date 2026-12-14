@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -337,7 +339,8 @@ func TestAIExplainRefusesWhatItCannotRead(t *testing.T) {
 		{"a kind in another case", h.explainBody("Rule", explainRuleID, ""), http.StatusBadRequest, "kind must be"},
 		{"a target on the draft", h.explainBody("draft", explainRuleID, ""), http.StatusBadRequest, "target is for"},
 		{"a draft that does not validate", aiExplainRequest{Kind: "draft", Config: (*draftConfig)(&invalid)}, http.StatusUnprocessableEntity, "invalid configuration"},
-		{"a review that is not built yet", h.explainBody("review", "", ""), http.StatusBadRequest, "not available"},
+		{"a target on the rule review", h.explainBody("review", explainRuleID, ""), http.StatusBadRequest, "target is for"},
+		{"a rule review of a draft that does not validate", aiExplainRequest{Kind: "review", Config: (*draftConfig)(&invalid)}, http.StatusUnprocessableEntity, "invalid configuration"},
 		{"a log line that is not built yet", h.explainBody("log", "", ""), http.StatusBadRequest, "not available"},
 		{"no draft", map[string]any{"kind": "rule", "target": explainRuleID}, http.StatusBadRequest, "config is required"},
 		{"a rule with no target", h.explainBody("rule", "", ""), http.StatusBadRequest, "target is required"},
@@ -357,7 +360,7 @@ func TestAIExplainRefusesWhatItCannotRead(t *testing.T) {
 			}
 		}
 	}
-	for _, kind := range []string{"system", "draft"} {
+	for _, kind := range []string{"system", "draft", "review"} {
 		if status, raw := h.reply(t, http.MethodPost, "/api/v1/ai/explain", aiExplainRequest{Kind: kind, Config: (*draftConfig)(&invalid)}); status != 422 || !strings.Contains(string(raw), `"issues"`) {
 			t.Errorf("%s of an invalid draft: %d %s, want the issues", kind, status, raw)
 		}
@@ -997,5 +1000,291 @@ func TestAIExplainTheDraftSendsItsSmallestSubjectOnlyWhenTheContextIsStillOver(t
 	}
 	if pv := h.explainPreviewReply(t, "draft", ""); changes(pv.Text) != 20 || !pv.Truncated {
 		t.Errorf("a context still over the cap: %d changes, want 20", changes(pv.Text))
+	}
+}
+
+func TestAIExplainTheReviewIsItsFindingsWithTheirRows(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.cfg.Rules = []model.Rule{
+		{ID: "lan-all", Description: "Allow all LAN", Enabled: true, Zone: "lan", Action: model.ActionAccept, Protocol: model.ProtocolAny},
+		{ID: "lan-drop", Description: "Drop example host", Enabled: true, Zone: "lan", Action: model.ActionDrop, Protocol: model.ProtocolTCP,
+			Destination: model.Endpoint{Addresses: []string{"198.51.100.80"}, Ports: []string{"443"}}},
+		{ID: "wan-web", Description: "Open web", Enabled: true, Zone: "wan", Action: model.ActionAccept, Protocol: model.ProtocolTCP,
+			Destination: model.Endpoint{Ports: []string{"8080"}}},
+	}
+	if err := h.cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h.say(explanation(t, "One rule is shadowed and one opens the WAN.",
+		[]aiExplainPoint{
+			{Kind: "rule", Ref: "lan-drop", Text: "Never reached because of lan-all."},
+			{Kind: "rule", Ref: "wan-web", Text: "Accepts traffic from any source on wan."},
+			{Kind: "rule", Ref: "nowhere", Text: "Nothing else."},
+		}))
+
+	pv := h.explainPreviewReply(t, "review", "")
+	if pv.Truncated {
+		t.Error("a small review was reported as cut")
+	}
+	sum := sha256.Sum256([]byte(pv.Text))
+	if pv.Hash != hex.EncodeToString(sum[:]) {
+		t.Errorf("hash %s is not the SHA-256 of the text", pv.Hash)
+	}
+	var sub struct {
+		Findings []struct {
+			Code   string `json:"code"`
+			Reason string `json:"reason"`
+			Level  string `json:"level"`
+			Rules  []struct {
+				ID string `json:"id"`
+			} `json:"rules"`
+		} `json:"findings"`
+	}
+	if err := json.Unmarshal([]byte(subjectOf(t, pv.Text)), &sub); err != nil {
+		t.Fatal(err)
+	}
+	if len(sub.Findings) < 3 {
+		t.Fatalf("findings = %+v, want shadowed, wan_open and wide", sub.Findings)
+	}
+	if sub.Findings[0].Code != "shadowed" || len(sub.Findings[0].Rules) != 2 || sub.Findings[0].Rules[0].ID != "lan-drop" || sub.Findings[0].Rules[1].ID != "lan-all" {
+		t.Errorf("first finding = %+v, want shadowed carrying lan-drop and lan-all", sub.Findings[0])
+	}
+	if n := len(h.fake.Requests()); n != 0 {
+		t.Errorf("preview made %d calls", n)
+	}
+
+	status, raw := h.explain(t, "review", "", pv.Hash)
+	wantStatus(t, "review", status, http.StatusOK, raw)
+	var got aiExplainReply
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []aiExplainPoint{
+		{Kind: "rule", Ref: "lan-drop", Text: "Never reached because of lan-all."},
+		{Kind: "rule", Ref: "wan-web", Text: "Accepts traffic from any source on wan."},
+		{Kind: "", Ref: "", Text: "Nothing else."},
+	}
+	if got.Status != aiExplained || !slices.Equal(got.Points, want) || len(got.Facts) != 0 {
+		t.Errorf("reply = %s", raw)
+	}
+	bodies := chatBodies(h.fake)
+	var sent struct {
+		Messages []struct{ Role, Content string }
+	}
+	if err := json.Unmarshal(bodies[len(bodies)-1], &sent); err != nil || len(sent.Messages) != 2 || "System:\n"+sent.Messages[0].Content+"\n\nUser:\n"+sent.Messages[1].Content != pv.Text {
+		t.Errorf("the request is not the text the preview showed: %v", err)
+	}
+	if !strings.Contains(h.log.String(), "kind=explain-review") || strings.Contains(h.log.String(), "lan-drop") {
+		t.Errorf("log = %q", h.log.String())
+	}
+	if entries := h.auditExplains(t); len(entries) != 1 || entries[0].Target != "" || entries[0].Detail != "" {
+		t.Errorf("audit = %+v", entries)
+	}
+}
+
+func TestAIExplainTheReviewWithNoFindingsIsNothingToExplain(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.cfg.Rules = []model.Rule{
+		{ID: "lan-https", Enabled: true, Zone: "lan", Action: model.ActionAccept, Protocol: model.ProtocolTCP, Destination: model.Endpoint{Ports: []string{"443"}}},
+	}
+	h.cfg.NAT.PortForwards = nil
+	h.cfg.NAT.OneToOne = nil
+	h.cfg.Services.UPnP.Enabled = false
+	if err := h.cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/v1/ai/explain/preview", "/api/v1/ai/explain"} {
+		status, raw := h.reply(t, http.MethodPost, path, h.explainBody("review", "", ""))
+		if status != http.StatusBadRequest || !strings.Contains(string(raw), `"code":"nothing_to_explain"`) {
+			t.Errorf("%s of a clean review: %d %s", path, status, raw)
+		}
+	}
+	if n := len(h.fake.Requests()); n != 0 || len(h.auditExplains(t)) != 0 {
+		t.Errorf("%d calls, %d audit entries: a refusal sent or recorded something", n, len(h.auditExplains(t)))
+	}
+}
+
+func TestAIExplainTheReviewIsBoundedByThePairBudget(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.cfg.Rules = []model.Rule{
+		{ID: "wan-open", Enabled: true, Zone: "wan", Action: model.ActionAccept, Protocol: model.ProtocolTCP, Destination: model.Endpoint{Ports: []string{"443"}}},
+	}
+	for i := range 205 {
+		h.cfg.Rules = append(h.cfg.Rules, model.Rule{
+			ID: fmt.Sprintf("lan-drop-%03d", i), Enabled: true, Zone: "lan", Action: model.ActionDrop, Protocol: model.ProtocolTCP,
+			Destination: model.Endpoint{Ports: []string{fmt.Sprint(2000 + i)}},
+		})
+	}
+	if err := h.cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	pv := h.explainPreviewReply(t, "review", "")
+	if sub := subjectOf(t, pv.Text); !strings.Contains(sub, `"pairBudgetExhausted":true`) || !strings.Contains(sub, `"too_many_rules":5`) {
+		t.Errorf("subject = %.600s, want pairBudgetExhausted and too_many_rules:5", sub)
+	}
+}
+
+func TestAIExplainTheReviewSendsItsSmallestSubjectOnlyWhenTheContextIsStillOver(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.cfg.Rules = []model.Rule{
+		{ID: "lan-all", Enabled: true, Zone: "lan", Action: model.ActionAccept, Protocol: model.ProtocolAny},
+	}
+	for i := range 35 {
+		h.cfg.Rules = append(h.cfg.Rules, model.Rule{
+			ID: fmt.Sprintf("drop-%02d", i), Enabled: true, Zone: "lan", Action: model.ActionDrop, Protocol: model.ProtocolTCP,
+			Destination: model.Endpoint{Ports: []string{fmt.Sprint(2000 + i)}},
+		})
+	}
+	if err := h.cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	parseFindings := func(text string) (int, int) {
+		var s struct {
+			Findings []struct {
+				Rules []json.RawMessage `json:"rules"`
+			} `json:"findings"`
+		}
+		if err := json.Unmarshal([]byte(subjectOf(t, text)), &s); err != nil {
+			t.Fatal(err)
+		}
+		minRules := len(s.Findings[0].Rules)
+		for _, f := range s.Findings {
+			minRules = min(minRules, len(f.Rules))
+		}
+		return len(s.Findings), minRules
+	}
+	if text, _, _ := propose.Context(h.cfg, h.api.aiDevices()); len(text) > propose.MaxContext {
+		t.Fatalf("the context is %d bytes, over the cap", len(text))
+	}
+	pv := h.explainPreviewReply(t, "review", "")
+	if n, minRules := parseFindings(pv.Text); n != 30 || minRules != 2 || !pv.Truncated {
+		t.Errorf("within the cap: %d findings (min %d rules), truncated %v, want 30, 2, true", n, minRules, pv.Truncated)
+	}
+
+	for i := range 1000 {
+		h.cfg.Zones = append(h.cfg.Zones, model.Zone{Name: fmt.Sprintf("z%04d_%s", i, strings.Repeat("z", 25))})
+	}
+	if err := h.cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if text, _, _ := propose.Context(h.cfg, h.api.aiDevices()); len(text) <= propose.MaxContext {
+		t.Fatalf("the context is %d bytes, within the cap", len(text))
+	}
+	over := h.explainPreviewReply(t, "review", "")
+	if n, minRules := parseFindings(over.Text); n != 10 || minRules != 2 || !over.Truncated {
+		t.Errorf("over the cap: %d findings (min %d rules), truncated %v, want 10, 2, true", n, minRules, over.Truncated)
+	}
+}
+
+func TestAIExplainTheReviewTakesTheReviewBucket(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.cfg.Rules = append(h.cfg.Rules,
+		model.Rule{ID: "lan-all", Enabled: true, Zone: "lan", Action: model.ActionAccept, Protocol: model.ProtocolAny},
+		model.Rule{ID: "lan-drop", Enabled: true, Zone: "lan", Action: model.ActionDrop, Protocol: model.ProtocolTCP,
+			Destination: model.Endpoint{Addresses: []string{"198.51.100.80"}, Ports: []string{"443"}}},
+	)
+	if err := h.cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h.say(explanation(t, "Done.", nil))
+
+	// Exhaust the shared 60/min review bucket before calling explain/preview.
+	reviewBody := configRequest{Config: (*draftConfig)(h.cfg)}
+	for i := range 60 {
+		resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/rules/review", reviewBody)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("review %d: %d %s", i+1, resp.StatusCode, raw)
+		}
+	}
+	for _, path := range []string{"/api/v1/ai/explain/preview", "/api/v1/ai/explain"} {
+		resp, raw := do(t, h.srv, http.MethodPost, path, h.explainBody("review", "", ""))
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Errorf("%s after 60 reviews = %d %s, want 429", path, resp.StatusCode, raw)
+		}
+		if wait, err := strconv.Atoi(resp.Header.Get("Retry-After")); err != nil || wait < 1 || wait > 60 {
+			t.Errorf("%s Retry-After = %q, want 1..60", path, resp.Header.Get("Retry-After"))
+		}
+	}
+	if n := len(h.fake.Requests()); n != 0 || len(h.auditExplains(t)) != 0 {
+		t.Errorf("rate-limited review explain: %d calls, %d audit entries", n, len(h.auditExplains(t)))
+	}
+	// A non-review preview still uses only its own bucket and succeeds.
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("rule", explainRuleID, "")); resp.StatusCode != http.StatusOK {
+		t.Errorf("rule preview after review bucket exhausted = %d %s, want 200", resp.StatusCode, raw)
+	}
+}
+
+func TestAIExplainReviewCancelledContextTakesNoAskAndWritesNoAudit(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.cfg.Rules = append(h.cfg.Rules,
+		model.Rule{ID: "lan-all", Enabled: true, Zone: "lan", Action: model.ActionAccept, Protocol: model.ProtocolAny},
+		model.Rule{ID: "lan-drop", Enabled: true, Zone: "lan", Action: model.ActionDrop, Protocol: model.ProtocolTCP,
+			Destination: model.Endpoint{Addresses: []string{"198.51.100.80"}, Ports: []string{"443"}}},
+	)
+	if err := h.cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(h.explainBody("review", "", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/ai/explain", bytes.NewReader(raw))
+	err = h.api.aiExplain(rec, req)
+	ar, ok := errors.AsType[*aiRefusal](err)
+	if !ok || ar.status != http.StatusBadGateway || ar.code != "canceled" {
+		t.Errorf("err = %v, want 502 canceled", err)
+	}
+	if n := len(h.fake.Requests()); n != 0 {
+		t.Errorf("%d endpoint calls on cancelled review explain, want 0", n)
+	}
+	if n := len(h.auditExplains(t)); n != 0 {
+		t.Errorf("%d audit entries on cancelled review explain, want 0", n)
+	}
+	who := h.api.limiterKey(req)
+	if who == "" {
+		t.Fatal("limiterKey(req) is empty")
+	}
+	if n := len(h.api.limits.hits["ask|"+who]); n != 0 {
+		t.Errorf("%d ask bucket hits for %s on cancelled review explain, want 0", n, who)
+	}
+}
+
+func TestAIExplainReviewPreviewRespectsReviewHold(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.cfg.Rules = append(h.cfg.Rules,
+		model.Rule{ID: "lan-all", Enabled: true, Zone: "lan", Action: model.ActionAccept, Protocol: model.ProtocolAny},
+		model.Rule{ID: "lan-drop", Enabled: true, Zone: "lan", Action: model.ActionDrop, Protocol: model.ProtocolTCP,
+			Destination: model.Endpoint{Addresses: []string{"198.51.100.80"}, Ports: []string{"443"}}},
+	)
+	if err := h.cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	release, err := h.api.limits.holdReview("user:admin")
+	if err != nil {
+		t.Fatalf("holdReview: %v", err)
+	}
+	resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("review", "", ""))
+	if got := fields(t, raw); resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" || got["code"] != "review_busy" {
+		t.Errorf("review preview while held = %d Retry-After=%q body=%s, want 429 review_busy", resp.StatusCode, resp.Header.Get("Retry-After"), raw)
+	}
+	// A non-review preview is not blocked by the review hold.
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("rule", explainRuleID, "")); resp.StatusCode != http.StatusOK {
+		t.Errorf("rule preview while review held = %d %s, want 200", resp.StatusCode, raw)
+	}
+	release()
+
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("review", "", "")); resp.StatusCode != http.StatusOK {
+		t.Errorf("review preview after release = %d %s, want 200", resp.StatusCode, raw)
 	}
 }

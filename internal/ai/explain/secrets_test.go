@@ -21,6 +21,7 @@ import (
 	"ostiole/internal/ai/propose"
 	"ostiole/internal/model"
 	"ostiole/internal/nft"
+	"ostiole/internal/rulecheck"
 )
 
 // marker is in every value planted for the secrets tests; the host a list URL
@@ -209,6 +210,7 @@ var outgoingOf = map[Kind]func(*testing.T) outgoing{
 		return itemOutgoing(t, KindAlias, "feeds", `"listsFrom":["feeds.example.net"]`)
 	},
 	KindSystem: systemOutgoing,
+	KindReview: reviewOutgoing,
 }
 
 func itemOutgoing(t *testing.T, kind Kind, target, want string) outgoing {
@@ -297,6 +299,46 @@ func systemOutgoing(t *testing.T) outgoing {
 	return outgoing{text: system + user, rows: string(all), fragments: fragments, want: []string{
 		`"setting":"proxy"`, `Reverse proxy access: Office access`, `"setting":"zone"`, `"192.0.2.10, 2001:db8:a::/48"`,
 		`"setting":"enforcement"`, `"setting":"wireguard"`, `"setting":"dns"`, "tablet",
+	}}
+}
+
+func reviewOutgoing(t *testing.T) outgoing {
+	t.Helper()
+	cfg, fragments := secretsConfig(t)
+	cfg.Rules = append(cfg.Rules,
+		model.Rule{ID: "rev-allow", Description: descriptionMarker + " allow lan", Enabled: true, Zone: "lan", Action: model.ActionAccept, Protocol: model.ProtocolAny},
+		model.Rule{ID: "rev-drop", Description: descriptionMarker + " drop web", Enabled: true, Zone: "lan", Action: model.ActionDrop, Protocol: model.ProtocolTCP,
+			Destination: model.Endpoint{Addresses: []string{"198.51.100.80"}, Ports: []string{"443"}}},
+		model.Rule{ID: "rev-wan", Description: descriptionMarker + " open wan", Enabled: true, Zone: "wan", Action: model.ActionAccept, Protocol: model.ProtocolTCP,
+			Destination: model.Endpoint{Ports: []string{"8081"}}},
+	)
+	cfg.NAT.PortForwards = append(cfg.NAT.PortForwards, model.PortForward{
+		ID: "pf-web", Description: "Web forward", Enabled: true, Zone: "wan", Protocol: model.ProtocolTCP, Ports: []string{"8080"}, Target: "192.0.2.20",
+	})
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("the review secrets config is not valid: %v", err)
+	}
+	rep, err := rulecheck.Review(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Findings) == 0 {
+		t.Fatal("expected findings for the review secrets config")
+	}
+	for _, f := range rep.Findings {
+		if strings.Contains(f.Text, descriptionMarker) {
+			t.Errorf("a finding's text holds a description: %s", f.Text)
+		}
+	}
+	_, devs := fixture(t)
+	ctx, _, _ := propose.Context(cfg, devs)
+	s, err := Review(rep, propose.View(cfg, nil), len(ctx) > propose.MaxContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	system, user := Prompt(KindReview, ctx, s.Text, endpoint.ModePrompt)
+	return outgoing{text: system + user, fragments: fragments, want: []string{
+		`"code":"shadowed"`, `"code":"wan_open"`, `"id":"rev-drop"`, `"id":"rev-allow"`, `"id":"pf-web"`, "feeds.example.net", "tablet",
 	}}
 }
 
