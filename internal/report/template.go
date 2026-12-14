@@ -289,8 +289,8 @@ var templates = compile([]tmplSrc{
 	{id: "since", args: []argKind{aClock}, full: "this section counts only since {0}", digest: "counted only since {0}"},
 	{id: "unavailable", args: nil, full: "this section could not be read", digest: "source unavailable"},
 
-	{id: "uplinks.down", args: []argKind{aName, aNum, aDur, aFlag},
-		full: "gateway {0} {1?went down {1#time|times}, }{1!was }down {2} in the window{3?, down now}{3!, up now}"},
+	{id: "uplinks.down", args: []argKind{aName, aNum, aDur, aFlag, aFlag},
+		full: "gateway {0} {1?went down {1#time|times}, }{1!was }down {2} in the window{3?, down now}{4?, up now}"},
 	{id: "uplinks.unknown", args: []argKind{aName}, full: "gateway {0} has not been probed yet"},
 	{id: "uplinks.failover", args: []argKind{aName, aNum, aNum},
 		full: "default route of {0} set aside {1#time|times} and put back {2#time|times}"},

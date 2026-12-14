@@ -306,6 +306,7 @@ func (b *builder) uplinks(s *secb) {
 			}
 		}
 		still := known && !st.Online && !st.Unknown
+		upNow := known && st.Online
 		down := b.downTime(events[name], still, st.Since)
 		said := false
 		switch {
@@ -314,7 +315,7 @@ func (b *builder) uplinks(s *secb) {
 			if still {
 				level = LevelWarn
 			}
-			s.add("uplinks.down", level, gateway(name), num(downs), dur(down), flag(still))
+			s.add("uplinks.down", level, gateway(name), num(downs), dur(down), flag(still), flag(upNow))
 			said = true
 		case known && st.Unknown:
 			s.add("uplinks.unknown", LevelInfo, gateway(name))

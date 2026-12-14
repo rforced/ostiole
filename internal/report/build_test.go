@@ -230,7 +230,7 @@ func TestUplinkItems(t *testing.T) {
 	wantLine(t, u, "gateway a lost packets 1 time")
 	wantLine(t, u, "monitor of gateway a changed 2 times")
 	wantLine(t, u, "gateway b has not been probed yet")
-	wantLine(t, u, "gateway gone went down 1 time, down under 1 min in the window, up now")
+	wantLine(t, u, "gateway gone went down 1 time, down under 1 min in the window")
 	wantLine(t, u, "1 uplink up with no changes")
 	wantLine(t, u, "this section counts only since 23:00 yesterday")
 }
