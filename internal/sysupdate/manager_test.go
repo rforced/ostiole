@@ -1097,3 +1097,103 @@ func TestPendingHeldSecurityByDNFSpec(t *testing.T) {
 		}
 	}
 }
+
+func TestReattachDoesNotRecordSameInvocationTwiceWhenClearFails(t *testing.T) {
+	withSystemd(t, true)
+	dir := t.TempDir()
+
+	// Apply records the result while systemctl stop fails and leaves the unit behind.
+	run := dnfRunner(t)
+	run.say(showUnit, unitAbsent)
+	run.say(journalOf, "Upgraded: openssl-libs")
+	run.code["systemctl stop "+TransientUnit] = 1
+	seq := &sequencedRunner{inner: run, before: func(line string) {
+		if strings.HasPrefix(line, "systemd-run --unit="+TransientUnit+" ") {
+			run.say(showUnit, unitExited)
+		}
+	}}
+	h1 := &hookLog{}
+	var m1 *Manager
+	m1 = New(Options{PackageManager: "dnf", StateDir: dir, Run: seq, Root: true, Log: discard(),
+		AfterInstall: h1.hook(func() *Manager { return m1 })})
+	m1.unit.poll = time.Millisecond
+	if _, err := m1.Apply(t.Context(), false, nil); err != nil {
+		t.Fatalf("Apply = %v", err)
+	}
+	first := m1.Status()
+	if first.LastInvocation != "abc123" || h1.count() != 1 {
+		t.Fatalf("after Apply: invocation = %q, hooks = %d", first.LastInvocation, h1.count())
+	}
+
+	// Next daemon start sees the same finished unit; it retries clear only.
+	run2 := dnfRunner(t)
+	run2.say(showUnit, unitExited)
+	run2.say(journalOf, "Upgraded: openssl-libs")
+	run2.code["systemctl stop "+TransientUnit] = 1
+	h2 := &hookLog{}
+	var m2 *Manager
+	m2 = New(Options{PackageManager: "dnf", StateDir: dir, Run: run2, Root: true, Log: discard(),
+		AfterInstall: h2.hook(func() *Manager { return m2 })})
+	m2.Reattach(t.Context())
+	if !run2.ran("systemctl stop " + TransientUnit) {
+		t.Errorf("Reattach did not retry clear:\n%s", run2.transcript())
+	}
+	if run2.ranMatching("journalctl") {
+		t.Errorf("Reattach read the journal again for an already-recorded invocation:\n%s", run2.transcript())
+	}
+	if h2.count() != 0 {
+		t.Errorf("AfterInstall ran %d times on restart, want 0", h2.count())
+	}
+	if got := m2.Status().LastRun; !got.Equal(first.LastRun) {
+		t.Errorf("LastRun changed from %v to %v", first.LastRun, got)
+	}
+}
+
+func TestReattachFinishedUnitRecordsOnceThenSkipsOnSecondRestart(t *testing.T) {
+	withSystemd(t, true)
+	dir := t.TempDir()
+
+	run1 := dnfRunner(t)
+	run1.say(showUnit, unitExited)
+	run1.say(journalOf, "Upgraded: openssl-libs")
+	run1.code["systemctl stop "+TransientUnit] = 1
+	h1 := &hookLog{}
+	var m1 *Manager
+	m1 = New(Options{PackageManager: "dnf", StateDir: dir, Run: run1, Root: true, Log: discard(),
+		AfterInstall: h1.hook(func() *Manager { return m1 })})
+	m1.Reattach(t.Context())
+	first := m1.Status()
+	if first.LastRun.IsZero() || first.LastInvocation != "abc123" || h1.count() != 1 {
+		t.Fatalf("first Reattach: lastRun=%v invocation=%q hooks=%d", first.LastRun, first.LastInvocation, h1.count())
+	}
+
+	run2 := dnfRunner(t)
+	run2.say(showUnit, unitExited)
+	run2.say(journalOf, "Upgraded: openssl-libs")
+	h2 := &hookLog{}
+	var m2 *Manager
+	m2 = New(Options{PackageManager: "dnf", StateDir: dir, Run: run2, Root: true, Log: discard(),
+		AfterInstall: h2.hook(func() *Manager { return m2 })})
+	m2.Reattach(t.Context())
+	if !run2.ran("systemctl stop " + TransientUnit) {
+		t.Errorf("second Reattach did not retry clear:\n%s", run2.transcript())
+	}
+	if run2.ranMatching("journalctl") || h2.count() != 0 || !m2.Status().LastRun.Equal(first.LastRun) {
+		t.Errorf("second Reattach re-recorded: hooks=%d lastRun=%v\n%s", h2.count(), m2.Status().LastRun, run2.transcript())
+	}
+}
+
+func TestReattachStillRecordsWhenInvocationIDIsEmpty(t *testing.T) {
+	withSystemd(t, true)
+	const noID = "LoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nInvocationID=\n"
+	run := dnfRunner(t)
+	run.say(showUnit, noID)
+	h := &hookLog{}
+	var m *Manager
+	m = New(Options{PackageManager: "dnf", StateDir: t.TempDir(), Run: run, Root: true, Log: discard(),
+		AfterInstall: h.hook(func() *Manager { return m })})
+	m.Reattach(t.Context())
+	if m.Status().LastRun.IsZero() || h.count() != 1 {
+		t.Errorf("empty invocation was skipped: lastRun=%v hooks=%d", m.Status().LastRun, h.count())
+	}
+}

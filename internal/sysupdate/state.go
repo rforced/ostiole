@@ -22,12 +22,13 @@ type Snapshot struct {
 	CheckError string `json:"checkError,omitempty"`
 	// Pending is what the last successful check found.
 	Pending Pending `json:"pending"`
-	// LastRun, LastMode, LastError and LastOutput describe the last
-	// install attempt.
-	LastRun    time.Time `json:"lastRun,omitzero"`
-	LastMode   string    `json:"lastMode,omitempty"`
-	LastError  string    `json:"lastError,omitempty"`
-	LastOutput string    `json:"lastOutput,omitempty"`
+	// LastRun, LastMode, LastError, LastOutput and LastInvocation describe the
+	// last install attempt.
+	LastRun        time.Time `json:"lastRun,omitzero"`
+	LastMode       string    `json:"lastMode,omitempty"`
+	LastError      string    `json:"lastError,omitempty"`
+	LastOutput     string    `json:"lastOutput,omitempty"`
+	LastInvocation string    `json:"lastInvocation,omitempty"`
 	// RebootRequired and RebootReason are the answer to "and now what".
 	RebootRequired bool   `json:"rebootRequired,omitempty"`
 	RebootReason   string `json:"rebootReason,omitempty"`

@@ -360,12 +360,12 @@ func (m *Manager) install(ctx context.Context, security bool, exclude []string, 
 	}
 	if len(cmds) == 0 {
 		out := "nothing to install"
-		m.record(mode, out, nil)
+		m.record(mode, out, "", nil)
 		return out, nil
 	}
 
-	out, err := m.runAll(ctx, cmds)
-	m.record(mode, out, err)
+	out, inv, err := m.runAll(ctx, cmds)
+	m.record(mode, out, inv, err)
 	if errors.Is(err, ErrUnitUnreadable) || errors.Is(err, ErrManagerBusy) {
 		// Whether the transaction ended is not known, or a guarded unit holds
 		// the package manager, so nothing runs after it: not the hook, which
@@ -401,11 +401,15 @@ func (m *Manager) installed(ctx context.Context) {
 // has the package manager, since the next command would meet it still running.
 // With more than one command, each output is headed by the command that made
 // it.
-func (m *Manager) runAll(ctx context.Context, cmds [][]string) (string, error) {
+func (m *Manager) runAll(ctx context.Context, cmds [][]string) (string, string, error) {
 	var outs []string
 	var errs []error
+	var lastInv string
 	for _, argv := range cmds {
-		out, err := m.run(ctx, argv)
+		out, inv, err := m.run(ctx, argv)
+		if inv != "" {
+			lastInv = inv
+		}
 		if len(cmds) > 1 {
 			out = "$ " + strings.Join(argv, " ") + "\n" + out
 		}
@@ -417,7 +421,7 @@ func (m *Manager) runAll(ctx context.Context, cmds [][]string) (string, error) {
 			break
 		}
 	}
-	return strings.Join(outs, "\n\n"), errors.Join(errs...)
+	return strings.Join(outs, "\n\n"), lastInv, errors.Join(errs...)
 }
 
 // begin claims the router for one update or check at a time, here and in any
@@ -483,17 +487,18 @@ func (m *Manager) Start(security bool, exclude []string) error {
 
 // run puts the transaction in a unit of its own where it can outlive the
 // daemon, falling back to a plain child where systemd cannot be reached.
-func (m *Manager) run(ctx context.Context, argv []string) (string, error) {
+func (m *Manager) run(ctx context.Context, argv []string) (string, string, error) {
 	if !m.unit.supported() {
 		// Not argv[0]: CodeQL taints the whole slice with the request's excludes.
-		return runDirect(ctx, m.Run, m.Driver.Name(), argv[1:], UpgradeTimeout)
+		out, err := runDirect(ctx, m.Run, m.Driver.Name(), argv[1:], UpgradeTimeout)
+		return out, "", err
 	}
 	// begin looked a check ago, which can take minutes.
 	if m.guardActive(ctx) {
-		return "", ErrManagerBusy
+		return "", "", ErrManagerBusy
 	}
 	if err := m.unit.start(ctx, argv, UpgradeTimeout); err != nil {
-		return "", err
+		return "", "", err
 	}
 	m.Log.Info("system update started", "unit", m.unit.unit, "command", strings.Join(argv, " "))
 	return m.collect(context.WithoutCancel(ctx))
@@ -503,22 +508,22 @@ func (m *Manager) run(ctx context.Context, argv []string) (string, error) {
 // ctx ends first, or systemd cannot be asked for as long as an upgrade may
 // take, the unit is left as it is. A clear that runs out of time leaves it for
 // the next start, which clears it again.
-func (m *Manager) collect(ctx context.Context) (string, error) {
+func (m *Manager) collect(ctx context.Context) (string, string, error) {
 	res, err := m.unit.waitCollected(ctx)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	octx, cancel := m.unit.afterRun(ctx, true)
 	out := m.unit.output(octx, res.Invocation)
 	cancel()
 	if !res.Known {
 		// Somebody stopped the unit, or cleared it, before it was done.
-		return out, fmt.Errorf("%s ended without a result", m.unit.unit)
+		return out, "", fmt.Errorf("%s ended without a result", m.unit.unit)
 	}
 	cctx, cancel := m.unit.afterRun(ctx, false)
 	m.unit.clear(cctx)
 	cancel()
-	return out, res.err()
+	return out, res.Invocation, res.err()
 }
 
 // Reattach picks up a transaction that outlived the daemon, so an update
@@ -558,9 +563,19 @@ func (m *Manager) Reattach(ctx context.Context) {
 		if unlock != nil {
 			defer unlock()
 		}
-		out := m.unit.output(ctx, st.Invocation)
-		m.unit.clear(ctx)
-		m.record("", out, st.err())
+		if st.Invocation != "" && st.Invocation == m.State.Snapshot().LastInvocation {
+			cctx, cancel := m.unit.afterRun(ctx, false)
+			m.unit.clear(cctx)
+			cancel()
+			return
+		}
+		octx, cancel := m.unit.afterRun(ctx, true)
+		out := m.unit.output(octx, st.Invocation)
+		cancel()
+		cctx, cancel := m.unit.afterRun(ctx, false)
+		m.unit.clear(cctx)
+		cancel()
+		m.record("", out, st.Invocation, st.err())
 		m.installed(ctx)
 		return
 	}
@@ -575,7 +590,7 @@ func (m *Manager) Reattach(ctx context.Context) {
 		// polling at the first status that is not running.
 		defer m.end()
 		defer panics.Recover(m.Log, "system update")
-		out, err := m.collect(ctx)
+		out, inv, err := m.collect(ctx)
 		switch {
 		case err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()):
 			// The daemon is stopping again: the update goes on in its unit
@@ -583,10 +598,10 @@ func (m *Manager) Reattach(ctx context.Context) {
 			return
 		case errors.Is(err, ErrUnitUnreadable):
 			// Whether it ended is not known, so nothing runs after it.
-			m.record("", "", err)
+			m.record("", "", "", err)
 			return
 		}
-		m.record("", out, err)
+		m.record("", out, inv, err)
 		m.installed(ctx)
 		if _, checkErr := m.Check(ctx); checkErr != nil {
 			m.Log.Debug("could not re-check after an update", "err", checkErr)
@@ -634,13 +649,14 @@ func (m *Manager) Reboot(ctx context.Context) error {
 	return nil
 }
 
-func (m *Manager) record(mode, output string, err error) {
+func (m *Manager) record(mode, output, invocation string, err error) {
 	m.State.Update(func(s *Snapshot) {
 		s.LastRun = time.Now()
 		if mode != "" {
 			s.LastMode = mode
 		}
 		s.LastOutput = output
+		s.LastInvocation = invocation
 		s.LastError = ""
 		if err != nil {
 			s.LastError = err.Error()
