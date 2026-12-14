@@ -37,6 +37,7 @@ func TestLimitsMatchThePlan(t *testing.T) {
 		"refresh":         {{30, time.Hour}},
 		"report":          {{6, time.Minute}, {30, time.Hour}},
 		"report-build":    {{10, time.Minute}},
+		"review":          {{60, time.Minute}},
 		"test":            {{6, time.Minute}},
 	}
 	if len(aiLimits) != len(want) {

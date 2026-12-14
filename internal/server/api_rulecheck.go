@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
@@ -11,6 +12,7 @@ import (
 
 func (a *api) registerRuleCheck(mux *router) {
 	mux.HandleFunc("POST /api/v1/config/risks", a.read(a.configRisks))
+	mux.HandleFunc("POST /api/v1/rules/review", a.read(a.rulesReview))
 }
 
 // savedOrEmpty is the saved configuration, or an empty one when nothing is
@@ -46,5 +48,41 @@ func (a *api) configRisks(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	writeJSON(w, http.StatusOK, configRisksReply{Risks: rulecheck.DraftRisks(saved, draft)})
+	return nil
+}
+
+// rulesReview checks the draft in the body for shadowed rules, WAN openings
+// and wide internal accepts. A draft that does not validate is 422, so the
+// shadowing proof never reads an entry the renderer would skip. The answer
+// never reads or depends on secrets.
+func (a *api) rulesReview(w http.ResponseWriter, r *http.Request) error {
+	var req configRequest
+	if err := decodeJSON(r, &req); err != nil {
+		return err
+	}
+	if req.Config == nil {
+		return &badRequest{errors.New("config is required")}
+	}
+	who := a.limiterKey(r)
+	release, err := a.limits.holdReview(who)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := a.limits.take("review", who); err != nil {
+		return err
+	}
+	draft := req.Config.config()
+	if err := draft.Validate(); err != nil {
+		return err
+	}
+	rep, err := rulecheck.Review(r.Context(), draft)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil
+		}
+		return err
+	}
+	writeJSON(w, http.StatusOK, rulesReviewReply{Report: rep})
 	return nil
 }

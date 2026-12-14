@@ -1877,6 +1877,35 @@ export interface Risk {
   text: string
 }
 
+export interface RulesReviewReply {
+  findings: ReviewFinding[] | null
+  notJudged: Record<string, number> | null
+  pairBudgetExhausted: boolean
+}
+
+export interface ReviewFinding {
+  code: string
+  reason: string
+  level: string
+  items: ReviewItem[] | null
+  text: string
+  actions: ReviewAction[] | null
+}
+
+export interface ReviewItem {
+  kind: string
+  id: string
+  zone: string
+}
+
+export interface ReviewAction {
+  action: string
+  kind: string
+  id: string
+  above?: string
+  warn?: string
+}
+
 export interface Credentials {
   username: string
   password: string

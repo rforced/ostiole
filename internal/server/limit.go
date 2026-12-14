@@ -43,6 +43,7 @@ var aiLimits = map[string][]window{
 	"refresh":         {{30, time.Hour}},
 	"report":          {{6, time.Minute}, {30, time.Hour}},
 	"report-build":    {{10, time.Minute}},
+	"review":          {{60, time.Minute}},
 	"test":            {{6, time.Minute}},
 }
 
@@ -183,6 +184,30 @@ func (l *limiter) holdList() (func(), error) {
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			l.listing = false
+		})
+	}, nil
+}
+
+// holdReview lets one rule review by who run at a time; the release gives the
+// place back. A second while the first is still running is 429 with the code
+// review_busy.
+func (l *limiter) holdReview(who string) (func(), error) {
+	key := "review|" + who
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.busy[key] {
+		return nil, &rateLimited{wait: aiBusyWait, code: "review_busy", msg: "a rule review from this account is already running; try again shortly"}
+	}
+	if l.busy == nil {
+		l.busy = map[string]bool{}
+	}
+	l.busy[key] = true
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			delete(l.busy, key)
 		})
 	}, nil
 }

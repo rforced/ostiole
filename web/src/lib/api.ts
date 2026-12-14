@@ -140,6 +140,7 @@ import type {
   RestoreRequest,
   RestoreResponse,
   Revision,
+  RulesReviewReply,
   SelfSignedRequest,
   SelfTestRequest,
   ServerTestResult,
@@ -583,6 +584,9 @@ export const api = {
   /** The rules Ostiole adds on its own for a configuration, in evaluation order. */
   systemRules: (config: Config) =>
     post<SystemRule[]>('/rules/system', { config } satisfies ConfigRequest),
+  /** Review a configuration's rules, port forwards, 1:1 mappings and UPnP for shadowed, wide and WAN-open items. */
+  rulesReview: (config: Config, signal?: AbortSignal) =>
+    request<RulesReviewReply>('POST', '/rules/review', { config } satisfies ConfigRequest, signal),
   /** The outbound NAT rules a configuration makes Ostiole write on its own: the automatic masquerade. */
   systemNat: (config: Config) =>
     post<SystemNAT[]>('/nat/system', { config } satisfies ConfigRequest),

@@ -24,6 +24,7 @@ import { useConfigStore } from '@/stores/config'
 import AskAiButton from '@/views/firewall/ai/AskAiButton.vue'
 import ExplainDialog from '@/views/firewall/ai/ExplainDialog.vue'
 import RuleDialog from '@/views/firewall/RuleDialog.vue'
+import RulesReviewSection from '@/views/firewall/RulesReviewSection.vue'
 import SystemRuleRow from '@/views/firewall/SystemRuleRow.vue'
 import SystemRulesSummary from '@/views/firewall/SystemRulesSummary.vue'
 
@@ -509,6 +510,8 @@ onMounted(() => {
         </TransitionGroup>
       </table>
     </SectionCard>
+
+    <RulesReviewSection :reorder="reorder" />
 
     <RuleDialog v-model:open="open" :rule="editing" :zone="zone" />
     <ExplainDialog
