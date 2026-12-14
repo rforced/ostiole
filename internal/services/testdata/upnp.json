@@ -1,5 +1,5 @@
 {
-  "version": 18,
+  "version": 19,
   "system": { "hostname": "gateway", "management": { "webPort": 443, "sshPort": 22 } },
   "zones": [{ "name": "wan", "external": true }, { "name": "lan", "antiLockout": { "enabled": true } }, { "name": "guest" }],
   "interfaces": [

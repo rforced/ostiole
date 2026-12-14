@@ -33,10 +33,11 @@ import (
 // destination addresses, an alias, a peer or self; version 16 dropped the
 // proxy's layer 4 "routes"; version 17 turned a zone's antiLockout into a
 // block with its sources; version 18 dropped the zone from an IP address,
-// except where something dials through it. A bump adds a step to
-// migrations, which brings a file from version 6 on up to date as it is
-// read; an older one needs each change made by hand.
-const SchemaVersion = 18
+// except where something dials through it; version 19 broke stored
+// interface parent loops. A bump adds a step to migrations, which brings a
+// file from version 6 on up to date as it is read; an older one needs each
+// change made by hand.
+const SchemaVersion = 19
 
 // Action is a rule verdict.
 type Action string

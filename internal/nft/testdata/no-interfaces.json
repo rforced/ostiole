@@ -1,5 +1,5 @@
 {
-  "version": 18,
+  "version": 19,
   "system": { "management": { "webPort": 443, "sshPort": 443 } },
   "zones": [
     { "name": "wan", "external": true },

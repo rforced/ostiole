@@ -1,6 +1,9 @@
 package cli
 
 import (
+	"bytes"
+	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -10,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"ostiole/internal/logging"
 	"ostiole/internal/notify"
 )
 
@@ -126,4 +130,138 @@ func TestAnUnconfirmedApplyUndoneWakesTheRefresher(t *testing.T) {
 	if want := []string{notify.KindApplyReverted, "something-else"}; len(next.got) != 2 || next.got[0] != want[0] || next.got[1] != want[1] {
 		t.Errorf("passed on %v, want %v", next.got, want)
 	}
+}
+
+func TestWarnInterfaceLoopMigration(t *testing.T) {
+	t.Parallel()
+	run := func(t *testing.T, content string, write bool) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "config.json")
+		if write {
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var buf bytes.Buffer
+		log := slog.New(logging.Handler(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelError})))
+		warnInterfaceLoopMigration(context.Background(), path, log)
+		return buf.String()
+	}
+
+	t.Run("v18 breakable member drop", func(t *testing.T) {
+		t.Parallel()
+		got := run(t, `{"version":18,"interfaces":[
+			{"name":"br0","bridge":{"members":["eth1","br0.10"]}},
+			{"name":"br0.10","vlan":{"parent":"br0","id":10}}
+		]}`, true)
+		for _, want := range []string{
+			"broke an interface parent loop in the stored configuration: member br0.10 dropped from bridge br0; this repeats at every start until the next apply saves it",
+			"interface=br0",
+			"kind=bridge",
+			"target=br0.10",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("log missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("v18 breakable vlan drop", func(t *testing.T) {
+		t.Parallel()
+		got := run(t, `{"version":18,"interfaces":[
+			{"name":"br0","bridge":{"members":["br0.10"]}},
+			{"name":"br0.10","vlan":{"parent":"br0","id":10}}
+		]}`, true)
+		for _, want := range []string{
+			"broke an interface parent loop in the stored configuration: vlan parent br0 id 10 dropped from br0.10; this repeats at every start until the next apply saves it",
+			"interface=br0.10",
+			"kind=vlan",
+			"target=br0",
+			"vlanId=10",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("log missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("v18 breakable bond clears primary", func(t *testing.T) {
+		t.Parallel()
+		got := run(t, `{"version":18,"interfaces":[
+			{"name":"bond0","bond":{"mode":"active-backup","members":["eth1","bond0.10"],"primary":"bond0.10"}},
+			{"name":"bond0.10","vlan":{"parent":"bond0","id":10}}
+		]}`, true)
+		for _, want := range []string{
+			"broke an interface parent loop in the stored configuration: member bond0.10 dropped from bond bond0, which also clears its primary; this repeats at every start until the next apply saves it",
+			"interface=bond0",
+			"kind=bond",
+			"target=bond0.10",
+			"clearedPrimary=true",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("log missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("v17 breakable runs step 17 then 18", func(t *testing.T) {
+		t.Parallel()
+		got := run(t, `{"version":17,"system":{"dnsServers":["fe80::1%eth0"]},"interfaces":[
+			{"name":"br0","bridge":{"members":["eth1","br0.10"]}},
+			{"name":"br0.10","vlan":{"parent":"br0","id":10}}
+		]}`, true)
+		want := "broke an interface parent loop in the stored configuration: member br0.10 dropped from bridge br0; this repeats at every start until the next apply saves it"
+		if !strings.Contains(got, want) {
+			t.Errorf("v17 log = %q", got)
+		}
+	})
+
+	t.Run("v18 unbreakable loop", func(t *testing.T) {
+		t.Parallel()
+		got := run(t, `{"version":18,"interfaces":[
+			{"name":"ppp0","pppoe":{"parent":"ppp1"}},
+			{"name":"ppp1","pppoe":{"parent":"ppp0"}}
+		]}`, true)
+		for _, want := range []string{
+			"the stored configuration has an interface parent loop the upgrade could not break, so it was left as it is; fix the loop under Interfaces and apply",
+			`reason="interface parent loop: ppp0 -> ppp1 -> ppp0"`,
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("unbreakable log missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("v18 cap exceeded", func(t *testing.T) {
+		t.Parallel()
+		var parts []string
+		for i := range 257 {
+			a, b := fmt.Sprintf("v%da", i), fmt.Sprintf("v%db", i)
+			parts = append(parts,
+				fmt.Sprintf(`{"name":%q,"vlan":{"parent":%q,"id":10}}`, a, b),
+				fmt.Sprintf(`{"name":%q,"vlan":{"parent":%q,"id":20}}`, b, a),
+			)
+		}
+		got := run(t, `{"version":18,"interfaces":[`+strings.Join(parts, ",")+`]}`, true)
+		want := "the stored configuration has an interface parent loop the upgrade could not break, so it was left as it is; fix the loop under Interfaces and apply"
+		if !strings.Contains(got, want) || !strings.Contains(got, "more than 256 interface parent loops") {
+			t.Errorf("cap log = %q", got)
+		}
+	})
+
+	t.Run("silent when no loop or current version or missing file", func(t *testing.T) {
+		t.Parallel()
+		for name, tc := range map[string]struct {
+			raw   string
+			write bool
+		}{
+			"v18 no loop":   {`{"version":18,"interfaces":[{"name":"eth0"},{"name":"eth0.10","vlan":{"parent":"eth0","id":10}}]}`, true},
+			"v19 with loop": {`{"version":19,"interfaces":[{"name":"br0","bridge":{"members":["br0.10"]}},{"name":"br0.10","vlan":{"parent":"br0","id":10}}]}`, true},
+			"missing file":  {"", false},
+		} {
+			if got := run(t, tc.raw, tc.write); got != "" {
+				t.Errorf("%s: expected no log, got:\n%s", name, got)
+			}
+		}
+	})
 }

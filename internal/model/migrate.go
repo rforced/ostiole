@@ -3,6 +3,7 @@ package model
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -267,6 +268,9 @@ var migrations = map[int]func(doc map[string]any){
 	// alone. Stripping can make a previously rejected setting, such as a
 	// zoned IPv6 gateway, take effect at boot.
 	17: migrateDropIPZones,
+	// 19 broke stored interface parent loops so configurations that passed
+	// version 18 still load once cycle validation refuses new loops.
+	interfaceLoopStep: migrateBreakInterfaceCycles,
 }
 
 // Migrate brings a configuration written at an older version up to
@@ -483,5 +487,497 @@ func dedupeNTPServers(doc map[string]any) {
 	}
 	if len(kept) != len(servers) {
 		ntp["servers"] = kept
+	}
+}
+
+const (
+	interfaceLoopStep     = 18
+	maxInterfaceLoopEdits = 256
+)
+
+// InterfaceLoopEdit describes one edge removed to break a stored interface parent loop.
+type InterfaceLoopEdit struct {
+	Kind           Kind
+	Interface      string
+	Target         string
+	VLANID         string
+	ClearedPrimary bool
+}
+
+// String formats the edit as a short human-readable description.
+func (e InterfaceLoopEdit) String() string {
+	switch e.Kind {
+	case KindVLAN:
+		if e.VLANID != "" {
+			return fmt.Sprintf("vlan parent %s id %s dropped from %s", e.Target, e.VLANID, e.Interface)
+		}
+		return fmt.Sprintf("vlan parent %s dropped from %s", e.Target, e.Interface)
+	default:
+		if e.ClearedPrimary {
+			return fmt.Sprintf("member %s dropped from %s %s, which also clears its primary", e.Target, e.Kind, e.Interface)
+		}
+		return fmt.Sprintf("member %s dropped from %s %s", e.Target, e.Kind, e.Interface)
+	}
+}
+
+// InterfaceLoopReport is what the version 18 to 19 migration would change on a config.
+type InterfaceLoopReport struct {
+	Edits       []InterfaceLoopEdit
+	Unbreakable string
+}
+
+// InterfaceLoopEdits reports the interface loop rewrites Migrate would apply to raw.
+func InterfaceLoopEdits(raw []byte) InterfaceLoopReport {
+	var head struct {
+		Version int `json:"version"`
+	}
+	if json.Unmarshal(raw, &head) != nil || head.Version < oldestMigrated || head.Version > interfaceLoopStep {
+		return InterfaceLoopReport{}
+	}
+	var doc map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&doc) != nil {
+		return InterfaceLoopReport{}
+	}
+	for v := head.Version; v < interfaceLoopStep; v++ {
+		step, ok := migrations[v]
+		if !ok {
+			return InterfaceLoopReport{}
+		}
+		step(doc)
+	}
+	return planInterfaceLoopEdits(doc)
+}
+
+func migrateBreakInterfaceCycles(doc map[string]any) {
+	report := planInterfaceLoopEdits(doc)
+	if report.Unbreakable != "" || len(report.Edits) == 0 {
+		return
+	}
+	applyInterfaceLoopEdits(doc, report.Edits)
+}
+
+type loopEdgeKind int
+
+const (
+	loopEdgeBridge loopEdgeKind = iota
+	loopEdgeBond
+	loopEdgeVLAN
+	loopEdgePPPoE
+)
+
+type loopEdge struct {
+	from       int
+	to         int
+	kind       loopEdgeKind
+	targetName string
+	removed    bool
+}
+
+type loopNode struct {
+	name          string
+	enabled       bool
+	zone          string
+	isBond        bool
+	pureVLAN      bool
+	vlanID        string
+	bondPrimary   string
+	bridgeMembers []string
+	bondMembers   []string
+	vlanParent    string
+	pppoeParent   string
+}
+
+func hasNonNilKey(m map[string]any, key string) bool {
+	v, ok := m[key]
+	return ok && v != nil
+}
+
+func planInterfaceLoopEdits(doc map[string]any) InterfaceLoopReport {
+	ifaces, ok := doc["interfaces"].([]any)
+	if !ok || len(ifaces) == 0 {
+		return InterfaceLoopReport{}
+	}
+	nodes := make([]loopNode, len(ifaces))
+	index := make(map[string]int, len(ifaces))
+	for i, item := range ifaces {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := m["name"].(string)
+		if name == "" {
+			continue
+		}
+		n := loopNode{name: name}
+		n.enabled, _ = m["enabled"].(bool)
+		n.zone, _ = m["zone"].(string)
+		if bridge, ok := m["bridge"].(map[string]any); ok {
+			if members, ok := bridge["members"].([]any); ok {
+				for _, member := range members {
+					if s, ok := member.(string); ok {
+						n.bridgeMembers = append(n.bridgeMembers, s)
+					}
+				}
+			}
+		}
+		if bond, ok := m["bond"].(map[string]any); ok {
+			n.isBond = true
+			n.bondPrimary, _ = bond["primary"].(string)
+			if members, ok := bond["members"].([]any); ok {
+				for _, member := range members {
+					if s, ok := member.(string); ok {
+						n.bondMembers = append(n.bondMembers, s)
+					}
+				}
+			}
+		}
+		if vlan, ok := m["vlan"].(map[string]any); ok {
+			n.vlanParent, _ = vlan["parent"].(string)
+			if num, ok := vlan["id"].(json.Number); ok {
+				n.vlanID = num.String()
+			}
+			// Tier 2 only strips a node whose sole kind block is vlan, so
+			// removing it never turns a multi-kind node into another kind.
+			n.pureVLAN = !hasNonNilKey(m, "pppoe") &&
+				!hasNonNilKey(m, "bridge") &&
+				!hasNonNilKey(m, "bond") &&
+				!hasNonNilKey(m, "wireguard") &&
+				!hasNonNilKey(m, "tailscale") &&
+				!hasNonNilKey(m, "openvpn") &&
+				!hasNonNilKey(m, "wireless")
+		}
+		if pppoe, ok := m["pppoe"].(map[string]any); ok {
+			n.pppoeParent, _ = pppoe["parent"].(string)
+		}
+		nodes[i] = n
+		if _, dup := index[name]; !dup {
+			index[name] = i
+		}
+	}
+
+	adj := make([][]loopEdge, len(nodes))
+	for i := range nodes {
+		n := &nodes[i]
+		if n.name == "" {
+			continue
+		}
+		type edgeKey struct {
+			kind loopEdgeKind
+			to   int
+		}
+		seen := map[edgeKey]bool{}
+		add := func(kind loopEdgeKind, target string) {
+			if target == "" || target == n.name {
+				return
+			}
+			to, ok := index[target]
+			if !ok {
+				return
+			}
+			k := edgeKey{kind: kind, to: to}
+			if seen[k] {
+				return
+			}
+			seen[k] = true
+			adj[i] = append(adj[i], loopEdge{
+				from:       i,
+				to:         to,
+				kind:       kind,
+				targetName: target,
+			})
+		}
+		for _, m := range n.bridgeMembers {
+			add(loopEdgeBridge, m)
+		}
+		for _, m := range n.bondMembers {
+			add(loopEdgeBond, m)
+		}
+		if n.vlanParent != "" {
+			add(loopEdgeVLAN, n.vlanParent)
+		}
+		if n.pppoeParent != "" {
+			add(loopEdgePPPoE, n.pppoeParent)
+		}
+	}
+
+	state := make([]int, len(nodes))
+	pos := make([]int, len(nodes))
+	start := 0
+	var edits []InterfaceLoopEdit
+	for {
+		cycle := findOneLoop(adj, state, pos, &start)
+		if len(cycle) == 0 {
+			return InterfaceLoopReport{Edits: edits}
+		}
+		loop := canonicalLoopString(nodes, cycle)
+		hasVLANOrPPPoE := false
+		for _, e := range cycle {
+			if e.kind == loopEdgeVLAN || e.kind == loopEdgePPPoE {
+				hasVLANOrPPPoE = true
+				break
+			}
+		}
+		if !hasVLANOrPPPoE {
+			return InterfaceLoopReport{Unbreakable: "interface parent loop: " + loop}
+		}
+
+		var best1 *loopEdge
+		for _, e := range cycle {
+			var members []string
+			switch e.kind {
+			case loopEdgeBridge:
+				members = nodes[e.from].bridgeMembers
+			case loopEdgeBond:
+				members = nodes[e.from].bondMembers
+			default:
+				continue
+			}
+			if !hasOtherDistinctMember(members, e.targetName) {
+				continue
+			}
+			if best1 == nil || tier1Better(e, best1, nodes) {
+				best1 = e
+			}
+		}
+
+		var chosen *loopEdge
+		if best1 != nil {
+			chosen = best1
+		} else {
+			enslaved := enslavedInSnapshot(nodes, index)
+			var best2 *loopEdge
+			for _, e := range cycle {
+				if e.kind != loopEdgeVLAN || !nodes[e.from].pureVLAN {
+					continue
+				}
+				if best2 == nil || tier2Better(e, best2, nodes, enslaved) {
+					best2 = e
+				}
+			}
+			chosen = best2
+		}
+
+		if chosen == nil {
+			return InterfaceLoopReport{Unbreakable: "interface parent loop: " + loop}
+		}
+		if len(edits) == maxInterfaceLoopEdits {
+			return InterfaceLoopReport{Unbreakable: fmt.Sprintf("more than %d interface parent loops", maxInterfaceLoopEdits)}
+		}
+
+		switch chosen.kind {
+		case loopEdgeBridge:
+			edits = append(edits, InterfaceLoopEdit{
+				Kind:      KindBridge,
+				Interface: nodes[chosen.from].name,
+				Target:    chosen.targetName,
+			})
+			nodes[chosen.from].bridgeMembers = filterOutMember(nodes[chosen.from].bridgeMembers, chosen.targetName)
+		case loopEdgeBond:
+			cleared := nodes[chosen.from].bondPrimary == chosen.targetName
+			if cleared {
+				nodes[chosen.from].bondPrimary = ""
+			}
+			edits = append(edits, InterfaceLoopEdit{
+				Kind:           KindBond,
+				Interface:      nodes[chosen.from].name,
+				Target:         chosen.targetName,
+				ClearedPrimary: cleared,
+			})
+			nodes[chosen.from].bondMembers = filterOutMember(nodes[chosen.from].bondMembers, chosen.targetName)
+		case loopEdgeVLAN:
+			edits = append(edits, InterfaceLoopEdit{
+				Kind:      KindVLAN,
+				Interface: nodes[chosen.from].name,
+				Target:    chosen.targetName,
+				VLANID:    nodes[chosen.from].vlanID,
+			})
+			nodes[chosen.from].pureVLAN = false
+			nodes[chosen.from].vlanParent = ""
+		}
+		chosen.removed = true
+	}
+}
+
+func findOneLoop(adj [][]loopEdge, state, pos []int, start *int) []*loopEdge {
+	const (
+		unvisited = 0
+		visiting  = 1
+		done      = 2
+	)
+	var stack []*loopEdge
+	var found []*loopEdge
+
+	var walk func(u int) bool
+	walk = func(u int) bool {
+		state[u] = visiting
+		pos[u] = len(stack)
+		stack = append(stack, nil)
+		for i := range adj[u] {
+			e := &adj[u][i]
+			if e.removed {
+				continue
+			}
+			stack[len(stack)-1] = e
+			switch state[e.to] {
+			case unvisited:
+				if walk(e.to) {
+					return true
+				}
+			case visiting:
+				found = append([]*loopEdge(nil), stack[pos[e.to]:]...)
+				return true
+			}
+		}
+		stack = stack[:len(stack)-1]
+		state[u] = done
+		return false
+	}
+
+	for ; *start < len(adj); *start++ {
+		if state[*start] == unvisited && walk(*start) {
+			// Removing an edge cannot create a cycle, so done nodes stay done;
+			// only the unfinished path on the stack needs revisiting.
+			for _, e := range stack {
+				state[e.from] = unvisited
+			}
+			return found
+		}
+	}
+	return nil
+}
+
+func canonicalLoopString(nodes []loopNode, cycle []*loopEdge) string {
+	minAt := 0
+	for k := 1; k < len(cycle); k++ {
+		if cycle[k].from < cycle[minAt].from {
+			minAt = k
+		}
+	}
+	names := make([]string, len(cycle)+1)
+	for k := range cycle {
+		names[k] = nodes[cycle[(minAt+k)%len(cycle)].from].name
+	}
+	names[len(cycle)] = names[0]
+	return strings.Join(names, " -> ")
+}
+
+func hasOtherDistinctMember(members []string, drop string) bool {
+	for _, m := range members {
+		if m != "" && m != drop {
+			return true
+		}
+	}
+	return false
+}
+
+func filterOutMember(members []string, drop string) []string {
+	kept := members[:0]
+	for _, m := range members {
+		if m != drop {
+			kept = append(kept, m)
+		}
+	}
+	return kept
+}
+
+func enslavedInSnapshot(nodes []loopNode, index map[string]int) []bool {
+	enslaved := make([]bool, len(nodes))
+	for i := range nodes {
+		for _, m := range nodes[i].bridgeMembers {
+			if to, ok := index[m]; ok {
+				enslaved[to] = true
+			}
+		}
+		for _, m := range nodes[i].bondMembers {
+			if to, ok := index[m]; ok {
+				enslaved[to] = true
+			}
+		}
+		if nodes[i].pppoeParent != "" {
+			if to, ok := index[nodes[i].pppoeParent]; ok {
+				enslaved[to] = true
+			}
+		}
+	}
+	return enslaved
+}
+
+func tier1Better(a, b *loopEdge, nodes []loopNode) bool {
+	aBond, bBond := nodes[a.to].isBond, nodes[b.to].isBond
+	if aBond != bBond {
+		return !aBond
+	}
+	return a.from < b.from
+}
+
+func tier2Better(a, b *loopEdge, nodes []loopNode, enslaved []bool) bool {
+	ua, ub := a.from, b.from
+	if enslaved[ua] != enslaved[ub] {
+		return enslaved[ua]
+	}
+	if nodes[ua].enabled != nodes[ub].enabled {
+		return !nodes[ua].enabled
+	}
+	aZoneless, bZoneless := nodes[ua].zone == "", nodes[ub].zone == ""
+	if aZoneless != bZoneless {
+		return aZoneless
+	}
+	return ua > ub
+}
+
+func applyInterfaceLoopEdits(doc map[string]any, edits []InterfaceLoopEdit) {
+	ifaces, ok := doc["interfaces"].([]any)
+	if !ok {
+		return
+	}
+	byName := make(map[string]map[string]any, len(ifaces))
+	for _, item := range ifaces {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := m["name"].(string)
+		if name == "" {
+			continue
+		}
+		if _, dup := byName[name]; !dup {
+			byName[name] = m
+		}
+	}
+	for _, e := range edits {
+		m := byName[e.Interface]
+		if m == nil {
+			continue
+		}
+		switch e.Kind {
+		case KindVLAN:
+			delete(m, "vlan")
+		case KindBridge, KindBond:
+			key := "bridge"
+			if e.Kind == KindBond {
+				key = "bond"
+			}
+			block, ok := m[key].(map[string]any)
+			if !ok {
+				continue
+			}
+			if raw, ok := block["members"].([]any); ok {
+				kept := make([]any, 0, len(raw))
+				for _, item := range raw {
+					if s, ok := item.(string); ok && s == e.Target {
+						continue
+					}
+					kept = append(kept, item)
+				}
+				block["members"] = kept
+			}
+			if e.Kind == KindBond && e.ClearedPrimary {
+				if p, ok := block["primary"].(string); ok && p == e.Target {
+					delete(block, "primary")
+				}
+			}
+		}
 	}
 }

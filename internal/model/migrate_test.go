@@ -3,6 +3,7 @@ package model
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 	"strconv"
@@ -11,9 +12,9 @@ import (
 )
 
 // older writes cfg as the oldest version Migrate reads would have: the
-// reverse of every step, which a new step adds to. Steps 15 and 17 have
-// none: the dropped destination zone and stripped IPv6 zones have nothing
-// to come back to.
+// reverse of every step, which a new step adds to. Steps 15, 17 and 18 have
+// none: dropped destination zones, stripped IPv6 zones and broken interface
+// parent loops have nothing to come back to.
 func older(t *testing.T, cfg *Config) []byte {
 	t.Helper()
 	raw, err := json.Marshal(cfg)
@@ -830,5 +831,767 @@ func TestMigrateLeavesPassthroughSecretsAndNonAddressesAlone(t *testing.T) {
 	}
 	if got := object(doc, "system")["keepRevisions"]; got != json.Number("42") {
 		t.Errorf("keepRevisions = %#v, want json.Number(42)", got)
+	}
+}
+
+func v18Config(t *testing.T, extra ...Interface) *Config {
+	t.Helper()
+	cfg := Starter(StarterOptions{Hostname: "fw", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	cfg.Version = 18
+	cfg.Gateways = nil
+	cfg.Interfaces = append(cfg.Interfaces, extra...)
+	return cfg
+}
+
+func migrateStrict(t *testing.T, raw []byte) *Config {
+	t.Helper()
+	out := Migrate(raw)
+	var cfg Config
+	dec := json.NewDecoder(bytes.NewReader(out))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		t.Fatalf("strict decode after Migrate failed: %v\n%s", err, out)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate after Migrate failed: %v\n%s", err, out)
+	}
+	return &cfg
+}
+
+func TestMigrateBreakInterfaceCycles(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		build     func(t *testing.T) *Config
+		wantEdits []InterfaceLoopEdit
+		check     func(t *testing.T, cfg *Config)
+	}{
+		{
+			name: "bridge with two members drops looping vlan member",
+			build: func(t *testing.T) *Config {
+				return v18Config(t,
+					Interface{
+						Name: "br0", Enabled: true, Zone: "lan",
+						IPv4:   IPv4{Mode: AddrStatic, Address: "198.51.100.1/24"},
+						IPv6:   IPv6{Mode: AddrNone},
+						Bridge: &Bridge{Members: []string{"eth2", "br0.10"}},
+					},
+					Interface{
+						Name: "br0.10", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "br0", ID: 10},
+					},
+				)
+			},
+			wantEdits: []InterfaceLoopEdit{{Kind: KindBridge, Interface: "br0", Target: "br0.10"}},
+			check: func(t *testing.T, cfg *Config) {
+				br, _ := cfg.Interface("br0")
+				if !slices.Equal(br.Bridge.Members, []string{"eth2"}) {
+					t.Errorf("br0 members = %v, want [eth2]", br.Bridge.Members)
+				}
+				v, _ := cfg.Interface("br0.10")
+				if v.VLAN == nil || v.VLAN.Parent != "br0" {
+					t.Errorf("br0.10 vlan = %+v, want preserved", v.VLAN)
+				}
+			},
+		},
+		{
+			name: "bridge with one member deletes vlan block",
+			build: func(t *testing.T) *Config {
+				return v18Config(t,
+					Interface{
+						Name: "br0", Enabled: true, Zone: "lan",
+						IPv4:   IPv4{Mode: AddrStatic, Address: "198.51.100.1/24"},
+						IPv6:   IPv6{Mode: AddrNone},
+						Bridge: &Bridge{Members: []string{"br0.10"}},
+					},
+					Interface{
+						Name: "br0.10", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "br0", ID: 10},
+					},
+				)
+			},
+			wantEdits: []InterfaceLoopEdit{{Kind: KindVLAN, Interface: "br0.10", Target: "br0", VLANID: "10"}},
+			check: func(t *testing.T, cfg *Config) {
+				br, _ := cfg.Interface("br0")
+				if !slices.Equal(br.Bridge.Members, []string{"br0.10"}) {
+					t.Errorf("br0 members = %v, want [br0.10]", br.Bridge.Members)
+				}
+				v, _ := cfg.Interface("br0.10")
+				if v.VLAN != nil {
+					t.Errorf("br0.10 vlan = %+v, want nil", v.VLAN)
+				}
+			},
+		},
+		{
+			name: "bridge with one member reversed order",
+			build: func(t *testing.T) *Config {
+				return v18Config(t,
+					Interface{
+						Name: "br0.10", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "br0", ID: 10},
+					},
+					Interface{
+						Name: "br0", Enabled: true, Zone: "lan",
+						IPv4:   IPv4{Mode: AddrStatic, Address: "198.51.100.1/24"},
+						IPv6:   IPv6{Mode: AddrNone},
+						Bridge: &Bridge{Members: []string{"br0.10"}},
+					},
+				)
+			},
+			wantEdits: []InterfaceLoopEdit{{Kind: KindVLAN, Interface: "br0.10", Target: "br0", VLANID: "10"}},
+			check: func(t *testing.T, cfg *Config) {
+				v, _ := cfg.Interface("br0.10")
+				if v.VLAN != nil {
+					t.Errorf("br0.10 vlan = %+v, want nil", v.VLAN)
+				}
+			},
+		},
+		{
+			name: "bridge with two looping vlan members and no physical port",
+			build: func(t *testing.T) *Config {
+				return v18Config(t,
+					Interface{
+						Name: "br0", Enabled: true, Zone: "lan",
+						IPv4:   IPv4{Mode: AddrStatic, Address: "198.51.100.1/24"},
+						IPv6:   IPv6{Mode: AddrNone},
+						Bridge: &Bridge{Members: []string{"br0.10", "br0.20"}},
+					},
+					Interface{
+						Name: "br0.10", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "br0", ID: 10},
+					},
+					Interface{
+						Name: "br0.20", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "br0", ID: 20},
+					},
+				)
+			},
+			wantEdits: []InterfaceLoopEdit{
+				{Kind: KindBridge, Interface: "br0", Target: "br0.10"},
+				{Kind: KindVLAN, Interface: "br0.20", Target: "br0", VLANID: "20"},
+			},
+			check: func(t *testing.T, cfg *Config) {
+				br, _ := cfg.Interface("br0")
+				if !slices.Equal(br.Bridge.Members, []string{"br0.20"}) {
+					t.Errorf("br0 members = %v, want [br0.20]", br.Bridge.Members)
+				}
+				v20, _ := cfg.Interface("br0.20")
+				if v20.VLAN != nil {
+					t.Errorf("br0.20 vlan = %+v, want nil", v20.VLAN)
+				}
+			},
+		},
+		{
+			name: "pure zoned vlan loop breaks highest index",
+			build: func(t *testing.T) *Config {
+				return v18Config(t,
+					Interface{
+						Name: "vlan10", Enabled: true, Zone: "lan",
+						IPv4: IPv4{Mode: AddrStatic, Address: "198.51.100.1/25"},
+						IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "vlan20", ID: 10},
+					},
+					Interface{
+						Name: "vlan20", Enabled: true, Zone: "lan",
+						IPv4: IPv4{Mode: AddrStatic, Address: "198.51.100.129/25"},
+						IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "vlan10", ID: 20},
+					},
+				)
+			},
+			wantEdits: []InterfaceLoopEdit{{Kind: KindVLAN, Interface: "vlan20", Target: "vlan10", VLANID: "20"}},
+			check: func(t *testing.T, cfg *Config) {
+				v10, _ := cfg.Interface("vlan10")
+				v20, _ := cfg.Interface("vlan20")
+				if v10.VLAN == nil || v20.VLAN != nil {
+					t.Errorf("vlan10=%+v vlan20=%+v", v10.VLAN, v20.VLAN)
+				}
+			},
+		},
+		{
+			name: "pure vlan loop prefers disabled vlan",
+			build: func(t *testing.T) *Config {
+				return v18Config(t,
+					Interface{
+						Name: "vlan10", Enabled: false, Zone: "lan",
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "vlan20", ID: 10},
+					},
+					Interface{
+						Name: "vlan20", Enabled: true, Zone: "lan",
+						IPv4: IPv4{Mode: AddrStatic, Address: "198.51.100.1/24"},
+						IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "vlan10", ID: 20},
+					},
+				)
+			},
+			wantEdits: []InterfaceLoopEdit{{Kind: KindVLAN, Interface: "vlan10", Target: "vlan20", VLANID: "10"}},
+			check: func(t *testing.T, cfg *Config) {
+				v10, _ := cfg.Interface("vlan10")
+				v20, _ := cfg.Interface("vlan20")
+				if v10.VLAN != nil || v20.VLAN == nil {
+					t.Errorf("vlan10=%+v vlan20=%+v", v10.VLAN, v20.VLAN)
+				}
+			},
+		},
+		{
+			name: "pure vlan loop prefers zoneless vlan",
+			build: func(t *testing.T) *Config {
+				return v18Config(t,
+					Interface{
+						Name: "vlan10", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "vlan20", ID: 10},
+					},
+					Interface{
+						Name: "vlan20", Enabled: true, Zone: "lan",
+						IPv4: IPv4{Mode: AddrStatic, Address: "198.51.100.1/24"},
+						IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "vlan10", ID: 20},
+					},
+				)
+			},
+			wantEdits: []InterfaceLoopEdit{{Kind: KindVLAN, Interface: "vlan10", Target: "vlan20", VLANID: "10"}},
+			check: func(t *testing.T, cfg *Config) {
+				v10, _ := cfg.Interface("vlan10")
+				v20, _ := cfg.Interface("vlan20")
+				if v10.VLAN != nil || v20.VLAN == nil {
+					t.Errorf("vlan10=%+v vlan20=%+v", v10.VLAN, v20.VLAN)
+				}
+			},
+		},
+		{
+			name: "bond with one member vlan chain strips enslaved vlan",
+			build: func(t *testing.T) *Config {
+				return v18Config(t,
+					Interface{
+						Name: "bond0", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						Bond: &Bond{Mode: BondLACP, Members: []string{"bond0.20"}},
+					},
+					Interface{
+						Name: "bond0.20", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "bond0.10", ID: 20},
+					},
+					Interface{
+						Name: "bond0.10", Enabled: true, Zone: "lan",
+						IPv4: IPv4{Mode: AddrStatic, Address: "198.51.100.1/24"},
+						IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "bond0", ID: 10},
+					},
+				)
+			},
+			wantEdits: []InterfaceLoopEdit{{Kind: KindVLAN, Interface: "bond0.20", Target: "bond0.10", VLANID: "20"}},
+			check: func(t *testing.T, cfg *Config) {
+				v20, _ := cfg.Interface("bond0.20")
+				v10, _ := cfg.Interface("bond0.10")
+				if v20.VLAN != nil || v10.VLAN == nil || v10.VLAN.Parent != "bond0" {
+					t.Errorf("bond0.20=%+v bond0.10=%+v", v20.VLAN, v10.VLAN)
+				}
+			},
+		},
+		{
+			name: "bond with two members clears matching primary",
+			build: func(t *testing.T) *Config {
+				return v18Config(t,
+					Interface{
+						Name: "bond0", Enabled: true, Zone: "lan",
+						IPv4: IPv4{Mode: AddrStatic, Address: "198.51.100.1/24"},
+						IPv6: IPv6{Mode: AddrNone},
+						Bond: &Bond{Mode: BondActiveBackup, Members: []string{"eth2", "bond0.10"}, Primary: "bond0.10"},
+					},
+					Interface{
+						Name: "bond0.10", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "bond0", ID: 10},
+					},
+				)
+			},
+			wantEdits: []InterfaceLoopEdit{{Kind: KindBond, Interface: "bond0", Target: "bond0.10", ClearedPrimary: true}},
+			check: func(t *testing.T, cfg *Config) {
+				b, _ := cfg.Interface("bond0")
+				if !slices.Equal(b.Bond.Members, []string{"eth2"}) || b.Bond.Primary != "" {
+					t.Errorf("bond0 = %+v", b.Bond)
+				}
+			},
+		},
+		{
+			name: "bridge bond vlan drops vlan from bond and preserves bond in bridge",
+			build: func(t *testing.T) *Config {
+				return v18Config(t,
+					Interface{
+						Name: "br0", Enabled: true, Zone: "lan",
+						IPv4:   IPv4{Mode: AddrStatic, Address: "198.51.100.1/24"},
+						IPv6:   IPv6{Mode: AddrNone},
+						Bridge: &Bridge{Members: []string{"eth2", "bond0"}},
+					},
+					Interface{
+						Name: "bond0", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						Bond: &Bond{Mode: BondLACP, Members: []string{"eth3", "bond0.10"}},
+					},
+					Interface{
+						Name: "bond0.10", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "br0", ID: 10},
+					},
+				)
+			},
+			wantEdits: []InterfaceLoopEdit{{Kind: KindBond, Interface: "bond0", Target: "bond0.10"}},
+			check: func(t *testing.T, cfg *Config) {
+				br, _ := cfg.Interface("br0")
+				bond, _ := cfg.Interface("bond0")
+				if !slices.Equal(br.Bridge.Members, []string{"eth2", "bond0"}) {
+					t.Errorf("br0 members = %v, want [eth2 bond0]", br.Bridge.Members)
+				}
+				if !slices.Equal(bond.Bond.Members, []string{"eth3"}) {
+					t.Errorf("bond0 members = %v, want [eth3]", bond.Bond.Members)
+				}
+			},
+		},
+		{
+			name: "pppoe vlan strips vlan and preserves pppoe credentials",
+			build: func(t *testing.T) *Config {
+				return v18Config(t,
+					Interface{
+						Name: "ppp0", Enabled: true, Zone: "wan",
+						IPv4: IPv4{Mode: AddrPPP}, IPv6: IPv6{Mode: AddrNone},
+						PPPoE: &PPPoE{Parent: "ppp0.10", Username: "user@example.com", Password: "secret"},
+					},
+					Interface{
+						Name: "ppp0.10", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "ppp0", ID: 10},
+					},
+				)
+			},
+			wantEdits: []InterfaceLoopEdit{{Kind: KindVLAN, Interface: "ppp0.10", Target: "ppp0", VLANID: "10"}},
+			check: func(t *testing.T, cfg *Config) {
+				p, _ := cfg.Interface("ppp0")
+				v, _ := cfg.Interface("ppp0.10")
+				if p.PPPoE == nil || p.PPPoE.Username != "user@example.com" || p.PPPoE.Password != "secret" {
+					t.Errorf("ppp0 = %+v", p.PPPoE)
+				}
+				if v.VLAN != nil {
+					t.Errorf("ppp0.10 vlan = %+v, want nil", v.VLAN)
+				}
+			},
+		},
+		{
+			name: "bridge with two members and unaddressed pppoe drops pppoe member",
+			build: func(t *testing.T) *Config {
+				return v18Config(t,
+					Interface{
+						Name: "br0", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						Bridge: &Bridge{Members: []string{"eth2", "ppp0"}},
+					},
+					Interface{
+						Name: "ppp0", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						PPPoE: &PPPoE{Parent: "br0", Username: "user@example.com", Password: "secret"},
+					},
+				)
+			},
+			wantEdits: []InterfaceLoopEdit{{Kind: KindBridge, Interface: "br0", Target: "ppp0"}},
+			check: func(t *testing.T, cfg *Config) {
+				br, _ := cfg.Interface("br0")
+				if !slices.Equal(br.Bridge.Members, []string{"eth2"}) {
+					t.Errorf("br0 members = %v, want [eth2]", br.Bridge.Members)
+				}
+			},
+		},
+		{
+			name: "vlan plus pppoe node skipped in tier 2 preserving discovery",
+			build: func(t *testing.T) *Config {
+				cfg := v18Config(t,
+					Interface{
+						Name: "vlan20", Enabled: true, Zone: "lan",
+						IPv4: IPv4{Mode: AddrStatic, Address: "198.51.100.1/24"},
+						IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "x0", ID: 20},
+					},
+					Interface{
+						Name: "x0", Enabled: true, Zone: "lan",
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN:  &VLAN{Parent: "vlan20", ID: 10},
+						PPPoE: &PPPoE{Parent: "eth5", Username: "user@example.com", Password: "secret"},
+					},
+				)
+				cfg.Services.Discovery = Discovery{
+					Enabled: true,
+					Interfaces: []DiscoveryInterface{
+						{Interface: "eth1", Asks: true, Answers: true},
+						{Interface: "x0", Asks: true, Answers: true},
+					},
+				}
+				return cfg
+			},
+			wantEdits: []InterfaceLoopEdit{{Kind: KindVLAN, Interface: "vlan20", Target: "x0", VLANID: "20"}},
+			check: func(t *testing.T, cfg *Config) {
+				v, _ := cfg.Interface("vlan20")
+				x, _ := cfg.Interface("x0")
+				if v.VLAN != nil {
+					t.Errorf("vlan20 vlan = %+v, want nil", v.VLAN)
+				}
+				if x.VLAN == nil || x.Kind() != KindVLAN {
+					t.Errorf("x0 kind=%q vlan=%+v, want KindVLAN", x.Kind(), x.VLAN)
+				}
+			},
+		},
+		{
+			name: "tier 2 enslaved vlan beats disabled zoneless vlan",
+			build: func(t *testing.T) *Config {
+				return v18Config(t,
+					Interface{
+						Name: "bond0", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						Bond: &Bond{Mode: BondLACP, Members: []string{"bond0.20"}},
+					},
+					Interface{
+						Name: "bond0.20", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "bond0.10", ID: 20},
+					},
+					Interface{
+						Name: "bond0.10", Enabled: false,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "bond0", ID: 10},
+					},
+				)
+			},
+			wantEdits: []InterfaceLoopEdit{{Kind: KindVLAN, Interface: "bond0.20", Target: "bond0.10", VLANID: "20"}},
+			check: func(t *testing.T, cfg *Config) {
+				v20, _ := cfg.Interface("bond0.20")
+				v10, _ := cfg.Interface("bond0.10")
+				if v20.VLAN != nil || v10.VLAN == nil || v10.VLAN.Parent != "bond0" {
+					t.Errorf("bond0.20=%+v bond0.10=%+v", v20.VLAN, v10.VLAN)
+				}
+			},
+		},
+		{
+			name: "tier 1 drops member from lower index bridge on shared cycle",
+			build: func(t *testing.T) *Config {
+				return v18Config(t,
+					Interface{
+						Name: "br0", Enabled: true, Zone: "lan",
+						IPv4:   IPv4{Mode: AddrStatic, Address: "198.51.100.1/25"},
+						IPv6:   IPv6{Mode: AddrNone},
+						Bridge: &Bridge{Members: []string{"eth2", "v1"}},
+					},
+					Interface{
+						Name: "v1", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "br1", ID: 10},
+					},
+					Interface{
+						Name: "br1", Enabled: true, Zone: "lan",
+						IPv4:   IPv4{Mode: AddrStatic, Address: "198.51.100.129/25"},
+						IPv6:   IPv6{Mode: AddrNone},
+						Bridge: &Bridge{Members: []string{"v2", "eth3"}},
+					},
+					Interface{
+						Name: "v2", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "br0", ID: 20},
+					},
+				)
+			},
+			wantEdits: []InterfaceLoopEdit{{Kind: KindBridge, Interface: "br0", Target: "v1"}},
+			check: func(t *testing.T, cfg *Config) {
+				br0, _ := cfg.Interface("br0")
+				br1, _ := cfg.Interface("br1")
+				if !slices.Equal(br0.Bridge.Members, []string{"eth2"}) {
+					t.Errorf("br0 members = %v, want [eth2]", br0.Bridge.Members)
+				}
+				if !slices.Equal(br1.Bridge.Members, []string{"v2", "eth3"}) {
+					t.Errorf("br1 members = %v, want [v2 eth3]", br1.Bridge.Members)
+				}
+			},
+		},
+		{
+			name: "tier 1 drops first looping member in member order",
+			build: func(t *testing.T) *Config {
+				return v18Config(t,
+					Interface{
+						Name: "br0", Enabled: true, Zone: "lan",
+						IPv4:   IPv4{Mode: AddrStatic, Address: "198.51.100.1/24"},
+						IPv6:   IPv6{Mode: AddrNone},
+						Bridge: &Bridge{Members: []string{"br0.20", "br0.10"}},
+					},
+					Interface{
+						Name: "br0.10", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "br0", ID: 10},
+					},
+					Interface{
+						Name: "br0.20", Enabled: true,
+						IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+						VLAN: &VLAN{Parent: "br0", ID: 20},
+					},
+				)
+			},
+			wantEdits: []InterfaceLoopEdit{
+				{Kind: KindBridge, Interface: "br0", Target: "br0.20"},
+				{Kind: KindVLAN, Interface: "br0.10", Target: "br0", VLANID: "10"},
+			},
+			check: func(t *testing.T, cfg *Config) {
+				br, _ := cfg.Interface("br0")
+				if !slices.Equal(br.Bridge.Members, []string{"br0.10"}) {
+					t.Errorf("br0 members = %v, want [br0.10]", br.Bridge.Members)
+				}
+				v10, _ := cfg.Interface("br0.10")
+				v20, _ := cfg.Interface("br0.20")
+				if v10.VLAN != nil || v20.VLAN == nil {
+					t.Errorf("br0.10=%+v br0.20=%+v", v10.VLAN, v20.VLAN)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw, err := json.Marshal(tc.build(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := InterfaceLoopEdits(raw)
+			if report.Unbreakable != "" || !slices.Equal(report.Edits, tc.wantEdits) {
+				t.Fatalf("InterfaceLoopEdits = %+v, want edits %+v", report, tc.wantEdits)
+			}
+			got := migrateStrict(t, raw)
+			if got.Version != SchemaVersion {
+				t.Errorf("version = %d, want %d", got.Version, SchemaVersion)
+			}
+			tc.check(t, got)
+		})
+	}
+}
+
+func TestMigrateBreakInterfaceCyclesUnbreakable(t *testing.T) {
+	t.Parallel()
+	checkUntouched := func(t *testing.T, raw []byte, wantReason string) {
+		t.Helper()
+		report := InterfaceLoopEdits(raw)
+		if report.Unbreakable != wantReason || len(report.Edits) != 0 {
+			t.Fatalf("InterfaceLoopEdits = %+v, want Unbreakable=%q with no edits", report, wantReason)
+		}
+		var before, after map[string]any
+		dec1 := json.NewDecoder(bytes.NewReader(raw))
+		dec1.UseNumber()
+		if err := dec1.Decode(&before); err != nil {
+			t.Fatal(err)
+		}
+		dec2 := json.NewDecoder(bytes.NewReader(Migrate(raw)))
+		dec2.UseNumber()
+		if err := dec2.Decode(&after); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(before["interfaces"], after["interfaces"]) {
+			t.Errorf("unbreakable doc had interfaces mutated:\nbefore: %#v\nafter:  %#v", before["interfaces"], after["interfaces"])
+		}
+	}
+
+	t.Run("pppoe only loop", func(t *testing.T) {
+		t.Parallel()
+		raw := []byte(`{"version":18,"interfaces":[` +
+			`{"name":"ppp0","pppoe":{"parent":"ppp1","username":"u","password":"p"}},` +
+			`{"name":"ppp1","pppoe":{"parent":"ppp0","username":"u","password":"p"}}]}`)
+		checkUntouched(t, raw, "interface parent loop: ppp0 -> ppp1 -> ppp0")
+	})
+
+	t.Run("member only bridge loop", func(t *testing.T) {
+		t.Parallel()
+		raw := []byte(`{"version":18,"interfaces":[` +
+			`{"name":"br0","bridge":{"members":["eth2","br1"]}},` +
+			`{"name":"br1","bridge":{"members":["eth3","br0"]}}]}`)
+		checkUntouched(t, raw, "interface parent loop: br0 -> br1 -> br0")
+	})
+
+	t.Run("single member bridge holding vlan plus pppoe node", func(t *testing.T) {
+		t.Parallel()
+		raw := []byte(`{"version":18,"interfaces":[` +
+			`{"name":"br0","bridge":{"members":["x0"]}},` +
+			`{"name":"x0","vlan":{"parent":"br0","id":10},"pppoe":{"parent":"br0","username":"u","password":"p"}}]}`)
+		checkUntouched(t, raw, "interface parent loop: br0 -> x0 -> br0")
+	})
+
+	t.Run("vlan plus bridge multi kind loop", func(t *testing.T) {
+		t.Parallel()
+		raw := []byte(`{"version":18,"interfaces":[` +
+			`{"name":"x0","vlan":{"parent":"x1","id":10},"bridge":{"members":["eth2"]}},` +
+			`{"name":"x1","vlan":{"parent":"x0","id":20},"bridge":{"members":["eth3"]}}]}`)
+		checkUntouched(t, raw, "interface parent loop: x0 -> x1 -> x0")
+	})
+
+	t.Run("all or nothing leaves breakable loop untouched when another is unbreakable", func(t *testing.T) {
+		t.Parallel()
+		raw := []byte(`{"version":18,"interfaces":[` +
+			`{"name":"br0","bridge":{"members":["eth2","br0.10"]}},` +
+			`{"name":"br0.10","vlan":{"parent":"br0","id":10}},` +
+			`{"name":"ppp0","pppoe":{"parent":"ppp1","username":"u","password":"p"}},` +
+			`{"name":"ppp1","pppoe":{"parent":"ppp0","username":"u","password":"p"}}]}`)
+		checkUntouched(t, raw, "interface parent loop: ppp0 -> ppp1 -> ppp0")
+	})
+
+	t.Run("cap exceeded leaves all loops untouched", func(t *testing.T) {
+		t.Parallel()
+		var parts []string
+		for i := range maxInterfaceLoopEdits + 1 {
+			a, b := fmt.Sprintf("v%da", i), fmt.Sprintf("v%db", i)
+			parts = append(parts,
+				fmt.Sprintf(`{"name":%q,"vlan":{"parent":%q,"id":10}}`, a, b),
+				fmt.Sprintf(`{"name":%q,"vlan":{"parent":%q,"id":20}}`, b, a),
+			)
+		}
+		raw := []byte(`{"version":18,"interfaces":[` + strings.Join(parts, ",") + `]}`)
+		checkUntouched(t, raw, "more than 256 interface parent loops")
+	})
+}
+
+func TestMigrateBreakInterfaceCyclesValidStacksUntouched(t *testing.T) {
+	t.Parallel()
+	cfg := v18Config(t,
+		Interface{
+			Name: "bond0", Enabled: true,
+			IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+			Bond: &Bond{Mode: BondLACP, Members: []string{"eth2", "eth3"}},
+		},
+		Interface{
+			Name: "bond0.10", Enabled: true, Zone: "lan",
+			IPv4: IPv4{Mode: AddrStatic, Address: "198.51.100.1/25"},
+			IPv6: IPv6{Mode: AddrNone},
+			VLAN: &VLAN{Parent: "bond0", ID: 10},
+		},
+		Interface{
+			Name: "eth4.20", Enabled: true,
+			IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+			VLAN: &VLAN{Parent: "eth4", ID: 20},
+		},
+		Interface{
+			Name: "br0", Enabled: true, Zone: "lan",
+			IPv4:   IPv4{Mode: AddrStatic, Address: "198.51.100.129/25"},
+			IPv6:   IPv6{Mode: AddrNone},
+			Bridge: &Bridge{Members: []string{"eth4.20"}},
+		},
+		Interface{
+			Name: "eth5.7", Enabled: true,
+			IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+			VLAN: &VLAN{Parent: "eth5", ID: 7},
+		},
+		Interface{
+			Name: "ppp0", Enabled: true, Zone: "wan",
+			IPv4: IPv4{Mode: AddrPPP}, IPv6: IPv6{Mode: AddrNone},
+			PPPoE: &PPPoE{Parent: "eth5.7", Username: "user@example.com", Password: "secret"},
+		},
+	)
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report := InterfaceLoopEdits(raw); report.Unbreakable != "" || len(report.Edits) != 0 {
+		t.Fatalf("valid stack reported edits: %+v", report)
+	}
+	got := migrateStrict(t, raw)
+	cfg.Version = SchemaVersion
+	if !reflect.DeepEqual(got, cfg) {
+		t.Errorf("valid stack was modified by Migrate")
+	}
+}
+
+func TestMigrateBreakInterfaceCyclesMalformed(t *testing.T) {
+	t.Parallel()
+	for name, raw := range map[string]string{
+		"interfaces non array": `{"version":18,"interfaces":"eth0"}`,
+		"non object entry":     `{"version":18,"interfaces":[123,"eth0",null]}`,
+		"non string name":      `{"version":18,"interfaces":[{"name":42,"vlan":{"parent":"eth0","id":10}}]}`,
+		"non string members":   `{"version":18,"interfaces":[{"name":"br0","bridge":{"members":[1,null,true]}}]}`,
+		"non string primary":   `{"version":18,"interfaces":[{"name":"bond0","bond":{"members":["eth2"],"primary":7}}]}`,
+		"null kind blocks":     `{"version":18,"interfaces":[{"name":"eth0","vlan":null,"bridge":null,"bond":null,"pppoe":null}]}`,
+		"non object kinds":     `{"version":18,"interfaces":[{"name":"eth0","vlan":"bad","bridge":1,"bond":[],"pppoe":true}]}`,
+		"non bool enabled":     `{"version":18,"interfaces":[{"name":"eth0","enabled":"yes","zone":99}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if report := InterfaceLoopEdits([]byte(raw)); report.Unbreakable != "" || len(report.Edits) != 0 {
+				t.Errorf("unexpected report: %+v", report)
+			}
+			var before, after map[string]any
+			dec1 := json.NewDecoder(bytes.NewReader([]byte(raw)))
+			dec1.UseNumber()
+			if err := dec1.Decode(&before); err != nil {
+				t.Fatal(err)
+			}
+			dec2 := json.NewDecoder(bytes.NewReader(Migrate([]byte(raw))))
+			dec2.UseNumber()
+			if err := dec2.Decode(&after); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(before["interfaces"], after["interfaces"]) {
+				t.Errorf("malformed loop-free doc mutated:\nbefore: %#v\nafter:  %#v", before["interfaces"], after["interfaces"])
+			}
+		})
+	}
+}
+
+func TestMigrateBreakInterfaceCyclesIsIdempotent(t *testing.T) {
+	t.Parallel()
+	raw := `{"version":18,"system":{"keepRevisions":20},"interfaces":[` +
+		`{"name":"br0","enabled":true,"bridge":{"members":["eth2","br0.10"]}},` +
+		`{"name":"br0.10","enabled":true,"vlan":{"parent":"br0","id":10}},` +
+		`{"name":"vlan10","enabled":true,"vlan":{"parent":"vlan20","id":10}},` +
+		`{"name":"vlan20","enabled":true,"vlan":{"parent":"vlan10","id":20}}]}`
+	decode := func() map[string]any {
+		t.Helper()
+		var doc map[string]any
+		dec := json.NewDecoder(bytes.NewReader([]byte(raw)))
+		dec.UseNumber()
+		if err := dec.Decode(&doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	once := decode()
+	migrateBreakInterfaceCycles(once)
+	twice := decode()
+	migrateBreakInterfaceCycles(twice)
+	migrateBreakInterfaceCycles(twice)
+	if !reflect.DeepEqual(once, twice) {
+		t.Errorf("second run changed doc:\nonce:  %#v\ntwice: %#v", once, twice)
+	}
+}
+
+func TestMigrateLeavesVersion19LoopUntouched(t *testing.T) {
+	t.Parallel()
+	cfg := v18Config(t,
+		Interface{
+			Name: "br0", Enabled: true, Zone: "lan",
+			IPv4:   IPv4{Mode: AddrStatic, Address: "198.51.100.1/24"},
+			IPv6:   IPv6{Mode: AddrNone},
+			Bridge: &Bridge{Members: []string{"eth2", "br0.10"}},
+		},
+		Interface{
+			Name: "br0.10", Enabled: true,
+			IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+			VLAN: &VLAN{Parent: "br0", ID: 10},
+		},
+	)
+	cfg.Version = 19
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report := InterfaceLoopEdits(raw); report.Unbreakable != "" || len(report.Edits) != 0 {
+		t.Errorf("InterfaceLoopEdits(v19) = %+v, want empty", report)
+	}
+	if got := Migrate(raw); !bytes.Equal(got, raw) {
+		t.Errorf("Migrate modified a version 19 doc:\ngot:  %s\nwant: %s", got, raw)
 	}
 }

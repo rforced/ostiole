@@ -130,6 +130,7 @@ at your own.`,
 			if _, err := eng.Recover(cmd.Context()); err != nil {
 				slog.Error("could not undo an apply that was never confirmed", "err", err)
 			}
+			warnInterfaceLoopMigration(cmd.Context(), filepath.Join(g.configDir, store.ConfigFile), slog.Default())
 			// The daemon logs at the configured level from its first line,
 			// not from the first apply. A --log-level on the command line
 			// still wins.
@@ -1290,4 +1291,34 @@ func restartService(ctx context.Context, name string) error {
 		return fmt.Errorf("restart %s: %w: %s", unit, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func warnInterfaceLoopMigration(ctx context.Context, path string, log *slog.Logger) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	report := model.InterfaceLoopEdits(raw)
+	if report.Unbreakable != "" {
+		log.WarnContext(logging.Always(ctx),
+			"the stored configuration has an interface parent loop the upgrade could not break, so it was left as it is; fix the loop under Interfaces and apply",
+			"reason", report.Unbreakable)
+		return
+	}
+	for _, e := range report.Edits {
+		args := []any{
+			"interface", e.Interface,
+			"kind", string(e.Kind),
+			"target", e.Target,
+		}
+		if e.VLANID != "" {
+			args = append(args, "vlanId", e.VLANID)
+		}
+		if e.ClearedPrimary {
+			args = append(args, "clearedPrimary", true)
+		}
+		log.WarnContext(logging.Always(ctx),
+			fmt.Sprintf("broke an interface parent loop in the stored configuration: %s; this repeats at every start until the next apply saves it", e.String()),
+			args...)
+	}
 }
