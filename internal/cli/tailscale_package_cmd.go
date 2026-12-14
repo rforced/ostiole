@@ -414,7 +414,7 @@ func firstLine(s string) string {
 // the daemon. A test replaces them.
 var (
 	purgeRun            services.Runner = install.ExecRunner{}
-	purgeScript                         = runScript
+	purgeScript                         = runScriptOwnGroup
 	purgeFindTailscaled                 = services.FindTailscaleBinary
 )
 

@@ -8,12 +8,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"ostiole/internal/procgroup/procgrouptest"
 	"ostiole/internal/services"
 )
 
@@ -1367,5 +1370,81 @@ func TestEmptyDirLeavesALinkedDirectoryAlone(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
 		t.Errorf("the directory was not emptied: %v %v", entries, err)
+	}
+}
+
+// Not parallel: reads package-level purgeScript that other purge tests swap.
+func TestRunScriptOwnGroupStartsChildInItsOwnGroup(t *testing.T) {
+	if reflect.ValueOf(purgeScript).Pointer() != reflect.ValueOf(runScriptOwnGroup).Pointer() {
+		t.Error("purgeScript does not use runScriptOwnGroup")
+	}
+	var out, errOut bytes.Buffer
+	if err := runScriptFile(t.Context(), procgrouptest.Script(t), &out, &errOut, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	procgrouptest.WantOwnGroup(t, out.Bytes())
+}
+
+func TestRunScriptOwnGroupPipesFileOutputs(t *testing.T) {
+	t.Parallel()
+	f, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+
+	sh, err := scriptCommand(t.Context(), procgrouptest.Script(t), nil, f, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sh.SysProcAttr == nil || !sh.SysProcAttr.Setpgid {
+		t.Error("own-group script did not set Setpgid")
+	}
+	if sh.Stdout != nil {
+		t.Errorf("nil stdout was wrapped as %T, want nil", sh.Stdout)
+	}
+	if _, isFile := sh.Stderr.(*os.File); isFile {
+		t.Error("stderr remained *os.File, which would pass a tty fd to a background group")
+	}
+
+	script := filepath.Join(t.TempDir(), "write-err.sh")
+	if err := os.WriteFile(script, []byte("echo hi >&2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runScriptFile(t.Context(), script, nil, f, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(got)) != "hi" {
+		t.Errorf("stderr = %q, want hi", got)
+	}
+}
+
+func TestRunScriptSharesCallersGroupForRepair(t *testing.T) {
+	t.Parallel()
+	sh, err := scriptCommand(t.Context(), procgrouptest.Script(t), nil, nil, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sh.SysProcAttr != nil && sh.SysProcAttr.Setpgid {
+		t.Error("repair script set Setpgid, which would break /dev/tty prompts")
+	}
+	var out, errOut bytes.Buffer
+	if err := runScriptFile(t.Context(), procgrouptest.Script(t), &out, &errOut, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	fields := strings.Fields(out.String())
+	if len(fields) != 2 {
+		t.Fatalf("output = %q, want pid and pgid", out.String())
+	}
+	group, err := strconv.Atoi(fields[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if group != syscall.Getpgrp() {
+		t.Errorf("repair child group = %d, want caller's %d", group, syscall.Getpgrp())
 	}
 }

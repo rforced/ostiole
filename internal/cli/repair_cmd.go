@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"ostiole/internal/install"
+	"ostiole/internal/procgroup"
 	"ostiole/internal/version"
 )
 
@@ -68,19 +69,53 @@ signature. Tailscale is installed when it is turned on under VPN › Tailscale.`
 	return cmd
 }
 
+// pipeWriter hides *os.File from os/exec so a child in a background process
+// group writes to a pipe rather than inheriting a controlling terminal fd.
+type pipeWriter struct{ w io.Writer }
+
+func (p pipeWriter) Write(b []byte) (int, error) { return p.w.Write(b) }
+
+func wrapPipe(w io.Writer) io.Writer {
+	if w == nil {
+		return nil
+	}
+	return pipeWriter{w: w}
+}
+
 // runScript runs the embedded install script with the binary already in
 // place, env on top of this process's own.
 func runScript(ctx context.Context, stdout, stderr io.Writer, env []string, args ...string) error {
+	return runScriptWith(ctx, stdout, stderr, env, false, args...)
+}
+
+// runScriptOwnGroup runs the embedded install script in its own process group,
+// isolated from terminal signals meant for the CLI.
+func runScriptOwnGroup(ctx context.Context, stdout, stderr io.Writer, env []string, args ...string) error {
+	return runScriptWith(ctx, stdout, stderr, env, true, args...)
+}
+
+func runScriptWith(ctx context.Context, stdout, stderr io.Writer, env []string, ownGroup bool, args ...string) error {
 	path, err := writeScript()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.Remove(path) }()
+	return runScriptFile(ctx, path, stdout, stderr, env, ownGroup, args...)
+}
+
+func scriptCommand(ctx context.Context, path string, stdout, stderr io.Writer, env []string, ownGroup bool, args ...string) (*exec.Cmd, error) {
 	self, err := os.Executable()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	sh := exec.CommandContext(ctx, "sh", append([]string{path}, args...)...) //nolint:gosec // the embedded script and this command's own flags
+	shArgs := append([]string{path}, args...)
+	var sh *exec.Cmd
+	if ownGroup {
+		sh = procgroup.Command(ctx, "sh", shArgs...)
+		stdout, stderr = wrapPipe(stdout), wrapPipe(stderr)
+	} else {
+		sh = exec.CommandContext(ctx, "sh", shArgs...)
+	}
 	// The binary is already here, so nothing of ostiole's is fetched; the
 	// version is passed anyway, because the sidecar has to match the
 	// release this binary came from.
@@ -92,6 +127,14 @@ func runScript(ctx context.Context, stdout, stderr io.Writer, env []string, args
 	// something with its output on /dev/null leaves the repair hanging on
 	// a question nobody can see.
 	sh.Stdout, sh.Stderr, sh.Stdin = stdout, stderr, nil
+	return sh, nil
+}
+
+func runScriptFile(ctx context.Context, path string, stdout, stderr io.Writer, env []string, ownGroup bool, args ...string) error {
+	sh, err := scriptCommand(ctx, path, stdout, stderr, env, ownGroup, args...)
+	if err != nil {
+		return err
+	}
 	if err := sh.Run(); err != nil {
 		return fmt.Errorf("the install script failed: %w", err)
 	}
