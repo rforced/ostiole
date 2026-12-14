@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -554,11 +556,20 @@ at your own.`,
 						readRing(reads.source(), history, smart.HistoryFiles(history), smart.HistorySettings, files, reads.skip, log)
 					}, drives.Run)
 				}
-			} else if g.fakeProbes != "" {
-				fake := &gateway.FakeProbes{Path: g.fakeProbes}
-				mon := gateway.New(fake, fake, slog.Default())
-				mon.ProbeEvery = time.Second
-				watchGateways(ctx, mon, eng, &deps, files, crons, reads, log)
+			} else {
+				if g.fakeProbes != "" {
+					fake := &gateway.FakeProbes{Path: g.fakeProbes}
+					mon := gateway.New(fake, fake, slog.Default())
+					mon.ProbeEvery = time.Second
+					watchGateways(ctx, mon, eng, &deps, files, crons, reads, log)
+				}
+				if g.fakeFirewallLog != "" {
+					ring, err := loadFakeFirewallLog(g.fakeFirewallLog)
+					if err != nil {
+						return fmt.Errorf("--fake-firewall-log: %w", err)
+					}
+					deps.Log = ring
+				}
 			}
 			// What the WAF matched, fed from the proxy's journal: read back
 			// from its files at start while they are on, then from the
@@ -1326,4 +1337,46 @@ func warnInterfaceLoopMigration(ctx context.Context, path string, log *slog.Logg
 			fmt.Sprintf("broke an interface parent loop in the stored configuration: %s; this repeats at every start until the next apply saves it", e.String()),
 			args...)
 	}
+}
+
+// loadFakeFirewallLog seeds an in-memory firewall log ring from a JSON array
+// of fwlog.Entry values when running non-root for end-to-end tests. When every
+// entry carries a positive sequence number, those numbers are preserved
+// through Restorer so tests can pin explainFrom; otherwise entries are added
+// in order.
+func loadFakeFirewallLog(path string) (*fwlog.Ring, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var entries []fwlog.Entry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return nil, err
+	}
+	ring := fwlog.NewRing(max(model.FirewallLog{}.Size(), len(entries)))
+	if len(entries) == 0 {
+		return ring, nil
+	}
+	allSeq := !slices.ContainsFunc(entries, func(e fwlog.Entry) bool { return e.Seq == 0 })
+	if allSeq {
+		slices.SortStableFunc(entries, func(a, b fwlog.Entry) int { return cmp.Compare(a.Seq, b.Seq) })
+		restorer, err := ring.Restorer(len(entries))
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			if e.Time.IsZero() {
+				e.Time = time.Now()
+			}
+			restorer.Push(e)
+		}
+		if _, err := restorer.Done(entries[len(entries)-1].Seq); err != nil {
+			return nil, err
+		}
+		return ring, nil
+	}
+	for _, e := range entries {
+		ring.Add(e)
+	}
+	return ring, nil
 }

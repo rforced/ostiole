@@ -24,7 +24,8 @@ fi
 # not write /var. Lists come from servers the specs run on the loopback too.
 # Gateways answer as probes.json in the directory says, since the server
 # cannot probe.
-"$BIN" --config-dir "$DIR" --nft "$PWD/e2e/nft-stub.sh" --tc "$PWD/e2e/tc-stub.sh" \
+set -- \
+  --config-dir "$DIR" --nft "$PWD/e2e/nft-stub.sh" --tc "$PWD/e2e/tc-stub.sh" \
   --smartctl "$PWD/e2e/smartctl-stub.sh" \
   --network-backend none \
   --package-manager dnf \
@@ -34,8 +35,11 @@ fi
   --lists-on-loopback \
   --fake-probes "$DIR/probes.json" \
   --backup-dir "$DIR/backups" \
-  --log-dir "$DIR/log" \
-  serve --listen "127.0.0.1:${E2E_PORT:-18090}" --log-level warn &
+  --log-dir "$DIR/log"
+if [ -n "${E2E_FAKE_FIREWALL_LOG:-}" ]; then
+  set -- "$@" --fake-firewall-log "$E2E_FAKE_FIREWALL_LOG"
+fi
+"$BIN" "$@" serve --listen "127.0.0.1:${E2E_PORT:-18090}" --log-level warn &
 pid=$!
 # The e2e fixtures stop the server with SIGTERM. The shell stays to remove
 # the directory once the server has gone, which an exec would not; it

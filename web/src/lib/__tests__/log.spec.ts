@@ -103,6 +103,56 @@ describe('useLog', () => {
     expect(log().more.value).toBe(false)
   })
 
+  it('tracks explainFrom across reload and loadMore as the ring moves on', async () => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce({
+        entries: [
+          { seq: 20, word: 'b' },
+          { seq: 10, word: 'a' },
+        ],
+        more: true,
+        next: 10,
+        held: 20,
+        explainFrom: 5,
+      })
+      .mockResolvedValueOnce({
+        entries: [{ seq: 4, word: 'old' }],
+        more: false,
+        held: 20,
+        explainFrom: 12,
+      })
+    const { log } = harness(read)
+    await flushPromises()
+    expect(log().explainFrom.value).toBe(5)
+
+    await log().loadMore()
+    expect(log().explainFrom.value).toBe(12)
+  })
+
+  it('keeps explainFrom from an empty page and takes it from a streamed row if the page said 0', async () => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce({ entries: [], more: false, held: 0, explainFrom: 1 })
+      .mockResolvedValueOnce({ entries: [], more: false, held: 0, explainFrom: 5 })
+      .mockResolvedValueOnce({ entries: [], more: false, held: 0, explainFrom: 0 })
+    const { log } = harness(read)
+    await flushPromises()
+    expect(log().explainFrom.value).toBe(1)
+
+    // After Clear, reload keeps Newest()+1 from the empty page.
+    await log().reload()
+    expect(log().explainFrom.value).toBe(5)
+
+    // If a page reports 0, the first streamed row sets explainFrom and later rows do not raise it.
+    await log().reload()
+    expect(log().explainFrom.value).toBe(0)
+    send({ seq: 6, word: 'first' })
+    send({ seq: 7, word: 'second' })
+    await land()
+    expect(log().explainFrom.value).toBe(6)
+  })
+
   // Reading past the first page is reading history, so Live stops, and what
   // arrives meanwhile waits until it is on again.
   it('turns Live off past the first page and holds what arrives', async () => {

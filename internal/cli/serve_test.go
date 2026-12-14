@@ -265,3 +265,86 @@ func TestWarnInterfaceLoopMigration(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadFakeFirewallLog(t *testing.T) {
+	t.Parallel()
+	writeFile := func(t *testing.T, body string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "fwlog.json")
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("with sequence numbers", func(t *testing.T) {
+		t.Parallel()
+		p := writeFile(t, `[
+			{"seq":20,"time":"2026-12-12T14:30:00Z","kind":"rule","ruleId":"r2","action":"drop","family":"ipv4","src":"198.51.100.2","dst":"192.0.2.10"},
+			{"seq":10,"kind":"rule","ruleId":"r1","action":"drop","family":"ipv4","src":"198.51.100.1","dst":"192.0.2.10"}
+		]`)
+		ring, err := loadFakeFirewallLog(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ring.Oldest() != 10 || ring.Newest() != 20 {
+			t.Fatalf("oldest=%d newest=%d, want 10 and 20", ring.Oldest(), ring.Newest())
+		}
+		e10, ok := ring.Get(10)
+		if !ok || e10.RuleID != "r1" || e10.Time.IsZero() {
+			t.Errorf("seq 10 = %+v (ok=%v), want r1 with filled time", e10, ok)
+		}
+		e20, ok := ring.Get(20)
+		if !ok || e20.RuleID != "r2" || !e20.Time.Equal(time.Date(2026, 12, 12, 14, 30, 0, 0, time.UTC)) {
+			t.Errorf("seq 20 = %+v (ok=%v), want r2 at 2026-12-12T14:30:00Z", e20, ok)
+		}
+	})
+
+	t.Run("without sequence numbers", func(t *testing.T) {
+		t.Parallel()
+		p := writeFile(t, `[
+			{"kind":"rule","ruleId":"first","action":"drop","family":"ipv4","src":"198.51.100.1","dst":"192.0.2.10"},
+			{"time":"2026-12-12T14:31:00Z","kind":"rule","ruleId":"second","action":"reject","family":"ipv4","src":"198.51.100.2","dst":"192.0.2.10"}
+		]`)
+		ring, err := loadFakeFirewallLog(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ring.Oldest() != 1 || ring.Newest() != 2 {
+			t.Fatalf("oldest=%d newest=%d, want 1 and 2", ring.Oldest(), ring.Newest())
+		}
+		e1, ok := ring.Get(1)
+		if !ok || e1.RuleID != "first" || e1.Time.IsZero() {
+			t.Errorf("seq 1 = %+v (ok=%v), want first with filled time", e1, ok)
+		}
+		e2, ok := ring.Get(2)
+		if !ok || e2.RuleID != "second" {
+			t.Errorf("seq 2 = %+v (ok=%v), want second", e2, ok)
+		}
+	})
+
+	t.Run("empty array", func(t *testing.T) {
+		t.Parallel()
+		ring, err := loadFakeFirewallLog(writeFile(t, `[]`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ring.Oldest() != 0 || ring.Newest() != 0 {
+			t.Errorf("empty ring oldest=%d newest=%d, want 0 and 0", ring.Oldest(), ring.Newest())
+		}
+	})
+
+	t.Run("bad JSON", func(t *testing.T) {
+		t.Parallel()
+		if _, err := loadFakeFirewallLog(writeFile(t, `{not json`)); err == nil {
+			t.Error("bad JSON succeeded, want error")
+		}
+	})
+
+	t.Run("missing file", func(t *testing.T) {
+		t.Parallel()
+		if _, err := loadFakeFirewallLog(filepath.Join(t.TempDir(), "missing.json")); err == nil {
+			t.Error("missing file succeeded, want error")
+		}
+	})
+}

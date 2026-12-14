@@ -2245,6 +2245,7 @@ export interface FwLogPage {
   searchedTo?: string
   held: number
   oldest?: string
+  explainFrom: number
 }
 
 export interface LogfileStatus {
@@ -3472,8 +3473,10 @@ export interface AiStaleReply {
 
 export interface AiExplainRequest {
   kind: string
-  config: DraftConfig | null
+  config?: DraftConfig
   target?: string
+  seq?: number
+  time?: string
   previewHash?: string
 }
 

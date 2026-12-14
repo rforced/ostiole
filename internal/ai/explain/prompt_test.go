@@ -9,9 +9,10 @@ import (
 
 	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/ai/propose"
+	"ostiole/internal/fwlog"
 )
 
-var builtKinds = []Kind{KindDraft, KindRule, KindAlias, KindSystem, KindReview}
+var builtKinds = []Kind{KindDraft, KindRule, KindAlias, KindSystem, KindReview, KindLog}
 
 func TestEverySystemTextHoldsTheSharedLinesInOrder(t *testing.T) {
 	for _, kind := range builtKinds {
@@ -50,6 +51,7 @@ func TestEachKindHasItsOwnLines(t *testing.T) {
 		KindAlias:  "The subject is one alias",
 		KindSystem: "The subject is the system rules",
 		KindReview: "The subject is Ostiole's rule review",
+		KindLog:    "The subject is one blocked packet from the firewall log",
 	}
 	for _, kind := range builtKinds {
 		for other, line := range own {
@@ -128,9 +130,52 @@ func TestTheReviewTextSaysWhatItsFindingsAre(t *testing.T) {
 			t.Errorf("the review's text does not say %q", want)
 		}
 	}
-	for _, kind := range []Kind{KindDraft, KindRule, KindAlias, KindSystem} {
+	for _, kind := range []Kind{KindDraft, KindRule, KindAlias, KindSystem, KindLog} {
 		if strings.Contains(systemText(kind), "pairBudgetExhausted") {
 			t.Errorf("%s: holds the review's lines", kind)
+		}
+	}
+}
+
+func TestTheLogTextHoldsTheKindGlossary(t *testing.T) {
+	text := systemText(KindLog)
+	kinds := []string{"rule", "proxy", "zone-drop", "default-drop", "block-private", "block-bogons"}
+	for k := range fwlog.SystemKinds {
+		kinds = append(kinds, k)
+	}
+	slices.Sort(kinds)
+	for _, k := range kinds {
+		want := "\n- " + k + ":"
+		if !strings.Contains(text, want) {
+			t.Errorf("the log text does not hold a glossary line for %q", k)
+		}
+	}
+	for _, scope := range []string{"ipv4-mapped", "unspecified", "broadcast", "multicast", "loopback", "link-local", "this router", "shared", "private", "public"} {
+		if !strings.Contains(text, scope) {
+			t.Errorf("the log text does not list scope %q", scope)
+		}
+	}
+	for _, want := range []string{
+		"IPv4 TCP packet carrying IP options",
+		"any routing extension header",
+		"IPv6 packet (source not ::)",
+		"source ::1",
+		"forwarded IPv6 packet carrying a hop-by-hop",
+		"IP Options Drop",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the log text does not say %q", want)
+		}
+	}
+	if strings.Contains(text, "AllowIPOptions") {
+		t.Error("the log text names Go field AllowIPOptions instead of the UI setting")
+	}
+	if strings.Contains(text, "broadcast source") {
+		t.Error("the log text still claims block-impossible drops broadcast sources")
+	}
+	for _, kind := range []Kind{KindDraft, KindRule, KindAlias, KindSystem, KindReview} {
+		if strings.Contains(systemText(kind), "Kinds of firewall log entries") {
+			t.Errorf("%s: holds the log glossary", kind)
 		}
 	}
 }

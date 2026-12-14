@@ -229,14 +229,15 @@ func TestLogEntriesSearchesWhatTheRowShows(t *testing.T) {
 			t.Fatalf("%s: %d %s", query, resp.StatusCode, raw)
 		}
 		var page struct {
-			Entries []fwlog.Entry `json:"entries"`
-			Held    int           `json:"held"`
+			Entries     []fwlog.Entry `json:"entries"`
+			Held        int           `json:"held"`
+			ExplainFrom uint64        `json:"explainFrom"`
 		}
 		if err := json.Unmarshal(raw, &page); err != nil {
 			t.Fatal(err)
 		}
-		if page.Held != 4 {
-			t.Errorf("%s: held %d", query, page.Held)
+		if page.Held != 4 || page.ExplainFrom != 1 {
+			t.Errorf("%s: held %d, explainFrom %d, want 4 and 1", query, page.Held, page.ExplainFrom)
 		}
 		return page.Entries
 	}
@@ -272,5 +273,48 @@ func TestLogEntriesRefusesNonsense(t *testing.T) {
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("%s: %d %s", query, resp.StatusCode, raw)
 		}
+	}
+}
+
+func TestLogEntriesExplainFromWhenEmptyAndAfterClear(t *testing.T) {
+	t.Parallel()
+	ring := fwlog.NewRing(100)
+	srv := newTestServerWith(t, func(d *Deps) { d.Log = ring })
+	explainFrom := func() uint64 {
+		t.Helper()
+		resp, raw := do(t, srv, http.MethodGet, "/api/v1/log/entries", nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/v1/log/entries: %d %s", resp.StatusCode, raw)
+		}
+		var page struct {
+			ExplainFrom uint64 `json:"explainFrom"`
+		}
+		if err := json.Unmarshal(raw, &page); err != nil {
+			t.Fatal(err)
+		}
+		return page.ExplainFrom
+	}
+
+	// Fresh empty ring: Newest()+1 = 1 so the first packet that arrives gets the button.
+	if got := explainFrom(); got != 1 {
+		t.Fatalf("empty ring explainFrom = %d, want 1", got)
+	}
+	for range 3 {
+		ring.Add(fwlog.Entry{Kind: "zone-drop", Zone: "wan", Action: "drop", Family: "ipv4", Src: "198.51.100.2", Dst: "203.0.113.1"})
+	}
+	if got := explainFrom(); got != 1 {
+		t.Fatalf("populated ring explainFrom = %d, want 1", got)
+	}
+
+	// Clear keeps sequence numbering, so explainFrom advances to Newest()+1 = 4.
+	if resp, raw := do(t, srv, http.MethodDelete, "/api/v1/log", nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/log: %d %s", resp.StatusCode, raw)
+	}
+	if got := explainFrom(); got != 4 {
+		t.Fatalf("after Clear explainFrom = %d, want 4", got)
+	}
+	ring.Add(fwlog.Entry{Kind: "zone-drop", Zone: "wan", Action: "drop", Family: "ipv4", Src: "198.51.100.2", Dst: "203.0.113.1"})
+	if got := explainFrom(); got != 4 {
+		t.Fatalf("first entry after Clear explainFrom = %d, want 4", got)
 	}
 }

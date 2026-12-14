@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -54,6 +55,69 @@ func TestTheRingNumbersKeepsAndAges(t *testing.T) {
 	r.Configure(2, 0)
 	if got := words(r.Recent(0)); got != "[6now 5d]" {
 		t.Errorf("shrunk %s", got)
+	}
+}
+
+// Get finds an entry by number with a binary search, including at math.MaxUint64,
+// and reports false in a gap, past both ends, or after ageing out. Oldest is the
+// lowest number still held.
+func TestGetAndOldest(t *testing.T) {
+	t.Parallel()
+	r := newRing(3, 24*time.Hour)
+	if r.Oldest() != 0 {
+		t.Fatalf("empty Oldest = %d, want 0", r.Oldest())
+	}
+	if _, ok := r.Get(0); ok {
+		t.Error("Get(0) on empty ring = true")
+	}
+	if _, ok := r.Get(1); ok {
+		t.Error("Get(1) on empty ring = true")
+	}
+
+	now := time.Now()
+	r.Add(w("expired", now.Add(-25*time.Hour)))
+	for _, s := range []string{"a", "b", "c", "d"} {
+		r.Add(w(s, now))
+	}
+	// Ring of size 3 holds seq 3(b), 4(c), 5(d); seq 1 expired and seq 2 rolled off.
+	if got := r.Oldest(); got != 3 {
+		t.Errorf("Oldest = %d, want 3", got)
+	}
+	for _, missing := range []uint64{0, 1, 2, 6, math.MaxUint64} {
+		if _, ok := r.Get(missing); ok {
+			t.Errorf("Get(%d) = true, want false", missing)
+		}
+	}
+	for seq, want := range map[uint64]string{3: "b", 4: "c", 5: "d"} {
+		got, ok := r.Get(seq)
+		if !ok || got.Word != want || got.Seq != seq {
+			t.Errorf("Get(%d) = (%+v, %v), want %q", seq, got, ok, want)
+		}
+	}
+
+	// Restored ring with a gap and an entry at the largest uint64.
+	gapped := newRing(10, 0)
+	entries := []word{
+		{Stamp{Seq: 5, Time: now}, "five"},
+		{Stamp{Seq: 10, Time: now}, "ten"},
+		{Stamp{Seq: math.MaxUint64, Time: now}, "max"},
+	}
+	if err := gapped.Restore(entries, math.MaxUint64); err != nil {
+		t.Fatal(err)
+	}
+	if got := gapped.Oldest(); got != 5 {
+		t.Errorf("gapped Oldest = %d, want 5", got)
+	}
+	for _, missing := range []uint64{0, 4, 7, 11, math.MaxUint64 - 1} {
+		if _, ok := gapped.Get(missing); ok {
+			t.Errorf("gapped Get(%d) = true, want false", missing)
+		}
+	}
+	for seq, want := range map[uint64]string{5: "five", 10: "ten", math.MaxUint64: "max"} {
+		got, ok := gapped.Get(seq)
+		if !ok || got.Word != want || got.Seq != seq {
+			t.Errorf("gapped Get(%d) = (%+v, %v), want %q", seq, got, ok, want)
+		}
 	}
 }
 

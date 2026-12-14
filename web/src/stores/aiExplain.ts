@@ -6,6 +6,7 @@ import { errorMessage } from '@/lib/async'
 import type {
   AiExplainPoint,
   AiExplainReply,
+  AiExplainRequest,
   AiPreviewReply,
   AiStaleReply,
   AiUsage,
@@ -15,8 +16,17 @@ import { refusal, useAiStore } from '@/stores/ai'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 
-/** What an explanation is about: one rule, one alias, the system rules, the draft as a whole, or its rule review. */
-export type ExplainKind = 'rule' | 'alias' | 'system' | 'draft' | 'review'
+/** What an explanation is about: one rule, one alias, the system rules, the draft as a whole, its rule review, or one firewall log entry. */
+export type ExplainKind = 'rule' | 'alias' | 'system' | 'draft' | 'review' | 'log'
+
+/** Identifies one firewall log entry by its sequence number and timestamp as the list gave them. */
+export interface ExplainLogTarget {
+  seq: number
+  time: string
+}
+
+/** Stable cache key segment for a log entry target. */
+export const logTargetKey = (e: ExplainLogTarget) => `${e.seq}:${e.time}`
 
 /** How one explanation ended, as the panel shows it. `facts` are the router's own notes, never the model's. */
 export type ExplainOutcome =
@@ -51,6 +61,15 @@ const sentence = (text: string) => {
 }
 
 function refused(e: ApiError, kind: ExplainKind) {
+  if (e.status === 409 && e.code === 'logs_off') {
+    return 'Sending firewall log lines to the AI assistant is turned off. An administrator can turn it on under System › General.'
+  }
+  if (e.status === 404 && e.code === 'entry_gone') {
+    return 'That log entry is no longer in memory.'
+  }
+  if (e.status === 400 && e.code === 'not_explainable') {
+    return 'Only blocked packets with addresses can be explained.'
+  }
   if (e.status === 404 && e.code === 'no_such_item') {
     return `That ${kind === 'alias' ? 'alias' : 'rule'} is not in the draft.`
   }
@@ -111,18 +130,49 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
   const auth = useAuthStore()
   const results = ref<Record<string, ExplainOutcome>>({})
   const previews = ref<Record<string, AiPreviewReply>>({})
-  /** Moves whenever everything is dropped, so a panel can end what it was waiting for. */
+  /** Moves whenever draft-bound explanations are dropped, so a panel can end what it was waiting for. */
   const generation = ref(0)
   /** Moves with `generation`, and also when what is saved changes, which only the draft's explanation depends on. */
   const draftGeneration = ref(0)
-  const genOf = (kind: ExplainKind) => (kind === 'draft' ? draftGeneration.value : generation.value)
-  /** Calls in flight, which belong to the draft as it was when they went out. */
-  let calls = 0
-  /** The draft that what is held belongs to; set when the first thing is held. */
+  /** Moves only on sign-out or when the log dialog closes, so draft edits never drop a log explanation. */
+  const logGeneration = ref(0)
+  const genOf = (kind: ExplainKind) =>
+    kind === 'draft'
+      ? draftGeneration.value
+      : kind === 'log'
+        ? logGeneration.value
+        : generation.value
+  const isLogKey = (k: string) => k.startsWith('log:')
+  /** Draft-bound calls in flight, which belong to the draft as it was when they went out. */
+  let draftCalls = 0
+  /** The draft that what is held belongs to; set when the first draft-bound thing is held. */
   let baseline = ''
 
-  const holding = () =>
-    calls > 0 || Object.keys(results.value).length > 0 || Object.keys(previews.value).length > 0
+  const holdingDraft = () =>
+    draftCalls > 0 ||
+    Object.keys(results.value).some((k) => !isLogKey(k)) ||
+    Object.keys(previews.value).some((k) => !isLogKey(k))
+
+  function dropWhere(match: (k: string) => boolean) {
+    for (const k of Object.keys(results.value)) {
+      if (match(k)) delete results.value[k]
+    }
+    for (const k of Object.keys(previews.value)) {
+      if (match(k)) delete previews.value[k]
+    }
+  }
+
+  function resetDraft() {
+    dropWhere((k) => !isLogKey(k))
+    baseline = ''
+    generation.value++
+    draftGeneration.value++
+  }
+
+  function resetLog() {
+    dropWhere(isLogKey)
+    logGeneration.value++
+  }
 
   function reset() {
     results.value = {}
@@ -130,13 +180,14 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
     baseline = ''
     generation.value++
     draftGeneration.value++
+    logGeneration.value++
   }
 
-  // The draft is compared in full only while something is held, and only when it changes.
+  // The draft is compared in full only while something draft-bound is held, and only when it changes.
   watch(
     () => config.edits,
     () => {
-      if (holding() && fingerprint(config.draft) !== baseline) reset()
+      if (holdingDraft() && fingerprint(config.draft) !== baseline) resetDraft()
     },
   )
   watch(
@@ -170,7 +221,12 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
     delete previews.value[keyOf(kind, target)]
   }
 
-  function request(kind: ExplainKind, target: string, draft: Config, previewHash?: string) {
+  function request(
+    kind: ExplainKind,
+    target: string,
+    draft: Config,
+    previewHash?: string,
+  ): AiExplainRequest {
     return {
       kind,
       config: draft,
@@ -179,17 +235,42 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
     }
   }
 
+  function logRequest(log: ExplainLogTarget, previewHash?: string): AiExplainRequest {
+    return {
+      kind: 'log',
+      seq: log.seq,
+      time: log.time,
+      ...(previewHash ? { previewHash } : {}),
+    }
+  }
+
   /** Asks what would be sent and keeps it for the panel. Sends nothing. A failure is thrown as one sentence. */
-  async function preview(kind: ExplainKind, target = '', signal?: AbortSignal) {
-    const draft = config.draft
-    if (!draft) throw new Error('No draft to explain.')
-    if (!baseline || !holding()) baseline = fingerprint(draft)
+  async function preview(
+    kind: ExplainKind,
+    target = '',
+    signal?: AbortSignal,
+    log?: ExplainLogTarget,
+  ) {
+    let body: AiExplainRequest
+    let keyTarget = target
+    if (kind === 'log') {
+      if (!log) throw new Error('No log entry to explain.')
+      body = logRequest(log)
+      keyTarget = target || logTargetKey(log)
+    } else {
+      const draft = config.draft
+      if (!draft) throw new Error('No draft to explain.')
+      body = request(kind, target, draft)
+    }
+    if (kind !== 'log' && config.draft && (!baseline || !holdingDraft())) {
+      baseline = fingerprint(config.draft)
+    }
     const gen = genOf(kind)
-    calls++
+    if (kind !== 'log') draftCalls++
     try {
-      const reply = await api.ai.explainPreview(request(kind, target, draft), signal)
+      const reply = await api.ai.explainPreview(body, signal)
       if (!signal?.aborted && gen === genOf(kind)) {
-        previews.value[keyOf(kind, target)] = reply
+        previews.value[keyOf(kind, keyTarget)] = reply
       }
     } catch (e) {
       if (signal?.aborted || gen !== genOf(kind)) return
@@ -197,7 +278,7 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
         cause: e,
       })
     } finally {
-      calls--
+      if (kind !== 'log') draftCalls--
     }
   }
 
@@ -213,18 +294,30 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
     target = '',
     previewHash?: string,
     signal?: AbortSignal,
+    log?: ExplainLogTarget,
   ): Promise<AiPreviewReply | null> {
-    const draft = config.draft
-    if (!draft) return null
-    if (!baseline || !holding()) baseline = fingerprint(draft)
+    let body: AiExplainRequest
+    let keyTarget = target
+    if (kind === 'log') {
+      if (!log) return null
+      body = logRequest(log, previewHash)
+      keyTarget = target || logTargetKey(log)
+    } else {
+      const draft = config.draft
+      if (!draft) return null
+      body = request(kind, target, draft, previewHash)
+    }
+    if (kind !== 'log' && config.draft && (!baseline || !holdingDraft())) {
+      baseline = fingerprint(config.draft)
+    }
     const gen = genOf(kind)
-    const key = keyOf(kind, target)
+    const key = keyOf(kind, keyTarget)
     const keep = (o: ExplainOutcome) => {
       if (gen === genOf(kind)) results.value[key] = o
     }
-    calls++
+    if (kind !== 'log') draftCalls++
     try {
-      keep(take(await api.ai.explain(request(kind, target, draft, previewHash), signal)))
+      keep(take(await api.ai.explain(body, signal)))
     } catch (e) {
       if (signal?.aborted || gen !== genOf(kind)) return null
       const fresh = e instanceof ApiError && e.status === 409 && e.code === 'stale_preview'
@@ -243,7 +336,7 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
         facts: [],
       })
     } finally {
-      calls--
+      if (kind !== 'log') draftCalls--
     }
     return null
   }
@@ -251,12 +344,14 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
   return {
     generation,
     draftGeneration,
+    logGeneration,
     outcome,
     previewOf,
     forget,
     hidePreview,
     preview,
     explain,
+    resetLog,
     reset,
   }
 })
@@ -285,4 +380,26 @@ export function useCanExplain() {
     { immediate: true },
   )
   return computed(() => auth.loggedIn && !auth.readOnly && ai.ready)
+}
+
+/**
+ * Whether the Log page may offer "Why was this blocked": for an operator or
+ * an admin while both the assistant and the log-lines switch are on.
+ */
+export function useCanExplainLogs() {
+  const auth = useAuthStore()
+  const ai = useAiStore()
+  watch(
+    () => auth.loggedIn && !auth.readOnly,
+    async (may) => {
+      if (!may || ai.settings) return
+      try {
+        await ai.loadSettings()
+      } catch {
+        /* no assistant here, so no button */
+      }
+    },
+    { immediate: true },
+  )
+  return computed(() => auth.loggedIn && !auth.readOnly && ai.logsReady)
 }

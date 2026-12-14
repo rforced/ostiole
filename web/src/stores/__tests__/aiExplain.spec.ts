@@ -6,7 +6,12 @@ import { defineComponent, h, nextTick } from 'vue'
 import { ApiError, api } from '@/lib/api'
 import type { AiExplainReply, AiPreviewReply, AiSettingsReply, Config } from '@/lib/types.gen'
 import { useAiStore } from '@/stores/ai'
-import { useAiExplainStore, useCanExplain } from '@/stores/aiExplain'
+import {
+  logTargetKey,
+  useAiExplainStore,
+  useCanExplain,
+  useCanExplainLogs,
+} from '@/stores/aiExplain'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import { emptyConfig, rule, sessionOf } from '@/test/fixtures'
@@ -412,18 +417,22 @@ describe('AI explain store', () => {
   })
 })
 
+const Probe = defineComponent({
+  props: {
+    logs: { type: Boolean, default: false },
+  },
+  setup(props) {
+    const can = props.logs ? useCanExplainLogs() : useCanExplain()
+    return () => h('span', can.value ? 'yes' : 'no')
+  },
+})
+
 describe('useCanExplain, in a shell that mounts before the session is known', () => {
   const settings = (): AiSettingsReply => ({
     enabled: true,
     ready: true,
     model: 'acme/model-a',
     host: 'api.example.com',
-  })
-  const Probe = defineComponent({
-    setup() {
-      const can = useCanExplain()
-      return () => h('span', can.value ? 'yes' : 'no')
-    },
   })
 
   beforeEach(() => {
@@ -567,5 +576,140 @@ describe('AI explain store, the draft against what is saved', () => {
     finish(explained())
     await asked
     expect(store.outcome('draft')).toBeNull()
+  })
+
+  it('sends only seq and time for kind log and maps log refusals cleanly', async () => {
+    const { store } = setup()
+    const log = { seq: 42, time: '2026-12-12T14:30:00Z' }
+    const key = logTargetKey(log)
+    const previewed = vi.spyOn(api.ai, 'explainPreview').mockResolvedValueOnce(preview())
+    const asked = vi
+      .spyOn(api.ai, 'explain')
+      .mockResolvedValueOnce(
+        withFacts(explained({ summary: 'Blocked by guest-drop.' }), [
+          'Explained against the rules as they are now. They may have changed since this packet.',
+        ]),
+      )
+
+    await store.preview('log', key, undefined, log)
+    expect(previewed).toHaveBeenLastCalledWith(
+      { kind: 'log', seq: 42, time: '2026-12-12T14:30:00Z' },
+      undefined,
+    )
+    expect(store.previewOf('log', key)).toEqual(preview())
+
+    await store.explain('log', key, 'h1', undefined, log)
+    expect(asked).toHaveBeenLastCalledWith(
+      { kind: 'log', seq: 42, time: '2026-12-12T14:30:00Z', previewHash: 'h1' },
+      undefined,
+    )
+    expect(store.outcome('log', key)).toMatchObject({
+      status: 'explained',
+      summary: 'Blocked by guest-drop.',
+      facts: [
+        'Explained against the rules as they are now. They may have changed since this packet.',
+      ],
+    })
+
+    for (const [err, want] of [
+      [
+        new ApiError(409, 'off', [], 'logs_off'),
+        'Sending firewall log lines to the AI assistant is turned off. An administrator can turn it on under System › General.',
+      ],
+      [new ApiError(404, 'gone', [], 'entry_gone'), 'That log entry is no longer in memory.'],
+      [
+        new ApiError(400, 'nope', [], 'not_explainable'),
+        'Only blocked packets with addresses can be explained.',
+      ],
+    ] as const) {
+      asked.mockRejectedValueOnce(err)
+      await store.explain('log', key, undefined, undefined, log)
+      expect(store.outcome('log', key)).toEqual({ status: 'failed', text: want, facts: [] })
+    }
+  })
+
+  it('useCanExplainLogs loads settings for operators and requires logsReady', async () => {
+    setActivePinia(createPinia())
+    const settingsSpy = vi.spyOn(api.ai, 'settings').mockResolvedValue({
+      enabled: true,
+      ready: true,
+      logsReady: true,
+      model: 'acme/model-a',
+      host: 'api.example.com',
+    })
+    useAuthStore().user = sessionOf({ username: 'op', role: 'operator' })
+
+    const w = mount(Probe, { props: { logs: true } })
+    await flushPromises()
+    expect(settingsSpy).toHaveBeenCalledTimes(1)
+    expect(w.text()).toBe('yes')
+    useAiStore().settings = {
+      enabled: true,
+      ready: true,
+      logsReady: false,
+      model: 'acme/model-a',
+      host: 'api.example.com',
+    }
+    await nextTick()
+    expect(w.text()).toBe('no')
+    w.unmount()
+  })
+
+  it('keeps log explanations across draft edits, and drops them on sign-out or resetLog', async () => {
+    const { config, store } = setup()
+    const auth = useAuthStore()
+    auth.user = sessionOf({ username: 'op', role: 'operator' })
+    const log = { seq: 42, time: '2026-12-12T14:30:00Z' }
+    const key = logTargetKey(log)
+
+    let finishLog!: (r: AiExplainReply) => void
+    vi.spyOn(api.ai, 'explainPreview').mockResolvedValue(preview())
+    vi.spyOn(api.ai, 'explain').mockImplementation((body) =>
+      body.kind === 'log'
+        ? new Promise<AiExplainReply>((resolve) => {
+            finishLog = resolve
+          })
+        : Promise.resolve(explained()),
+    )
+
+    await store.explain('rule', 'r1')
+    await store.preview('log', key, undefined, log)
+    const pendingLog = store.explain('log', key, undefined, undefined, log)
+    const logGen = store.logGeneration
+    const gen = store.generation
+
+    // Editing the draft drops the rule explanation and bumps generation, but leaves logGeneration and the in-flight log call alone.
+    config.draft = { ...emptyConfig(), rules: [] }
+    config.edits++
+    await nextTick()
+    expect(store.outcome('rule', 'r1')).toBeNull()
+    expect(store.generation).toBeGreaterThan(gen)
+    expect(store.logGeneration).toBe(logGen)
+    expect(store.previewOf('log', key)).toEqual(preview())
+
+    finishLog(explained({ summary: 'Blocked by guest-drop.' }))
+    await pendingLog
+    expect(store.outcome('log', key)).toMatchObject({
+      status: 'explained',
+      summary: 'Blocked by guest-drop.',
+    })
+
+    // Closing the log dialog (resetLog) bumps logGeneration and drops log state without touching draft generation.
+    const genBeforeClose = store.generation
+    store.resetLog()
+    expect(store.logGeneration).toBeGreaterThan(logGen)
+    expect(store.generation).toBe(genBeforeClose)
+    expect(store.outcome('log', key)).toBeNull()
+    expect(store.previewOf('log', key)).toBeNull()
+
+    // Sign-out bumps logGeneration too and drops an in-flight log explanation.
+    const logGenBeforeSignOut = store.logGeneration
+    const inflight = store.explain('log', key, undefined, undefined, log)
+    auth.user = null
+    await nextTick()
+    expect(store.logGeneration).toBeGreaterThan(logGenBeforeSignOut)
+    finishLog(explained({ summary: 'Too late.' }))
+    await inflight
+    expect(store.outcome('log', key)).toBeNull()
   })
 })

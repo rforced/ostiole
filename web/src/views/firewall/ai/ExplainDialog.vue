@@ -7,7 +7,7 @@ import { describeEndpoint } from '@/lib/endpoint'
 import { someOf } from '@/lib/lists'
 import { tierLabel } from '@/lib/tiers'
 import { useAiStore } from '@/stores/ai'
-import type { ExplainKind } from '@/stores/aiExplain'
+import { useAiExplainStore, type ExplainKind, type ExplainLogTarget } from '@/stores/aiExplain'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import ExplainPanel from '@/views/firewall/ai/ExplainPanel.vue'
@@ -21,11 +21,14 @@ const props = defineProps({
   kind: { type: String as PropType<ExplainKind>, required: true },
   /** The rule's id or the alias's name; empty for the system rules. */
   target: { type: String, default: '' },
+  /** The firewall log entry to explain when kind is 'log'. */
+  log: { type: Object as PropType<ExplainLogTarget | null>, default: null },
 })
 const open = defineModel('open', { type: Boolean, default: false })
 
 const auth = useAuthStore()
 const ai = useAiStore()
+const explain = useAiExplainStore()
 const config = useConfigStore()
 
 const title = computed(() => {
@@ -36,6 +39,8 @@ const title = computed(() => {
       return `Explain Alias ${props.target}`
     case 'review':
       return 'Explain Rule Review'
+    case 'log':
+      return 'Why Was This Blocked'
     default:
       return 'Explain System Rules'
   }
@@ -47,6 +52,8 @@ const description = computed(() => {
       return 'The system rules the draft would make, for every zone. Nothing in the draft changes.'
     case 'review':
       return 'The findings Ostiole found in the draft. Nothing in the draft changes.'
+    case 'log':
+      return 'The model explains this logged packet against the running configuration. Nothing changes.'
     default:
       return 'The model explains it in plain words. Nothing in the draft changes.'
   }
@@ -91,7 +98,8 @@ const fact = computed(() => {
 /** The endpoint it names is read each time it opens, since an admin may have moved it since. */
 watch(
   open,
-  async (now) => {
+  async (now, was) => {
+    if (was && !now && props.kind === 'log') explain.resetLog()
     if (!now || auth.readOnly) return
     try {
       await ai.loadSettings()
@@ -106,7 +114,7 @@ watch(
 <template>
   <AppDialog v-model:open="open" :title="title" :description="description">
     <!-- A link in the answer takes the person to the item, so the dialog steps aside. -->
-    <ExplainPanel :kind="kind" :target="target" :active="open" @navigate="open = false">
+    <ExplainPanel :kind="kind" :target="target" :log="log" :active="open" @navigate="open = false">
       <template v-if="fact || $slots.facts" #facts>
         <template v-if="fact">
           <p class="font-mono text-code break-words">{{ fact.line }}</p>

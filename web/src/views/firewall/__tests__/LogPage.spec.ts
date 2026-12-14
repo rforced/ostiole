@@ -6,9 +6,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, type Session } from '@/lib/api'
 import { fwlogValues } from '@/lib/fwlog'
 import { LAND_MS, SETTLE_MS } from '@/lib/log'
-import type { Config, FwlogEntry, Services } from '@/lib/types.gen'
+import type { AiSettingsReply, Config, FwlogEntry, Services } from '@/lib/types.gen'
 import { matches } from '@/lib/search'
 import { draftOf, fixture, must, type DeepPartial } from '@/test/fixtures'
+import { useAiStore } from '@/stores/ai'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import { useConfirmStore } from '@/stores/confirm'
@@ -17,6 +18,13 @@ import LogPage from '@/views/firewall/LogPage.vue'
 vi.mock('@/lib/api', () => ({
   ApiError: class ApiError extends Error {},
   api: {
+    ai: {
+      settings: vi.fn(() =>
+        Promise.resolve({ enabled: false, ready: false, model: '', host: '', logsReady: false }),
+      ),
+      explain: vi.fn(),
+      explainPreview: vi.fn(),
+    },
     log: { entries: vi.fn(), clear: vi.fn() },
     systemStats: vi.fn(() => Promise.resolve({ memTotal: 0 })),
     logFiles: vi.fn(() => Promise.resolve({ enabled: false, logs: [] })),
@@ -58,7 +66,7 @@ const matched = (w: VueWrapper) => rows(w).map((r) => must(r.findAll('td')[2]).t
  * the way the Go side does, which internal/fwlog tests against the same
  * values.
  */
-function serve(held: FwlogEntry[]) {
+function serve(held: FwlogEntry[], explainFrom?: number) {
   vi.mocked(api.log.entries).mockImplementation((query: object = {}) => {
     const params: Record<string, unknown> = { ...query }
     const q = typeof params.q === 'string' ? params.q : ''
@@ -73,6 +81,7 @@ function serve(held: FwlogEntry[]) {
       more: false,
       held: held.length,
       oldest: held.at(-1)?.time,
+      explainFrom: explainFrom ?? held.at(-1)?.seq ?? 0,
     })
   })
 }
@@ -218,6 +227,7 @@ describe('LogPage', () => {
       more: true,
       next: 3,
       held: 204,
+      explainFrom: 1,
     })
     const w = mount(LogPage)
     await flushPromises()
@@ -323,5 +333,209 @@ describe('LogPage settings', () => {
     await w.get('#firewall-entries').setValue('')
     await drops.setValue(false)
     expect(store.dirty).toBe(false)
+  })
+})
+
+describe('LogPage AI explain button', () => {
+  const explainDialogStub = {
+    name: 'ExplainDialog',
+    props: ['open', 'kind', 'target', 'log'],
+    template:
+      '<div data-stub="explain-dialog" :data-open="String(open)" :data-kind="kind" :data-seq="String(log?.seq ?? \'\')" :data-time="log?.time ?? \'\'"><slot name="facts" /></div>',
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.stubGlobal('EventSource', FakeSource)
+    const store = useConfigStore()
+    const draft = {
+      system: { management: { webPort: 9443, sshPort: 22 } },
+      services: {},
+    } as Config
+    store.draft = draft
+    store.saved = structuredClone(draft)
+  })
+
+  it('adds the button to already-rendered rows once AI settings arrive, and opens ExplainDialog with row facts', async () => {
+    useAuthStore().user = { username: 'op', role: 'operator' } as Session
+    let resolveSettings!: (s: AiSettingsReply) => void
+    vi.mocked(api.ai.settings).mockReturnValueOnce(
+      new Promise<AiSettingsReply>((res) => {
+        resolveSettings = res
+      }),
+    )
+
+    const dropRow = entry({
+      seq: 20,
+      time: '2026-12-12T14:30:00Z',
+      kind: 'rule',
+      ruleId: 'block-iot',
+      action: 'drop',
+      in: 'eth1',
+      family: 'ipv4',
+      proto: 'tcp',
+      src: '198.51.100.20',
+      dst: '203.0.113.10',
+      dstPort: 443,
+    })
+    const rejectRow = entry({
+      seq: 18,
+      time: '2026-12-12T14:29:00Z',
+      kind: 'block-doh',
+      action: 'reject',
+      family: 'ipv4',
+      src: '198.51.100.20',
+      dst: '203.0.113.53',
+    })
+    const acceptRow = entry({ seq: 16, kind: 'rule', ruleId: 'allow-web', action: 'accept' })
+    const otherRow = entry({ seq: 15, kind: 'other', action: 'drop' })
+    const oldDropRow = entry({ seq: 5, kind: 'rule', ruleId: 'old-drop', action: 'drop' })
+    serve([dropRow, rejectRow, acceptRow, otherRow, oldDropRow], 10)
+
+    const w = mount(LogPage, { global: { stubs: { ExplainDialog: explainDialogStub } } })
+    await flushPromises()
+    // Rows are already on screen, before AI settings return -> no buttons yet.
+    expect(rows(w)).toHaveLength(5)
+    expect(w.findAll('[data-explain-log]')).toHaveLength(0)
+
+    // Settings land after the rows -> v-memo re-renders rows and shows the button on eligible rows only.
+    resolveSettings({
+      enabled: true,
+      ready: true,
+      logsReady: true,
+      model: 'acme/model-a',
+      host: 'api.example.com',
+    })
+    await flushPromises()
+    const btns = w.findAll('[data-explain-log]')
+    expect(btns).toHaveLength(2)
+    expect(must(btns[0]).text()).toBe('Why was this blocked')
+    expect(must(rows(w)[0]).find('[data-explain-log]').exists()).toBe(true)
+    expect(must(rows(w)[1]).find('[data-explain-log]').exists()).toBe(true)
+    expect(must(rows(w)[2]).find('[data-explain-log]').exists()).toBe(false)
+    expect(must(rows(w)[3]).find('[data-explain-log]').exists()).toBe(false)
+    expect(must(rows(w)[4]).find('[data-explain-log]').exists()).toBe(false)
+
+    await must(btns[0]).trigger('click')
+    const dialog = w.get('[data-stub="explain-dialog"]')
+    expect(dialog.attributes('data-open')).toBe('true')
+    expect(dialog.attributes('data-kind')).toBe('log')
+    expect(dialog.attributes('data-seq')).toBe('20')
+    expect(dialog.attributes('data-time')).toBe('2026-12-12T14:30:00Z')
+    expect(dialog.get('[data-log-fact]').text()).toContain('block-iot')
+    expect(dialog.get('[data-log-fact]').text()).toContain('203.0.113.10:443')
+  })
+
+  it('updates explainFrom from loadMore and hides buttons on rows that fell below it', async () => {
+    useAuthStore().user = { username: 'admin', role: 'admin' } as Session
+    useAiStore().settings = {
+      enabled: true,
+      ready: true,
+      logsReady: true,
+      model: 'acme/model-a',
+      host: 'api.example.com',
+    }
+    vi.mocked(api.log.entries)
+      .mockResolvedValueOnce({
+        entries: [
+          entry({ seq: 30, kind: 'rule', ruleId: 'new-drop', action: 'drop' }),
+          entry({ seq: 15, kind: 'rule', ruleId: 'mid-drop', action: 'drop' }),
+        ],
+        more: true,
+        next: 15,
+        held: 20,
+        explainFrom: 10,
+      })
+      .mockResolvedValueOnce({
+        entries: [entry({ seq: 8, kind: 'rule', ruleId: 'file-drop', action: 'drop' })],
+        more: false,
+        held: 20,
+        explainFrom: 20,
+      })
+
+    const w = mount(LogPage, { global: { stubs: { ExplainDialog: explainDialogStub } } })
+    await flushPromises()
+    expect(w.findAll('[data-explain-log]')).toHaveLength(2)
+
+    await must(w.findAll('button').find((b) => b.text() === 'Load more')).trigger('click')
+    await flushPromises()
+    // explainFrom moved to 20: only seq 30 keeps the button; seq 15 and seq 8 lose it.
+    expect(w.findAll('[data-explain-log]')).toHaveLength(1)
+    expect(must(rows(w)[0]).find('[data-explain-log]').exists()).toBe(true)
+    expect(must(rows(w)[1]).find('[data-explain-log]').exists()).toBe(false)
+    expect(must(rows(w)[2]).find('[data-explain-log]').exists()).toBe(false)
+  })
+
+  it('hides the button for viewers and when the log switch is off', async () => {
+    const dropRow = entry({ seq: 20, kind: 'rule', ruleId: 'block-iot', action: 'drop' })
+    serve([dropRow], 1)
+
+    // Viewer: never loads AI settings and sees no button.
+    useAuthStore().user = { username: 'eyes', role: 'viewer' } as Session
+    const viewer = mount(LogPage, { global: { stubs: { ExplainDialog: explainDialogStub } } })
+    await flushPromises()
+    expect(viewer.findAll('[data-explain-log]')).toHaveLength(0)
+    expect(api.ai.settings).not.toHaveBeenCalled()
+
+    // Operator with assistant on but sendLogs off -> logsReady false -> no button.
+    setActivePinia(createPinia())
+    const cfgStore = useConfigStore()
+    const draft = {
+      system: { management: { webPort: 9443, sshPort: 22 } },
+      services: {},
+    } as Config
+    cfgStore.draft = draft
+    cfgStore.saved = structuredClone(draft)
+    useAuthStore().user = { username: 'op', role: 'operator' } as Session
+    useAiStore().settings = {
+      enabled: true,
+      ready: true,
+      logsReady: false,
+      model: 'acme/model-a',
+      host: 'api.example.com',
+    }
+    const off = mount(LogPage, { global: { stubs: { ExplainDialog: explainDialogStub } } })
+    await flushPromises()
+    expect(off.findAll('[data-explain-log]')).toHaveLength(0)
+  })
+
+  it('shows the button on streamed drop rows arriving after Clear or on an empty ring', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      useAuthStore().user = { username: 'admin', role: 'admin' } as Session
+      useAiStore().settings = {
+        enabled: true,
+        ready: true,
+        logsReady: true,
+        model: 'acme/model-a',
+        host: 'api.example.com',
+      }
+      // Initial empty ring (explainFrom = 1), then Clear returning Newest()+1 = 10.
+      vi.mocked(api.log.entries)
+        .mockResolvedValueOnce({ entries: [], more: false, held: 0, explainFrom: 1 })
+        .mockResolvedValueOnce({ entries: [], more: false, held: 0, explainFrom: 10 })
+      vi.mocked(api.log.clear).mockResolvedValue({ cleared: true })
+      vi.spyOn(useConfirmStore(), 'ask').mockResolvedValue(true)
+
+      const w = mount(LogPage, { global: { stubs: { ExplainDialog: explainDialogStub } } })
+      await flushPromises()
+      send(entry({ seq: 1, kind: 'rule', ruleId: 'first-drop', action: 'drop' }))
+      vi.advanceTimersByTime(LAND_MS)
+      await flushPromises()
+      expect(w.findAll('[data-explain-log]')).toHaveLength(1)
+
+      await must(w.findAll('button').find((b) => b.text() === 'Clear')).trigger('click')
+      await flushPromises()
+      expect(w.findAll('[data-explain-log]')).toHaveLength(0)
+
+      send(entry({ seq: 10, kind: 'rule', ruleId: 'after-clear', action: 'drop' }))
+      vi.advanceTimersByTime(LAND_MS)
+      await flushPromises()
+      expect(w.findAll('[data-explain-log]')).toHaveLength(1)
+      expect(must(rows(w)[0]).text()).toContain('after-clear')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

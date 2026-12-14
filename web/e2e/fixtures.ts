@@ -1,6 +1,6 @@
 import { test as base } from '@playwright/test'
 
-import { startServer, type RunningServer } from './server'
+import { startServer, type FakeFirewallLog, type RunningServer } from './server'
 
 interface Worker {
   port: number
@@ -16,10 +16,14 @@ export { expect } from '@playwright/test'
  * file begins, so no file sees what another left behind and files run side
  * by side.
  */
-export const test = base.extend<{ seeded: boolean; server: RunningServer }, { worker: Worker }>({
+export const test = base.extend<
+  { seeded: boolean; fakeFirewallLog: FakeFirewallLog | null; server: RunningServer },
+  { worker: Worker }
+>({
   // Every file starts from the router global-setup.ts configured, except
   // 01-first-run.spec.ts, which makes one.
   seeded: [true, { option: true }],
+  fakeFirewallLog: [null, { option: true }],
   worker: [
     // eslint-disable-next-line no-empty-pattern
     async ({}, use, workerInfo) => {
@@ -30,13 +34,14 @@ export const test = base.extend<{ seeded: boolean; server: RunningServer }, { wo
     { scope: 'worker' },
   ],
   server: [
-    async ({ worker, seeded }, use, testInfo) => {
+    async ({ worker, seeded, fakeFirewallLog }, use, testInfo) => {
       if (worker.file !== testInfo.file) {
         await worker.server?.stop()
         worker.server = null
         worker.server = await startServer({
           port: worker.port,
           seed: seeded ? process.env.E2E_SEED : '',
+          fakeFirewallLog,
         })
         worker.file = testInfo.file
       }

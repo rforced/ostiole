@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -12,6 +12,10 @@ const answers = (url: string) =>
     (res) => res.ok,
     () => false,
   )
+
+export interface FakeFirewallLog {
+  entries: unknown[]
+}
 
 export interface RunningServer {
   url: string
@@ -32,17 +36,30 @@ export async function startServer({
   port,
   seed = '',
   dir = '',
+  fakeFirewallLog = null,
 }: {
   port: number
   seed?: string
   dir?: string
+  fakeFirewallLog?: FakeFirewallLog | null
 }): Promise<RunningServer> {
   const url = `http://127.0.0.1:${port}`
   if (await answers(url)) throw new Error(`something already answers on ${url}`)
   const kept = dir !== ''
   if (!kept) dir = mkdtempSync(join(tmpdir(), 'ostiole-e2e-'))
+  let fakeLogPath = ''
+  if (fakeFirewallLog !== null) {
+    fakeLogPath = join(dir, 'firewall-log.json')
+    writeFileSync(fakeLogPath, JSON.stringify(fakeFirewallLog.entries))
+  }
   const child = spawn('sh', [SERVE], {
-    env: { ...process.env, E2E_PORT: String(port), E2E_SEED: seed, E2E_DIR: dir },
+    env: {
+      ...process.env,
+      E2E_PORT: String(port),
+      E2E_SEED: seed,
+      E2E_DIR: dir,
+      E2E_FAKE_FIREWALL_LOG: fakeLogPath,
+    },
     stdio: ['ignore', 'ignore', 'pipe'],
   })
   createInterface({ input: child.stderr }).on('line', (line) =>

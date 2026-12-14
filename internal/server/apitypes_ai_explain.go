@@ -1,6 +1,9 @@
 package server
 
-import "reflect"
+import (
+	"reflect"
+	"time"
+)
 
 func init() {
 	aiAPITypes = append(aiAPITypes,
@@ -11,17 +14,19 @@ func init() {
 }
 
 // aiExplainRequest asks for an explanation or, on the preview route, for the
-// text one would send. Kind says what is explained: draft, rule, alias or
-// system (review and log come with their own features). Config is the
-// browser's draft; the draft's explanation reads the saved configuration
-// itself. Target is a rule's id or an alias's name, and only for those two
-// kinds. PreviewHash is the hash of a preview the person read; when what would
-// go out has changed since, nothing is sent and the answer is 409 with the new
-// preview. The preview route ignores it.
+// text one would send. Kind says what is explained: draft, rule, alias, system,
+// review or log. Config is the browser's draft (required for every kind except
+// log, and refused for log). Target is a rule's id or an alias's name, and only
+// for those two kinds. Seq and Time name one entry of the firewall log as the
+// log list gave it, and only for log. PreviewHash is the hash of a preview the
+// person read; when what would go out has changed since, nothing is sent and
+// the answer is 409 with the new preview. The preview route ignores it.
 type aiExplainRequest struct {
 	Kind        string       `json:"kind"`
-	Config      *draftConfig `json:"config"`
+	Config      *draftConfig `json:"config,omitempty"`
 	Target      string       `json:"target,omitempty"`
+	Seq         uint64       `json:"seq,omitempty"`
+	Time        *time.Time   `json:"time,omitempty"`
 	PreviewHash string       `json:"previewHash,omitempty"`
 }
 

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,7 +26,10 @@ import (
 	"ostiole/internal/ai/propose"
 	"ostiole/internal/audit"
 	"ostiole/internal/auth"
+	"ostiole/internal/fwlog"
 	"ostiole/internal/model"
+	"ostiole/internal/network"
+	"ostiole/internal/services"
 	"ostiole/internal/store"
 )
 
@@ -341,7 +345,11 @@ func TestAIExplainRefusesWhatItCannotRead(t *testing.T) {
 		{"a draft that does not validate", aiExplainRequest{Kind: "draft", Config: (*draftConfig)(&invalid)}, http.StatusUnprocessableEntity, "invalid configuration"},
 		{"a target on the rule review", h.explainBody("review", explainRuleID, ""), http.StatusBadRequest, "target is for"},
 		{"a rule review of a draft that does not validate", aiExplainRequest{Kind: "review", Config: (*draftConfig)(&invalid)}, http.StatusUnprocessableEntity, "invalid configuration"},
-		{"a log line that is not built yet", h.explainBody("log", "", ""), http.StatusBadRequest, "not available"},
+		{"a log line carrying a config", h.explainBody("log", "", ""), http.StatusBadRequest, "config is not accepted"},
+		{"a log line carrying a target", map[string]any{"kind": "log", "target": "r1", "seq": 1, "time": "2026-12-12T10:00:00Z"}, http.StatusBadRequest, "target is for"},
+		{"a log line without seq", map[string]any{"kind": "log", "time": "2026-12-12T10:00:00Z"}, http.StatusBadRequest, "seq is required"},
+		{"a log line without time", map[string]any{"kind": "log", "seq": 1}, http.StatusBadRequest, "time is required"},
+		{"a log line supplying log fields", map[string]any{"kind": "log", "seq": 1, "time": "2026-12-12T10:00:00Z", "src": "203.0.113.1"}, http.StatusBadRequest, ""},
 		{"no draft", map[string]any{"kind": "rule", "target": explainRuleID}, http.StatusBadRequest, "config is required"},
 		{"a rule with no target", h.explainBody("rule", "", ""), http.StatusBadRequest, "target is required"},
 		{"an alias with no target", h.explainBody("alias", "", ""), http.StatusBadRequest, "target is required"},
@@ -1286,5 +1294,313 @@ func TestAIExplainReviewPreviewRespectsReviewHold(t *testing.T) {
 
 	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("review", "", "")); resp.StatusCode != http.StatusOK {
 		t.Errorf("review preview after release = %d %s, want 200", resp.StatusCode, raw)
+	}
+}
+
+func newLogExplainHarness(t *testing.T, withRing bool, applyRunning bool) (*askHarness, *fwlog.Ring) {
+	t.Helper()
+	var buf safeBuffer
+	leases := filepath.Join(t.TempDir(), "leases")
+	if err := os.WriteFile(leases, []byte("1893456000 00:00:5e:00:53:99 192.0.2.50 tablet-of-anna *\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var ring *fwlog.Ring
+	if withRing {
+		ring = fwlog.NewRing(100)
+	}
+	h := newAIHarness(t, func(d *Deps) {
+		d.Log = ring
+		d.Services = &services.Dnsmasq{
+			Leases: leases,
+			Links: func() ([]network.Link, error) {
+				return []network.Link{{Name: "eth0", Addresses: []string{"203.0.113.55/24"}}}, nil
+			},
+		}
+		d.AI.Log = slog.New(slog.NewTextHandler(&buf, nil))
+	})
+	h.setUp(t)
+	s := h.ready()
+	s.SendLogs = true
+	if err := h.settings.Set(s); err != nil {
+		t.Fatal(err)
+	}
+	cfg := askFixture(t)
+	cfg.Rules = append(cfg.Rules,
+		model.Rule{ID: "drop-web", Description: "Drop web from tablet", Enabled: true, Zone: "lan", Action: model.ActionDrop, Protocol: model.ProtocolTCP,
+			Destination: model.Endpoint{Ports: []string{"443"}}},
+		model.Rule{ID: "legacy-rule", Description: "Legacy drop rule", Enabled: true, Zone: "lan", Action: model.ActionDrop, Protocol: model.ProtocolTCP,
+			Destination: model.Endpoint{Ports: []string{"8443"}}},
+	)
+	cfg.Services.Proxy = model.Proxy{
+		Enabled: true,
+		Access: []model.ProxyAccess{{
+			ID: "proxy-block", Enabled: true, Zone: "wan", Action: model.ActionDrop,
+			Ports: []string{model.ProxyPortHTTPS}, Description: "Private proxy access note",
+			Source: model.Endpoint{Addresses: []string{"203.0.113.9"}},
+		}},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if applyRunning {
+		if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/apply", applyRequest{
+			BaseRevision: revision(t, h.srv), Config: (*draftConfig)(cfg),
+		}); resp.StatusCode != http.StatusOK {
+			t.Fatalf("apply: %d %s", resp.StatusCode, raw)
+		}
+	}
+	return &askHarness{aiHarness: h, cfg: cfg, log: &buf, leases: leases}, ring
+}
+
+func (h *askHarness) auditLogExplains(t *testing.T) []audit.Event {
+	t.Helper()
+	_, raw := h.reply(t, http.MethodGet, "/api/v1/audit", nil)
+	var page struct {
+		Entries []audit.Event `json:"entries"`
+	}
+	if err := json.Unmarshal(raw, &page); err != nil {
+		t.Fatal(err)
+	}
+	var out []audit.Event
+	for _, e := range page.Entries {
+		if e.Action == audit.AIExplainLog {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func TestAIExplainLogRequiresSwitchAndRunningLogAndConfig(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 12, 12, 14, 30, 0, 0, time.UTC)
+	body := aiExplainRequest{Kind: "log", Seq: 1, Time: &at}
+
+	// Switch off -> 409 logs_off on both preview and explain, with 0 calls.
+	h, ring := newLogExplainHarness(t, true, true)
+	e := fwlog.Entry{
+		Kind: "rule", RuleID: "drop-web", Action: "drop",
+		InIface: "eth1", Family: "ipv4", Proto: "tcp", Src: "192.0.2.50", Dst: "198.51.100.80", DstPort: 443,
+	}
+	e.Time = at
+	ring.Add(e)
+	off := h.ready()
+	off.SendLogs = false
+	if err := h.settings.Set(off); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/v1/ai/explain/preview", "/api/v1/ai/explain"} {
+		status, raw := h.reply(t, http.MethodPost, path, body)
+		if status != http.StatusConflict || !strings.Contains(string(raw), `"code":"logs_off"`) {
+			t.Errorf("%s with SendLogs off = %d %s, want 409 logs_off", path, status, raw)
+		}
+	}
+
+	// No firewall log running (a.fwlog == nil) -> 503.
+	noLog, _ := newLogExplainHarness(t, false, true)
+	for _, path := range []string{"/api/v1/ai/explain/preview", "/api/v1/ai/explain"} {
+		status, raw := noLog.reply(t, http.MethodPost, path, body)
+		if status != http.StatusServiceUnavailable {
+			t.Errorf("%s with nil fwlog = %d %s, want 503", path, status, raw)
+		}
+	}
+
+	// Nothing running yet (Effective() == nil) -> 503.
+	noCfg, _ := newLogExplainHarness(t, true, false)
+	for _, path := range []string{"/api/v1/ai/explain/preview", "/api/v1/ai/explain"} {
+		status, raw := noCfg.reply(t, http.MethodPost, path, body)
+		if status != http.StatusServiceUnavailable {
+			t.Errorf("%s with nil Effective = %d %s, want 503", path, status, raw)
+		}
+	}
+}
+
+func TestAIExplainLogValidatesEntryAndUsesRunningAction(t *testing.T) {
+	t.Parallel()
+	h, ring := newLogExplainHarness(t, true, false)
+	h.say(explanation(t, "Dropped by drop-web.", []aiExplainPoint{
+		{Kind: "rule", Ref: "drop-web", Text: "Matched TCP port 443."},
+		{Kind: "rule", Ref: "no-such-rule", Text: "Nothing else."},
+	}))
+
+	// Commit a saved configuration whose legacy-rule is "accept", then apply
+	// h.cfg (where legacy-rule is "drop") with a confirm window so Effective()
+	// runs "drop" while the saved configuration on disk keeps "accept".
+	savedCopy := cloneCfg(t, h.cfg)
+	for i := range savedCopy.Rules {
+		if savedCopy.Rules[i].ID == "legacy-rule" {
+			savedCopy.Rules[i].Action = model.ActionAccept
+		}
+	}
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/apply", applyRequest{
+		BaseRevision: revision(t, h.srv), Config: (*draftConfig)(savedCopy),
+	}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("apply saved: %d %s", resp.StatusCode, raw)
+	}
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/apply", applyRequest{
+		BaseRevision: revision(t, h.srv), Config: (*draftConfig)(h.cfg), ConfirmTimeoutSeconds: 60,
+	}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("apply pending: %d %s", resp.StatusCode, raw)
+	}
+	t.Cleanup(func() { _ = h.api.engine.Revert(context.Background(), audit.Actor{}) })
+	savedCfg, err := h.api.engine.Store().Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ruleActions(savedCfg)["legacy-rule"]; got != string(model.ActionAccept) {
+		t.Fatalf("saved legacy-rule action = %q, want accept", got)
+	}
+	if got := ruleActions(h.api.engine.Effective())["legacy-rule"]; got != string(model.ActionDrop) {
+		t.Fatalf("running legacy-rule action = %q, want drop", got)
+	}
+
+	t0 := time.Date(2026, 12, 12, 14, 30, 0, 0, time.UTC)
+	add := func(e fwlog.Entry, offset time.Duration) (uint64, time.Time) {
+		at := t0.Add(offset)
+		e.Time = at
+		ring.Add(e)
+		return ring.Newest(), at
+	}
+
+	// 1. Blocked rule entry with no out interface, hitting live router address.
+	dropSeq, dropAt := add(fwlog.Entry{
+		Prefix: "ostiole:r:drop-web:drop: ", Kind: "rule", RuleID: "drop-web", Action: "drop",
+		InIface: "eth1", Family: "ipv4", Proto: "tcp", Src: "192.0.2.50", Dst: "203.0.113.55", SrcPort: 50000, DstPort: 443, TCPFlags: "SYN", Length: 60,
+	}, 0)
+	// 2. Legacy rule entry with empty action: running config says drop, saved config says accept.
+	legacySeq, legacyAt := add(fwlog.Entry{
+		Kind: "rule", RuleID: "legacy-rule", Action: "",
+		InIface: "eth1", Family: "ipv4", Proto: "tcp", Src: "192.0.2.50", Dst: "198.51.100.80", DstPort: 8443,
+	}, time.Second)
+	// 3. Proxy entry.
+	proxySeq, proxyAt := add(fwlog.Entry{
+		Kind: "proxy", RuleID: "proxy-block", Action: "drop",
+		InIface: "eth0", Family: "ipv4", Proto: "tcp", Src: "203.0.113.9", Dst: "203.0.113.55", DstPort: 443,
+	}, 2*time.Second)
+	// 4. proto-41 entry.
+	proto41Seq, proto41At := add(fwlog.Entry{
+		Kind: "zone-drop", Zone: "wan", Action: "drop",
+		InIface: "eth0", Family: "ipv4", Proto: "proto-41", Src: "203.0.113.9", Dst: "203.0.113.55",
+	}, 3*time.Second)
+	// 5. Not explainable cases: accept, kind other, empty action on unknown rule, family other / no addresses.
+	acceptSeq, acceptAt := add(fwlog.Entry{
+		Kind: "rule", RuleID: "drop-web", Action: "accept", Family: "ipv4", Src: "192.0.2.50", Dst: "198.51.100.80",
+	}, 4*time.Second)
+	otherKindSeq, otherKindAt := add(fwlog.Entry{
+		Kind: "other", Action: "drop", Family: "ipv4", Src: "192.0.2.50", Dst: "198.51.100.80",
+	}, 5*time.Second)
+	emptyActionSeq, emptyActionAt := add(fwlog.Entry{
+		Kind: "rule", RuleID: "gone-rule", Action: "", Family: "ipv4", Src: "192.0.2.50", Dst: "198.51.100.80",
+	}, 6*time.Second)
+	noAddrSeq, noAddrAt := add(fwlog.Entry{
+		Kind: "default-drop", Action: "drop", Family: "other",
+	}, 7*time.Second)
+
+	// Missing seq and wrong time for an existing seq are 404 entry_gone.
+	wrongAt := dropAt.Add(time.Minute)
+	for _, req := range []aiExplainRequest{
+		{Kind: "log", Seq: 9999, Time: &dropAt},
+		{Kind: "log", Seq: dropSeq, Time: &wrongAt},
+	} {
+		for _, path := range []string{"/api/v1/ai/explain/preview", "/api/v1/ai/explain"} {
+			status, raw := h.reply(t, http.MethodPost, path, req)
+			if status != http.StatusNotFound || !strings.Contains(string(raw), `"code":"entry_gone"`) {
+				t.Errorf("%s (%+v) = %d %s, want 404 entry_gone", path, req, status, raw)
+			}
+		}
+	}
+
+	// Not explainable cases are 400 not_explainable.
+	for name, req := range map[string]aiExplainRequest{
+		"accept":       {Kind: "log", Seq: acceptSeq, Time: &acceptAt},
+		"kind other":   {Kind: "log", Seq: otherKindSeq, Time: &otherKindAt},
+		"empty action": {Kind: "log", Seq: emptyActionSeq, Time: &emptyActionAt},
+		"no addresses": {Kind: "log", Seq: noAddrSeq, Time: &noAddrAt},
+	} {
+		status, raw := h.reply(t, http.MethodPost, "/api/v1/ai/explain/preview", req)
+		if status != http.StatusBadRequest || !strings.Contains(string(raw), `"code":"not_explainable"`) {
+			t.Errorf("%s preview = %d %s, want 400 not_explainable", name, status, raw)
+		}
+	}
+
+	// Preview of dropSeq checks worked-out values: no outNote, live router IP, device row with namedBy, no raw prefix.
+	pvStatus, pvRaw := h.reply(t, http.MethodPost, "/api/v1/ai/explain/preview", aiExplainRequest{Kind: "log", Seq: dropSeq, Time: &dropAt})
+	wantStatus(t, "log preview", pvStatus, http.StatusOK, pvRaw)
+	var pv aiPreviewReply
+	if err := json.Unmarshal(pvRaw, &pv); err != nil {
+		t.Fatal(err)
+	}
+	sub := subjectOf(t, pv.Text)
+	for _, want := range []string{
+		`"ruleId":"drop-web"`,
+		`"zone":"lan"`,
+		`"outNote":"to the router itself, or not yet routed"`,
+		`"scope":"this router"`,
+		`"namedBy":"device"`,
+		`"matchedRule":`,
+	} {
+		if !strings.Contains(sub, want) {
+			t.Errorf("drop subject lacks %s: %s", want, sub)
+		}
+	}
+	if strings.Contains(sub, "ostiole:r:") {
+		t.Errorf("drop subject holds raw prefix: %s", sub)
+	}
+
+	// Legacy rule reads action "drop" from running config (even though saved config says "accept").
+	legStatus, legRaw := h.reply(t, http.MethodPost, "/api/v1/ai/explain/preview", aiExplainRequest{Kind: "log", Seq: legacySeq, Time: &legacyAt})
+	wantStatus(t, "legacy preview", legStatus, http.StatusOK, legRaw)
+	var legPv aiPreviewReply
+	if err := json.Unmarshal(legRaw, &legPv); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(subjectOf(t, legPv.Text), `"action":"drop"`) {
+		t.Errorf("legacy subject did not fill running drop action: %s", subjectOf(t, legPv.Text))
+	}
+
+	// Proxy entry sends note and never leaks proxy access description or ruleId.
+	pxStatus, pxRaw := h.reply(t, http.MethodPost, "/api/v1/ai/explain/preview", aiExplainRequest{Kind: "log", Seq: proxySeq, Time: &proxyAt})
+	wantStatus(t, "proxy preview", pxStatus, http.StatusOK, pxRaw)
+	var pxPv aiPreviewReply
+	if err := json.Unmarshal(pxRaw, &pxPv); err != nil {
+		t.Fatal(err)
+	}
+	pxSub := subjectOf(t, pxPv.Text)
+	if !strings.Contains(pxSub, `"ruleNote":"matched a reverse proxy access rule; its entries are not sent"`) ||
+		strings.Contains(pxSub, "Private proxy access note") ||
+		strings.Contains(pxSub, `"ruleId"`) ||
+		strings.Contains(pxSub, "proxy-block") {
+		t.Errorf("proxy subject = %s", pxSub)
+	}
+
+	// proto-41 entry explains cleanly.
+	p41Status, p41Raw := h.reply(t, http.MethodPost, "/api/v1/ai/explain/preview", aiExplainRequest{Kind: "log", Seq: proto41Seq, Time: &proto41At})
+	wantStatus(t, "proto-41 preview", p41Status, http.StatusOK, p41Raw)
+	var p41Pv aiPreviewReply
+	if err := json.Unmarshal(p41Raw, &p41Pv); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(subjectOf(t, p41Pv.Text), `"proto":"proto-41"`) {
+		t.Errorf("proto-41 subject = %s", subjectOf(t, p41Pv.Text))
+	}
+
+	// Full explain call records audit.AIExplainLog with no target/detail, logs kind=explain-log without prompt or seq, and returns fixed fact.
+	exStatus, exRaw := h.reply(t, http.MethodPost, "/api/v1/ai/explain", aiExplainRequest{Kind: "log", Seq: dropSeq, Time: &dropAt, PreviewHash: pv.Hash})
+	wantStatus(t, "log explain", exStatus, http.StatusOK, exRaw)
+	var got aiExplainReply
+	if err := json.Unmarshal(exRaw, &got); err != nil {
+		t.Fatal(err)
+	}
+	wantFact := []string{"Explained against the rules as they are now. They may have changed since this packet."}
+	if got.Status != aiExplained || !slices.Equal(got.Facts, wantFact) || len(got.Points) != 2 || got.Points[0].Ref != "drop-web" || got.Points[1].Ref != "" {
+		t.Errorf("explain reply = %s", exRaw)
+	}
+	if !strings.Contains(h.log.String(), "kind=explain-log") || strings.Contains(h.log.String(), "drop-web") || strings.Contains(h.log.String(), "192.0.2.50") {
+		t.Errorf("daemon log = %q", h.log.String())
+	}
+	if entries := h.auditLogExplains(t); len(entries) != 1 || entries[0].Target != "" || entries[0].Detail != "" || entries[0].Sentence() != "Asked the AI assistant to explain a firewall log entry" {
+		t.Errorf("audit = %+v", entries)
+	}
+	if entries := h.auditExplains(t); len(entries) != 0 {
+		t.Errorf("log explain wrote ai.explain instead of ai.explain.log: %+v", entries)
 	}
 }

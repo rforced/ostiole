@@ -208,6 +208,34 @@ func (r *Ring[T, P]) Newest() uint64 {
 	return r.seq
 }
 
+// Oldest is the number of the oldest entry the ring still holds, zero when
+// empty.
+func (r *Ring[T, P]) Oldest() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.expire(time.Now())
+	if r.n == 0 {
+		return 0
+	}
+	return stamp[T, P](r.at(0)).Seq
+}
+
+// Get returns the entry numbered seq if the ring still holds it.
+func (r *Ring[T, P]) Get(seq uint64) (T, bool) {
+	var zero T
+	if seq == 0 {
+		return zero, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.expire(time.Now())
+	i := sort.Search(r.n, func(k int) bool { return stamp[T, P](r.at(k)).Seq >= seq })
+	if i < r.n && stamp[T, P](r.at(i)).Seq == seq {
+		return *r.at(i), true
+	}
+	return zero, false
+}
+
 // Held is how many entries the ring holds and when the oldest was logged.
 func (r *Ring[T, P]) Held() (int, time.Time) {
 	r.mu.Lock()

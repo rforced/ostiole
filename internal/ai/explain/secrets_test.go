@@ -19,6 +19,8 @@ import (
 
 	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/ai/propose"
+	"ostiole/internal/fwlog"
+	"ostiole/internal/logring"
 	"ostiole/internal/model"
 	"ostiole/internal/nft"
 	"ostiole/internal/rulecheck"
@@ -211,6 +213,7 @@ var outgoingOf = map[Kind]func(*testing.T) outgoing{
 	},
 	KindSystem: systemOutgoing,
 	KindReview: reviewOutgoing,
+	KindLog:    logOutgoing,
 }
 
 func itemOutgoing(t *testing.T, kind Kind, target, want string) outgoing {
@@ -339,6 +342,42 @@ func reviewOutgoing(t *testing.T) outgoing {
 	system, user := Prompt(KindReview, ctx, s.Text, endpoint.ModePrompt)
 	return outgoing{text: system + user, fragments: fragments, want: []string{
 		`"code":"shadowed"`, `"code":"wan_open"`, `"id":"rev-drop"`, `"id":"rev-allow"`, `"id":"pf-web"`, "feeds.example.net", "tablet",
+	}}
+}
+
+func logOutgoing(t *testing.T) outgoing {
+	t.Helper()
+	cfg, fragments := secretsConfig(t)
+	cfg.Rules = append(cfg.Rules, model.Rule{
+		ID: "log-drop", Description: "Drop feed", Enabled: true, Zone: "lan", Action: model.ActionDrop, Protocol: model.ProtocolTCP,
+		Source: model.Endpoint{Alias: "feeds"}, Destination: model.Endpoint{Ports: []string{"443"}},
+	})
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("the log secrets config is not valid: %v", err)
+	}
+	_, devs := fixture(t)
+	entry := fwlog.Entry{
+		Stamp:    logring.Stamp{Seq: 42, Time: time.Date(2026, 12, 12, 14, 30, 0, 0, time.UTC)},
+		Prefix:   "ostiole:r:log-drop:drop: " + marker + "-raw-prefix",
+		RuleID:   "log-drop",
+		Kind:     "rule",
+		Action:   "drop",
+		InIface:  "eth1",
+		OutIface: "eth0",
+		Family:   "ipv4",
+		Proto:    "tcp",
+		Src:      "192.0.2.50",
+		Dst:      "198.51.100.80",
+		SrcPort:  50000,
+		DstPort:  443,
+		TCPFlags: "SYN",
+		Length:   60,
+	}
+	ctx, _, _ := propose.Context(cfg, devs)
+	s := Log(entry, cfg, propose.View(cfg, devs), nil, len(ctx) > propose.MaxContext)
+	system, user := Prompt(KindLog, ctx, s.Text, endpoint.ModePrompt)
+	return outgoing{text: system + user, fragments: fragments, want: []string{
+		`"ruleId":"log-drop"`, `"matchedRule":`, `"feeds":"unknown"`, `"namedBy":"device"`, "feeds.example.net", "tablet",
 	}}
 }
 

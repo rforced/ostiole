@@ -34,6 +34,7 @@ export interface LogPage<Row extends LogRow = LogRow> {
   searchedTo?: string
   held?: number
   oldest?: string
+  explainFrom?: number
 }
 
 /** When an entry was logged, short: 25 Sep, 14:02. */
@@ -109,6 +110,8 @@ export function useLog<Row extends LogRow, Page extends LogPage<Row> = LogPage<R
   const searchedTo = ref('')
   const held = ref(0)
   const oldest = ref('')
+  /** Oldest sequence number still in memory, updated from every page read. */
+  const explainFrom = ref(0)
   /** The last first page read, for what a log says beside its rows. */
   const page = ref(null) as Ref<Page | null>
   const reading = ref(false)
@@ -148,6 +151,7 @@ export function useLog<Row extends LogRow, Page extends LogPage<Row> = LogPage<R
     searchedTo.value = p.searchedTo ?? ''
     held.value = p.held ?? 0
     oldest.value = p.oldest ?? ''
+    explainFrom.value = p.explainFrom ?? 0
   }
 
   /** Reads the newest page again, dropping any read still on its way. */
@@ -244,6 +248,7 @@ export function useLog<Row extends LogRow, Page extends LogPage<Row> = LogPage<R
   function arrive(e: Row) {
     if (!((e.seq ?? 0) > newest)) return
     newest = e.seq ?? 0
+    if (explainFrom.value === 0 && newest > 0) explainFrom.value = newest
     waiting.push(e)
     if (waiting.length > MAX_ROWS) {
       waiting = []
@@ -296,6 +301,7 @@ export function useLog<Row extends LogRow, Page extends LogPage<Row> = LogPage<R
     missed = false
     more.value = false
     searchedTo.value = ''
+    explainFrom.value = 0
   }
 
   watch(live, (on) => {
@@ -333,6 +339,7 @@ export function useLog<Row extends LogRow, Page extends LogPage<Row> = LogPage<R
     searchedTo,
     held,
     oldest,
+    explainFrom,
     page,
     reading,
     readingMore,

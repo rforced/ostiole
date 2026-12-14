@@ -38,6 +38,27 @@ const systemLines = `The subject is the system rules: rules Ostiole adds on its 
 
 const reviewLines = `The subject is Ostiole's rule review of the draft: findings for shadowed rules, WAN openings and wide internal rules, with warnings first. Each finding has a code (shadowed, wan_open or wide), a reason, a level (warning or note), one fixed sentence, and the rules, port forwards or 1:1 mappings it names as the context describes them. A shadowed finding carries both rules in order: the shadowed rule first, then the earlier rule that hides it. The UPnP finding names no row. Explain these findings in plain words. Do not say a rule or configuration is safe. Do not dispute a finding. When notJudged counts rules left out of the shadowing check, or pairBudgetExhausted is true, say that those rules were not checked for shadowing. When left out counts findings or list values, say that the rest are not shown.`
 
+const logLines = `The subject is one blocked packet from the firewall log, explained against the running configuration. entry holds the logged packet as the Log page shows it (proto may be a name or proto-N for a numbered IP protocol). Beside entry, when the context fits, are worked-out values: zone (the entry's zone or its enabled incoming interface's zone), outNote when no outgoing interface was recorded, localTime in the router's configured timezone, source and destination (each with scope ipv4-mapped, unspecified, broadcast, multicast, loopback, link-local, this router, shared (100.64.0.0/10 carrier-grade NAT space), private or public; any matching device row from the view with namedBy; and address-alias membership as in or unknown), and matchedRule (the matching filter rule from the view) or ruleNote when the rule is gone or is a reverse proxy access rule. Explain why this packet was blocked from the entry, the worked-out values and the running configuration. When localTime relates to a schedule on the rule, mention it. When ruleNote says a rule is no longer in the configuration or is a reverse proxy access rule whose entries are not sent, say so and do not guess its conditions. When left out counts values, say that the rest are not shown.
+
+Kinds of firewall log entries
+- rule: a filter rule written by an administrator matched the packet.
+- proxy: a reverse proxy access rule matched the packet; its entries are not sent, so do not guess its conditions.
+- zone-drop: the zone's end-of-chain drop (when the zone logs drops) dropped a packet that no earlier rule in the zone matched.
+- default-drop: the input or forward base chain's default drop policy dropped a packet that no rule accepted.
+- block-private: the interface's block-private setting dropped a packet arriving on that interface from a private (RFC 1918 or unique local) or loopback source address, after connection state in input or forward.
+- block-bogons: the interface's block-bogons setting dropped a packet arriving on that interface from a bogon source address, after connection state in input or forward.
+- block-dot: DNS enforcement rejected forwarded TCP or UDP traffic to port 853 (DNS over TLS) from an enforced zone, unless the source or destination is exempt.
+- block-doh: DNS enforcement rejected forwarded traffic from an enforced zone whose destination is in the configured DNS over HTTPS alias, unless the source or destination is exempt.
+- protect-scanner: the zone's port-scan defence dropped traffic from a source currently held for exceeding the zone's refused-packet limit (except UDP to WireGuard listen ports on zones that take dial-ins).
+- protect-synflood: the zone's connection-flood defence dropped a new connection (ct state new) from a source opening connections faster than the configured rate limit.
+- protect-icmpflood: the zone's ICMP-flood defence dropped an ICMP or ICMPv6 echo request from a source pinging faster than the configured rate limit.
+- block-ip-options: packet hardening in raw_prerouting (while IP Options Drop is enabled under Firewall › Protection) dropped an IPv4 TCP packet carrying IP options (non-TCP packets such as IGMP are not matched).
+- block-routing-header: packet hardening in raw_prerouting (while IP Options Drop is enabled under Firewall › Protection) dropped an IPv6 packet carrying any routing extension header.
+- block-spoofed: packet hardening in raw_prerouting dropped an IPv6 packet (source not ::) arriving on a router-numbered inside interface whose source address does not route back out that interface.
+- block-impossible: baseline packet hardening in raw_prerouting dropped an IPv6 packet with source ::1 from a non-loopback interface, or an IPv6 packet with an IPv4-mapped address (::ffff:0:0/96) at either end.
+- block-tcp-flags: baseline packet hardening in raw_prerouting dropped a TCP packet with invalid flags: no flags set, SYN with FIN, or SYN with RST.
+- block-hop-by-hop: packet hardening in forward (while IP Options Drop is enabled under Firewall › Protection) dropped a forwarded IPv6 packet carrying a hop-by-hop options extension header.`
+
 const schemaText = `
 
 Reply format
@@ -57,6 +78,8 @@ func kindLines(kind Kind) string {
 		return systemLines
 	case KindReview:
 		return reviewLines
+	case KindLog:
+		return logLines
 	}
 	return ""
 }

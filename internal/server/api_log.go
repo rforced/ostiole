@@ -18,8 +18,14 @@ func (a *api) registerLog(mux *router) {
 	mux.HandleFunc("DELETE /api/v1/log", a.admin(a.clearOne(fwlog.FileName)))
 }
 
-// fwLogPage is one page of the firewall log.
-type fwLogPage logPage[fwlog.Entry]
+// fwLogPage is one page of the firewall log, with the lowest sequence number
+// the ring can still answer for (Oldest when non-empty, or Newest+1 when
+// empty). Only entries from ExplainFrom on can be explained by the AI
+// assistant.
+type fwLogPage struct {
+	logPage[fwlog.Entry]
+	ExplainFrom uint64 `json:"explainFrom"`
+}
 
 // logEntries serves a page of the firewall log, newest first, searched and
 // narrowed to what was blocked or allowed as asked.
@@ -56,7 +62,15 @@ func (a *api) logEntries(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	held, oldest := a.fwlog.Held()
-	writeJSON(w, http.StatusOK, fwLogPage(newLogPage(page, append(page.Entries, older...), held, oldest)))
+	newest := a.fwlog.Newest()
+	explainFrom := a.fwlog.Oldest()
+	if explainFrom == 0 {
+		explainFrom = newest + 1
+	}
+	writeJSON(w, http.StatusOK, fwLogPage{
+		logPage:     newLogPage(page, append(page.Entries, older...), held, oldest),
+		ExplainFrom: explainFrom,
+	})
 	return nil
 }
 

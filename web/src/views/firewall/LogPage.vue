@@ -16,10 +16,13 @@ import { formatWhen } from '@/lib/format'
 import { accessNames, endpoint, fwlogInfo, fwlogValues, matchedLabel } from '@/lib/fwlog'
 import { heldLine, useLog } from '@/lib/log'
 import type { FirewallLog, FwlogEntry, Management } from '@/lib/types.gen'
+import { logTargetKey, useCanExplainLogs } from '@/stores/aiExplain'
 import { useConfigStore } from '@/stores/config'
+import ExplainDialog from '@/views/firewall/ai/ExplainDialog.vue'
 
 const config = useConfigStore()
 const access = computed(() => accessNames(config.proxy))
+const canExplainLogs = useCanExplainLogs()
 
 const management = computed<Partial<Management>>(() => config.draft?.system?.management ?? {})
 /** The retention, kept out of the model while every field is the default. */
@@ -72,7 +75,33 @@ const log = useLog<FwlogEntry>({
   values: (e) => fwlogValues(e, access.value),
   top: card,
 })
-const { rows, query, live } = log
+const { rows, query, live, explainFrom } = log
+
+function canExplainRow(e: FwlogEntry) {
+  return (
+    canExplainLogs.value &&
+    (e.action === 'drop' || e.action === 'reject') &&
+    e.kind !== 'other' &&
+    e.family !== 'other' &&
+    Boolean(e.src || e.dst) &&
+    explainFrom.value > 0 &&
+    (e.seq ?? 0) >= explainFrom.value
+  )
+}
+
+/** Stays mounted once opened so closing keeps its transition. */
+const explaining = ref(false)
+const explainOpen = ref(false)
+const explainEntry = ref<FwlogEntry | null>(null)
+const explainLog = computed(() =>
+  explainEntry.value?.seq ? { seq: explainEntry.value.seq, time: explainEntry.value.time } : null,
+)
+const explainTarget = computed(() => (explainLog.value ? logTargetKey(explainLog.value) : ''))
+function openExplain(e: FwlogEntry) {
+  explainEntry.value = e
+  explaining.value = true
+  explainOpen.value = true
+}
 
 /** Empties the router's log, its files included, and reads it again. */
 const clear = useAsync(async () => {
@@ -144,16 +173,17 @@ const empty = computed(() => {
             <th>Source</th>
             <th>Destination</th>
             <th>Info</th>
+            <th v-if="canExplainLogs"></th>
           </tr>
         </thead>
         <tbody>
           <tr v-if="!rows.length">
-            <td colspan="9" class="text-ink-muted">{{ empty }}</td>
+            <td :colspan="canExplainLogs ? 10 : 9" class="text-ink-muted">{{ empty }}</td>
           </tr>
           <tr
             v-for="e in rows"
             :key="e.seq"
-            v-memo="[e, access]"
+            v-memo="[e, access, canExplainLogs, explainFrom]"
             class="max-sm:before:order-4 max-sm:before:basis-full max-sm:before:content-[''] max-sm:after:order-8 max-sm:after:basis-full max-sm:after:content-['']"
           >
             <td class="when max-sm:order-1">
@@ -185,6 +215,17 @@ const empty = computed(() => {
               {{ endpoint(e.dst, e.dstPort) }}
             </td>
             <td class="font-mono text-code text-ink-muted max-sm:order-11">{{ fwlogInfo(e) }}</td>
+            <td v-if="canExplainLogs" class="actions max-sm:order-12">
+              <button
+                v-if="canExplainRow(e)"
+                type="button"
+                class="link-action"
+                data-explain-log
+                @click="openExplain(e)"
+              >
+                Why was this blocked
+              </button>
+            </td>
           </tr>
         </tbody>
       </table>
@@ -196,5 +237,27 @@ const empty = computed(() => {
         @load="log.loadMore()"
       />
     </SectionCard>
+
+    <ExplainDialog
+      v-if="explaining"
+      v-model:open="explainOpen"
+      kind="log"
+      :target="explainTarget"
+      :log="explainLog"
+    >
+      <template v-if="explainEntry" #facts>
+        <p class="font-mono text-code break-words" data-log-fact>
+          {{ explainEntry.action || 'unknown' }} · {{ label(explainEntry) }} ·
+          {{ explainEntry.proto }} {{ endpoint(explainEntry.src, explainEntry.srcPort) }} →
+          {{ endpoint(explainEntry.dst, explainEntry.dstPort) }}
+        </p>
+        <p class="text-sm text-ink-muted">
+          {{ formatWhen(explainEntry.time) }}
+          <template v-if="explainEntry.in"> · in {{ explainEntry.in }}</template>
+          <template v-if="explainEntry.out"> · out {{ explainEntry.out }}</template>
+          <template v-if="fwlogInfo(explainEntry)"> · {{ fwlogInfo(explainEntry) }}</template>
+        </p>
+      </template>
+    </ExplainDialog>
   </div>
 </template>

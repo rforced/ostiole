@@ -6,12 +6,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"net/netip"
 
+	"ostiole/internal/ai"
 	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/ai/explain"
 	"ostiole/internal/ai/propose"
 	"ostiole/internal/audit"
+	"ostiole/internal/fwlog"
 	"ostiole/internal/model"
+	"ostiole/internal/network"
 	"ostiole/internal/nft"
 	"ostiole/internal/rulecheck"
 )
@@ -47,10 +51,63 @@ type explainPlan struct {
 	preview      aiPreviewReply
 }
 
+// logsNeeds is the log-line explanation's own switch, which counts only while
+// the assistant is on: aiCall asks for it after aiReady.
+func logsNeeds(s ai.Settings) *aiRefusal {
+	if !s.SendLogs {
+		return &aiRefusal{status: http.StatusConflict, code: "logs_off", msg: "sending firewall log lines to the AI assistant is off"}
+	}
+	return nil
+}
+
+// logExplainable reports whether e is a blocked IP packet with a known kind
+// and at least one address, after withAction has filled in any legacy rule
+// verdict.
+func logExplainable(e fwlog.Entry) bool {
+	if e.Kind == "" || e.Kind == "other" {
+		return false
+	}
+	if e.Action != string(model.ActionDrop) && e.Action != string(model.ActionReject) {
+		return false
+	}
+	return e.Family != "" && e.Family != "other" && (e.Src != "" || e.Dst != "")
+}
+
+// liveRouterPrefixes returns the router's live interface prefixes from the
+// same link source aiDevices reads, so DHCP and PPPoE addresses count as this
+// router and their IPv4 directed broadcasts are recognized.
+func (a *api) liveRouterPrefixes() []netip.Prefix {
+	discover := network.Discover
+	if a.services != nil && a.services.Links != nil {
+		discover = a.services.Links
+	}
+	links, err := discover()
+	if err != nil {
+		return nil
+	}
+	var out []netip.Prefix
+	for _, l := range links {
+		for _, raw := range l.Addresses {
+			if p, err := netip.ParsePrefix(raw); err == nil {
+				if p.Addr().Is4In6() {
+					u := p.Addr().Unmap()
+					out = append(out, netip.PrefixFrom(u, u.BitLen()))
+				} else {
+					out = append(out, p)
+				}
+			} else if ip, err := netip.ParseAddr(raw); err == nil {
+				u := ip.Unmap()
+				out = append(out, netip.PrefixFrom(u, u.BitLen()))
+			}
+		}
+	}
+	return out
+}
+
 // explainRequest reads the body and refuses what no setting could change: a
-// kind that is not one, one that is not built, a body with no draft, and a
-// target that is missing or not for the kind. The draft, the system rules and
-// the rule review take no target.
+// kind that is not one, a missing or unexpected draft, a target that is
+// missing or not for the kind, and seq/time missing on log or sent on another
+// kind.
 func explainRequest(r *http.Request) (aiExplainRequest, explain.Kind, error) {
 	var req aiExplainRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -60,10 +117,23 @@ func explainRequest(r *http.Request) (aiExplainRequest, explain.Kind, error) {
 	if !ok {
 		return req, "", &badRequest{errors.New("kind must be draft, rule, alias, system, review or log")}
 	}
-	switch kind {
-	case explain.KindDraft, explain.KindRule, explain.KindAlias, explain.KindSystem, explain.KindReview:
-	default:
-		return req, "", &badRequest{errors.New("this kind of explanation is not available")}
+	if kind == explain.KindLog {
+		if req.Config != nil {
+			return req, "", &badRequest{errors.New("config is not accepted for a log entry")}
+		}
+		if req.Target != "" {
+			return req, "", &badRequest{errors.New("target is for a rule or an alias")}
+		}
+		if req.Seq == 0 {
+			return req, "", &badRequest{errors.New("seq is required")}
+		}
+		if req.Time == nil || req.Time.IsZero() {
+			return req, "", &badRequest{errors.New("time is required")}
+		}
+		return req, kind, nil
+	}
+	if req.Seq != 0 || req.Time != nil {
+		return req, "", &badRequest{errors.New("seq and time are for a log entry")}
 	}
 	if req.Config == nil {
 		return req, "", &badRequest{errors.New("config is required")}
@@ -83,11 +153,15 @@ func explainRequest(r *http.Request) (aiExplainRequest, explain.Kind, error) {
 // same text, which is what the hash relies on. It never reads the settings, so
 // the text and the request shape of one call come from one snapshot.
 func (a *api) planExplain(ctx context.Context, who string, kind explain.Kind, req aiExplainRequest, mode endpoint.Mode) (*explainPlan, error) {
-	cfg := req.Config.config()
+	var cfg *model.Config
+	if kind != explain.KindLog {
+		cfg = req.Config.config()
+	}
 	var sub explain.Subject
 	var rows []nft.SystemRule
 	var rep rulecheck.Report
 	var saved *model.Config
+	var logEntry fwlog.Entry
 	switch kind {
 	case explain.KindDraft:
 		var err error
@@ -133,8 +207,26 @@ func (a *api) planExplain(ctx context.Context, who string, kind explain.Kind, re
 			return nil, &aiRefusal{status: http.StatusBadRequest, code: "nothing_to_explain",
 				msg: "There are no findings to explain."}
 		}
+	case explain.KindLog:
+		if a.fwlog == nil {
+			return nil, &unavailable{errors.New("firewall log not available (daemon not running as root?)")}
+		}
+		if a.engine == nil || a.engine.Effective() == nil {
+			return nil, &unavailable{errors.New("no configuration is running yet")}
+		}
+		cfg = a.engine.Effective()
+		e, ok := a.fwlog.Get(req.Seq)
+		if !ok || !e.Time.Equal(*req.Time) {
+			return nil, &aiRefusal{status: http.StatusNotFound, code: "entry_gone", msg: "that log entry is no longer in memory"}
+		}
+		e = withAction(e, ruleActions(cfg))
+		if !logExplainable(e) {
+			return nil, &aiRefusal{status: http.StatusBadRequest, code: "not_explainable", msg: "only blocked packets with addresses can be explained"}
+		}
+		logEntry = e
 	}
-	promptCtx, _, truncated := propose.Context(cfg, a.aiDevices())
+	devs := a.aiDevices()
+	promptCtx, _, truncated := propose.Context(cfg, devs)
 	switch kind {
 	case explain.KindSystem:
 		sub = explain.System(rows, len(promptCtx) > propose.MaxContext)
@@ -156,6 +248,8 @@ func (a *api) planExplain(ctx context.Context, who string, kind explain.Kind, re
 		case err != nil:
 			return nil, err
 		}
+	case explain.KindLog:
+		sub = explain.Log(logEntry, cfg, propose.View(cfg, devs), a.liveRouterPrefixes(), len(promptCtx) > propose.MaxContext)
 	}
 	system, user := explain.Prompt(kind, promptCtx, sub.Text, mode)
 	outgoing := "System:\n" + system + "\n\nUser:\n" + user
@@ -174,6 +268,11 @@ func (a *api) aiExplainPreview(w http.ResponseWriter, r *http.Request) error {
 	s := a.assistant.Store.Get()
 	if refusal := aiReady(s); refusal != nil {
 		return refusal
+	}
+	if kind == explain.KindLog {
+		if refusal := logsNeeds(s); refusal != nil {
+			return refusal
+		}
 	}
 	who := a.limiterKey(r)
 	if err := a.limits.take("preview", who); err != nil {
@@ -197,11 +296,18 @@ func (a *api) aiExplain(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	who := a.limiterKey(r)
+	var needs func(ai.Settings) *aiRefusal
+	auditAction := audit.AIExplain
+	if kind == explain.KindLog {
+		needs = logsNeeds
+		auditAction = audit.AIExplainLog
+	}
 	var plan *explainPlan
 	reply, log, err := a.aiCall(r.Context(), aiJob{
-		kind: explainCallKind(kind),
-		who:  who,
-		user: a.actor(r).Name,
+		kind:  explainCallKind(kind),
+		who:   who,
+		user:  a.actor(r).Name,
+		needs: needs,
 		plan: func(mode endpoint.Mode) (string, string, string, error) {
 			p, err := a.planExplain(r.Context(), who, kind, req, mode)
 			if err != nil {
@@ -219,7 +325,7 @@ func (a *api) aiExplain(w http.ResponseWriter, r *http.Request) error {
 				Preview: plan.preview,
 			}
 		},
-		audit: func() { a.record(r, audit.AIExplain, "", "") },
+		audit: func() { a.record(r, auditAction, "", "") },
 	})
 	if stale, ok := errors.AsType[*aiStale](err); ok {
 		writeJSON(w, http.StatusConflict, stale.Body)

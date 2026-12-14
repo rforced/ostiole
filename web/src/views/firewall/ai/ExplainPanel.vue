@@ -9,7 +9,12 @@ import { errorMessage } from '@/lib/async'
 import { formatCount } from '@/lib/format'
 import { KIND_LABEL, useRefLink } from '@/lib/refLink'
 import { OFF_TEXT, useAiStore } from '@/stores/ai'
-import { fingerprint, useAiExplainStore, type ExplainKind } from '@/stores/aiExplain'
+import {
+  fingerprint,
+  useAiExplainStore,
+  type ExplainKind,
+  type ExplainLogTarget,
+} from '@/stores/aiExplain'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 
@@ -26,6 +31,8 @@ const props = defineProps({
   kind: { type: String as PropType<ExplainKind>, required: true },
   /** The rule's id or the alias's name; empty for the system rules. */
   target: { type: String, default: '' },
+  /** The firewall log entry to explain when kind is 'log'. */
+  log: { type: Object as PropType<ExplainLogTarget | null>, default: null },
   /** False while the dialog around it is closed: nothing may be waiting then. */
   active: { type: Boolean, default: true },
 })
@@ -43,6 +50,7 @@ const NOUN: Record<ExplainKind, string> = {
   draft:
     "what this draft changes, old values and removed rows included, and Ostiole's risk list for it",
   review: "Ostiole's rule review findings and the rules they name",
+  log: 'this log line',
 }
 
 /** A slow model is waited for; the line that says so shows after this many seconds. */
@@ -59,8 +67,19 @@ let previewing: AbortController | null = null
 let ticker = 0
 
 const host = computed(() => ai.settings?.host ?? '')
-const off = computed(() => ai.settings !== null && !ai.ready)
-const canAsk = computed(() => !auth.readOnly && config.draft !== null && ai.ready)
+const off = computed(
+  () => ai.settings !== null && (props.kind === 'log' ? !ai.logsReady : !ai.ready),
+)
+const offText = computed(() =>
+  props.kind === 'log' && ai.ready && !ai.logsReady
+    ? 'Sending firewall log lines to the AI assistant is turned off.'
+    : OFF_TEXT,
+)
+const canAsk = computed(
+  () =>
+    !auth.readOnly &&
+    (props.kind === 'log' ? props.log !== null && ai.logsReady : config.draft !== null && ai.ready),
+)
 
 const preview = computed(() => explain.previewOf(props.kind, props.target))
 const outcome = computed(() => explain.outcome(props.kind, props.target))
@@ -104,20 +123,29 @@ function forget() {
   stopped.value = false
   previewError.value = ''
 }
-// What the draft's explanation compares against can move on its own; no other kind depends on that.
-watch(() => (props.kind === 'draft' ? explain.draftGeneration : explain.generation), forget)
+// What each kind depends on: draft on saved+draft, log only on sign-out and closing, the rest on the draft.
+watch(
+  () =>
+    props.kind === 'draft'
+      ? explain.draftGeneration
+      : props.kind === 'log'
+        ? explain.logGeneration
+        : explain.generation,
+  forget,
+)
 // A sentence about a read-out or a stale text is about the draft as it was. A move of what is saved alone leaves it true.
 let noted = ''
 const note = () => (noted = fingerprint(config.draft))
 watch(
   () => config.edits,
   () => {
+    if (props.kind === 'log') return
     if ((!previewError.value && !stale.value) || fingerprint(config.draft) === noted) return
     previewError.value = ''
     stale.value = false
   },
 )
-watch(() => [props.kind, props.target], forget)
+watch(() => [props.kind, props.target, props.log?.seq, props.log?.time], forget)
 watch(
   () => props.active,
   (on) => {
@@ -138,7 +166,7 @@ async function showPreview() {
   previewError.value = ''
   stale.value = false
   try {
-    await explain.preview(props.kind, props.target, mine.signal)
+    await explain.preview(props.kind, props.target, mine.signal, props.log ?? undefined)
   } catch (e) {
     if (!mine.signal.aborted) {
       previewError.value = errorMessage(e)
@@ -162,7 +190,13 @@ async function run() {
   explain.forget(props.kind, props.target)
   startTicker()
   try {
-    const fresh = await explain.explain(props.kind, props.target, preview.value?.hash, mine.signal)
+    const fresh = await explain.explain(
+      props.kind,
+      props.target,
+      preview.value?.hash,
+      mine.signal,
+      props.log ?? undefined,
+    )
     if (controller === mine) {
       // A Stop that came after the answer did not stop anything.
       if (outcome.value) stopped.value = false
@@ -230,7 +264,7 @@ const usage = computed(() => {
       </ul>
     </section>
 
-    <AppNotice v-if="off" kind="info" role="status">{{ OFF_TEXT }}</AppNotice>
+    <AppNotice v-if="off" kind="info" role="status">{{ offText }}</AppNotice>
     <p class="text-sm text-ink-muted">
       This router's configuration and device list go as they are, with {{ NOUN[kind] }}.
       <template v-if="kind === 'system'">
