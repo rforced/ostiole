@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"ostiole/internal/network"
+	"ostiole/internal/store"
 	"ostiole/internal/sysupdate"
 )
 
@@ -1271,6 +1272,40 @@ func TestDaemonUnitCanReadOtherProcessesProc(t *testing.T) {
 	for _, forbidden := range []string{"PrivatePIDs=", "ProtectProc=", "ProcSubset="} {
 		if strings.Contains(unit, forbidden) {
 			t.Errorf("%s sets %s:\n%s", DaemonUnit, forbidden, unit)
+		}
+	}
+}
+
+func TestUninstallMovesConfirmedWithConfig(t *testing.T) {
+	t.Parallel()
+	lay := tempLayout(t)
+	if err := os.MkdirAll(lay.ConfigDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(lay.BinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lay.Binary(), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		store.ConfigFile:    `{"version":1}`,
+		store.ConfirmedFile: `{"version":1}`,
+	} {
+		if err := os.WriteFile(filepath.Join(lay.ConfigDir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Uninstall(context.Background(), &fakeSystemctl{}, &fakeRunner{}, lay, UninstallOptions{}, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{store.ConfigFile, store.ConfirmedFile} {
+		orig := filepath.Join(lay.ConfigDir, name)
+		if _, err := os.Stat(orig); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s still exists after uninstall: %v", name, err)
+		}
+		if _, err := os.Stat(orig + ".bak"); err != nil {
+			t.Errorf("%s.bak missing after uninstall: %v", name, err)
 		}
 	}
 }

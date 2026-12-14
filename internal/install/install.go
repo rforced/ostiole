@@ -784,7 +784,7 @@ func Uninstall(ctx context.Context, sc Systemctl, run Runner, lay Layout, opts U
 		return fmt.Errorf("systemctl daemon-reload: %w", err)
 	}
 	var kept []string
-	for _, name := range []string{store.ConfigFile, auth.UsersFile, auth.TokensFile} {
+	for _, name := range []string{store.ConfigFile, store.ConfirmedFile, auth.UsersFile, auth.TokensFile} {
 		path := filepath.Join(lay.ConfigDir, name)
 		if err := os.Rename(path, path+".bak"); err == nil {
 			kept = append(kept, name+".bak")

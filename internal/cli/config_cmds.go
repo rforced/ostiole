@@ -397,14 +397,14 @@ func guardSSHSource(running, next *model.Config, allow bool, fix func(client net
 // it. It is nil when there is none or it cannot be read, and when something
 // else wrote it, as an edit by hand does, since what runs is then not known.
 func savedConfig(st *store.Store) *model.Config {
-	if _, err := st.LoadRuleset(); err != nil {
+	if err := st.RulesetMatchesConfig(); err != nil {
 		return nil
 	}
 	cfg, sum, err := st.LoadSum()
 	if err != nil {
 		return nil
 	}
-	if a, err := st.Applied(); err != nil || a == nil || a.Outside || a.Sum != sum {
+	if a, err := st.Applied(); err != nil || a == nil || a.Outside || a.Unapplied || a.Sum != sum {
 		return nil
 	}
 	return cfg
@@ -490,11 +490,14 @@ session comes from (tmux, screen, mosh, run0), unless --allow-lockout is given.`
 				return err
 			}
 			by := audit.ShellActor()
-			if _, err := st.Save(cfg, ruleset, store.Author{By: by}); err != nil {
+			if _, err := st.Save(cfg, ruleset, store.Author{By: by, Unapplied: true}); err != nil {
 				return err
 			}
 			g.audit().Add(audit.Event{Action: audit.Init, By: by})
 			fmt.Fprintf(cmd.OutOrStdout(), "wrote %s\n", st.Dir)
+			if force {
+				fmt.Fprintln(cmd.OutOrStdout(), "the running firewall is unchanged until you run ostiole apply; a reboot will load the new ruleset")
+			}
 			if sshPortNote != "" {
 				fmt.Fprintln(cmd.ErrOrStderr(), sshPortNote)
 			}

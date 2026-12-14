@@ -502,3 +502,418 @@ func TestCommitStampIgnoresRenderedAndChangesOnSave(t *testing.T) {
 		t.Errorf("CommitStamp did not change after Save: %q", got)
 	}
 }
+
+func TestSaveMarksUnappliedPreservesCommittedSumAndArchives(t *testing.T) {
+	t.Parallel()
+	s := New(t.TempDir())
+	if _, err := s.Save(starter("committed"), "rs-committed\n", Author{By: alice}); err != nil {
+		t.Fatal(err)
+	}
+	committedSum, err := s.Sum()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := s.readApplied(); f.Committed != committedSum {
+		t.Fatalf("Committed after engine save = %q, want %q", f.Committed, committedSum)
+	}
+
+	archived, err := s.Save(starter("from-init"), "rs-init\n", Author{By: carol, Unapplied: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if archived == nil || archived.Applied == nil || archived.Applied.By != alice || archived.Applied.Unapplied {
+		t.Fatalf("archived = %+v, want alice committed", archived)
+	}
+	now, err := s.Applied()
+	if err != nil || now == nil || !now.Unapplied || now.Outside || now.By != carol {
+		t.Fatalf("Applied after unapplied save = %+v, %v", now, err)
+	}
+	if f := s.readApplied(); f.Committed != committedSum {
+		t.Fatalf("Committed after unapplied save = %q, want %q preserved", f.Committed, committedSum)
+	}
+
+	// A second unapplied save archives the first with Unapplied preserved and keeps Committed.
+	archived2, err := s.Save(starter("from-init-2"), "rs-init-2\n", Author{By: carol, Unapplied: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if archived2 == nil || archived2.Applied == nil || !archived2.Applied.Unapplied {
+		t.Fatalf("second archived = %+v, want Unapplied", archived2)
+	}
+	if f := s.readApplied(); f.Committed != committedSum {
+		t.Fatalf("Committed after second unapplied save = %q, want %q", f.Committed, committedSum)
+	}
+
+	// A subsequent engine commit updates Committed and clears Unapplied.
+	if _, err := s.Save(starter("applied-again"), "rs-applied\n", Author{By: bob}); err != nil {
+		t.Fatal(err)
+	}
+	newSum, err := s.Sum()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if now, err := s.Applied(); err != nil || now == nil || now.Unapplied || now.By != bob {
+		t.Fatalf("Applied after engine commit = %+v, %v", now, err)
+	}
+	if f := s.readApplied(); f.Committed != newSum {
+		t.Fatalf("Committed after engine commit = %q, want %q", f.Committed, newSum)
+	}
+}
+
+func TestRefreshAndLoadConfirmedVerifiesHashRemovesStaleAndSkipsUnapplied(t *testing.T) {
+	t.Parallel()
+	t.Run("verifies hash, migrates older schema, and removes stale copy on write failure", func(t *testing.T) {
+		t.Parallel()
+		s := New(t.TempDir())
+		if _, _, err := s.LoadConfirmed(); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("LoadConfirmed on empty store = %v, want ErrNotFound", err)
+		}
+		if _, err := s.Save(starter("one"), "rs-one\n", Author{By: alice}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.LoadConfirmed(); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("LoadConfirmed before refresh = %v, want ErrNotFound", err)
+		}
+		if err := s.RefreshConfirmed(); err != nil {
+			t.Fatal(err)
+		}
+		oneSum, err := s.Sum()
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(filepath.Join(s.Dir, ConfirmedFile))
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("confirmed.json stat = %v, %v; want mode 0600", info, err)
+		}
+		got, sum, err := s.LoadConfirmed()
+		if err != nil || sum != oneSum || got.System.Hostname != "one" {
+			t.Fatalf("LoadConfirmed = %v, %q, %v", got, sum, err)
+		}
+
+		// Tampered confirmed.json fails hash verification.
+		confPath := filepath.Join(s.Dir, ConfirmedFile)
+		raw, err := os.ReadFile(confPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(confPath, bytes.Replace(raw, []byte(`"one"`), []byte(`"bad"`), 1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.LoadConfirmed(); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("LoadConfirmed on tampered file = %v, want ErrNotFound", err)
+		}
+		// RefreshConfirmed restores it.
+		if err := s.RefreshConfirmed(); err != nil {
+			t.Fatal(err)
+		}
+		if got, sum, err := s.LoadConfirmed(); err != nil || sum != oneSum || got.System.Hostname != "one" {
+			t.Fatalf("LoadConfirmed after repair = %v, %q, %v", got, sum, err)
+		}
+
+		// Older schema in confirmed.json migrates via parseConfig.
+		older := starter("migrated")
+		older.Services.DNS.Resolver = model.ResolverRecursive
+		oldRaw, err := json.MarshalIndent(older, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldRaw = bytes.Replace(oldRaw, []byte(`"version": `+strconv.Itoa(model.SchemaVersion)), []byte(`"version": 6`), 1)
+		oldRaw = bytes.Replace(oldRaw, []byte(`"resolver": "recursive"`), []byte(`"resolver": "validate"`), 1)
+		oldSum := sumOf(oldRaw)
+		if err := os.WriteFile(confPath, oldRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f := s.readApplied()
+		f.Committed = oldSum
+		if err := s.writeApplied(f); err != nil {
+			t.Fatal(err)
+		}
+		migrated, gotSum, err := s.LoadConfirmed()
+		if err != nil || gotSum != oldSum || migrated.Version != model.SchemaVersion || migrated.Services.DNS.Resolver != model.ResolverRecursive {
+			t.Fatalf("LoadConfirmed migrated = %+v, %q, %v", migrated, gotSum, err)
+		}
+
+		// Failed write of confirmed.json removes any stale copy and returns error.
+		s.writeConfirmed = func(string, []byte, os.FileMode) error { return errors.New("disk full") }
+		if err := s.RefreshConfirmed(); err == nil || !strings.Contains(err.Error(), "disk full") {
+			t.Fatalf("RefreshConfirmed with failing write = %v, want disk full", err)
+		}
+		if _, err := os.Stat(confPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("stale confirmed.json was not removed on write failure: %v", err)
+		}
+		s.writeConfirmed = nil
+	})
+
+	t.Run("repairs mismatched Committed after split save and skips unapplied, outside, and legacy-stale", func(t *testing.T) {
+		t.Parallel()
+		s := New(t.TempDir())
+		if _, err := s.Save(starter("one"), "rs-one\n", Author{By: alice}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RefreshConfirmed(); err != nil {
+			t.Fatal(err)
+		}
+		oneSum, _ := s.Sum()
+
+		// Split save: applied.json and ruleset.nft advanced to "two", config.json stayed at "one".
+		archived, err := s.Save(starter("two"), "rs-two\n", Author{By: bob})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prevBytes, err := os.ReadFile(filepath.Join(s.Dir, RevisionsDir, archived.ID+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(s.Dir, ConfigFile), prevBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Before repair, Committed holds "two"'s sum while confirmed.json holds "one".
+		if _, _, err := s.LoadConfirmed(); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("LoadConfirmed before split-save repair = %v, want ErrNotFound", err)
+		}
+		if err := s.RefreshConfirmed(); err != nil {
+			t.Fatal(err)
+		}
+		if got, sum, err := s.LoadConfirmed(); err != nil || sum != oneSum || got.System.Hostname != "one" {
+			t.Fatalf("LoadConfirmed after split-save repair = %v, %q, %v", got, sum, err)
+		}
+
+		// Unapplied store: RefreshConfirmed does not overwrite confirmed.json.
+		if _, err := s.Save(starter("init-cfg"), "rs-init\n", Author{By: carol, Unapplied: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RefreshConfirmed(); err != nil {
+			t.Fatal(err)
+		}
+		if got, sum, err := s.LoadConfirmed(); err != nil || sum != oneSum || got.System.Hostname != "one" {
+			t.Fatalf("LoadConfirmed after unapplied refresh = %v, %q, %v", got, sum, err)
+		}
+
+		// Outside (hand-edited) store: RefreshConfirmed does not overwrite confirmed.json.
+		cfgPath := filepath.Join(s.Dir, ConfigFile)
+		raw, _ := os.ReadFile(cfgPath)
+		if err := os.WriteFile(cfgPath, bytes.Replace(raw, []byte(`"init-cfg"`), []byte(`"hand-edit"`), 1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RefreshConfirmed(); err != nil {
+			t.Fatal(err)
+		}
+		if got, sum, err := s.LoadConfirmed(); err != nil || sum != oneSum || got.System.Hostname != "one" {
+			t.Fatalf("LoadConfirmed after outside refresh = %v, %q, %v", got, sum, err)
+		}
+
+		// Legacy-stale store (no applied.json, ruleset note != config.json): never seeds.
+		legacy := New(t.TempDir())
+		if _, err := legacy.Save(starter("leg"), "rs-leg\n", Author{By: alice}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(legacy.Dir, AppliedFile)); err != nil {
+			t.Fatal(err)
+		}
+		legPath := filepath.Join(legacy.Dir, ConfigFile)
+		legRaw, _ := os.ReadFile(legPath)
+		if err := os.WriteFile(legPath, bytes.Replace(legRaw, []byte(`"leg"`), []byte(`"edited"`), 1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := legacy.RefreshConfirmed(); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := legacy.LoadConfirmed(); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("legacy-stale store seeded confirmed.json: %v", err)
+		}
+	})
+}
+
+func TestRulesetMatchesConfigAndLoadRulesetFor(t *testing.T) {
+	t.Parallel()
+	s := New(t.TempDir())
+	if err := s.RulesetMatchesConfig(); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("RulesetMatchesConfig on empty store = %v, want ErrNotFound", err)
+	}
+	if _, err := s.LoadRulesetFor("abc"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("LoadRulesetFor on empty store = %v, want ErrNotFound", err)
+	}
+
+	if _, err := s.Save(starter("one"), "table inet ostiole { # one }\n", Author{By: alice}); err != nil {
+		t.Fatal(err)
+	}
+	oneSum, _ := s.Sum()
+	if err := s.RulesetMatchesConfig(); err != nil {
+		t.Fatalf("RulesetMatchesConfig matched = %v", err)
+	}
+	if rs, err := s.LoadRulesetFor(oneSum); err != nil || rs != "table inet ostiole { # one }\n" {
+		t.Fatalf("LoadRulesetFor(oneSum) = %q, %v", rs, err)
+	}
+	if _, err := s.LoadRulesetFor("wrong-sum"); !errors.Is(err, ErrStaleRuleset) {
+		t.Fatalf("LoadRulesetFor(wrong) = %v, want ErrStaleRuleset", err)
+	}
+
+	// After hand-editing config.json, RulesetMatchesConfig reports stale,
+	// while LoadRulesetFor(oneSum) still returns the saved ruleset.
+	cfgPath := filepath.Join(s.Dir, ConfigFile)
+	raw, _ := os.ReadFile(cfgPath)
+	if err := os.WriteFile(cfgPath, bytes.Replace(raw, []byte(`"one"`), []byte(`"edited"`), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RulesetMatchesConfig(); !errors.Is(err, ErrStaleRuleset) {
+		t.Fatalf("RulesetMatchesConfig after edit = %v, want ErrStaleRuleset", err)
+	}
+	if rs, err := s.LoadRulesetFor(oneSum); err != nil || rs != "table inet ostiole { # one }\n" {
+		t.Fatalf("LoadRulesetFor(oneSum) after hand edit = %q, %v", rs, err)
+	}
+
+	// Un-noted legacy/bootstrap ruleset: RulesetMatchesConfig is nil, LoadRulesetFor is ErrStaleRuleset.
+	if err := os.WriteFile(filepath.Join(s.Dir, RulesetFile), []byte("table inet ostiole {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RulesetMatchesConfig(); err != nil {
+		t.Fatalf("RulesetMatchesConfig on un-noted ruleset = %v, want nil", err)
+	}
+	if _, err := s.LoadRulesetFor(oneSum); !errors.Is(err, ErrStaleRuleset) {
+		t.Fatalf("LoadRulesetFor on un-noted ruleset = %v, want ErrStaleRuleset", err)
+	}
+}
+
+func TestAppliedDistinguishesUnappliedOutsideAndCrashSplit(t *testing.T) {
+	t.Parallel()
+	s := New(t.TempDir())
+
+	// Empty store.
+	if a, err := s.Applied(); err != nil || a != nil {
+		t.Fatalf("empty store Applied = %+v, %v", a, err)
+	}
+
+	// First init.
+	if _, err := s.Save(starter("init-1"), "rs-1\n", Author{By: carol, Unapplied: true}); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := s.Applied(); err != nil || a == nil || !a.Unapplied || a.Outside {
+		t.Fatalf("after init: %+v, %v", a, err)
+	}
+
+	// Engine commit clears Unapplied.
+	if _, err := s.Save(starter("committed"), "rs-c\n", Author{By: alice}); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := s.Applied(); err != nil || a == nil || a.Unapplied || a.Outside || a.By != alice {
+		t.Fatalf("after commit: %+v, %v", a, err)
+	}
+
+	// init --force marks Unapplied again.
+	if _, err := s.Save(starter("init-force"), "rs-f\n", Author{By: carol, Unapplied: true}); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := s.Applied(); err != nil || a == nil || !a.Unapplied || a.Outside {
+		t.Fatalf("after init --force: %+v, %v", a, err)
+	}
+
+	// Hand edit reads as Outside (not Unapplied).
+	cfgPath := filepath.Join(s.Dir, ConfigFile)
+	raw, _ := os.ReadFile(cfgPath)
+	if err := os.WriteFile(cfgPath, bytes.Replace(raw, []byte(`"init-force"`), []byte(`"hand"`), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := s.Applied(); err != nil || a == nil || !a.Outside || a.Unapplied {
+		t.Fatalf("after hand edit: %+v, %v", a, err)
+	}
+
+	// Crash-split save: commit "one", then save "two" with config.json still holding "one".
+	split := New(t.TempDir())
+	if _, err := split.Save(starter("one"), "rs-1\n", Author{By: alice}); err != nil {
+		t.Fatal(err)
+	}
+	archived, err := split.Save(starter("two"), "rs-2\n", Author{By: bob})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oneRaw, _ := os.ReadFile(filepath.Join(split.Dir, RevisionsDir, archived.ID+".json"))
+	if err := os.WriteFile(filepath.Join(split.Dir, ConfigFile), oneRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := split.Applied(); err != nil || a == nil || a.Outside || a.Unapplied || a.By != alice {
+		t.Fatalf("crash-split save: %+v, %v", a, err)
+	}
+
+	// Legacy store (no applied.json): Applied() returns nil.
+	if err := os.Remove(filepath.Join(split.Dir, AppliedFile)); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := split.Applied(); err != nil || a != nil {
+		t.Fatalf("legacy store Applied = %+v, %v", a, err)
+	}
+}
+
+func TestLoadConfirmedForAndSaveRestoresAppliedOnWriteFailure(t *testing.T) {
+	t.Parallel()
+	s := New(t.TempDir())
+	if _, err := s.Save(starter("committed"), "rs-committed\n", Author{By: alice}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RefreshConfirmed(); err != nil {
+		t.Fatal(err)
+	}
+	committedSum, err := s.Sum()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an unapplied init --force followed by a Save whose ruleset write fails.
+	if _, err := s.Save(starter("from-init"), "rs-init\n", Author{By: carol, Unapplied: true}); err != nil {
+		t.Fatal(err)
+	}
+	rsPath := filepath.Join(s.Dir, RulesetFile)
+	if err := os.Remove(rsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(rsPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rsPath, "blocker"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Save(starter("failed-commit"), "rs-new\n", Author{By: bob}); err == nil {
+		t.Fatal("Save succeeded despite non-empty directory at ruleset.nft")
+	}
+	// Save restored Current and Committed while keeping the archived revision's author record.
+	if f := s.readApplied(); f.Committed != committedSum {
+		t.Errorf("Committed after failed Save = %q, want %q restored", f.Committed, committedSum)
+	}
+	if got, sum, err := s.LoadConfirmed(); err != nil || sum != committedSum || got.System.Hostname != "committed" {
+		t.Errorf("LoadConfirmed after failed Save = %v, %q, %v", got, sum, err)
+	}
+	revs, err := s.Revisions()
+	if err != nil || len(revs) < 2 {
+		t.Fatalf("Revisions after failed Save = %v, %v; want at least 2", revs, err)
+	}
+	if revs[0].Applied == nil || revs[0].Applied.By != carol || !revs[0].Applied.Unapplied {
+		t.Errorf("archived revision after failed Save lost author record: %+v", revs[0].Applied)
+	}
+
+	// LoadConfirmedFor verifies bytes against the given sum even if Committed moved (crash case).
+	f := s.readApplied()
+	f.Committed = "different-sum"
+	if err := s.writeApplied(f); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.LoadConfirmed(); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("LoadConfirmed with moved Committed = %v, want ErrNotFound", err)
+	}
+	if got, err := s.LoadConfirmedFor(committedSum); err != nil || got.System.Hostname != "committed" {
+		t.Errorf("LoadConfirmedFor(committedSum) = %v, %v", got, err)
+	}
+	if _, err := s.LoadConfirmedFor("wrong-sum"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("LoadConfirmedFor(wrong) = %v, want ErrNotFound", err)
+	}
+	if err := s.RepointCommitted("wrong-sum"); err != nil {
+		t.Fatal(err)
+	}
+	if f := s.readApplied(); f.Committed != "different-sum" {
+		t.Errorf("RepointCommitted(wrong) changed Committed to %q", f.Committed)
+	}
+	if err := s.RepointCommitted(committedSum); err != nil {
+		t.Fatal(err)
+	}
+	if got, sum, err := s.LoadConfirmed(); err != nil || sum != committedSum || got.System.Hostname != "committed" {
+		t.Errorf("LoadConfirmed after RepointCommitted = %v, %q, %v", got, sum, err)
+	}
+}

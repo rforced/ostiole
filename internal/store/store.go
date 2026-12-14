@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -47,6 +48,8 @@ const (
 	// AppliedFile says who applied the saved configuration and each
 	// revision kept.
 	AppliedFile = "applied.json"
+	// ConfirmedFile holds config.json's exact bytes as saved by the last engine commit.
+	ConfirmedFile = "confirmed.json"
 )
 
 // DefaultDir is the production location.
@@ -72,6 +75,8 @@ const rulesetNote = "# config.json sha256 "
 // multiple processes when callers hold Lock around read-modify-write.
 type Store struct {
 	Dir string
+	// writeConfirmed replaces atomicfile.Write for ConfirmedFile in tests.
+	writeConfirmed func(path string, data []byte, perm os.FileMode) error
 }
 
 // New returns a store rooted at dir.
@@ -163,6 +168,170 @@ func (s *Store) LoadRuleset() (string, error) {
 	return ruleset, nil
 }
 
+// RulesetMatchesConfig checks only the first "# config.json sha256" line of
+// RulesetFile against config.json. Returns nil if matched or un-noted,
+// ErrNotFound if RulesetFile is absent, or ErrStaleRuleset on mismatch.
+func (s *Store) RulesetMatchesConfig() error {
+	f, err := os.Open(filepath.Join(s.Dir, RulesetFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	buf := make([]byte, len(rulesetNote)+128)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return err
+	}
+	rest, noted := strings.CutPrefix(string(buf[:n]), rulesetNote)
+	if !noted {
+		return nil
+	}
+	want, _, _ := strings.Cut(rest, "\n")
+	cfg, err := os.ReadFile(filepath.Join(s.Dir, ConfigFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrStaleRuleset
+	}
+	if err != nil {
+		return err
+	}
+	if sumOf(cfg) != want {
+		return ErrStaleRuleset
+	}
+	return nil
+}
+
+// LoadRulesetFor returns the body of RulesetFile when its first-line note
+// names sum, ErrStaleRuleset when the note differs or is absent, or ErrNotFound.
+func (s *Store) LoadRulesetFor(sum string) (string, error) {
+	raw, err := os.ReadFile(filepath.Join(s.Dir, RulesetFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	rest, noted := strings.CutPrefix(string(raw), rulesetNote)
+	if !noted {
+		return "", ErrStaleRuleset
+	}
+	want, ruleset, _ := strings.Cut(rest, "\n")
+	if sum == "" || want != sum {
+		return "", ErrStaleRuleset
+	}
+	return ruleset, nil
+}
+
+// LoadConfirmed reads ConfirmedFile, verifies its bytes against
+// appliedFile.Committed, and parses through parseConfig. Returns ErrNotFound
+// when missing, unverified, or Committed is empty.
+func (s *Store) LoadConfirmed() (*model.Config, string, error) {
+	committed := s.readApplied().Committed
+	cfg, err := s.LoadConfirmedFor(committed)
+	if err != nil {
+		return nil, "", err
+	}
+	return cfg, committed, nil
+}
+
+// LoadConfirmedFor reads ConfirmedFile once, verifies its bytes hash to sum,
+// and parses through parseConfig. Returns ErrNotFound when missing or unverified.
+func (s *Store) LoadConfirmedFor(sum string) (*model.Config, error) {
+	if sum == "" {
+		return nil, ErrNotFound
+	}
+	path := filepath.Join(s.Dir, ConfirmedFile)
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if sumOf(raw) != sum {
+		return nil, ErrNotFound
+	}
+	return parseConfig(path, raw)
+}
+
+// RefreshConfirmed syncs ConfirmedFile and appliedFile.Committed to config.json
+// under the caller's lock when the store reads committed.
+func (s *Store) RefreshConfirmed() error {
+	path := filepath.Join(s.Dir, ConfigFile)
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	records := s.readApplied()
+	a := records.whose(raw, info.ModTime(), s.newestID())
+	if a != nil {
+		if a.Unapplied || a.Outside {
+			return nil
+		}
+	} else {
+		if err := s.RulesetMatchesConfig(); errors.Is(err, ErrStaleRuleset) {
+			return nil
+		} else if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
+	sum := sumOf(raw)
+	if records.Committed == sum {
+		if _, confSum, err := s.LoadConfirmed(); err == nil && confSum == sum {
+			return nil
+		}
+	}
+	write := s.writeConfirmed
+	if write == nil {
+		write = atomicfile.Write
+	}
+	confirmedPath := filepath.Join(s.Dir, ConfirmedFile)
+	if err := write(confirmedPath, raw, 0o600); err != nil {
+		_ = os.Remove(confirmedPath)
+		return err
+	}
+	if records.Committed != sum {
+		records.Committed = sum
+		if err := s.writeApplied(records); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RepointCommitted sets appliedFile.Committed to sum under the caller's lock
+// when ConfirmedFile hashes to sum.
+func (s *Store) RepointCommitted(sum string) error {
+	if sum == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(s.Dir, ConfirmedFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if sumOf(raw) != sum {
+		return nil
+	}
+	records := s.readApplied()
+	if records.Committed == sum {
+		return nil
+	}
+	records.Committed = sum
+	return s.writeApplied(records)
+}
+
 // WriteState atomically writes one of the state files kept beside the
 // configuration, such as PendingFile.
 func (s *Store) WriteState(name string, data []byte) error {
@@ -229,6 +398,8 @@ type Author struct {
 	By audit.Actor
 	// ConfirmedBy is who confirmed the apply, when someone else did.
 	ConfirmedBy *audit.Actor
+	// Unapplied records that the store was written without applying it (ostiole init).
+	Unapplied bool
 }
 
 // Applied says who applied a configuration and when it was saved.
@@ -240,6 +411,8 @@ type Applied struct {
 	// that records nobody, such as an edit by hand. Time is then when the
 	// file was last written.
 	Outside bool `json:"outside,omitempty"`
+	// Unapplied is true when init wrote the store without an engine apply.
+	Unapplied bool `json:"unapplied,omitempty"`
 	// Sum is the SHA-256 of the file as saved, which ties the record to it.
 	Sum string `json:"sum"`
 }
@@ -249,6 +422,7 @@ type Applied struct {
 type appliedFile struct {
 	Current   *Applied            `json:"current,omitempty"`
 	Revisions map[string]*Applied `json:"revisions,omitempty"`
+	Committed string              `json:"committed,omitempty"`
 }
 
 // Save archives the current configuration as a revision, then atomically
@@ -271,6 +445,8 @@ func (s *Store) Save(cfg *model.Config, ruleset string, author Author) (*Revisio
 	sum := sumOf(raw)
 
 	records := s.readApplied()
+	prevCurrent := records.Current
+	prevCommitted := records.Committed
 	var archived *Revision
 	current := filepath.Join(s.Dir, ConfigFile)
 	if prev, err := os.ReadFile(current); err == nil {
@@ -290,8 +466,27 @@ func (s *Store) Save(cfg *model.Config, ruleset string, author Author) (*Revisio
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	records.Current = &Applied{Time: time.Now().UTC(), By: author.By, ConfirmedBy: author.ConfirmedBy, Sum: sum}
+	records.Current = &Applied{
+		Time:        time.Now().UTC(),
+		By:          author.By,
+		ConfirmedBy: author.ConfirmedBy,
+		Unapplied:   author.Unapplied,
+		Sum:         sum,
+	}
+	if !author.Unapplied {
+		records.Committed = sum
+	}
 	records.keep(s.keptIDs(cfg.System.RevisionsKept()))
+	restoreApplied := func() {
+		records.Current = prevCurrent
+		records.Committed = prevCommitted
+		if prevCurrent == nil && prevCommitted == "" && len(records.Revisions) == 0 {
+			_ = os.Remove(filepath.Join(s.Dir, AppliedFile))
+			return
+		}
+		_ = s.writeApplied(records)
+	}
+
 	// Before the configuration: a crash between the two leaves a record
 	// no file matches, which whose passes over.
 	if err := s.writeApplied(records); err != nil {
@@ -304,9 +499,11 @@ func (s *Store) Save(cfg *model.Config, ruleset string, author Author) (*Revisio
 	// configuration.
 	note := rulesetNote + sum + "\n"
 	if err := atomicfile.Write(filepath.Join(s.Dir, RulesetFile), []byte(note+ruleset), 0o600); err != nil {
+		restoreApplied()
 		return nil, err
 	}
 	if err := atomicfile.Write(current, raw, 0o600); err != nil {
+		restoreApplied()
 		return nil, err
 	}
 	if archived != nil {
@@ -351,6 +548,9 @@ func (f *appliedFile) whose(raw []byte, written time.Time, newest string) *Appli
 		return r
 	}
 	if f.Current == nil && len(f.Revisions) == 0 {
+		if f.Committed != "" && f.Committed != sum {
+			return &Applied{Time: written.UTC(), Outside: true, Sum: sum}
+		}
 		return nil
 	}
 	return &Applied{Time: written.UTC(), Outside: true, Sum: sum}

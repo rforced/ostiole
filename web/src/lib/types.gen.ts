@@ -1022,6 +1022,7 @@ export interface Applied {
   by?: Actor
   confirmedBy?: Actor
   outside?: boolean
+  unapplied?: boolean
   sum: string
 }
 

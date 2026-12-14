@@ -418,3 +418,31 @@ func TestInitSSHPortFlagAndDetection(t *testing.T) {
 		}
 	})
 }
+
+func TestInitForceMarksTheStoreUnapplied(t *testing.T) {
+	in, gws := cloudLink()
+	seedWith(t, in, gws, nil)
+	dir := t.TempDir()
+	st := store.New(dir)
+	committed := model.Starter(model.StarterOptions{Hostname: "committed", LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
+	if _, err := st.Save(committed, "table inet ostiole {}\n", store.Author{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := savedConfig(st); got == nil || got.System.Hostname != "committed" {
+		t.Fatalf("savedConfig before init --force = %v, want committed", got)
+	}
+	out, err := runInit(t, dir, "--wan", "eth0", "--force")
+	if err != nil {
+		t.Fatalf("init --force: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "running firewall is unchanged") || !strings.Contains(out, "reboot will load the new ruleset") {
+		t.Errorf("init --force output lacks unapplied/reboot line:\n%s", out)
+	}
+	a, err := st.Applied()
+	if err != nil || a == nil || !a.Unapplied || a.Outside {
+		t.Fatalf("Applied after init --force = %+v, %v; want Unapplied=true", a, err)
+	}
+	if got := savedConfig(st); got != nil {
+		t.Errorf("savedConfig after init --force = %+v, want nil", got)
+	}
+}
