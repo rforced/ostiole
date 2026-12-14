@@ -90,6 +90,9 @@ type api struct {
 	// journal reads the system journal; nil uses diag.Journal, which is
 	// what a router does and a test does not.
 	journal func(context.Context, diag.JournalOptions) ([]diag.JournalEntry, error)
+	// suggestMonitor probes nearby router hops on demand; nil uses
+	// gateway.SuggestMonitor.
+	suggestMonitor func(context.Context, gateway.SuggestOptions) (*gateway.MonitorSuggestion, error)
 	// wake sends a magic packet; nil uses wol.Send.
 	wake  func(iface string, mac net.HardwareAddr) error
 	certs *certs.Manager

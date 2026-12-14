@@ -1,13 +1,17 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"ostiole/internal/gateway"
+	"ostiole/internal/model"
 )
 
 type fakeStatuses []gateway.Status
@@ -230,5 +234,118 @@ func TestEachWatchedGatewayHasAStrip(t *testing.T) {
 	}
 	if lossy != 1 {
 		t.Errorf("lte, judged a minute at a time, drew %d lossy cells, want 1", lossy)
+	}
+}
+
+func TestGatewaySuggestMonitorEndpoint(t *testing.T) {
+	t.Parallel()
+	cfg := starter()
+	cfg.Interfaces = append(cfg.Interfaces,
+		model.Interface{
+			Name: "wg0", Zone: "wan", Enabled: true,
+			IPv4: model.IPv4{Mode: model.AddrStatic, Address: "10.66.0.2/32"},
+			IPv6: model.IPv6{Mode: model.AddrNone},
+			WireGuard: &model.WireGuard{
+				PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+				Peers: []model.WireGuardPeer{{
+					Name:       "p",
+					Enabled:    true,
+					PublicKey:  "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+					AllowedIPs: []string{"0.0.0.0/0"},
+				}},
+			},
+		},
+		model.Interface{
+			Name: model.TailscaleDevice, Zone: "wan", Enabled: true,
+			IPv4:      model.IPv4{Mode: model.AddrNone},
+			IPv6:      model.IPv6{Mode: model.AddrNone},
+			Tailscale: &model.Tailscale{Port: 41641},
+		},
+	)
+	cfg.Services.DNS.Upstreams = []string{"9.9.9.9", "2620:fe::fe"}
+
+	var gotOpts gateway.SuggestOptions
+	var fakeErr error
+	srv, _ := filesServer(t, cfg, func(d *Deps) {
+		d.SuggestMonitor = func(_ context.Context, opts gateway.SuggestOptions) (*gateway.MonitorSuggestion, error) {
+			gotOpts = opts
+			if fakeErr != nil {
+				return nil, fakeErr
+			}
+			if opts.Interface == "no-such-iface99" {
+				return nil, fmt.Errorf("interface %s: link not found", opts.Interface)
+			}
+			return &gateway.MonitorSuggestion{
+				Interface: opts.Interface,
+				Family:    opts.Family,
+				Target:    opts.Target,
+				Suggested: &gateway.SuggestedHop{Address: "192.168.10.1", TTL: 2, RTTMS: 0.4},
+				Hops:      []gateway.TraceHop{{TTL: 2, Address: "192.168.10.1", TraceRTTMS: 0.5, EchoOK: true, RTTMS: 0.4}},
+				Note:      "Provider router at hop 2; it may rate-limit ping or change over time.",
+			}, nil
+		}
+	})
+
+	// Happy path uses DNS upstream default target.
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/gateways/suggest-monitor", suggestMonitorRequest{
+		Interface: "eth0", Address: "172.16.0.1",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("happy path: %d %s", resp.StatusCode, raw)
+	}
+	var sug gateway.MonitorSuggestion
+	if err := json.Unmarshal(raw, &sug); err != nil {
+		t.Fatal(err)
+	}
+	if sug.Suggested == nil || sug.Suggested.Address != "192.168.10.1" || gotOpts.Target != "9.9.9.9" || gotOpts.Family != gateway.FamilyIPv4 {
+		t.Errorf("got suggestion=%+v opts=%+v", sug, gotOpts)
+	}
+
+	// Addressed gateway on a WireGuard interface is not a tunnel gateway (matches UI).
+	resp, raw = do(t, srv, http.MethodPost, "/api/v1/gateways/suggest-monitor", suggestMonitorRequest{
+		Interface: "wg0", Address: "10.66.0.1",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("addressed wg0 gateway: %d %s, want 200", resp.StatusCode, raw)
+	}
+
+	// Bad requests: missing/lo/unknown interface, tunnel without address, Tailscale, bad targets, family mismatch.
+	bad := []suggestMonitorRequest{
+		{Interface: ""},
+		{Interface: "lo"},
+		{Interface: "no-such-iface99"},
+		{Interface: "wg0"},
+		{Interface: model.TailscaleDevice},
+		{Interface: model.TailscaleDevice, Address: "100.64.0.1"},
+		{Interface: "eth0", Target: "127.0.0.1"},
+		{Interface: "eth0", Family: gateway.FamilyIPv6, Target: "fe80::1%eth0"},
+		{Interface: "eth0", Family: gateway.FamilyIPv6, Target: "::ffff:9.9.9.9"},
+		{Interface: "eth0", Address: "172.16.0.1", Family: gateway.FamilyIPv6},
+	}
+	for _, req := range bad {
+		resp, raw = do(t, srv, http.MethodPost, "/api/v1/gateways/suggest-monitor", req)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("bad request %+v: %d %s, want 400", req, resp.StatusCode, raw)
+		}
+	}
+
+	// EPERM maps to 503 via diagError.
+	fakeErr = errors.New("icmp socket: socket: operation not permitted")
+	resp, raw = do(t, srv, http.MethodPost, "/api/v1/gateways/suggest-monitor", suggestMonitorRequest{Interface: "eth0"})
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("EPERM: %d %s, want 503", resp.StatusCode, raw)
+	}
+
+	// Rate limit (6 per minute; 4 calls already counted above: happy path, wg0, no-such-iface99, EPERM).
+	fakeErr = nil
+	for range 2 {
+		resp, raw = do(t, srv, http.MethodPost, "/api/v1/gateways/suggest-monitor", suggestMonitorRequest{Interface: "eth0"})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("within limit: %d %s", resp.StatusCode, raw)
+		}
+	}
+	resp, raw = do(t, srv, http.MethodPost, "/api/v1/gateways/suggest-monitor", suggestMonitorRequest{Interface: "eth0"})
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("7th call: %d %s, want 429", resp.StatusCode, raw)
 	}
 }

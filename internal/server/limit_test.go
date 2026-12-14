@@ -31,12 +31,13 @@ func waitOf(t *testing.T, err error) time.Duration {
 func TestLimitsMatchThePlan(t *testing.T) {
 	t.Parallel()
 	want := map[string][]window{
-		"ask":          {{6, time.Minute}, {60, time.Hour}},
-		"preview":      {{30, time.Minute}},
-		"refresh":      {{30, time.Hour}},
-		"report":       {{6, time.Minute}, {30, time.Hour}},
-		"report-build": {{10, time.Minute}},
-		"test":         {{6, time.Minute}},
+		"ask":             {{6, time.Minute}, {60, time.Hour}},
+		"gateway-suggest": {{6, time.Minute}},
+		"preview":         {{30, time.Minute}},
+		"refresh":         {{30, time.Hour}},
+		"report":          {{6, time.Minute}, {30, time.Hour}},
+		"report-build":    {{10, time.Minute}},
+		"test":            {{6, time.Minute}},
 	}
 	if len(aiLimits) != len(want) {
 		t.Fatalf("limits = %v", aiLimits)
@@ -107,7 +108,7 @@ func TestLimiterHourWindow(t *testing.T) {
 
 func TestLimiterBuckets(t *testing.T) {
 	t.Parallel()
-	for name, n := range map[string]int{"preview": 30, "refresh": 30, "test": 6, "report": 6, "report-build": 10} {
+	for name, n := range map[string]int{"gateway-suggest": 6, "preview": 30, "refresh": 30, "test": 6, "report": 6, "report-build": 10} {
 		l, _ := newClock()
 		for i := range n {
 			if err := l.take(name, "user:a"); err != nil {

@@ -65,4 +65,6 @@ var coreAPITypes = []reflect.Type{
 	reflect.TypeFor[discoverylog.Event](),
 	reflect.TypeFor[discoveryAnnouncementsReply](),
 	reflect.TypeFor[wakeRequest](),
+	reflect.TypeFor[suggestMonitorRequest](),
+	reflect.TypeFor[gateway.MonitorSuggestion](),
 }

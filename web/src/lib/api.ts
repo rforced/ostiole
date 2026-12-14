@@ -103,6 +103,7 @@ import type {
   Mapping,
   MfaResponse,
   ModemStatus,
+  MonitorSuggestion,
   Neighbour,
   Notifications,
   NotifyStatus,
@@ -157,6 +158,7 @@ import type {
   StatesResult,
   Stats,
   StatusReply,
+  SuggestMonitorRequest,
   SystemNAT,
   SystemRule,
   SysupdateStatus,
@@ -339,6 +341,7 @@ export type {
   SessionResponse,
   SessionRow,
   StatusReply,
+  SuggestMonitorRequest,
   SystemNAT,
   SystemRule,
   Token,
@@ -621,6 +624,9 @@ export const api = {
     /** Forgets every gateway's latency and loss; the events stay. */
     clear: () => request<ClearedReply>('DELETE', '/gateways/history'),
     clearEvents: () => request<ClearedReply>('DELETE', '/gateways/events'),
+    /** Probes nearby router hops on demand to suggest a monitor address. */
+    suggestMonitor: (body: SuggestMonitorRequest) =>
+      post<MonitorSuggestion>('/gateways/suggest-monitor', body),
   },
   policy: () => get<PolicyTarget[]>('/policy'),
   policyReplies: () => get<Reply[]>('/policy/replies'),

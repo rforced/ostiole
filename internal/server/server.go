@@ -108,6 +108,9 @@ type Deps struct {
 	// Journal reads the system journal; nil runs journalctl, which is
 	// what a router does and a test does not.
 	Journal func(context.Context, diag.JournalOptions) ([]diag.JournalEntry, error)
+	// SuggestMonitor probes nearby router hops on demand; nil calls
+	// gateway.SuggestMonitor.
+	SuggestMonitor func(context.Context, gateway.SuggestOptions) (*gateway.MonitorSuggestion, error)
 	// Wake sends a Wake on LAN packet; nil sends one for real.
 	Wake func(iface string, mac net.HardwareAddr) error
 	// Certs manages the certificate the UI serves; nil hides the
@@ -254,6 +257,7 @@ func build(d Deps) (http.Handler, *api) {
 		ntp:             d.NTP,
 		chrony:          d.Chrony,
 		journal:         d.Journal,
+		suggestMonitor:  d.SuggestMonitor,
 		wake:            d.Wake,
 		certs:           d.Certs,
 		certStore:       d.CertStore,

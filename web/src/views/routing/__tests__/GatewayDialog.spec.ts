@@ -3,7 +3,8 @@ import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
-import type { Config, Gateway, TailscaleStatus } from '@/lib/types.gen'
+import type { Config, Gateway, GatewayStatus, TailscaleStatus } from '@/lib/types.gen'
+import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import type { DeepPartial } from '@/test/fixtures'
 import { configOf, must } from '@/test/fixtures'
@@ -18,7 +19,11 @@ const stubs = {
   },
 }
 
-function open(gateway: Gateway | null = null, more: DeepPartial<Config> = {}) {
+function open(
+  gateway: Gateway | null = null,
+  more: DeepPartial<Config> = {},
+  status: GatewayStatus | null = null,
+) {
   const config = useConfigStore()
   config.replaceDraft(
     configOf({
@@ -67,7 +72,7 @@ function open(gateway: Gateway | null = null, more: DeepPartial<Config> = {}) {
     }),
   )
   const wrapper = mount(GatewayDialog, {
-    props: { open: true, gateway: gateway ? config.gateways[0] : null },
+    props: { open: true, gateway: gateway ? config.gateways[0] : null, status },
     global: { stubs },
   })
   return { wrapper, config }
@@ -319,6 +324,117 @@ describe('GatewayDialog', () => {
       exitNode: '100.64.0.9',
     })
   })
+
+  it('finds a nearby hop for the never-answered family on a dual-stack gateway', async () => {
+    const spy = vi.spyOn(api.gatewayHistory, 'suggestMonitor').mockResolvedValue({
+      interface: 'eth0',
+      family: 'IPv6',
+      target: '2620:fe::fe',
+      suggested: { address: '2001:db8:2::2', ttl: 2, rttMs: 0.7 },
+      hops: [{ ttl: 2, address: '2001:db8:2::2', traceRttMs: 0.8, echoOk: true, rttMs: 0.7 }],
+      note: 'Provider router at hop 2; it may rate-limit ping or change over time.',
+    })
+    const status: GatewayStatus = {
+      name: 'wan',
+      interface: 'eth0',
+      priority: 0,
+      metric: 100,
+      online: true,
+      unknown: false,
+      active: true,
+      latencyMs: 1.2,
+      lossPercent: 0,
+      span: 300,
+      families: [
+        {
+          family: 'IPv4',
+          address: '192.0.2.1',
+          online: true,
+          unknown: false,
+          latencyMs: 1.2,
+          lossPercent: 0,
+        },
+        {
+          family: 'IPv6',
+          address: 'fe80::1',
+          online: false,
+          unknown: false,
+          neverAnswered: true,
+          latencyMs: 0,
+          lossPercent: 100,
+        },
+      ],
+    }
+
+    const { wrapper } = open({ name: 'wan', enabled: true, interface: 'eth0' }, {}, status)
+    await flushPromises()
+    const findBtn = must(
+      wrapper.findAll('button').find((b) => b.text().includes('Find a nearby hop')),
+    )
+    await findBtn.trigger('click')
+    await flushPromises()
+
+    expect(spy).toHaveBeenCalledWith({ interface: 'eth0', address: undefined, family: 'IPv6' })
+    expect(wrapper.text()).toContain('Hop 2: 2001:db8:2::2 (0.7 ms).')
+    expect(wrapper.text()).toContain('A monitor address probes only its own address family.')
+    expect(wrapper.find<HTMLInputElement>('#gw-monitor').element.value).toBe('')
+
+    const useBtn = must(wrapper.findAll('button').find((b) => b.text() === 'Use 2001:db8:2::2'))
+    await useBtn.trigger('click')
+    expect(wrapper.find<HTMLInputElement>('#gw-monitor').element.value).toBe('2001:db8:2::2')
+  })
+
+  it('shows the note when no nearby hop answers ping', async () => {
+    vi.spyOn(api.gatewayHistory, 'suggestMonitor').mockResolvedValue({
+      interface: 'eth0',
+      family: 'IPv4',
+      target: '192.0.2.1',
+      hops: [],
+      note: 'No hop replied within 4 hops; the provider may filter probes to 192.0.2.1.',
+    })
+    const { wrapper } = open({ name: 'wan', enabled: true, interface: 'eth0' })
+    await flushPromises()
+    const findBtn = must(
+      wrapper.findAll('button').find((b) => b.text().includes('Find a nearby hop')),
+    )
+    await findBtn.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('No hop replied within 4 hops')
+    expect(wrapper.findAll('button').some((b) => b.text().startsWith('Use '))).toBe(false)
+  })
+
+  it('hides Find a nearby hop for tunnel, Tailscale, and viewer roles', async () => {
+    vi.spyOn(api.tailscale, 'status').mockResolvedValue({
+      setUp: false,
+      running: false,
+      package: { state: 'absent', origin: 'tailscale', applied: false },
+      viaTailnet: false,
+      ips: [],
+      health: [],
+      peers: [],
+    })
+    const { wrapper } = open()
+    await wrapper.find('#gw-if').setValue('wg1')
+    expect(wrapper.text()).not.toContain('Find a nearby hop')
+
+    await wrapper.find('#gw-if').setValue('tailscale0')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Find a nearby hop')
+
+    const auth = useAuthStore()
+    auth.user = {
+      username: 'look',
+      role: 'viewer',
+      created: '',
+      lastSeen: '',
+      expires: '',
+      mfa: false,
+      address: '127.0.0.1',
+    }
+    await wrapper.find('#gw-if').setValue('eth0')
+    expect(wrapper.text()).not.toContain('Find a nearby hop')
+  })
 })
 
 describe('GatewayDialog round trip', () => {
@@ -331,6 +447,31 @@ describe('GatewayDialog round trip', () => {
     await flushPromises()
     await wrapper.get('form').trigger('submit')
     expect(config.dirty).toBe(false)
+  })
+
+  it('leaves an untouched save alone after finding a nearby hop without clicking Use', async () => {
+    vi.spyOn(api.gatewayHistory, 'suggestMonitor').mockResolvedValue({
+      interface: 'eth0',
+      family: 'IPv4',
+      target: '9.9.9.9',
+      suggested: { address: '192.168.10.1', ttl: 2, rttMs: 0.4 },
+      hops: [{ ttl: 2, address: '192.168.10.1', traceRttMs: 0.5, echoOk: true, rttMs: 0.4 }],
+      note: 'Provider router at hop 2; it may rate-limit ping or change over time.',
+    })
+    const { wrapper, config } = open({ name: 'wan', enabled: true, interface: 'eth0' })
+    config.saved = JSON.parse(JSON.stringify(config.draft)) as typeof config.draft
+    await flushPromises()
+
+    const findBtn = must(
+      wrapper.findAll('button').find((b) => b.text().includes('Find a nearby hop')),
+    )
+    await findBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Hop 2: 192.168.10.1 (0.4 ms).')
+
+    await wrapper.get('form').trigger('submit')
+    expect(config.dirty).toBe(false)
+    expect(must(config.gateways[0]).monitor).toBeUndefined()
   })
 
   it('reopens an exit-node gateway and leaves an untouched save alone', async () => {

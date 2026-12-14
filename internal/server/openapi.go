@@ -200,6 +200,8 @@ var routeDocs = map[string]routeDoc{
 	"GET /api/v1/diagnostics/states":       {summary: "The connections the kernel is tracking.", role: auth.RoleViewer},
 	"GET /api/v1/diagnostics/neighbours":   {summary: "The ARP and NDP tables.", role: auth.RoleViewer},
 
+	"POST /api/v1/gateways/suggest-monitor": {summary: "Send bounded TTL 2 to 4 ICMP probes out of an interface to find a nearby router hop that answers ping.", role: auth.RoleOperator},
+
 	"GET /api/v1/diagnostics/drives":                     {summary: "Every drive in this router: identity, health, temperature, wear, attributes and logs.", role: auth.RoleViewer},
 	"GET /api/v1/diagnostics/drives/{name}":              {summary: "What one drive says about itself.", role: auth.RoleViewer},
 	"GET /api/v1/diagnostics/drives/{name}/report":       {summary: "One drive's full SMART report as text, serial number included.", role: auth.RoleViewer},

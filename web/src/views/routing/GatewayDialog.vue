@@ -2,14 +2,17 @@
 import { computed, ref, watch } from 'vue'
 import type { PropType } from 'vue'
 
+import ActionButton from '@/components/ActionButton.vue'
 import AppDialog from '@/components/AppDialog.vue'
 import ErrorLine from '@/components/ErrorLine.vue'
 import FormField from '@/components/FormField.vue'
 import ToggleRow from '@/components/ToggleRow.vue'
 import { api } from '@/lib/api'
+import { errorMessage, useAsync } from '@/lib/async'
 import { interfaceLabel, isTunnel } from '@/lib/interfaces'
 import { nameProblem } from '@/lib/names'
-import type { Gateway, TailscalePeer } from '@/lib/types.gen'
+import type { Gateway, GatewayStatus, MonitorSuggestion, TailscalePeer } from '@/lib/types.gen'
+import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 
 interface GatewayForm {
@@ -30,9 +33,11 @@ interface GatewayForm {
 
 const props = defineProps({
   gateway: { type: Object as PropType<Gateway | null>, default: null },
+  status: { type: Object as PropType<GatewayStatus | null>, default: null },
 })
 const open = defineModel('open', { type: Boolean, default: false })
 
+const auth = useAuthStore()
 const config = useConfigStore()
 const form = ref<GatewayForm>(blank())
 const exitNodePeers = ref<TailscalePeer[]>([])
@@ -150,6 +155,46 @@ const upstream = computed(() => {
     }) ?? ''
   )
 })
+
+const suggestion = ref<MonitorSuggestion | null>(null)
+const suggestError = ref('')
+let suggestSeq = 0
+
+const suggestJob = useAsync(async () => {
+  const seq = ++suggestSeq
+  suggestError.value = ''
+  const address = form.value.address.trim()
+  let family: string | undefined
+  if (address) {
+    family = address.includes(':') ? 'IPv6' : 'IPv4'
+  } else if (form.value.interface === props.gateway?.interface) {
+    const never = props.status?.families?.filter((f) => f.neverAnswered) ?? []
+    family = (never.find((f) => f.address) ?? never[0])?.family
+  }
+  try {
+    const res = await api.gatewayHistory.suggestMonitor({
+      interface: form.value.interface,
+      address: address || undefined,
+      family,
+    })
+    if (seq === suggestSeq) {
+      suggestion.value = res
+    }
+  } catch (e) {
+    if (seq === suggestSeq) {
+      suggestError.value = errorMessage(e)
+    }
+  }
+})
+
+watch(
+  () => [open.value, form.value.interface, form.value.address],
+  () => {
+    suggestSeq++
+    suggestion.value = null
+    suggestError.value = ''
+  },
+)
 
 function save() {
   const f = form.value
@@ -288,6 +333,42 @@ function save() {
           >
             Use {{ upstream }}, the DNS upstream
           </button>
+          <div
+            v-if="!tunnelGateway && !auth.readOnly && form.interface"
+            class="mt-1.5 space-y-1 text-sm"
+          >
+            <ActionButton
+              kind="link"
+              label="Find a nearby hop"
+              busy-label="Probing…"
+              :busy="suggestJob.busy.value"
+              @click="suggestJob.run()"
+            />
+            <p v-if="!suggestion && !suggestError" class="text-ink-muted">
+              Sends TTL 2 to 4 ICMP probes on this interface.
+            </p>
+            <ErrorLine v-if="suggestError">{{ suggestError }}</ErrorLine>
+            <template v-else-if="suggestion">
+              <template v-if="suggestion.suggested">
+                <p class="text-ink-muted">
+                  Hop {{ suggestion.suggested.ttl }}:
+                  <span class="font-mono">{{ suggestion.suggested.address }}</span>
+                  ({{ suggestion.suggested.rttMs.toFixed(1) }} ms). {{ suggestion.note }}
+                </p>
+                <div>
+                  <button
+                    type="button"
+                    class="link text-sm"
+                    @click="form.monitor = suggestion.suggested.address"
+                  >
+                    Use {{ suggestion.suggested.address }}
+                  </button>
+                </div>
+                <p class="text-ink-muted">A monitor address probes only its own address family.</p>
+              </template>
+              <p v-else class="text-ink-muted">{{ suggestion.note }}</p>
+            </template>
+          </div>
         </FormField>
         <FormField
           v-if="!tunnelGateway"

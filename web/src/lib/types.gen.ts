@@ -1833,6 +1833,37 @@ export interface WakeRequest {
   mac: string
 }
 
+export interface SuggestMonitorRequest {
+  interface: string
+  address?: string
+  family?: string
+  target?: string
+}
+
+export interface MonitorSuggestion {
+  interface: string
+  family: string
+  target: string
+  suggested?: SuggestedHop
+  hops: TraceHop[] | null
+  note: string
+}
+
+export interface SuggestedHop {
+  address: string
+  ttl: number
+  rttMs: number
+}
+
+export interface TraceHop {
+  ttl: number
+  address: string
+  traceRttMs: number
+  echoOk: boolean
+  rttMs: number
+  skipReason?: string
+}
+
 export interface ConfigRisksReply {
   risks: Risk[] | null
 }

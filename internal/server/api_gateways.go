@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ func (a *api) registerGateways(mux *router) {
 	mux.HandleFunc("GET /api/v1/gateways/strips", a.readNoEngine(a.gatewayStrips))
 	mux.HandleFunc("GET /api/v1/gateways/events", a.readNoEngine(a.gatewayEvents))
 	mux.HandleFunc("GET /api/v1/gateways/events/stream", a.readNoEngine(a.gatewayEventStream))
+	mux.HandleFunc("POST /api/v1/gateways/suggest-monitor", a.write(a.gatewaySuggestMonitor))
 	mux.HandleFunc("DELETE /api/v1/gateways/history", a.admin(a.clearOne(gateway.HistoryFileName)))
 	mux.HandleFunc("DELETE /api/v1/gateways/events", a.admin(a.clearOne(gateway.EventsFileName)))
 }
@@ -166,4 +168,93 @@ func (a *api) gatewayEventStream(w http.ResponseWriter, r *http.Request) error {
 	ch, cancel := a.gatewayHistory.Events.Subscribe(64)
 	defer cancel()
 	return streamEvents(a, w, r, ch, func(e gateway.Event) any { return e }, nil)
+}
+
+type suggestMonitorRequest struct {
+	Interface string `json:"interface"`
+	Address   string `json:"address,omitempty"`
+	Family    string `json:"family,omitempty"`
+	Target    string `json:"target,omitempty"`
+}
+
+func (a *api) gatewaySuggestMonitor(w http.ResponseWriter, r *http.Request) error {
+	var req suggestMonitorRequest
+	if err := decodeJSON(r, &req); err != nil {
+		return err
+	}
+	iface := strings.TrimSpace(req.Interface)
+	if iface == "" || iface == "lo" {
+		return &badRequest{errors.New("interface is required")}
+	}
+	var cfg *model.Config
+	if a.engine != nil {
+		cfg = a.engine.Effective()
+	}
+	addr := strings.TrimSpace(req.Address)
+	var addrIP netip.Addr
+	if addr != "" {
+		parsed, err := netip.ParseAddr(addr)
+		if err != nil || parsed.Zone() != "" || parsed.Is4In6() {
+			return &badRequest{fmt.Errorf("invalid gateway address %q", req.Address)}
+		}
+		addrIP = parsed
+	}
+	if cfg != nil {
+		if cfg.TunnelGateway(model.Gateway{Interface: iface, Address: addr}) {
+			return &badRequest{errors.New("monitor address suggestion is not available for tunnel gateways")}
+		}
+		if in, ok := cfg.Interface(iface); ok && in.Tailscale != nil {
+			return &badRequest{errors.New("monitor address suggestion is not available for Tailscale gateways")}
+		}
+	}
+	family := strings.TrimSpace(req.Family)
+	switch family {
+	case "", gateway.FamilyIPv4, gateway.FamilyIPv6:
+	default:
+		return &badRequest{fmt.Errorf("invalid family %q", req.Family)}
+	}
+	if addrIP.IsValid() {
+		addrFam := gateway.FamilyIPv4
+		if addrIP.Is6() {
+			addrFam = gateway.FamilyIPv6
+		}
+		if family != "" && family != addrFam {
+			return &badRequest{errors.New("family does not match gateway address")}
+		}
+		family = addrFam
+	}
+	if family == "" {
+		family = gateway.FamilyIPv4
+		if cfg != nil {
+			if in, ok := cfg.Interface(iface); ok && in.IPv4.Mode == model.AddrNone && in.IPv6.Mode != model.AddrNone {
+				family = gateway.FamilyIPv6
+			}
+		}
+	}
+	target := strings.TrimSpace(req.Target)
+	if target == "" {
+		target = gateway.DefaultSuggestTarget(cfg, family)
+	} else if err := gateway.ValidateSuggestTarget(target, family); err != nil {
+		return &badRequest{err}
+	}
+	if err := a.limits.take("gateway-suggest", a.limiterKey(r)); err != nil {
+		return err
+	}
+	ctx, cancel := contextWithTimeout(r, 10*time.Second)
+	defer cancel()
+	fn := a.suggestMonitor
+	if fn == nil {
+		fn = gateway.SuggestMonitor
+	}
+	res, err := fn(ctx, gateway.SuggestOptions{
+		Interface:      iface,
+		GatewayAddress: addr,
+		Family:         family,
+		Target:         target,
+	})
+	if err != nil {
+		return diagError(err)
+	}
+	writeJSON(w, http.StatusOK, res)
+	return nil
 }

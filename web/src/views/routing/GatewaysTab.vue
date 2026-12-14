@@ -37,6 +37,9 @@ const auth = useAuthStore()
 const config = useConfigStore()
 const gwOpen = ref(false)
 const gwEditing = ref<Gateway | null>(null)
+const editingStatus = computed(() =>
+  gwEditing.value ? (props.live.find((l) => l.name === gwEditing.value?.name) ?? null) : null,
+)
 const groupOpen = ref(false)
 const groupEditing = ref<GatewayGroup | null>(null)
 const historyOpen = ref(false)
@@ -420,7 +423,7 @@ function tierSummary(group: GatewayGroup) {
       </p>
     </SectionCard>
 
-    <GatewayDialog v-model:open="gwOpen" :gateway="gwEditing" />
+    <GatewayDialog v-model:open="gwOpen" :gateway="gwEditing" :status="editingStatus" />
     <GatewayHistoryDialog v-model:open="historyOpen" :gateway="historyOf" />
     <GatewayGroupDialog v-model:open="groupOpen" :group="groupEditing" />
   </div>
