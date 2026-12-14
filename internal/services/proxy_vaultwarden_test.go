@@ -286,9 +286,9 @@ func events(out *lockedBuffer) string {
 
 // vwIconSites are sites a vault's logins are for, whose icons the clients
 // ask for by name. Some names begin with a command's, who or dnf say, which
-// CRS 4.30 takes for a command in the path.
+// CRS 4.30 and 4.31 take for a command in the path.
 var vwIconSites = []string{"vault.example.com", "who.example.com", "whoville.example.org", "dnf.example.net",
-	"top.example.com", "sh.example.org", "login.example.co.uk", "xn--bcher-kva.example"}
+	"top.example.com", "sh.example.org", "ansible.example.net", "login.example.co.uk", "xn--bcher-kva.example"}
 
 // What Vaultwarden's clients send passes at every paranoia level with the
 // set loaded, where at paranoia 4 without it every save is refused.
