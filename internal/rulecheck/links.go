@@ -122,11 +122,12 @@ const (
 // link that is switched off brings in nothing. Each way down to a link with a
 // different tag stack is its own arrival, and one that ends in a loop is not.
 //
-// A VLAN arrives on the link under it with its tag. A door covers another on
-// the same link when one tag stack is a prefix of the other (covers), so a
-// switch of an uplink to or from a VLAN, or from a VLAN to one nested in it,
-// stays quiet; a sibling VLAN at any depth is new. An untagged door added to a
-// link whose VLAN had one reads as that door, and is accepted.
+// A VLAN arrives on the link under it with its tag. A VLAN-filtering bridge
+// carries only the default untagged PVID, so tagged arrivals stop there. A door
+// covers another on the same link when one tag stack is a prefix of the other
+// (covers), so a switch of an uplink to or from a VLAN, or from a VLAN to one
+// nested in it, stays quiet; a sibling VLAN at any depth is new. An untagged
+// door added to a link whose VLAN had one reads as that door, and is accepted.
 func (l links) arrivals(name string) []arrival {
 	var out []arrival
 	seen := map[arrival]bool{}
@@ -145,7 +146,11 @@ func (l links) arrivals(name string) []arrival {
 		seen[at] = true
 		onPath[name] = true
 		defer delete(onPath, name)
-		if in, _ := l.iface(name); in != nil && in.VLAN != nil {
+		in, _ := l.iface(name)
+		if in != nil && in.Bridge != nil && in.Bridge.VLANFiltering && tags != "" {
+			return
+		}
+		if in != nil && in.VLAN != nil {
 			tags = strings.TrimSuffix(strconv.Itoa(int(in.VLAN.ID))+"."+tags, ".")
 		}
 		ports := l.ports(name)

@@ -724,3 +724,77 @@ func TestOpeningAnOutsideBridgeMovedInsideIsOneRisk(t *testing.T) {
 		}
 	}
 }
+
+func TestOpeningTurningOffBridgeVLANFilteringOpensAVLANOnIt(t *testing.T) {
+	t.Parallel()
+	saved := wizardSaved()
+	portless(saved)
+	br := bridgeOf("brw", "", "eth0")
+	br.Bridge.VLANFiltering = true
+	saved.Interfaces = append(saved.Interfaces, br, vlanTagged("brw.7", "wan", "brw", 7))
+
+	if got := newLinks(saved).arrivals("brw.7"); len(got) != 0 {
+		t.Errorf("VLAN on a VLAN-filtering bridge has arrivals %v, want none", got)
+	}
+	draft := draftOf(t, saved, func(c *model.Config) {
+		in, _ := c.Interface("brw")
+		in.Bridge.VLANFiltering = false
+	})
+	wantZoneOpened(t, "turning off VLANFiltering on a bridge under a wan VLAN", DraftRisks(saved, draft), "wan", true)
+	wantNothing(t, "turning on VLANFiltering on a bridge under a wan VLAN", DraftRisks(draft, saved))
+}
+
+func TestOpeningVLANFilteringBridgeStillPassesUntaggedAndMemberVLAN(t *testing.T) {
+	t.Parallel()
+	untagged := wizardSaved()
+	portless(untagged)
+	br := bridgeOf("brw", "wan", "eth0")
+	br.Bridge.VLANFiltering = true
+	untagged.Interfaces = append(untagged.Interfaces, br)
+	if got := newLinks(untagged).arrivals("brw"); !slices.Equal(got, []arrival{{"eth0", ""}}) {
+		t.Errorf("untagged arrivals on a filtering bridge = %v, want eth0", got)
+	}
+	wantNothing(t, "turning off VLANFiltering on a bridge that is already in wan", DraftRisks(untagged, draftOf(t, untagged, func(c *model.Config) {
+		in, _ := c.Interface("brw")
+		in.Bridge.VLANFiltering = false
+	})))
+
+	both := draftOf(t, untagged, func(c *model.Config) {
+		c.Interfaces = append(c.Interfaces, vlanTagged("brw.7", "wan", "brw", 7))
+	})
+	wantNothing(t, "turning off VLANFiltering when the bridge itself is also in wan", DraftRisks(both, draftOf(t, both, func(c *model.Config) {
+		in, _ := c.Interface("brw")
+		in.Bridge.VLANFiltering = false
+	})))
+
+	under := wizardSaved()
+	portless(under)
+	brUnder := bridgeOf("brw", "wan", "eth0.7")
+	brUnder.Bridge.VLANFiltering = true
+	under.Interfaces = append(under.Interfaces, vlanTagged("eth0.7", "", "eth0", 7), brUnder)
+	if got := newLinks(under).arrivals("brw"); !slices.Equal(got, []arrival{{"eth0", "7"}}) {
+		t.Errorf("filtering bridge over a VLAN port = %v, want eth0 tag 7", got)
+	}
+}
+
+func TestOpeningPPPoEOverVLANOnFilteringBridge(t *testing.T) {
+	t.Parallel()
+	saved := wizardSaved()
+	portless(saved)
+	br := bridgeOf("brw", "", "eth0")
+	br.Bridge.VLANFiltering = true
+	saved.Interfaces = append(saved.Interfaces,
+		br,
+		vlanTagged("brw.7", "", "brw", 7),
+		model.Interface{
+			Name: "ppp0", Zone: "wan", Enabled: true,
+			PPPoE: &model.PPPoE{Parent: "brw.7"},
+			IPv4:  model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone},
+		},
+	)
+	draft := draftOf(t, saved, func(c *model.Config) {
+		in, _ := c.Interface("brw")
+		in.Bridge.VLANFiltering = false
+	})
+	wantZoneOpened(t, "turning off VLANFiltering under PPPoE over VLAN", DraftRisks(saved, draft), "wan", true)
+}
