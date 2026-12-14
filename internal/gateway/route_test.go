@@ -467,3 +467,73 @@ func TestAGatewayWithNoLeaseLeavesItsIPv6RouteAlone(t *testing.T) {
 		t.Errorf("IPv6 metrics = %v, want the route left at 10", got)
 	}
 }
+
+func TestNeighbourAliveInNamespace(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	there := netnstest.NewNS(t)
+	noDAD(t)
+	netnstest.Do(t, there, func() { noDAD(t) })
+
+	if err := netlink.AddVeth("wan0", "peer0"); err != nil {
+		t.Fatalf("add veth: %v", err)
+	}
+	wan := netnstest.Link(t, "wan0")
+	peer := netnstest.Link(t, "peer0")
+	if err := netlink.SetLinkNamespace(peer.Index, int(there.Fd())); err != nil {
+		t.Fatalf("move peer0: %v", err)
+	}
+	if err := netlink.SetLinkUp(wan.Index); err != nil {
+		t.Fatal(err)
+	}
+	netnstest.AddAddr(t, wan.Index, netip.MustParsePrefix("192.0.2.2/24"))
+	netnstest.AddAddr(t, wan.Index, netip.MustParsePrefix("fe80::2/64"))
+	netnstest.Do(t, there, func() {
+		p := netnstest.Link(t, "peer0")
+		if err := netlink.SetLinkUp(p.Index); err != nil {
+			t.Fatal(err)
+		}
+		netnstest.AddAddr(t, p.Index, netip.MustParsePrefix("192.0.2.1/24"))
+		netnstest.AddAddr(t, p.Index, netip.MustParsePrefix("fe80::1/64"))
+	})
+
+	if _, err := NewICMPProber().Probe(context.Background(), "192.0.2.1", "wan0", 2*time.Second); err != nil {
+		t.Fatalf("probe live IPv4 peer: %v", err)
+	}
+	if !neighbourAlive("wan0", "192.0.2.1") {
+		t.Error("neighbourAlive = false for a live IPv4 peer, want true")
+	}
+	_, _ = NewICMPProber().Probe(context.Background(), "192.0.2.99", "wan0", 300*time.Millisecond)
+	if neighbourAlive("wan0", "192.0.2.99") {
+		t.Error("neighbourAlive = true for an unanswered IPv4 address, want false")
+	}
+
+	if _, err := NewICMPProber().Probe(context.Background(), "fe80::1", "wan0", 2*time.Second); err != nil {
+		t.Fatalf("probe live IPv6 peer: %v", err)
+	}
+	if !neighbourAlive("wan0", "fe80::1") {
+		t.Error("neighbourAlive = false for a live IPv6 link-local peer, want true")
+	}
+	_, _ = NewICMPProber().Probe(context.Background(), "fe80::99", "wan0", 300*time.Millisecond)
+	if neighbourAlive("wan0", "fe80::99") {
+		t.Error("neighbourAlive = true for an unanswered IPv6 link-local address, want false")
+	}
+}
+
+func writeProcSys(t *testing.T, path, val string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(val), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+// noDAD keeps duplicate address detection from holding IPv6 addresses
+// tentative on links whose peer is not up yet. It covers links created or
+// moved into the calling namespace afterwards.
+func noDAD(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"all", "default"} {
+		writeProcSys(t, "/proc/sys/net/ipv6/conf/"+key+"/accept_dad", "0")
+	}
+}

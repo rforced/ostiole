@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -96,6 +98,9 @@ type Status struct {
 	Online        bool `json:"online"`
 	Unknown       bool `json:"unknown"`
 	NeverAnswered bool `json:"neverAnswered,omitempty"`
+	// QuietNever is true when a sole unmonitored gateway has never answered
+	// its probes after timeouts while its next hop has a live neighbour entry.
+	QuietNever bool `json:"-"`
 	// Active marks the gateway currently carrying the default route.
 	Active bool `json:"active"`
 	// Tunnel is a tunnel gateway: it sends rule traffic into its tunnel
@@ -158,6 +163,7 @@ type leg struct {
 	latency   time.Duration
 	since     time.Time
 	lastError string
+	timedOut  bool
 }
 
 func (l *leg) record(rtt time.Duration, err error, now time.Time, failAfter, riseAfter int) {
@@ -210,6 +216,7 @@ type state struct {
 	online    bool
 	unknown   bool
 	never     bool
+	quiet     bool
 	since     time.Time
 	lastError string
 	// slow and lossy are the families over a threshold, by family.
@@ -334,6 +341,9 @@ type Monitor struct {
 	ProbeEvery time.Duration
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
+	// NeighbourAlive reports whether addr has a live ARP or NDP entry on
+	// iface. Nil reads the kernel neighbour table.
+	NeighbourAlive func(iface, addr string) bool
 
 	mu     sync.Mutex
 	states map[string]*state
@@ -355,6 +365,35 @@ func (m *Monitor) now() time.Time {
 		return m.Now()
 	}
 	return time.Now()
+}
+
+func (m *Monitor) isNeighbourAlive(iface, addr string) bool {
+	if m.NeighbourAlive != nil {
+		return m.NeighbourAlive(iface, addr)
+	}
+	return neighbourAlive(iface, addr)
+}
+
+// nonTunnelCountLocked counts watched non-tunnel gateways. The caller holds m.mu.
+func (m *Monitor) nonTunnelCountLocked() int {
+	n := 0
+	for _, s := range m.states {
+		if !s.tunnel {
+			n++
+		}
+	}
+	return n
+}
+
+func isProbeTimeout(err error) bool {
+	if err == nil || errors.Is(err, errNoAddress) || errors.Is(err, errAddressLost) {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	ne, ok := errors.AsType[net.Error](err)
+	return ok && ne.Timeout()
 }
 
 // interval is how often a gateway is probed.
@@ -816,6 +855,9 @@ func (m *Monitor) probe(ctx context.Context, st *state, timeout time.Duration, e
 			slices.SortStableFunc(st.legs, func(a, b *leg) int { return cmp.Compare(a.family, b.family) })
 		}
 		l.hop = r.hop
+		if r.err != nil {
+			l.timedOut = r.hop != "" && isProbeTimeout(r.err)
+		}
 		was, since := l.state(), l.since
 		l.record(r.rtt, r.err, now, gw.DownAfter(), gw.UpAfter())
 		if l.state() != was {
@@ -823,6 +865,7 @@ func (m *Monitor) probe(ctx context.Context, st *state, timeout time.Duration, e
 		}
 	}
 	prev, prevSince := st.current(), st.since
+	prevQuiet := st.quiet
 	verdict := st.verdict()
 	if verdict != prev {
 		st.set(verdict, now)
@@ -834,21 +877,76 @@ func (m *Monitor) probe(ctx context.Context, st *state, timeout time.Duration, e
 			break
 		}
 	}
+	soleUnmonitored := !st.tunnel && gw.Monitor == "" && m.nonTunnelCountLocked() == 1
+	type neverLeg struct {
+		family   string
+		hop      string
+		timedOut bool
+	}
+	needCheck := soleUnmonitored && (verdict == StateNever || slices.ContainsFunc(changes, func(c legChange) bool { return c.now == StateNever }))
+	var neverLegs []neverLeg
+	if needCheck {
+		for _, l := range st.legs {
+			if l.state() == StateNever {
+				neverLegs = append(neverLegs, neverLeg{family: l.family, hop: l.hop, timedOut: l.timedOut})
+			}
+		}
+	}
+	if !soleUnmonitored || verdict != StateNever {
+		st.quiet = false
+	}
 	legs := len(st.legs)
 	lastError := st.lastError
 	m.mu.Unlock()
+
+	quiet := false
+	var quietFamily map[string]bool
+	if needCheck && len(neverLegs) > 0 {
+		aliveCache := make(map[string]bool, len(neverLegs))
+		quietFamily = make(map[string]bool, len(neverLegs))
+		for _, nl := range neverLegs {
+			if nl.hop == "" || !nl.timedOut {
+				continue
+			}
+			alive, seen := aliveCache[nl.hop]
+			if !seen {
+				alive = m.isNeighbourAlive(gw.Interface, nl.hop)
+				aliveCache[nl.hop] = alive
+			}
+			if alive {
+				quietFamily[nl.family] = true
+			}
+		}
+		if verdict == StateNever {
+			quiet = len(quietFamily) == len(neverLegs)
+			m.mu.Lock()
+			st.quiet = quiet
+			m.mu.Unlock()
+		}
+	}
 
 	monitor := cmp.Or(gw.Monitor, results[0].addr)
 	took := now.Sub(prevSince).Round(time.Second)
 	switch {
 	case verdict == prev:
+		if verdict == StateNever && prevQuiet && !quiet {
+			msg := "gateway next hop stopped answering"
+			if !soleUnmonitored {
+				msg = "gateway has not answered"
+			}
+			m.Log.Warn(msg, "gateway", gw.Name, "monitor", monitor, "err", lastError)
+		}
 	case verdict == StateUp && prev == StateDown:
 		// Coming back is logged at the level going down was, so a journal
 		// that keeps only warnings still says when the gateway returned.
 		m.Log.Warn("gateway is up again", "gateway", gw.Name, "monitor", monitor, "down", took)
 		m.note(Event{Gateway: gw.Name, Kind: EventUp, For: int64(took / time.Second)})
 	case verdict == StateUp && prev == StateNever:
-		m.Log.Warn("gateway answered", "gateway", gw.Name, "monitor", monitor, "after", took)
+		if prevQuiet {
+			m.Log.Info("gateway answered", "gateway", gw.Name, "monitor", monitor, "after", took)
+		} else {
+			m.Log.Warn("gateway answered", "gateway", gw.Name, "monitor", monitor, "after", took)
+		}
 		m.note(Event{Gateway: gw.Name, Kind: EventAnswered, For: int64(took / time.Second)})
 	case verdict == StateUp:
 		m.Log.Info("gateway is up", "gateway", gw.Name, "monitor", monitor)
@@ -856,7 +954,11 @@ func (m *Monitor) probe(ctx context.Context, st *state, timeout time.Duration, e
 		m.Log.Warn("gateway is down", "gateway", gw.Name, "monitor", monitor, "err", lastError)
 		m.note(Event{Gateway: gw.Name, Kind: EventDown, Error: lastError})
 	case verdict == StateNever:
-		m.Log.Warn("gateway has not answered", "gateway", gw.Name, "monitor", monitor, "err", lastError)
+		if quiet {
+			m.Log.Info("gateway has not answered", "gateway", gw.Name, "monitor", monitor, "err", lastError)
+		} else {
+			m.Log.Warn("gateway has not answered", "gateway", gw.Name, "monitor", monitor, "err", lastError)
+		}
 		m.note(Event{Gateway: gw.Name, Kind: EventNever, Error: lastError})
 	}
 	if verdict != StateUp || prev == StateDown || prev == StateNever || legs < 2 {
@@ -869,7 +971,11 @@ func (m *Monitor) probe(ctx context.Context, st *state, timeout time.Duration, e
 			m.Log.Warn("gateway stopped answering in a family", "gateway", gw.Name, "family", c.family, "err", c.err)
 			m.note(Event{Gateway: gw.Name, Family: c.family, Kind: EventFamilyDown, Error: c.err})
 		case c.now == StateNever:
-			m.Log.Warn("gateway has not answered in a family", "gateway", gw.Name, "family", c.family, "err", c.err)
+			if quietFamily[c.family] {
+				m.Log.Info("gateway has not answered in a family", "gateway", gw.Name, "family", c.family, "err", c.err)
+			} else {
+				m.Log.Warn("gateway has not answered in a family", "gateway", gw.Name, "family", c.family, "err", c.err)
+			}
 			m.note(Event{Gateway: gw.Name, Family: c.family, Kind: EventFamilyNever, Error: c.err})
 		case c.now == StateUp && c.was != "":
 			m.Log.Warn("gateway answers in a family again", "gateway", gw.Name, "family", c.family, "after", after)
@@ -1151,6 +1257,7 @@ func (m *Monitor) status(st *state, _ bool) Status {
 		Online:        st.online,
 		Unknown:       st.unknown,
 		NeverAnswered: st.never,
+		QuietNever:    st.never && st.quiet && m.nonTunnelCountLocked() == 1,
 		Since:         st.since,
 		LastError:     st.lastError,
 		Tunnel:        st.tunnel,

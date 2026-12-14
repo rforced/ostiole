@@ -24,6 +24,7 @@ import (
 type fakeProber struct {
 	mu     sync.Mutex
 	fail   map[string]bool
+	err    map[string]error
 	probes int
 }
 
@@ -31,11 +32,16 @@ func (f *fakeProber) Probe(_ context.Context, address, _ string, _ time.Duration
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.probes++
+	if err := f.err[address]; err != nil {
+		return 0, err
+	}
 	if f.fail[address] {
-		return 0, errors.New("timeout")
+		return 0, errProbeTimeout{}
 	}
 	return 3 * time.Millisecond, nil
 }
+
+func noNeighbour(string, string) bool { return false }
 
 func (f *fakeProber) setFail(address string, down bool) {
 	f.mu.Lock()
@@ -151,6 +157,7 @@ func newTestMonitor(t *testing.T) (*Monitor, *fakeProber, *fakeRouter) {
 	p := &fakeProber{fail: map[string]bool{}}
 	r := &fakeRouter{resolveTo: map[string]string{}}
 	m := New(p, r, slog.New(slog.DiscardHandler))
+	m.NeighbourAlive = noNeighbour
 	m.Configure(&model.Config{Gateways: []model.Gateway{
 		{Name: "primary", Enabled: true, Interface: "eth0", Address: "203.0.113.1", Priority: 0},
 		{Name: "backup", Enabled: true, Interface: "eth1", Address: "198.51.100.1", Priority: 1},
@@ -230,6 +237,7 @@ func TestAGatewayComingBackIsLoggedAtTheLevelOfGoingDown(t *testing.T) {
 	p := &fakeProber{fail: map[string]bool{}}
 	m := New(p, &fakeRouter{resolveTo: map[string]string{}},
 		slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	m.NeighbourAlive = noNeighbour
 	m.Configure(&model.Config{Gateways: []model.Gateway{{Name: "primary", Enabled: true, Interface: "eth0", Address: "203.0.113.1"}}})
 	tick(m, RiseAfter)
 	p.setFail("203.0.113.1", true)
@@ -290,6 +298,7 @@ func TestMonitorLeavesASingleGatewayAlone(t *testing.T) {
 	p := &fakeProber{fail: map[string]bool{"203.0.113.1": true}}
 	r := &fakeRouter{resolveTo: map[string]string{}}
 	m := New(p, r, slog.New(slog.DiscardHandler))
+	m.NeighbourAlive = noNeighbour
 	m.Configure(&model.Config{Gateways: []model.Gateway{
 		{Name: "wan", Enabled: true, Interface: "eth0", Address: "203.0.113.1"},
 		{Name: "off", Enabled: false, Interface: "eth1", Address: "198.51.100.1"},
@@ -331,6 +340,7 @@ func TestMonitorResolvesDynamicGateways(t *testing.T) {
 	p := &fakeProber{fail: map[string]bool{}}
 	r := &fakeRouter{resolveTo: map[string]string{}}
 	m := New(p, r, slog.New(slog.DiscardHandler))
+	m.NeighbourAlive = noNeighbour
 	m.Configure(&model.Config{Gateways: []model.Gateway{{Name: "wan", Enabled: true, Interface: "eth0"}}})
 
 	// Without a next hop there is nothing to probe.
@@ -434,7 +444,7 @@ func TestTickKeepsShapingInPlace(t *testing.T) {
 	m := &Monitor{
 		Prober: &fakeProber{fail: map[string]bool{}}, Router: &fakeRouter{},
 		Log: slog.New(slog.DiscardHandler), Shaping: sh,
-		Source: func() *model.Config { return cfg },
+		Source: func() *model.Config { return cfg }, NeighbourAlive: noNeighbour,
 	}
 	m.Tick(context.Background())
 	if got := sh.seen(); len(got) != 1 || got[0] != "capped" {
@@ -514,7 +524,7 @@ func TestPolicyRoutingFollowsTheProbes(t *testing.T) {
 	m := &Monitor{
 		Prober: prober, Router: &fakeRouter{resolveTo: map[string]string{"lte": "198.51.100.1"}},
 		Log: slog.New(slog.DiscardHandler), Policy: pol,
-		Source: func() *model.Config { return cfg },
+		Source: func() *model.Config { return cfg }, NeighbourAlive: noNeighbour,
 	}
 
 	tick(m, 1)
@@ -566,7 +576,7 @@ func TestALineIsUpWhileAGatewayOnItAnswers(t *testing.T) {
 	pol := &fakePolicy{}
 	m := &Monitor{
 		Prober: prober, Router: &fakeRouter{}, Log: slog.New(slog.DiscardHandler), Policy: pol,
-		Source: func() *model.Config { return cfg },
+		Source: func() *model.Config { return cfg }, NeighbourAlive: noNeighbour,
 	}
 	up := func(iface string) bool {
 		t.Helper()
@@ -684,7 +694,7 @@ func TestATunnelGatewayIsProbedButNeverMovesTheDefaultRoute(t *testing.T) {
 	pol := &fakePolicy{}
 	m := &Monitor{
 		Prober: prober, Router: router, Log: slog.New(slog.DiscardHandler), Policy: pol,
-		Source: func() *model.Config { return cfg },
+		Source: func() *model.Config { return cfg }, NeighbourAlive: noNeighbour,
 	}
 
 	tick(m, RiseAfter)
@@ -737,7 +747,8 @@ func TestARemovedPolicyRouteIsPutBackWithoutWaitingForAProbe(t *testing.T) {
 	m := &Monitor{
 		Prober: prober, Router: &fakeRouter{resolveTo: map[string]string{}}, Log: slog.New(slog.DiscardHandler),
 		Policy: pol, Interval: time.Hour, Source: func() *model.Config { return cfg },
-		Removed: func(context.Context) (<-chan struct{}, error) { return removed, nil },
+		Removed:        func(context.Context) (<-chan struct{}, error) { return removed, nil },
+		NeighbourAlive: noNeighbour,
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -774,6 +785,7 @@ func TestProbesKeepToTheirScheduleOnALateTicker(t *testing.T) {
 	t.Parallel()
 	p := &fakeProber{fail: map[string]bool{}}
 	m := New(p, &fakeRouter{resolveTo: map[string]string{}}, slog.New(slog.DiscardHandler))
+	m.NeighbourAlive = noNeighbour
 	m.Configure(&model.Config{Gateways: []model.Gateway{
 		{Name: "wan", Enabled: true, Interface: "eth0", Address: "203.0.113.1", ProbeEverySeconds: 30},
 	}})
@@ -805,6 +817,7 @@ func TestALostAddressIsNotOneNotYetGiven(t *testing.T) {
 	r := &fakeRouter{resolveTo: map[string]string{"wan": "192.0.2.254"}}
 	m := New(&fakeProber{fail: map[string]bool{}}, r,
 		slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	m.NeighbourAlive = noNeighbour
 	m.Configure(&model.Config{Gateways: []model.Gateway{
 		{Name: "wan", Enabled: true, Interface: "eth0"},
 		{Name: "lte", Enabled: true, Interface: "eth1", Priority: 1},
@@ -925,8 +938,9 @@ func TestExitNodeGatewayResolvesSetsAndProbes(t *testing.T) {
 	exits := &fakeExitNodes{}
 	m := &Monitor{
 		Prober: prober, Router: router, Policy: pol, ExitNodes: exits,
-		Log:    slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})),
-		Source: func() *model.Config { return cfg },
+		Log:            slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})),
+		Source:         func() *model.Config { return cfg },
+		NeighbourAlive: noNeighbour,
 	}
 
 	// While tailscaled is not Running: Set is not called, probe has no
@@ -1034,9 +1048,10 @@ func TestTargetsParsePaddedAddresses(t *testing.T) {
 	}
 	m := &Monitor{
 		Prober: prober, Router: router, Policy: pol, History: hist,
-		Now:    func() time.Time { return clock },
-		Log:    slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})),
-		Source: func() *model.Config { return cfg },
+		Now:            func() time.Time { return clock },
+		Log:            slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})),
+		Source:         func() *model.Config { return cfg },
+		NeighbourAlive: noNeighbour,
 	}
 	tick(m, RiseAfter)
 

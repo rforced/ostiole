@@ -3,11 +3,16 @@ package gateway
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"sync"
 	"time"
 )
+
+type errProbeTimeout struct{}
+
+func (errProbeTimeout) Error() string   { return "timeout" }
+func (errProbeTimeout) Timeout() bool   { return true }
+func (errProbeTimeout) Temporary() bool { return true }
 
 // FakeProbes stands in for the prober and the router where the daemon
 // cannot probe, as in the browser tests: next hops and answers come from
@@ -54,11 +59,11 @@ func (f *FakeProbes) Probe(_ context.Context, address, _ string, timeout time.Du
 	n := f.sent[address]
 	f.mu.Unlock()
 	if a.Silent || n*a.Loss/100 > (n-1)*a.Loss/100 {
-		return 0, errors.New("timeout")
+		return 0, errProbeTimeout{}
 	}
 	rtt := time.Duration(a.MS * float64(time.Millisecond))
 	if rtt > timeout {
-		return 0, errors.New("timeout")
+		return 0, errProbeTimeout{}
 	}
 	return rtt, nil
 }

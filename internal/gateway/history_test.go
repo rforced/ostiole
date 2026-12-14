@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"maps"
 	"net/netip"
@@ -35,6 +36,7 @@ func watched(t *testing.T, p *fakeProber, r *fakeRouter, log *bytes.Buffer, gws 
 	t.Helper()
 	m := New(p, r, slog.New(slog.NewTextHandler(log, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	m.History = NewHistory()
+	m.NeighbourAlive = noNeighbour
 	m.Configure(&model.Config{Gateways: gws})
 	return m
 }
@@ -88,6 +90,7 @@ func TestAnAnswerInTheFilesCountsAfterAStart(t *testing.T) {
 	h.EndRestore(0)
 	p := &fakeProber{fail: map[string]bool{"203.0.113.1": true}}
 	m := New(p, &fakeRouter{resolveTo: map[string]string{}}, slog.New(slog.DiscardHandler))
+	m.NeighbourAlive = noNeighbour
 	m.History = h
 	m.Configure(&model.Config{Gateways: []model.Gateway{{Name: "wan", Enabled: true, Interface: "eth0", Address: "203.0.113.1"}}})
 	tick(m, FailAfter)
@@ -573,6 +576,7 @@ func TestTheWindowHoldsTenProbes(t *testing.T) {
 func TestAStatusSaysWhatItIsJudgedOver(t *testing.T) {
 	t.Parallel()
 	m := New(&fakeProber{fail: map[string]bool{}}, &fakeRouter{resolveTo: map[string]string{}}, slog.New(slog.DiscardHandler))
+	m.NeighbourAlive = noNeighbour
 	m.Configure(&model.Config{Gateways: []model.Gateway{
 		wan30, {Name: "lte", Enabled: true, Interface: "eth1", Address: "198.51.100.1", Priority: 1, ProbeEverySeconds: 10},
 	}})
@@ -839,6 +843,7 @@ func TestGatewaysAreProbedAsOftenAsTheySay(t *testing.T) {
 	t.Parallel()
 	p := &fakeProber{fail: map[string]bool{}}
 	m := New(p, &fakeRouter{resolveTo: map[string]string{}}, slog.New(slog.DiscardHandler))
+	m.NeighbourAlive = noNeighbour
 	clock := at(0, 0)
 	m.Now = func() time.Time { return clock }
 	cfg := &model.Config{Gateways: []model.Gateway{
@@ -920,5 +925,205 @@ func TestAGatewaySaysHowManyProbesDecideIt(t *testing.T) {
 	tick(m, 1)
 	if s := m.Statuses()[0]; !s.Online {
 		t.Errorf("wan after one answer: %+v, want up again", s)
+	}
+}
+
+func TestSoleUnmonitoredQuietNeverLogging(t *testing.T) {
+	t.Parallel()
+	var infoLog bytes.Buffer
+	p := &fakeProber{fail: map[string]bool{"203.0.113.1": true}}
+	r := &fakeRouter{resolveTo: map[string]string{}}
+	m := New(p, r, slog.New(slog.NewTextHandler(&infoLog, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	m.History = NewHistory()
+	m.NeighbourAlive = func(iface, addr string) bool { return iface == "eth0" && addr == "203.0.113.1" }
+	m.Configure(&model.Config{Gateways: []model.Gateway{
+		{Name: "wan", Enabled: true, Interface: "eth0", Address: "203.0.113.1"},
+	}})
+
+	tick(m, FailAfter)
+	s := m.Statuses()[0]
+	if !s.NeverAnswered || !s.QuietNever {
+		t.Fatalf("status = %+v, want quiet never-answered", s)
+	}
+	if got := infoLog.String(); !strings.Contains(got, `level=INFO`) || !strings.Contains(got, `msg="gateway has not answered"`) || strings.Contains(got, `level=WARN`) {
+		t.Errorf("initial quiet never journal:\n%s", got)
+	}
+
+	// Answering for the first time logs at Info (symmetric with entry) and does
+	// not emit a false next-hop warning on the first answer before RiseAfter.
+	infoLog.Reset()
+	p.setFail("203.0.113.1", false)
+	tick(m, RiseAfter)
+	if got := infoLog.String(); !strings.Contains(got, `level=INFO`) || !strings.Contains(got, `msg="gateway answered"`) || strings.Contains(got, `level=WARN`) {
+		t.Errorf("recovery journal:\n%s", got)
+	}
+
+	// Failing after answering once is StateDown and stays Warn.
+	infoLog.Reset()
+	p.setFail("203.0.113.1", true)
+	tick(m, FailAfter)
+	if s := m.Statuses()[0]; s.Online || s.NeverAnswered || s.QuietNever {
+		t.Fatalf("after answering once: %+v, want down", s)
+	}
+	if got := infoLog.String(); !strings.Contains(got, `level=WARN`) || !strings.Contains(got, `msg="gateway is down"`) {
+		t.Errorf("down journal:\n%s", got)
+	}
+}
+
+func TestQuietNeverWarnsOnceWhenNextHopDrops(t *testing.T) {
+	t.Parallel()
+	var log bytes.Buffer
+	alive := true
+	p := &fakeProber{fail: map[string]bool{"203.0.113.1": true}}
+	m := watched(t, p, &fakeRouter{resolveTo: map[string]string{}}, &log,
+		model.Gateway{Name: "wan", Enabled: true, Interface: "eth0", Address: "203.0.113.1"})
+	m.NeighbourAlive = func(string, string) bool { return alive }
+
+	tick(m, FailAfter)
+	if got := log.String(); got != "" {
+		t.Fatalf("unexpected warnings while neighbour alive:\n%s", got)
+	}
+	if !m.Statuses()[0].QuietNever {
+		t.Fatal("want QuietNever while neighbour alive")
+	}
+
+	alive = false
+	tick(m, 1)
+	if m.Statuses()[0].QuietNever {
+		t.Error("QuietNever stayed true after neighbour failed")
+	}
+	if got := log.String(); strings.Count(got, `msg="gateway next hop stopped answering"`) != 1 {
+		t.Fatalf("journal after neighbour drop:\n%s", got)
+	}
+
+	// Staying false does not repeat the warning; returning to true logs nothing.
+	tick(m, 1)
+	alive = true
+	tick(m, 1)
+	if got := log.String(); strings.Count(got, `msg="gateway next hop stopped answering"`) != 1 {
+		t.Errorf("repeated or unexpected warning:\n%s", got)
+	}
+	if !m.Statuses()[0].QuietNever {
+		t.Error("QuietNever did not return to true when neighbour recovered")
+	}
+}
+
+func TestQuietNeverStaysWarnForDeadLineMonitorFailoverAndTunnel(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		cfg    model.Config
+		prober *fakeProber
+		alive  bool
+		want   string
+	}{
+		{
+			name:   "missing lease stays warn",
+			cfg:    model.Config{Gateways: []model.Gateway{{Name: "wan", Enabled: true, Interface: "eth0"}}},
+			prober: &fakeProber{fail: map[string]bool{}},
+			alive:  true,
+			want:   `gateway=wan`,
+		},
+		{
+			name:   "non-timeout error stays warn",
+			cfg:    model.Config{Gateways: []model.Gateway{{Name: "wan", Enabled: true, Interface: "eth0", Address: "203.0.113.1"}}},
+			prober: &fakeProber{err: map[string]error{"203.0.113.1": errors.New("network is unreachable")}},
+			alive:  true,
+			want:   `gateway=wan`,
+		},
+		{
+			name:   "dead neighbour stays warn",
+			cfg:    model.Config{Gateways: []model.Gateway{{Name: "wan", Enabled: true, Interface: "eth0", Address: "203.0.113.1"}}},
+			prober: &fakeProber{fail: map[string]bool{"203.0.113.1": true}},
+			alive:  false,
+			want:   `gateway=wan`,
+		},
+		{
+			name:   "explicit monitor stays warn",
+			cfg:    model.Config{Gateways: []model.Gateway{{Name: "wan", Enabled: true, Interface: "eth0", Address: "203.0.113.1", Monitor: "192.0.2.53"}}},
+			prober: &fakeProber{fail: map[string]bool{"192.0.2.53": true}},
+			alive:  true,
+			want:   `gateway=wan`,
+		},
+	}
+	for _, tc := range cases {
+		var log bytes.Buffer
+		m := New(tc.prober, &fakeRouter{resolveTo: map[string]string{}},
+			slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		m.History = NewHistory()
+		m.NeighbourAlive = func(string, string) bool { return tc.alive }
+		m.Configure(&tc.cfg)
+		tick(m, FailAfter)
+		if m.Statuses()[0].QuietNever {
+			t.Errorf("%s: QuietNever = true, want false", tc.name)
+		}
+		if got := log.String(); !strings.Contains(got, `msg="gateway has not answered"`) || !strings.Contains(got, tc.want) {
+			t.Errorf("%s: journal:\n%s", tc.name, got)
+		}
+	}
+
+	// One non-tunnel + one tunnel: non-tunnel is quiet, tunnel stays Warn.
+	var mixLog bytes.Buffer
+	cfg := &model.Config{
+		Interfaces: []model.Interface{{
+			Name: "wg0", Enabled: true,
+			WireGuard: &model.WireGuard{Peers: []model.WireGuardPeer{{Name: "p", Enabled: true, AllowedIPs: []string{"0.0.0.0/0"}}}},
+		}},
+		Gateways: []model.Gateway{
+			{Name: "wan", Enabled: true, Interface: "eth0", Address: "203.0.113.1"},
+			{Name: "vpn", Enabled: true, Interface: "wg0", Monitor: "10.64.0.1"},
+		},
+	}
+	p := &fakeProber{fail: map[string]bool{"203.0.113.1": true, "10.64.0.1": true}}
+	m := New(p, &fakeRouter{resolveTo: map[string]string{}},
+		slog.New(slog.NewTextHandler(&mixLog, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	m.History = NewHistory()
+	m.NeighbourAlive = func(string, string) bool { return true }
+	m.Configure(cfg)
+	tick(m, FailAfter)
+	if !statusOf(t, m, "wan").QuietNever || statusOf(t, m, "vpn").QuietNever {
+		t.Errorf("statuses = %+v, want wan quiet and vpn loud", m.Statuses())
+	}
+	if got := mixLog.String(); strings.Contains(got, `gateway=wan`) || !strings.Contains(got, `gateway=vpn`) {
+		t.Errorf("mixed journal:\n%s", got)
+	}
+
+	// Adding a second non-tunnel gateway drops QuietNever immediately and logs
+	// one Warn on the next tick so the journal reflects the failover member.
+	mixLog.Reset()
+	cfg.Gateways = append(cfg.Gateways, model.Gateway{Name: "lte", Enabled: true, Interface: "eth1", Address: "198.51.100.1", Priority: 1})
+	m.Configure(cfg)
+	if statusOf(t, m, "wan").QuietNever {
+		t.Error("QuietNever stayed true after adding a second non-tunnel gateway")
+	}
+	tick(m, 1)
+	if got := mixLog.String(); !strings.Contains(got, `msg="gateway has not answered"`) || !strings.Contains(got, `gateway=wan`) {
+		t.Errorf("adding second gateway journal:\n%s", got)
+	}
+}
+
+func TestDualStackQuietFamilyNeverChecksNeighbourOnce(t *testing.T) {
+	t.Parallel()
+	var log bytes.Buffer
+	checks := 0
+	p := &fakeProber{fail: map[string]bool{"fe80::1": true}}
+	r := &fakeRouter{resolveTo: map[string]string{"wan": "192.0.2.1"}, resolve6: map[string]string{"wan": "fe80::1"}}
+	m := watched(t, p, r, &log, model.Gateway{Name: "wan", Enabled: true, Interface: "eth0"})
+	m.NeighbourAlive = func(iface, addr string) bool {
+		checks++
+		return iface == "eth0" && addr == "fe80::1"
+	}
+
+	tick(m, FailAfter)
+	if got := log.String(); got != "" {
+		t.Errorf("expected no warnings for quiet IPv6 family:\n%s", got)
+	}
+	if checks != 1 {
+		t.Fatalf("neighbour checks = %d, want 1", checks)
+	}
+	// Subsequent ticks while overall gateway is online do not re-query neighbours.
+	tick(m, 3)
+	if checks != 1 {
+		t.Errorf("neighbour checks after extra online ticks = %d, want 1", checks)
 	}
 }

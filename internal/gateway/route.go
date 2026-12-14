@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 
 	"golang.org/x/sys/unix"
@@ -264,3 +265,36 @@ func (ReadOnlyRouter) Forget(Status) error { return nil }
 
 // Carriers implements Router; it only reads.
 func (r ReadOnlyRouter) Carriers(gs []Status) ([]string, error) { return r.Router.Carriers(gs) }
+
+// liveNeighbourStates are the kernel NUD states that show a next hop answered
+// ARP or NDP recently rather than failing resolution.
+const liveNeighbourStates = unix.NUD_REACHABLE | unix.NUD_STALE | unix.NUD_DELAY | unix.NUD_PROBE
+
+// neighbourAlive reports whether addr has a live ARP or NDP entry on iface.
+func neighbourAlive(iface, addr string) bool {
+	ip, err := netip.ParseAddr(addr)
+	if err != nil || ip.Zone() != "" || ip.Is4In6() {
+		return false
+	}
+	link, err := netlink.LinkByName(iface)
+	if err != nil {
+		return false
+	}
+	fam := unix.AF_INET
+	if ip.Is6() {
+		fam = unix.AF_INET6
+	}
+	neighs, err := netlink.Neighbours(fam)
+	if err != nil {
+		return false
+	}
+	for _, n := range neighs {
+		if n.LinkIndex != link.Index || n.State&liveNeighbourStates == 0 {
+			continue
+		}
+		if nip, ok := netip.AddrFromSlice(n.IP); ok && nip.Unmap() == ip {
+			return true
+		}
+	}
+	return false
+}
