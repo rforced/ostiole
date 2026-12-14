@@ -360,6 +360,13 @@ func (e *Engine) HealSysctl() ([]sysctl.Drift, error) {
 	if e.pending != nil {
 		s = KernelSettings(e.pending.cfg)
 	} else {
+		r, err := e.readRecord()
+		if err != nil {
+			return nil, err
+		}
+		if r != nil && !e.committed(r) {
+			return nil, nil
+		}
 		cfg, err := e.store.Load()
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return nil, err
