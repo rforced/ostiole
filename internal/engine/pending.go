@@ -54,6 +54,10 @@ type record struct {
 	// A record without it was never confirmed, whatever the saved
 	// configuration says.
 	Confirmed bool `json:"confirmed,omitempty"`
+	// RollbackSum is the config.json or confirmed.json SHA-256 to roll back to,
+	// decided at begin. Empty on empty-store applies, unapplied applies with no
+	// verified confirmed.json, and records written by an older binary.
+	RollbackSum string `json:"rollbackSum,omitempty"`
 }
 
 // Recovered describes an apply that Recover undid.
@@ -293,10 +297,13 @@ func (e *Engine) setMark(id string, on bool) markState {
 }
 
 // committed reports whether r records an apply that somebody confirmed and
-// whose configuration is the saved one, so that only its clean-up was left
-// undone.
+// whose configuration is the committed saved one (not unapplied or unreadable),
+// so that only its clean-up was left undone.
 func (e *Engine) committed(r *record) bool {
 	if !r.Confirmed {
+		return false
+	}
+	if _, unapplied, err := e.storeUnapplied(); unapplied || err != nil {
 		return false
 	}
 	saved, err := e.store.Load()
@@ -320,6 +327,9 @@ func (e *Engine) awaitsDaemon(r *record) bool {
 func (e *Engine) settle(r *record) bool {
 	if !e.committed(r) || e.awaitsDaemon(r) {
 		return false
+	}
+	if err := e.store.RefreshConfirmed(); err != nil {
+		e.log.Warn("could not refresh the confirmed configuration copy", "err", err)
 	}
 	if _, ok := e.svc.(Committer); ok && r.Services != nil {
 		if after, err := e.svc.Snapshot(); err != nil {
@@ -435,12 +445,11 @@ func (e *Engine) recover(ctx context.Context, id string, matchID bool) (bool, er
 		return false, nil
 	}
 	if r.Confirmed {
-		saved, err := e.store.Load()
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
+		if _, err := e.store.Load(); err != nil && !errors.Is(err, store.ErrNotFound) {
 			e.log.Error("could not load the saved configuration to check a confirmed apply record", "id", r.ID, "err", err)
 			return false, err
 		}
-		if err == nil && digest(saved) == r.Config {
+		if e.committed(r) {
 			if e.awaitsDaemon(r) {
 				return false, nil
 			}
@@ -448,18 +457,21 @@ func (e *Engine) recover(ctx context.Context, id string, matchID bool) (bool, er
 			return false, nil
 		}
 	}
-	previous, err := e.previousRuleset()
+	p, err := e.pendingFromRecord(r)
 	if err != nil {
 		e.unrecovered = &Unrecovered{ID: r.ID, Since: r.Since, Error: err.Error()}
 		return false, err
 	}
-	p := &pendingApply{
-		id: r.ID, previous: previous, previousNet: r.Network, previousSvc: r.Services, previousShape: r.Shaping,
-		previousKernel: r.Kernel,
-	}
 	if err := e.undoRecord(ctx, p, true); err != nil {
 		e.unrecovered = &Unrecovered{ID: r.ID, Since: r.Since, Error: err.Error()}
 		return false, fmt.Errorf("undo the apply started %s: %w", r.Since.Format(time.RFC3339), err)
+	}
+	if r.RollbackSum != "" {
+		if err := e.store.RepointCommitted(r.RollbackSum); err != nil {
+			e.log.Warn("could not re-point the confirmed configuration sum after recovery", "err", err)
+		} else {
+			e.invalidateUnapplied()
+		}
 	}
 	if e.unrecovered != nil && e.unrecovered.ID == r.ID {
 		e.unrecovered = nil
@@ -468,8 +480,35 @@ func (e *Engine) recover(ctx context.Context, id string, matchID bool) (bool, er
 	e.drifted = nil
 	e.log.Warn("undid an apply that was never confirmed; the process making it stopped or the router restarted",
 		"started", r.Since)
-	e.audit.Add(audit.Event{Action: audit.Recover, Target: r.By.Name})
+	e.audit.Add(audit.Event{Action: audit.Recover, Target: r.By.Name, Detail: e.unappliedAuditNote()})
 	return true, nil
+}
+
+func (e *Engine) pendingFromRecord(r *record) (*pendingApply, error) {
+	p := &pendingApply{
+		id:             r.ID,
+		previousNet:    r.Network,
+		previousSvc:    r.Services,
+		previousShape:  r.Shaping,
+		previousKernel: r.Kernel,
+	}
+	if r.RollbackSum == "" {
+		previous, err := e.previousRuleset()
+		if err != nil {
+			return nil, err
+		}
+		p.previous = previous
+		return p, nil
+	}
+	cfg, skipHost, foreign, rs, err := e.loadRollback(r.RollbackSum)
+	if err != nil {
+		return nil, err
+	}
+	p.previous = rs
+	p.previousCfg = cfg
+	p.skipHost = skipHost
+	p.foreignRollback = foreign
+	return p, nil
 }
 
 // Idle says whether WhileIdle ran its function, and why not.

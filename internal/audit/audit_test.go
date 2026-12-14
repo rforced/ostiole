@@ -407,3 +407,44 @@ func TestRecoverSentenceDropsAtStart(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditSentencesRenderUnappliedNoteAndExpireWindow(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		ev   Event
+		want string
+	}{
+		{
+			Event{Action: Revert, By: bob, Target: "alice", Detail: "saved configuration remains unapplied"},
+			"Reverted alice's apply, saved configuration remains unapplied",
+		},
+		{
+			Event{Action: Revert, By: alice, Target: "alice"},
+			"Reverted their apply",
+		},
+		{
+			Event{Action: Expire, Target: "alice", Detail: "60; saved configuration remains unapplied"},
+			"Undid alice's apply, not confirmed within a minute, saved configuration remains unapplied",
+		},
+		{
+			Event{Action: Expire, Target: "alice", Detail: "saved configuration remains unapplied"},
+			"Undid alice's apply, saved configuration remains unapplied",
+		},
+		{
+			Event{Action: Expire, Target: "alice", Detail: "60"},
+			"Undid alice's apply, not confirmed within a minute",
+		},
+		{
+			Event{Action: Recover, Detail: "saved configuration remains unapplied"},
+			"Undid an unfinished apply, saved configuration remains unapplied",
+		},
+		{
+			Event{Action: Recover, Target: "alice", Detail: "saved configuration remains unapplied"},
+			"Undid alice's unfinished apply, saved configuration remains unapplied",
+		},
+	} {
+		if got := c.ev.Sentence(); got != c.want {
+			t.Errorf("%+v: %q, want %q", c.ev, got, c.want)
+		}
+	}
+}

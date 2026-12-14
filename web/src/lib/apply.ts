@@ -3,8 +3,8 @@ import { errorMessage } from '@/lib/async'
 import { newId } from '@/lib/ids'
 import type { ApplyResult, Config } from '@/lib/types.gen'
 
-/** What an apply answers with that matters here: whether it awaits confirmation, and until when. */
-export type ApplyOutcome = Pick<ApplyResult, 'pending' | 'deadline'>
+/** What an apply answers with that matters here: whether it awaits confirmation, until when, and whether the firewall can roll back. */
+export type ApplyOutcome = Pick<ApplyResult, 'pending' | 'deadline' | 'noFirewallRollback'>
 
 /** How long an apply whose reply was lost waits for the router to answer. */
 export const LOST_MS = 20_000
@@ -31,7 +31,13 @@ export async function applyWithConfirm(
     if (e instanceof ApiError) throw e
     const why = errorMessage(e).replace(/\.$/, '')
     const status = await answer()
-    if (status?.pending?.tag === tag) return { pending: true, deadline: status.pending.deadline }
+    if (status?.pending?.tag === tag) {
+      return {
+        pending: true,
+        deadline: status.pending.deadline,
+        noFirewallRollback: status.pending.noFirewallRollback,
+      }
+    }
     if (status) throw new Error(`Nothing was applied: ${why}.`, { cause: e })
     throw new Error(
       `The router did not answer: ${why}. If it took the apply, the previous configuration comes back within ${seconds}s.`,

@@ -47,7 +47,7 @@ const showChanges = ref(false)
  * whichever tab made it and across a reload, so the countdown is on every
  * page. Kept a moment after it settles so the outcome can be read.
  */
-const pending = ref<{ deadline: string } | null>(null)
+const pending = ref<{ deadline: string; noFirewallRollback?: boolean } | null>(null)
 /** The draft as this tab applied it, until that apply settles. */
 let applied: Config | null = null
 /** Whether that apply was of the saved configuration, to bring in a drift. */
@@ -114,9 +114,19 @@ watch(
 onBeforeUnmount(() => window.clearInterval(poll ?? undefined))
 
 watch(
-  [() => system.status?.pending?.deadline, onWizard],
-  ([deadline, wizard]) => {
-    if (deadline && !wizard && pending.value?.deadline !== deadline) pending.value = { deadline }
+  [
+    () => system.status?.pending?.deadline,
+    () => system.status?.pending?.noFirewallRollback,
+    onWizard,
+  ],
+  ([deadline, noFirewallRollback, wizard]) => {
+    if (deadline && !wizard) {
+      if (pending.value?.deadline !== deadline) {
+        pending.value = { deadline, noFirewallRollback }
+      } else if (noFirewallRollback && !pending.value.noFirewallRollback) {
+        pending.value = { deadline, noFirewallRollback }
+      }
+    }
   },
   { immediate: true },
 )
@@ -211,7 +221,10 @@ async function apply() {
     const res = await applyWithConfirm(draft, config.base, CONFIRM_SECONDS)
     applied = draft
     driftApplied = ofDrift
-    pending.value = { deadline: res.deadline ?? '' }
+    pending.value = {
+      deadline: res.deadline ?? '',
+      noFirewallRollback: Boolean(res.noFirewallRollback),
+    }
     // The kernel changed the moment the apply returned, not when it is
     // confirmed, so anything showing live state is stale from here.
     config.markApplied()
@@ -300,6 +313,7 @@ async function settle() {
             v-if="pending"
             :key="pending.deadline"
             :deadline="pending.deadline"
+            :no-firewall-rollback="pending.noFirewallRollback"
             :settle="settle"
             @confirmed="confirmed"
             @reverted="reverted"

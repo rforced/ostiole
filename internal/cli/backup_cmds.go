@@ -262,8 +262,9 @@ on anyway.`,
 			// The accounts and settings are written once the configuration has
 			// gone in, and been confirmed when it asked to be.
 			if res.Pending {
+				printWindowNotes(out, res)
 				fmt.Fprintf(out, "restored; press Enter within %s to confirm, or it reverts\n", timeout.Truncate(time.Second))
-				if err := waitForConfirmation(ctx, eng, by, res.Deadline, os.Stdin, out); err != nil {
+				if err := waitForConfirm(ctx, eng, by, res.Deadline, res.NoFirewallRollback, cmd.InOrStdin(), out); err != nil {
 					return err
 				}
 			}

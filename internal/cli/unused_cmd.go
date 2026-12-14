@@ -3,7 +3,6 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -109,8 +108,9 @@ rules and NAT written against it. What is switched off is kept.`,
 				fmt.Fprintln(out, "removed and committed")
 				return nil
 			}
+			printWindowNotes(out, res)
 			fmt.Fprintf(out, "removed; press Enter within %s to confirm, or it reverts\n", timeout.Truncate(time.Second))
-			return waitForConfirmation(ctx, eng, by, res.Deadline, os.Stdin, out)
+			return waitForConfirm(ctx, eng, by, res.Deadline, res.NoFirewallRollback, cmd.InOrStdin(), out)
 		},
 	}
 	cmd.Flags().BoolVar(&remove, "remove", false, "delete the unused items instead of only listing them")

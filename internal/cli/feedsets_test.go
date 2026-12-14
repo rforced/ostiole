@@ -163,7 +163,7 @@ func TestLoadPushesFeedSetsForSavedAndRenderedNotFallback(t *testing.T) {
 	})
 }
 
-// Not parallel: waitForConfirmation ignores session signals while reverting.
+// Not parallel: waitForConfirm ignores session signals while reverting.
 func TestConfirmWindowPushesFeedSetsOnUndoAndNotOnConfirm(t *testing.T) {
 	newEngine := func(t *testing.T) (*globals, *engine.Engine, *int) {
 		t.Helper()
@@ -190,7 +190,7 @@ func TestConfirmWindowPushesFeedSetsOnUndoAndNotOnConfirm(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		err = waitForConfirmation(ctx, eng, audit.ShellActor(), res.Deadline, strings.NewReader(""), io.Discard)
+		err = waitForConfirm(ctx, eng, audit.ShellActor(), res.Deadline, false, strings.NewReader(""), io.Discard)
 		g.pushIfRestored(ctx)
 		if err == nil || !strings.Contains(err.Error(), "reverted") {
 			t.Fatalf("err = %v, want revert error", err)
@@ -208,7 +208,7 @@ func TestConfirmWindowPushesFeedSetsOnUndoAndNotOnConfirm(t *testing.T) {
 		}
 		nobody, typing := io.Pipe()
 		defer func() { _ = typing.Close() }()
-		err = waitForConfirmation(context.Background(), eng, audit.ShellActor(), res.Deadline, nobody, io.Discard)
+		err = waitForConfirm(context.Background(), eng, audit.ShellActor(), res.Deadline, false, nobody, io.Discard)
 		g.pushIfRestored(context.Background())
 		if err == nil || !strings.Contains(err.Error(), "reverted") {
 			t.Fatalf("err = %v, want lapse revert error", err)
@@ -224,7 +224,7 @@ func TestConfirmWindowPushesFeedSetsOnUndoAndNotOnConfirm(t *testing.T) {
 		if err != nil || !res.Pending {
 			t.Fatalf("apply: %+v, %v", res, err)
 		}
-		if err := waitForConfirmation(context.Background(), eng, audit.ShellActor(), res.Deadline, strings.NewReader("\n"), io.Discard); err != nil {
+		if err := waitForConfirm(context.Background(), eng, audit.ShellActor(), res.Deadline, false, strings.NewReader("\n"), io.Discard); err != nil {
 			t.Fatalf("confirm: %v", err)
 		}
 		g.pushIfRestored(context.Background())

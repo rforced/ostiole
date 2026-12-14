@@ -20,6 +20,7 @@ import (
 	"ostiole/internal/audit"
 	"ostiole/internal/model"
 	"ostiole/internal/network"
+	"ostiole/internal/nft"
 	"ostiole/internal/notify"
 	"ostiole/internal/services"
 	"ostiole/internal/store"
@@ -2754,5 +2755,480 @@ func TestRecoverSendsNoNoticeAndDoesNotDeadlock(t *testing.T) {
 	case <-answered:
 	case <-time.After(2 * time.Second):
 		t.Fatal("the engine stayed locked after Recover")
+	}
+}
+
+func TestSeedConfirmedUpgradesRouterWithoutCommittedAndRepairsSplitSave(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("upgrades existing committed store without Committed", func(t *testing.T) {
+		t.Parallel()
+		e, _, st := newEngine(t)
+		if _, err := e.Apply(ctx, cfg("upgraded"), ApplyOptions{By: alice}); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate an older binary: remove confirmed.json and strip Committed from applied.json.
+		if err := os.Remove(filepath.Join(st.Dir, store.ConfirmedFile)); err != nil {
+			t.Fatal(err)
+		}
+		appliedPath := filepath.Join(st.Dir, store.AppliedFile)
+		raw, err := os.ReadFile(appliedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		delete(doc, "committed")
+		stripped, _ := json.MarshalIndent(doc, "", "  ")
+		if err := os.WriteFile(appliedPath, stripped, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := st.LoadConfirmed(); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("before SeedConfirmed: %v, want ErrNotFound", err)
+		}
+		if err := e.SeedConfirmed(); err != nil {
+			t.Fatal(err)
+		}
+		wantSum, _ := st.Sum()
+		if got, sum, err := st.LoadConfirmed(); err != nil || sum != wantSum || got.System.Hostname != "upgraded" {
+			t.Fatalf("after SeedConfirmed = %v, %q, %v", got, sum, err)
+		}
+	})
+
+	t.Run("split save leaves old confirmed unverifiable until refreshed and ErrPruneFailed still refreshes", func(t *testing.T) {
+		t.Parallel()
+		e, _, st := newEngine(t)
+		if _, err := e.Apply(ctx, cfg("one"), ApplyOptions{By: alice}); err != nil {
+			t.Fatal(err)
+		}
+		oneSum, _ := st.Sum()
+
+		// Split save: Save writes applied.json with two's Committed, then config.json stays at one.
+		archived, err := st.Save(cfg("two"), "rs-two\n", store.Author{By: bob})
+		if err != nil {
+			t.Fatal(err)
+		}
+		oneRaw, err := os.ReadFile(filepath.Join(st.Dir, store.RevisionsDir, archived.ID+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(st.Dir, store.ConfigFile), oneRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := st.LoadConfirmed(); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("split save LoadConfirmed = %v, want ErrNotFound", err)
+		}
+		if err := e.SeedConfirmed(); err != nil {
+			t.Fatal(err)
+		}
+		if got, sum, err := st.LoadConfirmed(); err != nil || sum != oneSum || got.System.Hostname != "one" {
+			t.Fatalf("after SeedConfirmed repair = %v, %q, %v", got, sum, err)
+		}
+
+		// ErrPruneFailed still refreshes confirmed.json on commit.
+		unprunable(t, st)
+		if _, err := e.Apply(ctx, cfg("three"), ApplyOptions{By: alice}); err != nil {
+			t.Fatalf("Apply with unprunable revisions: %v", err)
+		}
+		threeSum, _ := st.Sum()
+		if got, sum, err := st.LoadConfirmed(); err != nil || sum != threeSum || got.System.Hostname != "three" {
+			t.Fatalf("after ErrPruneFailed commit: LoadConfirmed = %v, %q, %v", got, sum, err)
+		}
+	})
+}
+
+func TestCrashBetweenMarkConfirmedAndSaveOverUnappliedStoreIsUndone(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	for _, via := range []string{"recover", "watch"} {
+		t.Run(via, func(t *testing.T) {
+			t.Parallel()
+			st := store.New(t.TempDir())
+			fr := &fakeRunner{}
+			svc := newCommitting()
+			first := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+
+			saved := cfg("committed")
+			savedRes, err := first.Apply(ctx, saved, ApplyOptions{By: alice})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// init --force writes a new config; applying it crashes after markConfirmed before store.Save.
+			fromInit := cfg("from-init")
+			fromInit.System.Management.WebPort = 8443
+			initRS, err := nft.Render(fromInit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.Save(fromInit, initRS, store.Author{By: bob, Unapplied: true}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := first.Apply(ctx, fromInit, ApplyOptions{ConfirmTimeout: time.Hour, By: alice}); err != nil {
+				t.Fatal(err)
+			}
+			first.pending.timer.Stop()
+			rec := readRecordOf(t, st)
+			rec.Confirmed = true
+			if via == "recover" {
+				rec.Boot = "earlier-boot"
+			} else {
+				rec.PID = os.Getpid() + 1
+			}
+			raw, _ := json.Marshal(rec)
+			if err := st.WriteState(store.PendingFile, raw); err != nil {
+				t.Fatal(err)
+			}
+
+			nextFR := &fakeRunner{}
+			next := New(st, nextFR, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+			next.alive = func(int, uint64) bool { return false }
+			if via == "recover" {
+				if undone, err := next.Recover(ctx); err != nil || !undone {
+					t.Fatalf("Recover = %v, %v; want undone", undone, err)
+				}
+			} else {
+				clk := newWatchClock()
+				next.watchNow = clk.get
+				w := next.newWatcher(5 * time.Second)
+				w.step(ctx)
+				clk.advance(5 * time.Second)
+				w.step(ctx)
+			}
+			if nextFR.last() != savedRes.Ruleset {
+				t.Errorf("%s did not restore committed ruleset", via)
+			}
+			if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "committed"}) {
+				t.Errorf("services after %s = %v, want committed", via, got)
+			}
+			if got := len(svc.calls()); got != 1 {
+				t.Errorf("Committed called %d times, want 1 (must not settle unapplied)", got)
+			}
+			if _, err := st.ReadState(store.PendingFile); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("pending record remained: %v", err)
+			}
+		})
+	}
+}
+
+func TestRecoverFailsLoudlyWhenRollbackConfigGone(t *testing.T) {
+	t.Parallel()
+	e, fr, st := newEngine(t)
+	ctx := context.Background()
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	since := time.Now().UTC().Truncate(time.Second)
+	raw, _ := json.Marshal(record{
+		ID: "gone-1", PID: os.Getpid(), Boot: bootID(), Since: since,
+		Config: "other", RollbackSum: "0000000000000000000000000000000000000000000000000000000000000000",
+	})
+	if err := st.WriteState(store.PendingFile, raw); err != nil {
+		t.Fatal(err)
+	}
+	loads := fr.count()
+	undone, err := e.Recover(ctx)
+	if err == nil || undone || !strings.Contains(err.Error(), "remove pending.json") {
+		t.Fatalf("Recover = %v, %v; want error naming manual exit", undone, err)
+	}
+	if fr.count() != loads {
+		t.Error("Recover loaded a ruleset when rollback config was missing")
+	}
+	if _, err := st.ReadState(store.PendingFile); err != nil {
+		t.Errorf("pending.json was removed on failed recovery: %v", err)
+	}
+	status, err := e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Unrecovered == nil || status.Unrecovered.ID != "gone-1" || !strings.Contains(status.Unrecovered.Error, "remove pending.json") {
+		t.Errorf("Status.Unrecovered = %+v", status.Unrecovered)
+	}
+}
+
+func TestRecoverHandlesLegacyRecordWithoutRollbackSum(t *testing.T) {
+	t.Parallel()
+	st := store.New(t.TempDir())
+	calls := &hostCalls{}
+	kernel := &kernelFake{hostCalls: calls, now: kernelOwn}
+	first, _ := hostEngine(t, st, calls, kernel)
+	ctx := context.Background()
+
+	saved := cfg("legacy-saved")
+	saved.System.Timezone = "America/New_York"
+	saved.System.Management.SSHPasswords = false
+	savedRes, err := first.Apply(ctx, saved, ApplyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls.take()
+
+	// Record written by an older binary: no RollbackSum field.
+	raw, _ := json.Marshal(record{
+		ID: "legacy-1", PID: os.Getpid(), Boot: "earlier-boot", Since: time.Now().UTC(), Config: "other",
+		Kernel: &sysctl.Settings{ConntrackMax: 65536, ConntrackBuckets: 65536},
+	})
+	if err := st.WriteState(store.PendingFile, raw); err != nil {
+		t.Fatal(err)
+	}
+	next, nextFR := hostEngine(t, st, calls, kernel)
+	if undone, err := next.Recover(ctx); err != nil || !undone {
+		t.Fatalf("Recover = %v, %v", undone, err)
+	}
+	if nextFR.last() != savedRes.Ruleset {
+		t.Error("legacy recovery did not load previousRuleset()")
+	}
+	wantCalls := []string{"nft", "conntrack 65536/65536", "zone America/New_York", "journal 10G 90d", "logging warning", "ssh passwords=false"}
+	if got := calls.take(); !reflect.DeepEqual(got, wantCalls) {
+		t.Errorf("legacy recovery asked for %q, want %q", got, wantCalls)
+	}
+}
+
+func TestFailedSaveOverUnappliedStoreIsUndoneAndNextApplySucceeds(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("save write failure restores applied.json and recovers confirmed copy", func(t *testing.T) {
+		t.Parallel()
+		st := store.New(t.TempDir())
+		fr := &fakeRunner{}
+		svc := newCommitting()
+		first := New(st, fr, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+
+		// 1. Committed X.
+		xCfg := cfg("committed-x")
+		xCfg.System.Management.WebPort = 9443
+		xRes, err := first.Apply(ctx, xCfg, ApplyOptions{By: alice})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, xSum, err := st.LoadConfirmed()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 2. init --force writes Y (unapplied).
+		yCfg := cfg("init-y")
+		yCfg.System.Management.WebPort = 8443
+		yRS, err := nft.Render(yCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Save(yCfg, yRS, store.Author{By: bob, Unapplied: true}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 3. Windowed apply of N.
+		nCfg := cfg("apply-n")
+		nCfg.System.Management.WebPort = 7443
+		if _, err := first.Apply(ctx, nCfg, ApplyOptions{ConfirmTimeout: time.Hour, By: alice}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 4. Replace ruleset.nft with a non-empty directory so Confirm's Save fails (works as root too).
+		rsPath := filepath.Join(st.Dir, store.RulesetFile)
+		rsBytes, err := os.ReadFile(rsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(rsPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(rsPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rsPath, "blocker"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := first.Confirm(ctx, alice); err == nil {
+			t.Fatal("Confirm succeeded despite ruleset.nft directory")
+		}
+
+		// 5. Restore ruleset.nft ("disk fixed"): Save restored applied.json, so LoadConfirmed still works.
+		if err := os.RemoveAll(rsPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(rsPath, rsBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, sum, err := st.LoadConfirmed(); err != nil || sum != xSum || got.System.Hostname != "committed-x" {
+			t.Fatalf("LoadConfirmed after failed save = %v, %q, %v; want committed-x", got, sum, err)
+		}
+
+		// 6. Recover undoes N, restores X's firewall and services, and a later apply is not refused.
+		nextFR := &fakeRunner{}
+		next := New(st, nextFR, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+		if undone, err := next.Recover(ctx); err != nil || !undone {
+			t.Fatalf("Recover = %v, %v; want undone", undone, err)
+		}
+		if nextFR.last() != xRes.Ruleset {
+			t.Error("Recover did not restore committed-x ruleset")
+		}
+		if got, _ := svc.Snapshot(); !reflect.DeepEqual(got, network.Files{"host": "committed-x"}) {
+			t.Errorf("services after Recover = %v, want committed-x", got)
+		}
+		if _, err := next.Apply(ctx, cfg("later"), ApplyOptions{By: alice}); err != nil {
+			t.Fatalf("next Apply after recovery failed: %v", err)
+		}
+	})
+
+	t.Run("crash after applied.json update still recovers confirmed copy via RollbackSum", func(t *testing.T) {
+		t.Parallel()
+		st := store.New(t.TempDir())
+		fr := &fakeRunner{}
+		first := New(st, fr, nil, slog.New(slog.DiscardHandler))
+
+		xCfg := cfg("committed-x")
+		xCfg.System.Management.WebPort = 9443
+		xRes, err := first.Apply(ctx, xCfg, ApplyOptions{By: alice})
+		if err != nil {
+			t.Fatal(err)
+		}
+		yCfg := cfg("init-y")
+		yCfg.System.Management.WebPort = 8443
+		yRS, err := nft.Render(yCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Save(yCfg, yRS, store.Author{By: bob, Unapplied: true}); err != nil {
+			t.Fatal(err)
+		}
+		nCfg := cfg("apply-n")
+		nCfg.System.Management.WebPort = 7443
+		if _, err := first.Apply(ctx, nCfg, ApplyOptions{ConfirmTimeout: time.Hour, By: alice}); err != nil {
+			t.Fatal(err)
+		}
+		first.pending.timer.Stop()
+
+		// Simulate SIGKILL after Save wrote applied.json with Committed=N before restoring it.
+		appliedPath := filepath.Join(st.Dir, store.AppliedFile)
+		raw, err := os.ReadFile(appliedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		doc["committed"] = "moved-before-crash"
+		moved, _ := json.MarshalIndent(doc, "", "  ")
+		if err := os.WriteFile(appliedPath, moved, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		nextFR := &fakeRunner{}
+		next := New(st, nextFR, nil, slog.New(slog.DiscardHandler))
+		if undone, err := next.Recover(ctx); err != nil || !undone {
+			t.Fatalf("Recover after crash with moved Committed = %v, %v; want undone", undone, err)
+		}
+		if nextFR.last() != xRes.Ruleset {
+			t.Error("Recover did not restore confirmed-x ruleset via LoadConfirmedFor")
+		}
+		if err := next.SeedConfirmed(); err != nil {
+			t.Fatalf("SeedConfirmed after recovery: %v", err)
+		}
+		if got, _, err := st.LoadConfirmed(); err != nil || got.System.Hostname != "committed-x" {
+			t.Fatalf("LoadConfirmed after Recover+SeedConfirmed = %v, %v; want committed-x", got, err)
+		}
+		// A new windowed apply over the still-unapplied store must use the copy and not warn NoFirewallRollback.
+		mCfg := cfg("apply-m")
+		mCfg.System.Management.WebPort = 6443
+		mRes, err := next.Apply(ctx, mCfg, ApplyOptions{ConfirmTimeout: time.Hour, By: alice})
+		if err != nil {
+			t.Fatalf("windowed Apply after recovery failed: %v", err)
+		}
+		if !mRes.StoreUnapplied || mRes.NoFirewallRollback {
+			t.Errorf("ApplyResult = unapplied:%v noFw:%v; want true, false", mRes.StoreUnapplied, mRes.NoFirewallRollback)
+		}
+		if err := next.Revert(ctx, alice); err != nil {
+			t.Fatalf("Revert after recovery failed: %v", err)
+		}
+		if nextFR.last() != xRes.Ruleset {
+			t.Error("Revert did not restore confirmed-x ruleset")
+		}
+		if nextFR.last() == yRS {
+			t.Error("Revert loaded unapplied init-y ruleset instead of confirmed-x")
+		}
+	})
+}
+
+func TestSaveErrorPathRefreshesConfirmedOnCommittedStore(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e, _, st := newEngine(t)
+
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{By: alice}); err != nil {
+		t.Fatal(err)
+	}
+	savedSum, err := st.Sum()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Remove confirmed.json so only save's error-path RefreshConfirmed can recreate it.
+	if err := os.Remove(filepath.Join(st.Dir, store.ConfirmedFile)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.LoadConfirmed(); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("LoadConfirmed before failed save = %v, want ErrNotFound", err)
+	}
+
+	// Stage the apply, then replace ruleset.nft with a non-empty directory so store.Save fails inside Confirm.
+	if _, err := e.Apply(ctx, cfg("next"), ApplyOptions{ConfirmTimeout: time.Hour, By: alice}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if e.pending != nil && e.pending.timer != nil {
+			e.pending.timer.Stop()
+		}
+	})
+	rsPath := filepath.Join(st.Dir, store.RulesetFile)
+	if err := os.Remove(rsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(rsPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rsPath, "blocker"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Confirm(ctx, alice); err == nil {
+		t.Fatal("Confirm succeeded despite ruleset.nft directory")
+	}
+	if got, sum, err := st.LoadConfirmed(); err != nil || sum != savedSum || got.System.Hostname != "saved" {
+		t.Fatalf("LoadConfirmed after Engine.save error path = %v, %q, %v; want saved recreated", got, sum, err)
+	}
+}
+
+func TestSettleRefreshesConfirmedCopy(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e, svc, st := committingEngine(t)
+
+	if _, err := e.Apply(ctx, cfg("saved"), ApplyOptions{By: alice}); err != nil {
+		t.Fatal(err)
+	}
+	savedSum, err := st.Sum()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate crash after store.Save updated Committed but before RefreshConfirmed wrote confirmed.json.
+	if err := os.Remove(filepath.Join(st.Dir, store.ConfirmedFile)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.LoadConfirmed(); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("LoadConfirmed before settle = %v, want ErrNotFound", err)
+	}
+	committedRecord(t, st, os.Getpid(), network.Files{"host": "older"})
+
+	next := New(st, &fakeRunner{}, nil, slog.New(slog.DiscardHandler)).WithServices(svc)
+	if undone, err := next.Recover(ctx); err != nil || undone {
+		t.Fatalf("Recover(settle) = %v, %v", undone, err)
+	}
+	if got, sum, err := st.LoadConfirmed(); err != nil || sum != savedSum || got.System.Hostname != "saved" {
+		t.Fatalf("LoadConfirmed after settle = %v, %q, %v; want saved", got, sum, err)
 	}
 }

@@ -776,8 +776,9 @@ on anyway.`,
 				fmt.Fprintln(out, "applied and committed")
 				return nil
 			}
+			printWindowNotes(out, res)
 			fmt.Fprintf(out, "applied; press Enter within %s to confirm, or it reverts\n", timeout.Truncate(time.Second))
-			return waitForConfirmation(ctx, eng, by, res.Deadline, os.Stdin, out)
+			return waitForConfirm(ctx, eng, by, res.Deadline, res.NoFirewallRollback, cmd.InOrStdin(), out)
 		},
 	}
 	src.addFlags(cmd)
@@ -846,14 +847,28 @@ func goBack(eng *engine.Engine, by audit.Actor, out io.Writer, why string) error
 	return err
 }
 
-// waitForConfirmation blocks until Enter is pressed (confirm), the
-// deadline passes (the engine goes back, and this waits until it has), or
-// ctx is cancelled (revert now, and this waits until it has). A ctx that is
-// already cancelled never confirms, whatever is waiting on the input.
-func waitForConfirmation(ctx context.Context, eng *engine.Engine, by audit.Actor, deadline time.Time, in io.Reader, out io.Writer) error {
+// printWindowNotes writes any warning or note about rollback state before a
+// confirmation window waits for Enter.
+func printWindowNotes(out io.Writer, res *engine.ApplyResult) {
+	switch {
+	case res.NoFirewallRollback:
+		fmt.Fprintln(out, "warning: no confirmed configuration is kept; if you do not confirm, this window puts back the network, services and shaping files, but not the firewall or the router's own settings")
+	case res.StoreUnapplied:
+		fmt.Fprintln(out, "note: saved configuration was not applied; reverting restores the last confirmed firewall, while the saved file stays on disk")
+	}
+}
+
+// waitForConfirm blocks until Enter is pressed (confirm), the deadline passes
+// (the engine goes back, and this waits until it has), or ctx is cancelled
+// (revert now, and this waits until it has). A ctx that is already cancelled
+// never confirms, whatever is waiting on the input.
+func waitForConfirm(ctx context.Context, eng *engine.Engine, by audit.Actor, deadline time.Time, noFirewallRollback bool, in io.Reader, out io.Writer) error {
 	interrupted := func() error {
 		if err := goBack(eng, by, out, "interrupted"); err != nil {
 			return err
+		}
+		if noFirewallRollback {
+			return errors.New("interrupted; reverted the network, services and shaping files, but not the firewall or the router's own settings")
 		}
 		return errors.New("interrupted; reverted to the previous ruleset")
 	}
@@ -864,6 +879,9 @@ func waitForConfirmation(ctx context.Context, eng *engine.Engine, by audit.Actor
 				return errors.New("not confirmed in time; it had already been undone, and another apply now holds the router")
 			}
 			return fmt.Errorf("not confirmed in time, and going back failed: %w", err)
+		}
+		if noFirewallRollback {
+			return errors.New("not confirmed in time; reverted the network, services and shaping files, but not the firewall or the router's own settings")
 		}
 		return errors.New("not confirmed in time; reverted to the previous ruleset")
 	}
@@ -881,6 +899,9 @@ func waitForConfirmation(ctx context.Context, eng *engine.Engine, by audit.Actor
 			// stdin closed without a newline: the session is gone, revert.
 			if rerr := goBack(eng, by, out, "input closed"); rerr != nil {
 				return rerr
+			}
+			if noFirewallRollback {
+				return errors.New("input closed before confirmation; reverted the network, services and shaping files, but not the firewall or the router's own settings")
 			}
 			return errors.New("input closed before confirmation; reverted")
 		}

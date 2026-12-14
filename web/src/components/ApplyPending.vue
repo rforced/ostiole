@@ -18,6 +18,8 @@ import { useSystemStore } from '@/stores/system'
 const props = defineProps({
   /** ISO timestamp the server will revert at. */
   deadline: { type: String, required: true },
+  /** True when reverting puts back files, not the firewall or router settings. */
+  noFirewallRollback: { type: Boolean, default: false },
   /**
    * Works out what happened to an apply that stopped pending without a
    * click here: 'confirmed', 'reverted' or 'expired'. Without it the apply
@@ -131,6 +133,10 @@ async function revert() {
           >{{ remaining }}s</span
         >, the previous configuration is restored.
       </p>
+      <p v-if="noFirewallRollback" class="mt-1 font-medium">
+        No confirmed configuration is kept. Reverting puts back the network, services and shaping
+        files, but not the firewall or the router's own settings.
+      </p>
     </template>
     <template v-else-if="!outcome">
       <p class="font-medium">Changes applied, awaiting confirmation.</p>
@@ -139,6 +145,10 @@ async function revert() {
         <span role="timer" aria-live="off" class="font-mono font-semibold tabular-nums"
           >{{ remaining }}s</span
         >. Otherwise the previous configuration is restored automatically.
+      </p>
+      <p v-if="noFirewallRollback" class="mt-1 font-medium">
+        No confirmed configuration is kept. Reverting puts back the network, services and shaping
+        files, but not the firewall or the router's own settings.
       </p>
       <div class="mt-3 flex gap-2">
         <ActionButton
@@ -160,10 +170,18 @@ async function revert() {
     </template>
     <p v-else-if="outcome === 'confirmed'" class="font-medium text-ok">Confirmed and saved.</p>
     <p v-else-if="outcome === 'reverted'" class="font-medium">
-      Reverted to the previous configuration.
+      {{
+        noFirewallRollback
+          ? "Reverted the network, services and shaping files, but not the firewall or the router's own settings."
+          : 'Reverted to the previous configuration.'
+      }}
     </p>
     <p v-else class="font-medium">
-      Not confirmed in time. The previous configuration was restored.
+      {{
+        noFirewallRollback
+          ? "Not confirmed in time. The network, services and shaping files were restored, but not the firewall or the router's own settings."
+          : 'Not confirmed in time. The previous configuration was restored.'
+      }}
     </p>
     <ErrorLine v-if="error" class="mt-2">{{ error }}</ErrorLine>
   </div>

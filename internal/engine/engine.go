@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -131,6 +132,14 @@ type Engine struct {
 	// applying counts the calls that make, confirm or undo an apply, each of
 	// which holds mu for as long as it takes. It is only set while mu is held.
 	applying atomic.Int32
+
+	// applied.json is not in CommitStamp, so a write that changes only it must call invalidateUnapplied.
+	unappliedMu    sync.Mutex
+	unappliedStamp string
+	unappliedVal   *UnappliedStatus
+	unappliedOK    bool
+	// readUnapplied replaces readStoreUnapplied in tests.
+	readUnapplied func() (*UnappliedStatus, error)
 }
 
 // setPending sets the apply awaiting its confirm, with mu held. Glance reads
@@ -142,13 +151,17 @@ func (e *Engine) setPending(p *pendingApply) {
 }
 
 type pendingApply struct {
-	id            string
-	cfg           *model.Config
-	plan          *Plan
-	previous      string
-	previousNet   network.Files
-	previousSvc   network.Files
-	previousShape network.Files
+	id                 string
+	cfg                *model.Config
+	plan               *Plan
+	previous           string
+	previousCfg        *model.Config
+	skipHost           bool
+	foreignRollback    bool
+	noFirewallRollback bool
+	previousNet        network.Files
+	previousSvc        network.Files
+	previousShape      network.Files
 	// previousKernel is the conntrack ceiling before the apply, when it
 	// could be read.
 	previousKernel *sysctl.Settings
@@ -161,6 +174,16 @@ type pendingApply struct {
 	by audit.Actor
 	// tag is the caller's name for it.
 	tag string
+}
+
+// rollbackPlan is what begin decides an undo of this apply puts back.
+type rollbackPlan struct {
+	ruleset            string
+	cfg                *model.Config
+	skipHost           bool
+	foreign            bool
+	storeUnapplied     bool
+	noFirewallRollback bool
 }
 
 // New returns an engine over st and runner. net may be nil to leave
@@ -573,9 +596,11 @@ type ApplyOptions struct {
 // ApplyResult describes what Apply did.
 type ApplyResult struct {
 	Plan
-	Pending  bool            `json:"pending"`
-	Deadline time.Time       `json:"deadline,omitzero"`
-	Archived *store.Revision `json:"archived,omitempty"`
+	Pending            bool            `json:"pending"`
+	Deadline           time.Time       `json:"deadline,omitzero"`
+	Archived           *store.Revision `json:"archived,omitempty"`
+	StoreUnapplied     bool            `json:"storeUnapplied,omitempty"`
+	NoFirewallRollback bool            `json:"noFirewallRollback,omitempty"`
 }
 
 // Apply loads cfg into the kernel and, when a network backend is present,
@@ -602,11 +627,7 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	previous, err := e.previousRuleset()
-	if err != nil {
-		return nil, fmt.Errorf("load previous ruleset: %w", err)
-	}
-	rec, base, baseStamp, err := e.begin(ctx, cfg, opts.Base, opts.By)
+	rec, base, baseStamp, rb, err := e.begin(ctx, cfg, opts.Base, opts.By)
 	if err != nil {
 		return nil, err
 	}
@@ -627,9 +648,10 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 	e.applyHost(ctx, cfg, nil)
 	e.retime(ctx, plan.Ruleset)
 	rollback := &pendingApply{
-		id: rec.ID, previous: previous, previousNet: rec.Network,
-		previousSvc: rec.Services, previousShape: rec.Shaping, previousKernel: rec.Kernel,
-		baseStamp: baseStamp,
+		id: rec.ID, previous: rb.ruleset, previousCfg: rb.cfg,
+		skipHost: rb.skipHost, foreignRollback: rb.foreign, noFirewallRollback: rb.noFirewallRollback,
+		previousNet: rec.Network, previousSvc: rec.Services, previousShape: rec.Shaping,
+		previousKernel: rec.Kernel, baseStamp: baseStamp,
 	}
 	if e.net != nil {
 		// The units were written and networkd told before the failure,
@@ -669,27 +691,37 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 
 	now := time.Now()
 	p := &pendingApply{
-		id:             rec.ID,
-		cfg:            cfg,
-		plan:           plan,
-		previous:       previous,
-		previousNet:    rec.Network,
-		previousSvc:    rec.Services,
-		previousShape:  rec.Shaping,
-		previousKernel: rec.Kernel,
-		since:          now,
-		recordSince:    rec.Since,
-		baseStamp:      baseStamp,
-		deadline:       now.Add(opts.ConfirmTimeout),
-		by:             opts.By,
-		tag:            opts.Tag,
+		id:                 rec.ID,
+		cfg:                cfg,
+		plan:               plan,
+		previous:           rb.ruleset,
+		previousCfg:        rb.cfg,
+		skipHost:           rb.skipHost,
+		foreignRollback:    rb.foreign,
+		noFirewallRollback: rb.noFirewallRollback,
+		previousNet:        rec.Network,
+		previousSvc:        rec.Services,
+		previousShape:      rec.Shaping,
+		previousKernel:     rec.Kernel,
+		since:              now,
+		recordSince:        rec.Since,
+		baseStamp:          baseStamp,
+		deadline:           now.Add(opts.ConfirmTimeout),
+		by:                 opts.By,
+		tag:                opts.Tag,
 	}
 	id := p.id
 	p.timer = time.AfterFunc(opts.ConfirmTimeout, func() { e.expire(id) })
 	e.setPending(p)
 	e.expiry = nil
 	e.audit.Add(audit.Event{Action: audit.Apply, By: opts.By, Detail: audit.Seconds(opts.ConfirmTimeout)})
-	return &ApplyResult{Plan: *plan, Pending: true, Deadline: p.deadline}, nil
+	return &ApplyResult{
+		Plan:               *plan,
+		Pending:            true,
+		Deadline:           p.deadline,
+		StoreUnapplied:     rb.storeUnapplied,
+		NoFirewallRollback: rb.noFirewallRollback,
+	}, nil
 }
 
 // begin writes the record of an apply before it changes anything. It takes
@@ -699,10 +731,10 @@ func (e *Engine) Apply(ctx context.Context, cfg *model.Config, opts ApplyOptions
 // waited for the lock, or while the snapshots were taken, has nothing
 // written for it: ctx is looked at once the lock is held and again just
 // before the record goes down.
-func (e *Engine) begin(ctx context.Context, cfg *model.Config, from string, by audit.Actor) (rec, base *record, stamp string, err error) {
+func (e *Engine) begin(ctx context.Context, cfg *model.Config, from string, by audit.Actor) (rec, base *record, stamp string, rb rollbackPlan, err error) {
 	unlock, err := e.store.Lock()
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", rollbackPlan{}, err
 	}
 	var settled bool
 	defer func() {
@@ -712,29 +744,224 @@ func (e *Engine) begin(ctx context.Context, cfg *model.Config, from string, by a
 		}
 	}()
 	if err := ctx.Err(); err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", rollbackPlan{}, err
 	}
 	if base, settled, err = e.leftover(); err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", rollbackPlan{}, err
 	}
 	if err = e.fresh(from); err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", rollbackPlan{}, err
 	}
+	_, unapplied, uerr := e.storeUnapplied()
+	trustStore := !unapplied && uerr == nil
+	rb.storeUnapplied = unapplied || uerr != nil
+
 	_, _, start, _ := procStat(os.Getpid())
 	rec = &record{ID: newID(), PID: os.Getpid(), Boot: bootID(), Start: start, Since: time.Now(), Config: digest(cfg), By: by}
 	if base != nil {
-		rec.Network, rec.Services, rec.Shaping, rec.Kernel = base.Network, base.Services, base.Shaping, base.Kernel
+		rec.Network, rec.Services, rec.Shaping, rec.Kernel, rec.RollbackSum = base.Network, base.Services, base.Shaping, base.Kernel, base.RollbackSum
+		if base.RollbackSum != "" {
+			prevCfg, skipHost, foreign, rs, err := e.loadRollback(base.RollbackSum)
+			if err != nil {
+				return nil, nil, "", rollbackPlan{}, err
+			}
+			rb.ruleset = rs
+			rb.cfg = prevCfg
+			rb.skipHost = skipHost
+			rb.foreign = foreign
+		} else {
+			rs, err := e.previousRuleset()
+			if err != nil {
+				return nil, nil, "", rollbackPlan{}, fmt.Errorf("load previous ruleset: %w", err)
+			}
+			rb.ruleset = rs
+			rb.noFirewallRollback = !trustStore && e.store.Exists()
+		}
+	} else {
+		switch {
+		case !e.store.Exists():
+			rs, err := e.previousRuleset()
+			if err != nil {
+				return nil, nil, "", rollbackPlan{}, fmt.Errorf("load previous ruleset: %w", err)
+			}
+			rb.ruleset = rs
+		case trustStore:
+			storeCfg, sum, err := e.store.LoadSum()
+			if err != nil {
+				return nil, nil, "", rollbackPlan{}, fmt.Errorf("load saved configuration: %w", err)
+			}
+			// Guard against a hand edit landing between storeUnapplied and LoadSum.
+			a, err := e.store.Applied()
+			if err != nil {
+				return nil, nil, "", rollbackPlan{}, err
+			}
+			if (a != nil && (a.Unapplied || a.Outside || a.Sum != sum)) || (a == nil && errors.Is(e.store.RulesetMatchesConfig(), store.ErrStaleRuleset)) {
+				e.invalidateUnapplied()
+				return nil, nil, "", rollbackPlan{}, ErrStale
+			}
+			// LoadRuleset, not LoadRulesetFor: an un-noted ruleset (the
+			// install's bootstrap) is what runs and what an undo goes back to.
+			rs, err := e.store.LoadRuleset()
+			switch {
+			case errors.Is(err, store.ErrNotFound):
+				rs = nft.Fallback(nil, e.defaultPorts)
+			case errors.Is(err, store.ErrStaleRuleset):
+				rs, err = nft.RenderWithFeeds(storeCfg, e.FeedEntries(storeCfg))
+				if err != nil {
+					return nil, nil, "", rollbackPlan{}, fmt.Errorf("render previous ruleset: %w", err)
+				}
+			case err != nil:
+				return nil, nil, "", rollbackPlan{}, fmt.Errorf("load previous ruleset: %w", err)
+			}
+			rec.RollbackSum = sum
+			rb.ruleset = rs
+			rb.cfg = storeCfg
+		default:
+			if confCfg, confSum, err := e.store.LoadConfirmed(); err == nil {
+				rs, err := nft.RenderWithFeeds(confCfg, e.FeedEntries(confCfg))
+				if err != nil {
+					return nil, nil, "", rollbackPlan{}, fmt.Errorf("render confirmed ruleset: %w", err)
+				}
+				rec.RollbackSum = confSum
+				rb.ruleset = rs
+				rb.cfg = confCfg
+				rb.foreign = true
+			} else {
+				rs, err := e.previousRuleset()
+				if err != nil {
+					return nil, nil, "", rollbackPlan{}, fmt.Errorf("load previous ruleset: %w", err)
+				}
+				rb.ruleset = rs
+				rb.noFirewallRollback = true
+			}
+		}
 	}
 	if err := e.snapshot(rec); err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", rollbackPlan{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", rollbackPlan{}, err
 	}
 	if err := e.writeRecord(rec); err != nil {
-		return nil, nil, "", fmt.Errorf("record the apply before making it: %w", err)
+		return nil, nil, "", rollbackPlan{}, fmt.Errorf("record the apply before making it: %w", err)
 	}
-	return rec, base, e.store.CommitStamp(), nil
+	return rec, base, e.store.CommitStamp(), rb, nil
+}
+
+// SeedConfirmed refreshes ConfirmedFile under the store's lock when the store
+// reads committed and the copy is missing or differs from config.json.
+func (e *Engine) SeedConfirmed() error {
+	unlock, err := e.store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return e.store.RefreshConfirmed()
+}
+
+func (e *Engine) invalidateUnapplied() {
+	e.unappliedMu.Lock()
+	e.unappliedOK = false
+	e.unappliedMu.Unlock()
+}
+
+func (e *Engine) storeUnapplied() (*UnappliedStatus, bool, error) {
+	stamp := e.store.CommitStamp()
+	e.unappliedMu.Lock()
+	if e.unappliedOK && e.unappliedStamp == stamp {
+		v := e.unappliedVal
+		e.unappliedMu.Unlock()
+		if v == nil {
+			return nil, false, nil
+		}
+		cp := *v
+		return &cp, true, nil
+	}
+	e.unappliedMu.Unlock()
+
+	read := e.readUnapplied
+	if read == nil {
+		read = e.readStoreUnapplied
+	}
+	st, err := read()
+	if err != nil {
+		return nil, false, err
+	}
+	e.unappliedMu.Lock()
+	if e.store.CommitStamp() == stamp {
+		e.unappliedStamp = stamp
+		e.unappliedVal = st
+		e.unappliedOK = true
+	}
+	e.unappliedMu.Unlock()
+	if st == nil {
+		return nil, false, nil
+	}
+	cp := *st
+	return &cp, true, nil
+}
+
+func (e *Engine) readStoreUnapplied() (*UnappliedStatus, error) {
+	a, err := e.store.Applied()
+	if err != nil {
+		return nil, err
+	}
+	if a != nil {
+		if a.Unapplied {
+			return &UnappliedStatus{Reason: "init", Time: a.Time}, nil
+		}
+		if a.Outside {
+			return &UnappliedStatus{Reason: "outside", Time: a.Time}, nil
+		}
+		return nil, nil
+	}
+	info, err := os.Stat(filepath.Join(e.store.Dir, store.ConfigFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := e.store.RulesetMatchesConfig(); errors.Is(err, store.ErrStaleRuleset) {
+		return &UnappliedStatus{Reason: "outside", Time: info.ModTime().UTC()}, nil
+	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	return nil, nil
+}
+
+func (e *Engine) unappliedAuditNote() string {
+	if _, unapplied, err := e.storeUnapplied(); unapplied || err != nil {
+		return audit.UnappliedNote
+	}
+	return ""
+}
+
+func (e *Engine) loadRollback(sum string) (cfg *model.Config, skipHost, foreign bool, ruleset string, err error) {
+	if rs, err := e.store.LoadRulesetFor(sum); err == nil {
+		if storeCfg, storeSum, err := e.store.LoadSum(); err == nil && storeSum == sum {
+			return storeCfg, false, false, rs, nil
+		}
+		if confCfg, err := e.store.LoadConfirmedFor(sum); err == nil {
+			return confCfg, false, true, rs, nil
+		}
+		return nil, true, true, rs, nil
+	}
+	if storeCfg, storeSum, err := e.store.LoadSum(); err == nil && storeSum == sum {
+		rendered, err := nft.RenderWithFeeds(storeCfg, e.FeedEntries(storeCfg))
+		if err != nil {
+			return nil, false, false, "", fmt.Errorf("render rollback ruleset: %w", err)
+		}
+		return storeCfg, false, false, rendered, nil
+	}
+	if confCfg, err := e.store.LoadConfirmedFor(sum); err == nil {
+		rendered, err := nft.RenderWithFeeds(confCfg, e.FeedEntries(confCfg))
+		if err != nil {
+			return nil, false, false, "", fmt.Errorf("render rollback ruleset: %w", err)
+		}
+		return confCfg, false, true, rendered, nil
+	}
+	return nil, false, false, "", errors.New("cannot undo apply: the configuration it rolled back to is no longer in the store or confirmed copy (remove pending.json to keep the current state and apply a valid configuration)")
 }
 
 // fresh refuses a draft read from another configuration than the saved one.
@@ -815,6 +1042,9 @@ func (e *Engine) rollbackApply(ctx context.Context, rollback *pendingApply, what
 		e.log.Error("apply stage failed and rollback failed too", "stage", what, "stageErr", err, "err", rerr)
 		return fmt.Errorf("%s failed (%w) and rollback failed (%w)", what, err, rerr)
 	}
+	if rollback.noFirewallRollback {
+		reverted = "network, services and shaping files"
+	}
 	return fmt.Errorf("%s failed, %s reverted: %w", what, reverted, err)
 }
 
@@ -835,7 +1065,7 @@ func (e *Engine) Revert(ctx context.Context, by audit.Actor) error {
 		return fmt.Errorf("revert: %w", err)
 	}
 	e.log.Info("apply reverted by request")
-	e.audit.Add(audit.Event{Action: audit.Revert, By: by, Target: p.by.Name})
+	e.audit.Add(audit.Event{Action: audit.Revert, By: by, Target: p.by.Name, Detail: e.unappliedAuditNote()})
 	return nil
 }
 
@@ -869,7 +1099,9 @@ func (e *Engine) restore(ctx context.Context, p *pendingApply) error {
 	var errs []error
 	if err := e.load(ctx, p.previous); err != nil {
 		errs = append(errs, fmt.Errorf("firewall: %w", err))
-	} else if e.onRestore != nil {
+	} else if e.onRestore != nil && !p.foreignRollback {
+		// Skipped when restoring a configuration other than the store's:
+		// the render already carries its feed entries, and the hook would push the store's sets.
 		e.onRestore()
 	}
 	if e.net != nil && p.previousNet != nil {
@@ -888,15 +1120,24 @@ func (e *Engine) restore(ctx context.Context, p *pendingApply) error {
 		}
 	}
 	// After the firewall, which a slow clock or sshd must not hold up.
-	if confirmed, ok := e.confirmed(); ok {
-		before := p.previousKernel
-		if confirmed == nil && before == nil {
-			// nf_conntrack was not loaded before the apply, so Current could
-			// not read tcp_loose; restoring it puts back the kernel default.
-			before = &sysctl.Settings{TCPLoose: "1"}
+	if !p.skipHost {
+		var confirmed *model.Config
+		ok := true
+		if p.previousCfg != nil {
+			confirmed = p.previousCfg
+		} else {
+			confirmed, ok = e.confirmed()
 		}
-		e.applyHost(ctx, confirmed, before)
-		e.retime(ctx, p.previous)
+		if ok {
+			before := p.previousKernel
+			if confirmed == nil && before == nil {
+				// nf_conntrack was not loaded before the apply, so Current could
+				// not read tcp_loose; restoring it puts back the kernel default.
+				before = &sysctl.Settings{TCPLoose: "1"}
+			}
+			e.applyHost(ctx, confirmed, before)
+			e.retime(ctx, p.previous)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -966,10 +1207,14 @@ func (e *Engine) undoExpired(id string) (notify.Event, bool) {
 		return notify.Event{}, false
 	}
 	e.log.Warn("apply not confirmed in time; reverted to previous ruleset", "window", window)
-	e.audit.Add(audit.Event{Action: audit.Expire, Target: p.by.Name, Detail: audit.Seconds(window)})
+	e.audit.Add(audit.Event{Action: audit.Expire, Target: p.by.Name, Detail: joinNotes(audit.Seconds(window), e.unappliedAuditNote())})
+	detail := "Nobody confirmed it within " + minutes(window) + ". The configuration before it is back."
+	if p.noFirewallRollback {
+		detail = "Nobody confirmed it within " + minutes(window) + ". Its network, services and shaping files are back, but not the firewall or the router's own settings."
+	}
 	return notify.Event{
 		Kind: notify.KindApplyReverted, Title: "An apply was not confirmed and was undone",
-		Detail: "Nobody confirmed it within " + minutes(window) + ". The configuration before it is back.",
+		Detail: detail,
 	}, true
 }
 
@@ -1024,10 +1269,14 @@ func (e *Engine) save(ctx context.Context, cfg *model.Config, plan *Plan, p *pen
 		return nil, "", ErrUndone
 	}
 	archived, err := e.store.Save(cfg, plan.Ruleset, author)
+	e.invalidateUnapplied()
 	pruned := ""
 	if err != nil {
 		if !errors.Is(err, store.ErrPruneFailed) {
 			e.unmarkConfirmed(p.id)
+			if rerr := e.store.RefreshConfirmed(); rerr != nil {
+				e.log.Warn("could not refresh the confirmed configuration copy after a failed save", "err", rerr)
+			}
 			return archived, "", err
 		}
 		// The configuration is saved and its record says it was confirmed,
@@ -1036,6 +1285,9 @@ func (e *Engine) save(ctx context.Context, cfg *model.Config, plan *Plan, p *pen
 		// would be wrong, and a removal ordered by the commit would follow.
 		e.log.Warn("the configuration is saved, but its history could not be pruned", "err", err)
 		pruned = err.Error()
+	}
+	if rerr := e.store.RefreshConfirmed(); rerr != nil {
+		e.log.Warn("could not refresh the confirmed configuration copy", "err", rerr)
 	}
 	e.saveRendered(plan)
 	// The kernel runs a confirmed ruleset again, so neither note applies.
@@ -1188,10 +1440,18 @@ func (e *Engine) loaded(cfg *model.Config, res LoadResult) LoadResult {
 
 // PendingStatus describes an unconfirmed apply.
 type PendingStatus struct {
-	Since     time.Time     `json:"since"`
-	Deadline  time.Time     `json:"deadline"`
-	Remaining time.Duration `json:"remaining"`
-	Tag       string        `json:"tag,omitempty"`
+	Since              time.Time     `json:"since"`
+	Deadline           time.Time     `json:"deadline"`
+	Remaining          time.Duration `json:"remaining"`
+	Tag                string        `json:"tag,omitempty"`
+	NoFirewallRollback bool          `json:"noFirewallRollback,omitempty"`
+}
+
+// UnappliedStatus reports that the saved configuration was not written by an engine commit.
+// Deliberately carries no config.json hash so viewers cannot test guesses against secrets.
+type UnappliedStatus struct {
+	Reason string    `json:"reason"`
+	Time   time.Time `json:"time"`
 }
 
 // Status is a point-in-time view of the engine and kernel.
@@ -1223,7 +1483,13 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	e.mu.Lock()
 	var pending *PendingStatus
 	if p := e.pending; p != nil {
-		pending = &PendingStatus{Since: p.since, Deadline: p.deadline, Remaining: time.Until(p.deadline).Truncate(time.Second), Tag: p.tag}
+		pending = &PendingStatus{
+			Since:              p.since,
+			Deadline:           p.deadline,
+			Remaining:          time.Until(p.deadline).Truncate(time.Second),
+			Tag:                p.tag,
+			NoFirewallRollback: p.noFirewallRollback,
+		}
 	}
 	recovered, unrecovered, sshErr, sysctlErr := e.recovered, e.unrecovered, e.sshErr, e.sysctlErr
 	e.mu.Unlock()

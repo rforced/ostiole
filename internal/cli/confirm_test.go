@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"ostiole/internal/audit"
+	"ostiole/internal/backup"
 	"ostiole/internal/engine"
 	"ostiole/internal/model"
 	"ostiole/internal/nft"
@@ -83,7 +86,7 @@ func TestTheConfirmDeadlineWaitsForTheRevert(t *testing.T) {
 	nobody, typing := io.Pipe()
 	defer func() { _ = typing.Close() }()
 	var said strings.Builder
-	err = waitForConfirmation(ctx, eng, audit.ShellActor(), res.Deadline, nobody, &said)
+	err = waitForConfirm(ctx, eng, audit.ShellActor(), res.Deadline, false, nobody, &said)
 	if err == nil || !strings.Contains(err.Error(), "not confirmed in time; reverted") {
 		t.Fatalf("err = %v", err)
 	}
@@ -213,7 +216,7 @@ func TestASignalInTheConfirmWindowRevertsBeforeReturning(t *testing.T) {
 	in := &signalling{started: make(chan struct{}), PipeReader: pipe}
 	done := make(chan error, 1)
 	go func() {
-		done <- waitForConfirmation(ctx, eng, audit.ShellActor(), res.Deadline, in, gone)
+		done <- waitForConfirm(ctx, eng, audit.ShellActor(), res.Deadline, false, in, gone)
 	}()
 	<-in.started
 	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
@@ -246,7 +249,7 @@ func TestAnEnterBehindASignalDoesNotConfirm(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err = waitForConfirmation(ctx, eng, audit.ShellActor(), res.Deadline, strings.NewReader("\n"), io.Discard)
+	err = waitForConfirm(ctx, eng, audit.ShellActor(), res.Deadline, false, strings.NewReader("\n"), io.Discard)
 	wantReverted(t, run, st, err)
 	if cfg, err := st.Load(); err != nil || cfg.System.Hostname != "saved" {
 		t.Errorf("the saved configuration = %v, %v; the unconfirmed one was committed", cfg, err)
@@ -254,7 +257,7 @@ func TestAnEnterBehindASignalDoesNotConfirm(t *testing.T) {
 }
 
 // lateCtx reports its cancellation through Err and never through Done, which
-// is the instant in waitForConfirmation between the Enter being read and the
+// is the instant in waitForConfirm between the Enter being read and the
 // apply being confirmed: the signal has come, and the select has already
 // chosen the Enter.
 type lateCtx struct {
@@ -287,7 +290,7 @@ func TestASignalAfterTheEnterDoesNotConfirm(t *testing.T) {
 		t.Fatalf("apply with a window: %+v, %v", res, err)
 	}
 	ctx := &lateCtx{Context: context.Background()}
-	err = waitForConfirmation(ctx, eng, audit.ShellActor(), res.Deadline, cancelling{ctx}, io.Discard)
+	err = waitForConfirm(ctx, eng, audit.ShellActor(), res.Deadline, false, cancelling{ctx}, io.Discard)
 	wantReverted(t, run, st, err)
 	if cfg, err := st.Load(); err != nil || cfg.System.Hostname != "saved" {
 		t.Errorf("the saved configuration = %v, %v; the unconfirmed one was committed", cfg, err)
@@ -310,7 +313,7 @@ func TestASignalAfterTheApplyBeganStillReverts(t *testing.T) {
 	hook.onApply = nil
 	nobody, typing := io.Pipe()
 	defer func() { _ = typing.Close() }()
-	err = waitForConfirmation(ctx, eng, audit.ShellActor(), res.Deadline, nobody, io.Discard)
+	err = waitForConfirm(ctx, eng, audit.ShellActor(), res.Deadline, false, nobody, io.Discard)
 	wantReverted(t, hook.slowRunner, st, err)
 }
 
@@ -356,7 +359,7 @@ func TestASignalAfterAFailedExpiryReportsTheFailure(t *testing.T) {
 	eng, deadline := lapsedAndFailed(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := waitForConfirmation(ctx, eng, audit.ShellActor(), deadline, strings.NewReader(""), io.Discard)
+	err := waitForConfirm(ctx, eng, audit.ShellActor(), deadline, false, strings.NewReader(""), io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "going back failed") || strings.Contains(err.Error(), "reverted to the previous") {
 		t.Errorf("err = %v, want the failed revert reported", err)
 	}
@@ -367,7 +370,7 @@ func TestASignalAfterAFailedExpiryReportsTheFailure(t *testing.T) {
 // deadline given is an hour away, so only the Enter can end the wait.
 func TestAnEnterAfterAFailedExpiryReportsTheFailure(t *testing.T) {
 	eng, _ := lapsedAndFailed(t)
-	err := waitForConfirmation(context.Background(), eng, audit.ShellActor(), time.Now().Add(time.Hour), strings.NewReader("\n"), io.Discard)
+	err := waitForConfirm(context.Background(), eng, audit.ShellActor(), time.Now().Add(time.Hour), false, strings.NewReader("\n"), io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "not confirmed in time, and going back failed") {
 		t.Errorf("err = %v, want the failed revert reported", err)
 	}
@@ -384,14 +387,14 @@ func TestAnEnterAfterTheWindowLapsedSaysSo(t *testing.T) {
 	if err := eng.Lapse(); err != nil {
 		t.Fatal(err)
 	}
-	err = waitForConfirmation(context.Background(), eng, audit.ShellActor(), time.Now().Add(time.Hour), strings.NewReader("\n"), io.Discard)
+	err = waitForConfirm(context.Background(), eng, audit.ShellActor(), time.Now().Add(time.Hour), false, strings.NewReader("\n"), io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "not confirmed in time; reverted") {
 		t.Errorf("err = %v", err)
 	}
 }
 
 // When another apply has replaced the record before the deadline, Lapse
-// skips the undo and waitForConfirmation says another apply holds the router,
+// skips the undo and waitForConfirm says another apply holds the router,
 // leaving that record on disk.
 func TestADeadlineAfterAnotherApplyTookOverSaysSo(t *testing.T) {
 	run := &slowRunner{Fake: &nfttest.Fake{}}
@@ -406,7 +409,7 @@ func TestADeadlineAfterAnotherApplyTookOverSaysSo(t *testing.T) {
 	}
 	nobody, typing := io.Pipe()
 	defer func() { _ = typing.Close() }()
-	err = waitForConfirmation(context.Background(), eng, audit.ShellActor(), res.Deadline, nobody, io.Discard)
+	err = waitForConfirm(context.Background(), eng, audit.ShellActor(), res.Deadline, false, nobody, io.Discard)
 	want := "not confirmed in time; it had already been undone, and another apply now holds the router"
 	if err == nil || err.Error() != want {
 		t.Fatalf("err = %v, want %q", err, want)
@@ -493,4 +496,199 @@ func TestCtrlZDoesNotStopTheWindow(t *testing.T) {
 	if err != nil || !strings.Contains(string(out), "still running") {
 		t.Fatalf("the child did not run on after SIGTSTP: %v\n%s", err, out)
 	}
+}
+
+func TestApplyPrintsUnappliedAndNoFirewallRollbackNotes(t *testing.T) {
+	oldTTY := stdinIsTerminal
+	stdinIsTerminal = func() bool { return true }
+	t.Cleanup(func() { stdinIsTerminal = oldTTY })
+	t.Setenv("SSH_CONNECTION", "")
+
+	runApply := func(t *testing.T, eng *engine.Engine, dir string) string {
+		t.Helper()
+		g := &globals{configDir: dir, eng: eng}
+		cmd := newApplyCmd(g)
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetIn(strings.NewReader("\n"))
+		cmd.SetArgs([]string{"--confirm-timeout", "10s", "--allow-lockout"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("apply: %v\n%s", err, out.String())
+		}
+		return out.String()
+	}
+
+	t.Run("no confirmed copy prints NoFirewallRollback warning", func(t *testing.T) {
+		dir := t.TempDir()
+		st := store.New(dir)
+		c := routerConfig("fresh-init")
+		rs, err := nft.Render(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Save(c, rs, store.Author{Unapplied: true}); err != nil {
+			t.Fatal(err)
+		}
+		eng := engine.New(st, &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
+		out := runApply(t, eng, dir)
+		want := "warning: no confirmed configuration is kept; if you do not confirm, this window puts back the network, services and shaping files, but not the firewall or the router's own settings"
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks warning %q:\n%s", want, out)
+		}
+		if strings.Contains(out, "note: saved configuration was not applied") {
+			t.Errorf("output unexpectedly printed StoreUnapplied note alongside NoFirewallRollback warning:\n%s", out)
+		}
+	})
+
+	t.Run("unapplied with confirmed copy prints StoreUnapplied note", func(t *testing.T) {
+		dir := t.TempDir()
+		st := store.New(dir)
+		eng := engine.New(st, &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
+		if _, err := eng.Apply(context.Background(), routerConfig("committed"), engine.ApplyOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		fromInit := routerConfig("from-init")
+		rs, err := nft.Render(fromInit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Save(fromInit, rs, store.Author{Unapplied: true}); err != nil {
+			t.Fatal(err)
+		}
+		out := runApply(t, eng, dir)
+		want := "note: saved configuration was not applied; reverting restores the last confirmed firewall, while the saved file stays on disk"
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks note %q:\n%s", want, out)
+		}
+		if strings.Contains(out, "warning: no confirmed configuration is kept") {
+			t.Errorf("output unexpectedly printed NoFirewallRollback warning:\n%s", out)
+		}
+	})
+}
+
+func TestWaitForConfirmNoFirewallRollbackOutcomeLines(t *testing.T) {
+	const wantClause = "but not the firewall or the router's own settings"
+
+	openWindow := func(t *testing.T, timeout time.Duration) (*engine.Engine, time.Time) {
+		t.Helper()
+		dir := t.TempDir()
+		st := store.New(dir)
+		c := routerConfig("fresh-init")
+		rs, err := nft.Render(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Save(c, rs, store.Author{Unapplied: true}); err != nil {
+			t.Fatal(err)
+		}
+		eng := engine.New(st, &slowRunner{Fake: &nfttest.Fake{}}, nil, slog.New(slog.DiscardHandler))
+		res, err := eng.Apply(context.Background(), routerConfig("next"), engine.ApplyOptions{ConfirmTimeout: timeout})
+		if err != nil || !res.Pending || !res.NoFirewallRollback {
+			t.Fatalf("Apply = %+v, %v; want pending with NoFirewallRollback", res, err)
+		}
+		return eng, res.Deadline
+	}
+
+	t.Run("lapse", func(t *testing.T) {
+		eng, deadline := openWindow(t, 20*time.Millisecond)
+		nobody, typing := io.Pipe()
+		defer func() { _ = typing.Close() }()
+		err := waitForConfirm(context.Background(), eng, audit.ShellActor(), deadline, true, nobody, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "not confirmed in time;") || !strings.Contains(err.Error(), wantClause) || strings.Contains(err.Error(), "previous ruleset") {
+			t.Fatalf("err = %v, want lapse without previous ruleset claim", err)
+		}
+	})
+
+	t.Run("interrupt", func(t *testing.T) {
+		eng, deadline := openWindow(t, time.Minute)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := waitForConfirm(ctx, eng, audit.ShellActor(), deadline, true, strings.NewReader(""), io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "interrupted;") || !strings.Contains(err.Error(), wantClause) || strings.Contains(err.Error(), "previous ruleset") {
+			t.Fatalf("err = %v, want interrupt without previous ruleset claim", err)
+		}
+	})
+
+	t.Run("input closed", func(t *testing.T) {
+		eng, deadline := openWindow(t, time.Minute)
+		err := waitForConfirm(context.Background(), eng, audit.ShellActor(), deadline, true, strings.NewReader(""), io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "input closed before confirmation;") || !strings.Contains(err.Error(), wantClause) || strings.Contains(err.Error(), "previous ruleset") {
+			t.Fatalf("err = %v, want input-closed without previous ruleset claim", err)
+		}
+	})
+}
+
+func TestRestoreAndUnusedPrintNoFirewallRollbackNotes(t *testing.T) {
+	oldTTY := stdinIsTerminal
+	stdinIsTerminal = func() bool { return true }
+	t.Cleanup(func() { stdinIsTerminal = oldTTY })
+	t.Setenv("SSH_CONNECTION", "")
+
+	const want = "warning: no confirmed configuration is kept; if you do not confirm, this window puts back the network, services and shaping files, but not the firewall or the router's own settings"
+
+	t.Run("restore", func(t *testing.T) {
+		dir := t.TempDir()
+		st := store.New(dir)
+		c := routerConfig("fresh-init")
+		rs, err := nft.Render(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Save(c, rs, store.Author{Unapplied: true}); err != nil {
+			t.Fatal(err)
+		}
+		archive, err := backup.Create(routerConfig("from-backup"), backup.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := archive.Bytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		bpath := filepath.Join(t.TempDir(), "backup.json")
+		if err := os.WriteFile(bpath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		g := &globals{configDir: dir, eng: engine.New(st, &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))}
+		cmd := newRestoreCmd(g)
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetIn(strings.NewReader("\n"))
+		cmd.SetArgs([]string{bpath, "--apply", "--confirm-timeout", "10s", "--allow-lockout"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("restore: %v\n%s", err, out.String())
+		}
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("restore output lacks warning %q:\n%s", want, out.String())
+		}
+	})
+
+	t.Run("unused", func(t *testing.T) {
+		dir := t.TempDir()
+		st := store.New(dir)
+		c := routerConfig("fresh-init")
+		c.Aliases = []model.Alias{{Name: "spare_hosts", Type: model.AliasHosts, Entries: []string{"203.0.113.0/24"}}}
+		rs, err := nft.Render(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Save(c, rs, store.Author{Unapplied: true}); err != nil {
+			t.Fatal(err)
+		}
+		g := &globals{configDir: dir, eng: engine.New(st, &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))}
+		cmd := newUnusedCmd(g)
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetIn(strings.NewReader("\n"))
+		cmd.SetArgs([]string{"--remove", "--confirm-timeout", "10s"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("unused: %v\n%s", err, out.String())
+		}
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("unused output lacks warning %q:\n%s", want, out.String())
+		}
+	})
 }

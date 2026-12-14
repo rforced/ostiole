@@ -942,6 +942,7 @@ export interface PendingStatus {
   deadline: string
   remaining: number
   tag?: string
+  noFirewallRollback?: boolean
 }
 
 export interface FallbackStatus {
@@ -1139,6 +1140,8 @@ export interface ApplyResult {
   pending: boolean
   deadline?: string
   archived?: Revision
+  storeUnapplied?: boolean
+  noFirewallRollback?: boolean
 }
 
 export interface ConfirmReply {

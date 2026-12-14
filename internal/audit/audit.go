@@ -232,18 +232,19 @@ func (e *Event) Sentence() string {
 	case Confirm:
 		return "Confirmed " + e.whose()
 	case Revert:
-		return "Reverted " + e.whose()
+		return "Reverted " + e.whose() + unappliedSuffix(d)
 	case Expire:
 		s := "Undid " + e.whose()
 		if w := window(d); w != "" {
 			s += ", not confirmed within " + w
 		}
-		return s
+		return s + unappliedSuffix(d)
 	case Recover:
-		if t == "" {
-			return "Undid an unfinished apply"
+		s := "Undid an unfinished apply"
+		if t != "" {
+			s = "Undid " + t + "'s unfinished apply"
 		}
-		return "Undid " + t + "'s unfinished apply"
+		return s + unappliedSuffix(d)
 	case Init:
 		return "Wrote a starter configuration"
 	case SignIn:
@@ -430,8 +431,20 @@ func as(role string) string {
 	return " as " + role
 }
 
+// UnappliedNote is appended to Revert, Expire, and Recover details when the
+// saved configuration remains unapplied.
+const UnappliedNote = "saved configuration remains unapplied"
+
+func unappliedSuffix(detail string) string {
+	if strings.Contains(detail, UnappliedNote) {
+		return ", " + UnappliedNote
+	}
+	return ""
+}
+
 // window says a confirm window given in seconds the way a person would.
 func window(seconds string) string {
+	seconds, _, _ = strings.Cut(seconds, "; ")
 	n, err := strconv.Atoi(seconds)
 	switch {
 	case err != nil || n <= 0:

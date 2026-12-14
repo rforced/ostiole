@@ -130,6 +130,9 @@ at your own.`,
 			if _, err := eng.Recover(cmd.Context()); err != nil {
 				slog.Error("could not undo an apply that was never confirmed", "err", err)
 			}
+			if err := eng.SeedConfirmed(); err != nil {
+				slog.Warn("could not refresh the confirmed configuration copy", "err", err)
+			}
 			warnInterfaceLoopMigration(cmd.Context(), filepath.Join(g.configDir, store.ConfigFile), slog.Default())
 			// The daemon logs at the configured level from its first line,
 			// not from the first apply. A --log-level on the command line
