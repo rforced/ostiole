@@ -356,6 +356,13 @@ func TestTheVaultwardenSetKeepsTheAttacks(t *testing.T) {
 			vwForm("grant_type", "refresh_token", "client_id", "web", "refresh_token", "<svg onload=alert(1)>"), ""},
 		{"GET", "/notifications/hub?access_token=../../../../etc/passwd", "", "", ""},
 		{"POST", "/api/ciphers/" + g.uuid() + "/attachment/abc", "", "", "shell.php"},
+		// Coraza's ^ and $ match at every line, so a line break must not
+		// pass a value off as ciphertext or a device's name.
+		{"PUT", "/api/ciphers/" + g.uuid(), js, item("name", g.enc(10)+"\n; cat /etc/passwd"), ""},
+		{"POST", "/identity/accounts/prelogin", js, vwJSON(map[string]any{"email": "/etc/passwd\n" + g.enc(10)}), ""},
+		{"POST", "/identity/connect/token", "application/x-www-form-urlencoded",
+			vwForm("grant_type", "password", "client_id", "web", "username", g.email(), "password", g.hash(),
+				"scope", "api offline_access", "deviceIdentifier", g.uuid(), "deviceName", "Phone\n1' OR '1'='1"), ""},
 		// Outside the paths the set covers, ciphertext is read as CRS reads it.
 		{"POST", "/admin/users", js, vwJSON(map[string]any{"name": "<script>alert(1)</script>", "key": g.enc(64)}), ""},
 		// A command where an icon's site name goes is read as CRS reads it.
