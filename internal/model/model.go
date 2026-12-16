@@ -1783,8 +1783,9 @@ const (
 
 // Reply routing numbering (ADR-0037). The line a connection came in on
 // occupies bits 27-31, above the shaping tier, and line n routes through
-// table 2424+n. The tables and their rules sit inside the ranges earlier
-// releases own, so going back to one removes them.
+// table 2424+n. The tables sit inside the range earlier releases own. The
+// rules moved to policy.LinePriorityBase+n, which releases before v1.14.13
+// do not remove.
 const (
 	ReplyMarkShift = 27
 	ReplyMarkMask  = 0x1f << ReplyMarkShift // 0xf8000000
