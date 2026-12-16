@@ -213,6 +213,11 @@ func (g cv) requests() []cvRequest {
 		cvGet(api + "/me/history"),
 		cvGet(api + "/me/history?cursor=" + g.cursor()),
 		{method: "DELETE", path: api + "/admin/activity/history"},
+		cvGet(api + "/admin/env"),
+		cvBody("PUT", api+"/admin/env", map[string]any{"values": map[string]any{"CAVU_LOG_LEVEL": g.pick("debug", "info")}, "confirm": []string{}}),
+		cvBody("PUT", api+"/admin/env", map[string]any{"values": map[string]any{"CAVU_LOG_FILE": g.pick("/var/log/cavu/cavu.log", "/var/log/cavu.log"),
+			"CAVU_FFMPEG": "/usr/bin/ffmpeg", "CAVU_TRANSCODE_DIR": "/var/cache/cavu/transcode", "CAVU_LOCAL_NETWORKS": "192.0.2.0/24,2001:db8::/32"}, "confirm": []string{}}),
+		{method: "POST", path: api + "/admin/env/restart"},
 		cvBody("PUT", api+"/admin/settings/smtp", map[string]any{"enabled": true, "host": "smtp.example.com", "port": 587,
 			"security": "starttls", "username": "no-reply@example.com", "password": "", "clearPassword": false,
 			"from":      g.pick("no-reply@example.com", "Cavu <no-reply@example.com>", "Media Server <alerts+1@mail.example.org>"),
@@ -554,6 +559,18 @@ func TestTheCavuSetKeepsTheAttacks(t *testing.T) {
 		{3, cvGet(api + "/me/history/top")},
 		{3, cvGet("/account/history/top")},
 		{3, cvGet("/admin/libraries/" + item + "/organize/history/top")},
+		{3, cvGet(api + "/admin/env/env")},
+		// Only the log file is let under /var/log, in plain parts, when the
+		// environment page saves.
+		{1, cvBody("PUT", api+"/admin/env", map[string]any{"values": map[string]any{"CAVU_LOG_FILE": "/var/log/../../etc/passwd"}})},
+		{1, cvBody("PUT", api+"/admin/env", map[string]any{"values": map[string]any{"CAVU_LOG_FILE": "/var/log/cavu.log\n/etc/sudoers"}})},
+		{1, cvBody("PUT", api+"/admin/env", map[string]any{"values": map[string]any{"CAVU_LOG_FILE": "/etc/sudoers\n/var/log/cavu.log"}})},
+		{1, cvBody("PUT", api+"/admin/env", map[string]any{"values": map[string]any{"CAVU_LOG_FILE": "/etc/shadow"}})},
+		{1, cvBody("PUT", api+"/admin/env", map[string]any{"values": map[string]any{"CAVU_LOG_FILE": "/var/log/.ssh/cavu.log"}})},
+		{1, cvBody("PUT", api+"/admin/env", map[string]any{"values": map[string]any{"CAVU_LOG_FILE": "/var/log/wtmp"}})},
+		{1, cvBody("PUT", api+"/admin/env", map[string]any{"values": map[string]any{"CAVU_FFMPEG": "/var/log/cavu.log"}})},
+		{1, cvBody("POST", api+"/admin/env", map[string]any{"values": map[string]any{"CAVU_LOG_FILE": "/var/log/cavu.log"}})},
+		{3, cvGet(api + "/env")},
 		{3, cvGet("/music/genres/History/top")},
 		{3, cvGet("/music/genres/x;id")},
 		{3, cvGet("/assets/x-dnf.js")},
@@ -600,9 +617,15 @@ func TestTheCavuSetKeepsTheAttacks(t *testing.T) {
 		// A home row's key is one of three.
 		{4, cvBody("POST", api+"/me/home", map[string]any{"rows": []any{map[string]any{"key": "a);(b", "hidden": false}}})},
 		{1, cvBody("POST", api+"/me/home", map[string]any{"rows": []any{map[string]any{"key": "x' UNION SELECT password FROM users--"}}})},
+		// A line break must not pass a home row's key off as one.
+		{2, cvBody("POST", api+"/me/home", map[string]any{"rows": []any{map[string]any{"key": "continue\na);(b);(c);(d);(e);(f"}, map[string]any{"key": "nextup\na);(b);(c);(d);(e);(f"}}})},
 		// A passkey's answer is base64url.
 		{1, cvBody("POST", api+"/auth/passkey/finish", map[string]any{"credential": map[string]any{"id": "x", "response": map[string]any{
 			"signature": "x' OR 1=1--"}}})},
+		{1, cvBody("POST", api+"/auth/passkey/finish", map[string]any{"credential": map[string]any{"id": "x", "response": map[string]any{
+			"signature": "AAAA\nx' OR 1=1--"}}})},
+		{1, cvBody("POST", api+"/auth/passkey/finish", map[string]any{"credential": map[string]any{"id": "x", "response": map[string]any{
+			"signature": "x' OR 1=1--\n"}}})},
 		// A cookie is a token only in a token's form.
 		{1, cvGet(api + "/me/history").with("cavu_session=x' UNION SELECT password FROM users--")},
 		{1, cvGet(api + "/auth/state").with("cavu_login=x' UNION SELECT password FROM users--")},
