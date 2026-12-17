@@ -208,6 +208,31 @@ describe('WizardView modes', () => {
   })
 })
 
+/** What the router answers for a lan and a wan, with management from the WAN or not. */
+const routerReply = (fromWan: boolean) =>
+  configOf({
+    version: 19,
+    system: { hostname: 'edge', management: { webPort: 9443, sshPort: 22, sshPasswords: false } },
+    zones: [
+      { name: 'wan', description: 'Internet', external: true, antiLockout: { enabled: fromWan } },
+      { name: 'lan', description: 'Local network', antiLockout: { enabled: true } },
+    ],
+    interfaces: [],
+    gateways: [],
+    rules: [],
+  })
+
+describe('WizardView router', () => {
+  it('drops a preview when the WAN is changed, so Apply never sends the other link', async () => {
+    vi.mocked(api.config.starter).mockResolvedValue(routerReply(false))
+    const w = await page([eth0, eth1, eth2])
+    await preview(w)
+    expect(w.text()).toContain('What Will Be Applied')
+    await w.get('#wan').setValue('eth1')
+    expect(w.text()).not.toContain('What Will Be Applied')
+  })
+})
+
 describe('WizardView single interface', () => {
   it('sends no DNS servers or sources unless they were typed', async () => {
     const w = await page([eth1, eth0])
