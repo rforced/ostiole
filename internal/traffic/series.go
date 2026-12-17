@@ -69,6 +69,17 @@ func (s *series) add(end time.Time, dur time.Duration, down, up uint64, loc *tim
 	s.hours = addBucket(s.hours, hourStart(end, loc).Unix(), down, up, end.Add(-hourKept).Unix())
 }
 
+// moved reports whether a bucket from cut on counted anything. A clock
+// stepped back leaves the buckets out of order, so all are read.
+func moved(bs []bucket, cut int64) bool {
+	for i := len(bs) - 1; i >= 0; i-- {
+		if bs[i].start >= cut && (bs[i].down != 0 || bs[i].up != 0) {
+			return true
+		}
+	}
+	return false
+}
+
 // touch makes sure the minute from start has a bucket, an empty one when
 // nothing moved in it, so the minute is handed to the files.
 func (s *series) touch(start int64) {

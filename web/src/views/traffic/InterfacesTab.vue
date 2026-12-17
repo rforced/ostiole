@@ -44,8 +44,21 @@ function take(ev: TrafficEvent) {
     if (!l) continue
     l.down = r.down
     l.up = r.up
+    l.gone = false
     if (win.value === '5m') l.points = appendPoint(l.points ?? [], [t, r.down, r.up], '5m')
   }
+  // Each second names every link the router has, so one left out went away.
+  // One the router may now drop is read again, so the list says whether it
+  // still shows.
+  let reread = false
+  for (const l of links.value ?? []) {
+    if (ev.links?.some((r) => r.id === l.name)) continue
+    if (!l.gone && (!l.configured || l.disabled)) reread = true
+    l.down = 0
+    l.up = 0
+    l.gone = true
+  }
+  if (reread) void read.run()
   if (win.value === '5m') end.value = t
 }
 
@@ -81,6 +94,10 @@ const clear = useAsync(async () => {
   await read.run()
 })
 const config = useConfigStore()
+watch(
+  () => config.applied,
+  () => void read.run(),
+)
 /** Kept in files as well, by the configuration the router runs. */
 const inFiles = computed(() => Boolean(config.saved?.system?.logging?.files?.enabled))
 /** The speed each link is shaped to, by the configuration the router runs. */
@@ -108,8 +125,8 @@ const error = computed(() => read.error.value || stream.error.value || clear.err
           name="traffic per interface"
           :description="
             inFiles
-              ? 'What every interface moved and its errors are dropped, files included. Counting carries on.'
-              : 'What every interface moved and its errors are dropped. Counting carries on.'
+              ? 'What every interface moved and its errors are dropped, files included. Interfaces the router no longer has go too, unless enabled in the configuration. Counting carries on.'
+              : 'What every interface moved and its errors are dropped. Interfaces the router no longer has go too, unless enabled in the configuration. Counting carries on.'
           "
           :busy="clear.busy.value"
           @confirm="clear.run()"
@@ -134,7 +151,13 @@ const error = computed(() => read.error.value || stream.error.value || clear.err
         <h3 class="card-title flex items-center gap-2">
           <span :id="`link-${l.name}`" class="font-mono">{{ l.name }}</span>
           <span v-if="l.external" class="badge">WAN</span>
-          <span v-if="!l.configured" class="text-xs font-normal text-ink-muted">unmanaged</span>
+          <span v-if="l.disabled" class="text-xs font-normal text-ink-muted">disabled</span>
+          <span v-else-if="l.gone" class="text-xs font-normal text-ink-muted">{{
+            l.configured ? 'missing' : 'removed'
+          }}</span>
+          <span v-else-if="!l.configured" class="text-xs font-normal text-ink-muted"
+            >unmanaged</span
+          >
         </h3>
         <p v-if="l.description" class="mt-0.5 max-w-3xl text-ink-muted">{{ l.description }}</p>
         <div class="mt-3 grid gap-4 lg:grid-cols-[minmax(0,1fr)_11rem]">

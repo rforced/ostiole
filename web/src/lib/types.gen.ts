@@ -1692,10 +1692,12 @@ export interface TrafficLink {
   totals: Totals
   since: string
   points: Point[] | null
+  gone?: boolean
   description?: string
   zone?: string
   external?: boolean
   configured: boolean
+  disabled?: boolean
 }
 
 export interface Totals {

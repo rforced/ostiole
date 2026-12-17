@@ -94,6 +94,87 @@ describe('InterfacesTab', () => {
     expect(w.text()).not.toContain('of 50 Mbit/s')
   })
 
+  // A link the router no longer has says so, in place of unmanaged; a
+  // configured one is missing rather than removed, or disabled.
+  it('marks a link the router no longer has', async () => {
+    vi.mocked(api.traffic.interfaces).mockImplementation((w) => {
+      const a = answer(w)
+      const link = must(must(a.links)[0])
+      return Promise.resolve({
+        ...a,
+        links: [
+          { ...link, name: 'wg9', configured: false, external: false, gone: true },
+          { ...link, name: 'eth7', configured: true, external: false, gone: true },
+          { ...link, name: 'wg8', configured: true, disabled: true, external: false, gone: true },
+          { ...link, name: 'docker0', configured: false, external: false },
+          { ...link, name: 'eth9', configured: true, disabled: true, external: false },
+        ],
+      })
+    })
+    const w = mount(InterfacesTab)
+    await flushPromises()
+    const title = (name: string) =>
+      must(w.findAll('h3').find((h) => h.text().startsWith(name))).text()
+    expect(title('wg9')).toContain('removed')
+    expect(title('wg9')).not.toContain('unmanaged')
+    expect(title('eth7')).toContain('missing')
+    expect(title('wg8')).toContain('disabled')
+    expect(title('eth9')).toContain('disabled')
+    expect(title('docker0')).toContain('unmanaged')
+  })
+
+  // Each second names every link the router has: one left out went away.
+  // eth0 is configured, so it is missing.
+  it('marks a link gone when the seconds stop naming it', async () => {
+    const w = mount(InterfacesTab)
+    await flushPromises()
+    must(must(source).onmessage)({
+      data: JSON.stringify({
+        kind: 'links',
+        time: new Date((NOW + 1) * 1000).toISOString(),
+      }),
+    })
+    await flushPromises()
+    expect(w.get('h3').text()).toContain('missing')
+    expect(w.text()).toContain('Down 0 bit/s')
+    expect(w.text()).toContain('Up 0 bit/s')
+    second(NOW + 2, 1000, 1000)
+    await flushPromises()
+    expect(w.get('h3').text()).not.toContain('missing')
+  })
+
+  // An unmanaged link that went away may have nothing left to show, so the
+  // list is read again once; a configured one is only marked.
+  it('reads the list again when an unmanaged link goes away', async () => {
+    let gone = false
+    vi.mocked(api.traffic.interfaces).mockImplementation((w) => {
+      const a = answer(w)
+      const link = must(must(a.links)[0])
+      const wg9 = { ...link, name: 'wg9', configured: false, external: false, gone }
+      gone = true
+      return Promise.resolve({ ...a, links: [link, wg9] })
+    })
+    mount(InterfacesTab)
+    await flushPromises()
+    const reads = vi.mocked(api.traffic.interfaces).mock.calls.length
+    second(NOW + 1, 1000, 1000)
+    await flushPromises()
+    expect(vi.mocked(api.traffic.interfaces).mock.calls.length).toBe(reads + 1)
+    second(NOW + 2, 1000, 1000)
+    await flushPromises()
+    expect(vi.mocked(api.traffic.interfaces).mock.calls.length).toBe(reads + 1)
+  })
+
+  // An apply can change which links are configured, so the list is read again.
+  it('reads the links again after an apply', async () => {
+    mount(InterfacesTab)
+    await flushPromises()
+    const reads = vi.mocked(api.traffic.interfaces).mock.calls.length
+    useConfigStore().applied++
+    await flushPromises()
+    expect(vi.mocked(api.traffic.interfaces).mock.calls.length).toBe(reads + 1)
+  })
+
   it('names its card after the tab', async () => {
     const w = mount(InterfacesTab)
     await flushPromises()
@@ -145,7 +226,8 @@ describe('InterfacesTab', () => {
     expect(ask).toHaveBeenLastCalledWith(
       expect.objectContaining({
         question: 'Clear the traffic per interface?',
-        description: 'What every interface moved and its errors are dropped. Counting carries on.',
+        description:
+          'What every interface moved and its errors are dropped. Interfaces the router no longer has go too, unless enabled in the configuration. Counting carries on.',
       }),
     )
     expect(api.traffic.clearInterfaces).toHaveBeenCalledOnce()

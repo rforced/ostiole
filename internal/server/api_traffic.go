@@ -53,6 +53,7 @@ type trafficLink struct {
 	Zone        string `json:"zone,omitempty"`
 	External    bool   `json:"external,omitempty"`
 	Configured  bool   `json:"configured"`
+	Disabled    bool   `json:"disabled,omitempty"`
 }
 
 type trafficLinks struct {
@@ -63,7 +64,9 @@ type trafficLinks struct {
 }
 
 // trafficInterfaces is every link over a window: the configured ones in
-// the order the configuration has them, then the rest by name.
+// the order the configuration has them, then the rest by name. A link the
+// router no longer has and does not configure and enable shows only while
+// it moved something in the window.
 func (a *api) trafficInterfaces(w http.ResponseWriter, r *http.Request) error {
 	if a.traffic == nil {
 		return &unavailable{errNoTraffic}
@@ -88,7 +91,7 @@ func (a *api) trafficInterfaces(w http.ResponseWriter, r *http.Request) error {
 			if !ok {
 				continue
 			}
-			l.Configured, l.Description, l.Zone = true, in.Description, in.Zone
+			l.Configured, l.Disabled, l.Description, l.Zone = true, !in.Enabled, in.Description, in.Zone
 			if z, ok := cfg.Zone(in.Zone); ok {
 				l.External = z.External
 			}
@@ -97,6 +100,9 @@ func (a *api) trafficInterfaces(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	for _, l := range byName {
+		if l.Gone && (!l.Configured || l.Disabled) && l.Totals == (traffic.Totals{}) {
+			continue
+		}
 		out.Links = append(out.Links, l)
 	}
 	sort.Slice(out.Links, func(i, j int) bool {

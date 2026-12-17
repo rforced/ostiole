@@ -608,3 +608,218 @@ func TestClearingTheLinksKeepsCounting(t *testing.T) {
 		}
 	}
 }
+
+// flush hands every minute that is over to the files, as Tick does, and
+// returns the lines each link has had written.
+func (r *router) flush() map[string][]MinuteLine {
+	r.c.mu.Lock()
+	r.c.closeMinutes(r.now)
+	r.c.mu.Unlock()
+	buf := make([]record[MinuteLine], recordsSize())
+	n, _ := r.c.linkRecs.after(0, buf)
+	out := map[string][]MinuteLine{}
+	for _, rec := range buf[:n] {
+		out[rec.v.ID] = append(out[rec.v.ID], rec.v)
+	}
+	return out
+}
+
+// find is a link over the longest window, if the counter still has it.
+func (r *router) find(name string) (LinkReport, bool) {
+	for _, l := range r.c.LinkReports(Window30d) {
+		if l.Name == name {
+			return l, true
+		}
+	}
+	return LinkReport{}, false
+}
+
+// drop takes a link away from the router.
+func (r *router) drop(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.links = slices.DeleteFunc(slices.Clone(r.links), func(l network.Link) bool { return l.Name == name })
+}
+
+// A link that went away is marked gone and keeps what it moved until
+// nothing of it is left in the longest window; then it is forgotten. The
+// minute it went away in still reaches the files.
+func TestALinkThatWentAwayIsForgottenOnceIdle(t *testing.T) {
+	t.Parallel()
+	r := newRouter(t)
+	r.cfg.Traffic.Devices = false
+	r.cfg.Interfaces = r.cfg.Interfaces[:2]
+	r.c.follow(r.now)
+	r.step(0)
+	r.mu.Lock()
+	r.links[3].RXBytes = 1000
+	r.mu.Unlock()
+	r.step(time.Second)
+	r.drop("eth2")
+	r.drop("eth1")
+	r.step(time.Second)
+	if eth2, ok := r.find("eth2"); !ok || !eth2.Gone || eth2.Totals == (Totals{}) || eth2.Down != 0 || eth2.Up != 0 {
+		t.Fatalf("eth2 just after it went = %v %v %v %v, %v", eth2.Gone, eth2.Totals, eth2.Down, eth2.Up, ok)
+	}
+	if eth0, _ := r.find("eth0"); eth0.Gone {
+		t.Errorf("eth0 is still there: %+v", eth0.Totals)
+	}
+	r.step(29 * 24 * time.Hour)
+	if lines := r.flush()["eth2"]; len(lines) != 1 || lines[0].Down+lines[0].Up != 1000 {
+		t.Errorf("eth2's lines = %+v", lines)
+	}
+	if _, ok := r.find("eth2"); !ok {
+		t.Error("eth2 forgotten while its month still shows it")
+	}
+	r.step(2 * 24 * time.Hour)
+	if eth2, ok := r.find("eth2"); ok {
+		t.Errorf("eth2 kept a month after it moved anything: %v", eth2.Totals)
+	}
+	// The configuration still names eth1, so it stays, missing.
+	if eth1, ok := r.find("eth1"); !ok || !eth1.Gone {
+		t.Errorf("configured eth1 = %v, %v", eth1.Gone, ok)
+	}
+}
+
+// A link that went away with errors and no bytes is kept while its errors
+// are, and its minute reaches the files before it is forgotten.
+func TestALinkThatWentAwayIsKeptForItsErrors(t *testing.T) {
+	t.Parallel()
+	r := newRouter(t)
+	r.cfg.Traffic.Devices = false
+	r.cfg.Interfaces = r.cfg.Interfaces[1:]
+	r.c.follow(r.now)
+	r.step(0)
+	r.setErrors(3, 0)
+	r.step(time.Second)
+	r.drop("eth0")
+	r.step(time.Second)
+	if _, ok := r.find("eth0"); !ok {
+		t.Fatal("eth0 forgotten with an error minute still to write")
+	}
+	r.step(time.Minute)
+	if lines := r.flush()["eth0"]; len(lines) != 1 || lines[0].RXErrors != 3 {
+		t.Errorf("eth0's lines = %+v", lines)
+	}
+	r.step(time.Second)
+	if _, ok := r.find("eth0"); !ok {
+		t.Error("eth0 forgotten while its errors are kept")
+	}
+	r.step(ErrorsKept + time.Hour)
+	if _, ok := r.find("eth0"); ok {
+		t.Error("eth0 kept after its errors aged out")
+	}
+}
+
+// Clearing the links forgets at once every link the router no longer has
+// and does not configure.
+func TestClearingTheLinksForgetsTheOnesThatWentAway(t *testing.T) {
+	t.Parallel()
+	r := newRouter(t)
+	r.cfg.Traffic.Devices = false
+	r.cfg.Interfaces = r.cfg.Interfaces[:2]
+	r.c.follow(r.now)
+	r.step(0)
+	r.mu.Lock()
+	r.links[3].RXBytes = 1000
+	r.mu.Unlock()
+	r.step(time.Second)
+	r.drop("eth2")
+	r.drop("eth1")
+	r.step(time.Second)
+	r.c.ClearLinks()
+	names := []string{}
+	for _, l := range r.c.LinkReports(Window30d) {
+		names = append(names, l.Name)
+	}
+	if !slices.Equal(names, []string{"eth0", "eth1"}) {
+		t.Errorf("links after the clear = %v", names)
+	}
+}
+
+// A link that went away having moved nothing is forgotten at the next
+// read, and so is a disabled one; an enabled configured one is kept.
+func TestAnIdleLinkThatWentAwayIsForgottenAtOnce(t *testing.T) {
+	t.Parallel()
+	r := newRouter(t)
+	r.cfg.Traffic.Devices = false
+	r.cfg.Interfaces = r.cfg.Interfaces[:2]
+	r.cfg.Interfaces[1].Enabled = false
+	r.c.follow(r.now)
+	r.step(0)
+	r.drop("eth2")
+	r.drop("eth1")
+	r.drop("eth0")
+	r.step(time.Second)
+	if _, ok := r.find("eth2"); ok {
+		t.Error("unconfigured eth2 kept")
+	}
+	if _, ok := r.find("eth1"); ok {
+		t.Error("disabled eth1 kept")
+	}
+	if eth0, ok := r.find("eth0"); !ok || !eth0.Gone {
+		t.Errorf("configured eth0 = %v, %v", eth0.Gone, ok)
+	}
+}
+
+// A clock stepped back leaves a link's hours out of order. A link that went
+// away is kept while any of them still shows.
+func TestALinkThatWentAwayKeepsHoursOutOfOrder(t *testing.T) {
+	t.Parallel()
+	r := newRouter(t)
+	r.cfg.Traffic.Devices = false
+	r.cfg.Interfaces = r.cfg.Interfaces[:2]
+	r.c.follow(r.now)
+	set := func(rx uint64) {
+		r.mu.Lock()
+		r.links[3].RXBytes = rx
+		r.mu.Unlock()
+	}
+	r.step(0)
+	set(1000)
+	r.step(time.Second) // 12:00:01, the 12:00 hour
+	r.step(-2 * time.Hour)
+	set(2000)
+	r.step(time.Second) // 10:00:02, the 10:00 hour after it
+	r.drop("eth2")
+	r.step(time.Second)
+	r.step(2*time.Hour + time.Minute)
+	r.flush()
+	// The 10:00 hour is past the month, the 12:00 one is not.
+	r.step(30*24*time.Hour - 30*time.Second)
+	if _, ok := r.find("eth2"); !ok {
+		t.Fatal("eth2 forgotten while its 12:00 hour still shows")
+	}
+	r.step(2 * time.Hour)
+	if _, ok := r.find("eth2"); ok {
+		t.Error("eth2 kept after both hours aged out")
+	}
+}
+
+// A clock stepped forward past every kept hour keeps a link that went away
+// until its last minute is handed to the files.
+func TestALinkThatWentAwayKeepsItsLastMinuteAcrossAClockStep(t *testing.T) {
+	t.Parallel()
+	r := newRouter(t)
+	r.cfg.Traffic.Devices = false
+	r.cfg.Interfaces = r.cfg.Interfaces[:2]
+	r.c.follow(r.now)
+	r.step(0)
+	r.mu.Lock()
+	r.links[3].RXBytes = 1000
+	r.mu.Unlock()
+	r.step(time.Second)
+	r.drop("eth2")
+	r.step(time.Second)
+	r.step(31 * 24 * time.Hour)
+	if _, ok := r.find("eth2"); !ok {
+		t.Fatal("eth2 forgotten with its minute unwritten")
+	}
+	if lines := r.flush()["eth2"]; len(lines) != 1 || lines[0].Down+lines[0].Up != 1000 {
+		t.Errorf("eth2's lines = %+v", lines)
+	}
+	r.step(time.Second)
+	if _, ok := r.find("eth2"); ok {
+		t.Error("eth2 kept after its minute was written")
+	}
+}

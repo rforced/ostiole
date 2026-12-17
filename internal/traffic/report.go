@@ -67,6 +67,8 @@ type LinkReport struct {
 	// back past.
 	Since  time.Time `json:"since"`
 	Points []Point   `json:"points"`
+	// Gone marks a link the router no longer has.
+	Gone bool `json:"gone,omitempty"`
 }
 
 // LinkReports is every link over a window, by name.
@@ -85,7 +87,7 @@ func (c *Counter) LinkReports(window string) []LinkReport {
 				pts[i][1], pts[i][2] = pts[i][2], pts[i][1]
 			}
 		}
-		out = append(out, LinkReport{Name: name, Down: down, Up: up, Totals: tot, Since: l.series.since, Points: pts})
+		out = append(out, LinkReport{Name: name, Down: down, Up: up, Totals: tot, Since: l.series.since, Points: pts, Gone: l.gone})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -266,13 +268,18 @@ func (c *Counter) forgetDevices() {
 	c.since = c.now()
 }
 
-// ClearLinks forgets what every link moved and its errors. Counting
+// ClearLinks forgets what every link moved and its errors, and every link
+// the router no longer has and does not configure and enable. Counting
 // carries on from the counters as they are.
 func (c *Counter) ClearLinks() {
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, l := range c.links {
+	for name, l := range c.links {
+		if l.gone && !c.configured[name] {
+			delete(c.links, name)
+			continue
+		}
 		l.series = newSeries(now)
 		l.errs, l.errMinutes = nil, nil
 	}

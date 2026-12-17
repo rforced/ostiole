@@ -26,6 +26,7 @@ import (
 	"ostiole/internal/model"
 	"ostiole/internal/netlink"
 	"ostiole/internal/network"
+	"ostiole/internal/store"
 	"ostiole/internal/traffic"
 )
 
@@ -861,5 +862,81 @@ func TestTrafficDestinationsGeoFollowsTheRowsBeingOn(t *testing.T) {
 	step(time.Minute, 3000)
 	if out := read(); !out.Enabled || !out.Geo.Enabled || table.views.Load() != 1 {
 		t.Errorf("after: enabled %v, geo %+v, %d views", out.Enabled, out.Geo, table.views.Load())
+	}
+}
+
+// A link the router no longer has and does not configure, or configures
+// disabled, shows, marked gone, only while it moved something in the
+// window; an enabled configured one that went away stays.
+func TestTrafficLeavesOutARemovedLinkThatMovedNothing(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	now := time.Date(2026, 9, 27, 12, 0, 0, 0, time.UTC)
+	links := []network.Link{{Name: "eth0", Index: 2}, {Name: "eth1", Index: 3}, {Name: "wg9", Index: 4}, {Name: "wg8", Index: 5}}
+	cfg := starter()
+	cfg.Interfaces = append(cfg.Interfaces, model.Interface{Name: "wg8", Zone: "lan", IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone}})
+	c := &traffic.Counter{
+		Source: func() *model.Config { return cfg },
+		Log:    slog.New(slog.DiscardHandler),
+		Links: func() ([]network.Link, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(links), nil
+		},
+		Now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		},
+	}
+	step := func(d time.Duration, change func()) {
+		mu.Lock()
+		now = now.Add(d)
+		if change != nil {
+			change()
+		}
+		at := now
+		mu.Unlock()
+		c.Tick(at)
+	}
+	step(0, nil)
+	step(time.Second, func() { links[2].RXBytes, links[3].RXBytes = 1000, 1000 })
+	step(time.Second, func() { links = links[:1] })
+	step(10*time.Minute, nil)
+	srv := newTestServerWith(t, func(d *Deps) {
+		d.Traffic = c
+		if _, err := d.Engine.Store().Save(cfg, "", store.Author{}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	read := func(window string) map[string]trafficLink {
+		t.Helper()
+		resp, raw := do(t, srv, http.MethodGet, "/api/v1/traffic/interfaces?window="+window, nil)
+		var got trafficLinks
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &got) != nil {
+			t.Fatalf("interfaces: %d %s", resp.StatusCode, raw)
+		}
+		out := map[string]trafficLink{}
+		for _, l := range got.Links {
+			out[l.Name] = l
+		}
+		return out
+	}
+	five := read("5m")
+	if _, ok := five["wg9"]; ok {
+		t.Errorf("wg9 shown in a window it moved nothing in: %+v", five["wg9"])
+	}
+	if eth1, ok := five["eth1"]; !ok || !eth1.Gone || !eth1.Configured {
+		t.Errorf("eth1 = %+v, %v", eth1, ok)
+	}
+	if _, ok := five["wg8"]; ok {
+		t.Errorf("disabled wg8 shown in a window it moved nothing in: %+v", five["wg8"])
+	}
+	day := read("24h")
+	if wg9, ok := day["wg9"]; !ok || !wg9.Gone || wg9.Configured {
+		t.Errorf("wg9 over a day = %+v, %v", wg9, ok)
+	}
+	if wg8, ok := day["wg8"]; !ok || !wg8.Gone || !wg8.Disabled {
+		t.Errorf("wg8 over a day = %+v, %v", wg8, ok)
 	}
 }

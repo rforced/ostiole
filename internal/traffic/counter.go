@@ -71,6 +71,9 @@ type Counter struct {
 	// series keep what the kernel counts, received as down, and are turned
 	// round when read, so down is what the hosts receive.
 	hostSide map[string]bool
+	// configured holds the links the configuration names and enables,
+	// which are kept while their device is missing.
+	configured map[string]bool
 	// seen is the last read of the links, which the next dump works out
 	// the router's addresses and the inside networks from.
 	seen []network.Link
@@ -133,6 +136,21 @@ type link struct {
 	rxErr, txErr uint64
 	errs         []bucket
 	errMinutes   []bucket
+	// gone marks a link the last read did not find.
+	gone bool
+}
+
+// forgettable reports whether a link that went away has nothing left to
+// show or to write: no bytes in a kept hour, no errors kept, and no minute
+// that closeMinutes would still hand to the files, which a clock stepped
+// forward can age out of the rest. The buckets are read as they are, not
+// through read, so a change of zone cannot hide them.
+func (l *link) forgettable(now time.Time) bool {
+	s := l.series
+	if n := len(s.minutes); n > 0 && s.minutes[n-1].start > s.written {
+		return false
+	}
+	return !moved(s.hours, now.Add(-hourKept-time.Hour).Unix()) && !moved(l.errs, errorsCut(now))
 }
 
 // countErrors counts the errors the kernel found since the last read:
@@ -287,10 +305,16 @@ func (c *Counter) follow(now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.loc = time.UTC
-	c.hostSide = nil
+	c.hostSide, c.configured = nil, nil
 	if cfg != nil {
 		c.loc = cfg.System.Location()
 		c.hostSide = cfg.HostSideLinks()
+		c.configured = make(map[string]bool, len(cfg.Interfaces))
+		for _, in := range cfg.Interfaces {
+			if in.Enabled {
+				c.configured[in.Name] = true
+			}
+		}
 	}
 	on := cfg != nil && cfg.Traffic.Devices
 	switch {
@@ -405,6 +429,7 @@ func (c *Counter) sampleLinks(now time.Time) {
 			s = &link{series: newSeries(now)}
 			c.links[l.Name] = s
 		}
+		s.gone = false
 		if s.ok && l.RXBytes >= s.rx && l.TXBytes >= s.tx && now.After(s.at) {
 			dur := now.Sub(s.at)
 			rx, tx := l.RXBytes-s.rx, l.TXBytes-s.tx
@@ -424,11 +449,17 @@ func (c *Counter) sampleLinks(now time.Time) {
 		}
 		ev.Links = append(ev.Links, Rate{ID: l.Name, Down: down, Up: up})
 	}
-	// A link that went away keeps its history but no longer has a rate.
+	// A link that went away keeps its history, without a rate, until
+	// nothing of it is left to show.
 	for name, s := range c.links {
-		if !present[name] {
-			s.ok, s.down, s.up = false, 0, 0
+		if present[name] {
+			continue
 		}
+		if !c.configured[name] && s.forgettable(now) {
+			delete(c.links, name)
+			continue
+		}
+		s.ok, s.down, s.up, s.gone = false, 0, 0, true
 	}
 	c.publish(ev)
 }
