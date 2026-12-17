@@ -220,6 +220,7 @@ function addressing(i: Interface) {
 
 /** The zones management stays open from, as the preview has them. */
 const guarded = computed(() => (preview.value?.zones ?? []).filter((z) => config.antiLockoutOn(z)))
+const openFromWan = computed(() => guarded.value.some((z) => z.external))
 const openOn = computed(() =>
   (preview.value?.interfaces ?? [])
     .filter((i) => guarded.value.some((z) => z.name === i.zone))
@@ -448,7 +449,7 @@ const openFrom = computed(() => {
         <li v-else>
           Everything else inbound is dropped. Management ports
           {{ preview.system.management.webPort }} and {{ preview.system.management.sshPort }} stay
-          open from the LAN.
+          open from the LAN{{ openFromWan ? ' and the WAN' : '' }}.
         </li>
       </ul>
       <AppNotice v-if="single && preview.system.management.sshPasswords" class="mt-3">

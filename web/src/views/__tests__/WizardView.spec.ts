@@ -231,6 +231,20 @@ describe('WizardView router', () => {
     await w.get('#wan').setValue('eth1')
     expect(w.text()).not.toContain('What Will Be Applied')
   })
+
+  it('says management stays open from the WAN when it does', async () => {
+    vi.mocked(api.config.starter).mockResolvedValue(routerReply(true))
+    const w = await page([eth0, eth2])
+    await preview(w)
+    expect(w.text()).toContain('stay open from the LAN and the WAN.')
+  })
+
+  it('says management stays open from the LAN only', async () => {
+    vi.mocked(api.config.starter).mockResolvedValue(routerReply(false))
+    const w = await page([eth0, eth2])
+    await preview(w)
+    expect(w.text()).toContain('stay open from the LAN.')
+  })
 })
 
 describe('WizardView single interface', () => {
