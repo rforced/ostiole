@@ -70,13 +70,7 @@ func (c *SizeCollection) String() string {
 func (c *SizeCollection) size() int {
 	i := 0
 	for _, d := range c.data {
-		// we iterate over d
-		// Changed by Ostiole: collections keep a fixed order (upstream PR #1834).
-		for _, e := range d.entries {
-			for _, v := range e.values {
-				i += len(v.key) + len(v.value)
-			}
-		}
+		i += d.TotalSize()
 	}
 	return i
 }

@@ -245,8 +245,8 @@ func TestProxyTakesOnlyPlainMultipartContentTypes(t *testing.T) {
 // phase, and a global exclusion lifts one everywhere. A rule holds where
 // the CRS rule beside it is lifted, as the wordpress and nextcloud sets do
 // 920450 on some paths, or scores under a raised threshold: CRS refuses a
-// request Content-Encoding, even identity, and a second Content-Type by
-// score alone.
+// request Content-Encoding, even identity, and a second Content-Type, whose
+// joined value 920420 and 920470 also read.
 func TestAnExclusionLiftsARequestRule(t *testing.T) {
 	t.Parallel()
 	bin := sidecar(t)
@@ -255,7 +255,8 @@ func TestAnExclusionLiftsARequestRule(t *testing.T) {
 		Enabled: true, HTTPPort: freePort(t), HTTPSPort: freePort(t),
 		Pools: []model.ProxyPool{{ID: "app", Upstreams: []model.ProxyUpstream{{Address: answer(t, "ok")}}}},
 		Profiles: []model.WAFProfile{{ID: "p1", Mode: "block", Exclusions: []model.WAFExclusion{
-			{Rule: "19001-19010", Path: "/open"}, {Rule: "19002"}, {Rule: "920450"}, {Rule: "920620"},
+			{Rule: "19001-19010", Path: "/open"}, {Rule: "19002"}, {Rule: "920420"}, {Rule: "920450"}, {Rule: "920470"},
+			{Rule: "920620"},
 		}}},
 		Sites: []model.ProxySite{{ID: "web", Enabled: true, Hosts: []string{"web.example.com"}, Pool: "app",
 			PlainHTTP: true, WAF: "p1"}},

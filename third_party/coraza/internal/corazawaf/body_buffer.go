@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/corazawaf/coraza/v3/internal/environment"
 	"github.com/corazawaf/coraza/v3/types"
@@ -31,7 +32,9 @@ var _ io.Writer = (*BodyBuffer)(nil)
 // kept for reuse: the body processors already allocate a body-sized string
 // per request, so re-growing the buffer costs at most that much again, while
 // retaining it would pin up to MemoryLimit bytes in every pooled transaction.
-// Changed by Ostiole: stream body reads via WriterTo and drop large buffers on Reset (upstream PR #1751).
+// Changed by Ostiole: drop large buffers on Reset, and drop the BodyBuffer
+// WriteTo that drained the buffer (upstream PR #1751, without its reader
+// WriteTo).
 const maxRetainedBufferCap = 64 << 10
 
 // Write appends data to the body buffer by chunks
@@ -58,40 +61,44 @@ func (br *BodyBuffer) Write(data []byte) (n int, err error) {
 	// Local tests show these buffer limits:
 	// 32-bit machine: 1073741824 (2^30, 1GiB)
 	// 64-bit machine: 34359738368 (2^35, 32GiB) (Not reached the ErrTooLarge panic, the OS triggered an OOM)
-	if targetLen > br.options.MemoryLimit {
-		if !environment.HasAccessToFS {
-			// TinyGo MemoryLimit should be equal to Limit. Therefore, Write function has been called without Limit check.
-			return 0, errors.New("memoryLimit reached while writing")
-		} else {
-			if br.writer == nil {
-				br.writer, err = os.CreateTemp(br.options.TmpPath, "body*")
-				if err != nil {
-					return 0, err
-				}
-				// we dump the previous buffer
-				if _, err := br.writer.Write(br.buffer.Bytes()); err != nil {
-					return 0, err
-				}
-				br.buffer.Reset()
+	// Without filesystem access there is nowhere to spool, so the body stays in memory up to Limit,
+	// which was checked above.
+	if targetLen > br.options.MemoryLimit && environment.HasAccessToFS {
+		if br.writer == nil {
+			br.writer, err = os.CreateTemp(br.options.TmpPath, "body*")
+			if err != nil {
+				return 0, err
 			}
-			br.length = targetLen
-			return br.writer.Write(data)
+			// we dump the previous buffer
+			if _, err := br.writer.Write(br.buffer.Bytes()); err != nil {
+				return 0, err
+			}
+			br.buffer.Reset()
 		}
+		br.length = targetLen
+		return br.writer.Write(data)
 	}
 
 	br.length = targetLen
 	return br.buffer.Write(data)
 }
 
+var errBodyReaderClosed = errors.New("body read after the transaction was closed")
+
 type bodyBufferReader struct {
-	pos int
-	br  *BodyBuffer
+	mu       sync.Mutex // Read and Close can run in different goroutines
+	pos      int
+	br       *BodyBuffer
+	closeErr error // what Read returns after Close
 }
 
 func (b *bodyBufferReader) Read(p []byte) (n int, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
 	if b.br == nil {
 		// reader has been closed and hence we don't attempt to do anymore read
-		return 0, io.EOF
+		return 0, b.closeErr
 	}
 
 	if !environment.HasAccessToFS || b.br.writer == nil {
@@ -115,36 +122,19 @@ func (b *bodyBufferReader) Read(p []byte) (n int, err error) {
 	return
 }
 
-// WriteTo writes the unread remainder of the body to w. io.Copy prefers it
-// over Read, so consumers (body processors, the HTTP interceptor) get the
-// in-memory body in a single Write instead of through a 32 KiB scratch buffer.
-func (b *bodyBufferReader) WriteTo(w io.Writer) (int64, error) {
-	if b.br == nil {
-		return 0, nil
-	}
-
-	if !environment.HasAccessToFS || b.br.writer == nil {
-		buf := b.br.buffer.Bytes()
-		if b.pos >= len(buf) {
-			return 0, nil
-		}
-		remaining := len(buf) - b.pos
-		n, err := w.Write(buf[b.pos:])
-		b.pos += n
-		if err == nil && n < remaining {
-			// same guard io.Copy applies to a writer that under-reports
-			err = io.ErrShortWrite
-		}
-		return int64(n), err
-	}
-
-	n, err := io.Copy(w, io.NewSectionReader(b.br.writer, int64(b.pos), b.br.length-int64(b.pos)))
-	b.pos += int(n)
-	return n, err
-}
-
 // Close closes the reader
 func (b *bodyBufferReader) Close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.br == nil {
+		return
+	}
+	// io.EOF would make a body that is cut here look complete
+	b.closeErr = io.EOF
+	if int64(b.pos) < b.br.length {
+		b.closeErr = errBodyReaderClosed
+	}
 	b.br = nil
 	b.pos = 0
 }
@@ -165,13 +155,6 @@ func (br *BodyBuffer) Size() int64 {
 
 // Reset will reset buffers and delete temporary files
 func (br *BodyBuffer) Reset() error {
-	if br.buffer.Cap() > maxRetainedBufferCap {
-		br.buffer = &bytes.Buffer{}
-	} else {
-		br.buffer.Reset()
-	}
-	br.length = 0
-
 	// close all readers, this is important because connectors may have
 	// a reference to a reader but the transaction is already closed and
 	// hence the reader is not valid anymore.
@@ -179,6 +162,13 @@ func (br *BodyBuffer) Reset() error {
 		r.Close()
 	}
 	br.readers = nil
+
+	if br.buffer.Cap() > maxRetainedBufferCap {
+		br.buffer = &bytes.Buffer{}
+	} else {
+		br.buffer.Reset()
+	}
+	br.length = 0
 
 	if environment.HasAccessToFS && br.writer != nil {
 		w := br.writer

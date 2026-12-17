@@ -586,7 +586,7 @@ func TestTheCavuSetKeepsTheAttacks(t *testing.T) {
 		{3, cvGet(api + "/me").from("https://media.example.com/libraries/" + item + "?letter=A;w")},
 		{3, cvGet(api + "/me").from("https://media.example.com/libraries/" + item + ";w")},
 		{3, cvGet(api + "/me").from("https://media.example.com;w")},
-		{3, cvRequest{method: "GET", path: api + "/me", referers: []string{"https://media.example.com/libraries/" + item + "?letter=W",
+		{2, cvRequest{method: "GET", path: api + "/me", referers: []string{"https://media.example.com/libraries/" + item + "?letter=W",
 			"https://media.example.com/libraries/" + item + "?letter=A;w"}}},
 		{3, cvGet(api + "/me").from("https://media.example.com/libraries/" + item + "?letter=W;id")},
 		{2, cvGet(api + "/me").from("https://media.example.com/libraries/" + item + "?letter=$(id)")},

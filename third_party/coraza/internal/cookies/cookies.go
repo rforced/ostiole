@@ -7,24 +7,34 @@ import (
 	"strings"
 )
 
+// ParseCookies parses cookies and splits in name, value pairs. Won't check for valid names nor values.
+// If there are multiple cookies with the same name, it will append to the list with the same name key.
+// A pair without "=" is kept as a name with an empty value and also as a value under "".
+// Loosely based in the stdlib src/net/http/cookie.go
+func ParseCookies(rawCookies string) map[string][]string {
+	cookies := make(map[string][]string)
+	for _, c := range ParseCookiesOrdered(rawCookies) {
+		cookies[c.Name] = append(cookies[c.Name], c.Value)
+	}
+	return cookies
+}
+
 // Cookie is one name, value pair of a Cookie header.
 type Cookie struct {
 	Name  string
 	Value string
 }
 
-// ParseCookies parses cookies and splits in name, value pairs. Won't check for valid names nor values.
-// The pairs are returned in the order they appear in the header, repeated names included, so
-// REQUEST_COOKIES holds them in request order (see corazawaf/coraza#1815).
-// Loosely based in the stdlib src/net/http/cookie.go
-func ParseCookies(rawCookies string) []Cookie {
+// ParseCookiesOrdered is ParseCookies with the pairs in header order, so
+// REQUEST_COOKIES holds them in request order (corazawaf/coraza#1815).
+// Changed by Ostiole: collections keep a fixed order (upstream PR #1834).
+func ParseCookiesOrdered(rawCookies string) []Cookie {
 	rawCookies = trimCTLAndSpace(rawCookies)
 
 	if rawCookies == "" {
 		return nil
 	}
 
-	// Changed by Ostiole: collections keep a fixed order (upstream PR #1834).
 	var cookies []Cookie
 
 	var part string
@@ -34,9 +44,9 @@ func ParseCookies(rawCookies string) []Cookie {
 		if part == "" {
 			continue
 		}
-		name, val, _ := strings.Cut(part, "=")
+		name, rawVal, found := strings.Cut(part, "=")
 		name = trimCTLAndSpace(name)
-		val = trimCTLAndSpace(val)
+		val := trimCTLAndSpace(rawVal)
 		// A name that is empty, or only CTLs and spaces, is kept under ""
 		// rather than skipped: Node's cookie package still hands
 		// "=payload" and "\x01=payload" to the application, so dropping
@@ -47,8 +57,31 @@ func ParseCookies(rawCookies string) []Cookie {
 			continue
 		}
 		cookies = append(cookies, Cookie{Name: name, Value: val})
+		// Backends disagree on a pair without "=": a name with no value, or
+		// an empty name with the text as value. Keep both readings.
+		if !found {
+			cookies = append(cookies, Cookie{Name: "", Value: name})
+		}
+		// net/http keeps a leading space in the value; keep that reading too.
+		if keepsLeadingSpace(rawVal) {
+			cookies = append(cookies, Cookie{Name: name, Value: rawVal})
+		}
 	}
 	return cookies
+}
+
+// keepsLeadingSpace reports whether v starts with a space and has no control
+// byte, the form net/http hands to the application unchanged.
+func keepsLeadingSpace(v string) bool {
+	if v == "" || v[0] != ' ' {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x20 || v[i] == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // trimCTLAndSpace trims leading/trailing ASCII control characters (RFC 2616

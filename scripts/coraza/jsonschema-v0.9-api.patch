@@ -1,0 +1,21 @@
+# - internal/operators/validate_schema.go: Coraza requires
+#   kaptinlin/jsonschema v0.4.6, but Ostiole's module graph resolves
+#   v0.9.14, which renamed Schema.GetUnresolvedReferenceURIs to
+#   UnresolvedReferenceURIs. Call the new name. Ostiole renders no
+#   @validateSchema rule.
+#   Upstream: none; drop once Coraza requires a jsonschema with the new name.
+diff --git a/internal/operators/validate_schema.go b/internal/operators/validate_schema.go
+index 21e3271..a69739c 100644
+--- a/internal/operators/validate_schema.go
++++ b/internal/operators/validate_schema.go
+@@ -172,7 +172,9 @@ func compileSchema(schemaData []byte) (*jsonschema.Schema, bool, error) {
+ 	// A ref that loaded over the network is excused: it may be only transiently unreachable,
+ 	// and failing the whole operator for that would be worse than validating without it.
+ 	if !fetched {
+-		if unresolved := schema.GetUnresolvedReferenceURIs(); len(unresolved) > 0 {
++		// Changed by Ostiole: kaptinlin/jsonschema v0.9 renamed
++		// GetUnresolvedReferenceURIs; Ostiole's module graph resolves v0.9.
++		if unresolved := schema.UnresolvedReferenceURIs(); len(unresolved) > 0 {
+ 			return nil, false, fmt.Errorf("JSON schema has unresolved references: %v", unresolved)
+ 		}
+ 	}

@@ -7,9 +7,12 @@
 package http
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,14 +22,11 @@ import (
 	"github.com/corazawaf/coraza/v3/types"
 )
 
-// processRequest fills all transaction variables from an http.Request object
-// Most implementations of Coraza will probably use http.Request objects
-// so this will implement all phase 0, 1 and 2 variables
-// Note: This function will stop after an interruption
 // sortedHeaderKeys appends the names in h to buf in sorted order. net/http
 // keeps headers in a map, so the order they arrived in is lost; sorting gives
 // rules the same order on every transaction, which a chained rule reading the
 // captures of its parent's last match depends on (corazawaf/coraza#1815).
+// Changed by Ostiole: collections keep a fixed order (upstream PR #1834).
 func sortedHeaderKeys(h http.Header, buf []string) []string {
 	for k := range h {
 		buf = append(buf, k)
@@ -35,6 +35,10 @@ func sortedHeaderKeys(h http.Header, buf []string) []string {
 	return buf
 }
 
+// processRequest fills all transaction variables from an http.Request object
+// Most implementations of Coraza will probably use http.Request objects
+// so this will implement all phase 0, 1 and 2 variables
+// Note: This function will stop after an interruption
 // Note: Do not manually fill any request variables
 func processRequest(tx types.Transaction, req *http.Request) (*types.Interruption, error) {
 	var (
@@ -42,27 +46,60 @@ func processRequest(tx types.Transaction, req *http.Request) (*types.Interruptio
 		cport  int
 	)
 	// IMPORTANT: Some http.Request.RemoteAddr implementations will not contain port or contain IPV6: [2001:db8::1]:8080
-	idx := strings.LastIndexByte(req.RemoteAddr, ':')
-	if idx != -1 {
-		client = req.RemoteAddr[:idx]
-		cport, _ = strconv.Atoi(req.RemoteAddr[idx+1:])
+	// REMOTE_ADDR must be the bare address: no brackets around an IPv6 host, so that @ipMatch can parse it.
+	if host, port, err := net.SplitHostPort(req.RemoteAddr); err == nil {
+		client = host
+		cport, _ = strconv.Atoi(port)
+	} else {
+		client = strings.TrimSuffix(strings.TrimPrefix(req.RemoteAddr, "["), "]")
+	}
+
+	var (
+		server string
+		sport  int
+	)
+	// http.Server stores the local address in the request context; it is absent for other
+	// requests (e.g. httptest) and has no host:port for unix sockets.
+	if addr, ok := req.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+		if host, port, err := net.SplitHostPort(addr.String()); err == nil {
+			server = host
+			sport, _ = strconv.Atoi(port)
+		}
 	}
 
 	var in *types.Interruption
-	// There is no socket access in the request object, so we neither know the server client nor port.
-	tx.ProcessConnection(client, cport, "", 0)
-	tx.ProcessURI(req.URL.String(), req.Method, req.Proto)
-	// Changed by Ostiole: collections keep a fixed order (upstream PR #1834).
+	tx.ProcessConnection(client, cport, server, sport)
+	tx.ProcessURI(requestURI(req.URL), req.Method, req.Proto)
+	sawHostHeader := false
 	var keysBuf [32]string
 	for _, k := range sortedHeaderKeys(req.Header, keysBuf[:0]) {
-		for _, v := range req.Header[k] {
+		vr := req.Header[k]
+		isHost := strings.EqualFold(k, "Host")
+		// Over HTTP/2 a host field can stay in the map next to req.Host, which is added below.
+		// The handler still sees the map, so values that differ from req.Host are inspected too.
+		if isHost && req.Host != "" {
+			for _, v := range vr {
+				if v != req.Host {
+					tx.AddRequestHeader(k, v)
+				}
+			}
+			continue
+		}
+		if isHost {
+			sawHostHeader = true
+		}
+		for _, v := range vr {
 			tx.AddRequestHeader(k, v)
 		}
 	}
 
-	// Host will always be removed from req.Headers() and promoted to the
-	// Request.Host field, so we manually add it
-	if req.Host != "" {
+	// Over HTTP/1.x Host is removed from req.Header and promoted to the
+	// Request.Host field, so we manually add it, unless the map already carried
+	// one (e.g. an HTTP/2 host field with an empty req.Host).
+	// net/http only accepts an HTTP/1.x request without Host when it is HTTP/1.0, so an
+	// empty Host on HTTP/1.1 means the client sent an empty header, which is still a
+	// header. HTTP/2 and HTTP/3 carry no Host header: an empty Host there means none.
+	if !sawHostHeader && (req.Host != "" || (req.ProtoMajor == 1 && req.ProtoAtLeast(1, 1))) {
 		tx.AddRequestHeader("Host", req.Host)
 		// This connector relies on the host header (now host field) to populate ServerName
 		tx.SetServerName(req.Host)
@@ -105,11 +142,30 @@ func processRequest(tx types.Transaction, req *http.Request) (*types.Interruptio
 			bodyReader := io.MultiReader(rbr, req.Body)
 			// req.Body is transparently reinizialied with a new io.ReadCloser.
 			// The http handler will be able to read it.
-			req.Body = io.NopCloser(bodyReader)
+			req.Body = io.NopCloser(trailerDropper{bodyReader, req})
+
+			// Reading the body to its end makes net/http store the trailer fields in req.Trailer.
+			// No rule has inspected them, so they are not passed on, also when the handler
+			// reads the part of the body beyond the limit.
+			req.Trailer = nil
 		}
 	}
 
 	return tx.ProcessRequestBody()
+}
+
+// trailerDropper clears req.Trailer when the body ends, as net/http fills it then.
+type trailerDropper struct {
+	io.Reader
+	req *http.Request
+}
+
+func (r trailerDropper) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err == io.EOF {
+		r.req.Trailer = nil
+	}
+	return n, err
 }
 
 func WrapHandler(waf coraza.WAF, h http.Handler) http.Handler {
@@ -153,8 +209,10 @@ func WrapHandler(waf coraza.WAF, h http.Handler) http.Handler {
 		// It fails if any of these functions returns an error and it stops on interruption.
 		if it, err := processRequest(tx, r); err != nil {
 			tx.DebugLogger().Error().Err(err).Msg("Failed to process request")
+			w.WriteHeader(http.StatusInternalServerError)
 			return
 		} else if it != nil {
+			setInterruptionHeaders(w.Header(), it)
 			w.WriteHeader(obtainStatusCodeFromInterruptionOrDefault(it, http.StatusOK))
 			return
 		}
@@ -162,7 +220,7 @@ func WrapHandler(waf coraza.WAF, h http.Handler) http.Handler {
 		ww, processResponse := wrap(w, r, tx)
 
 		// We continue with the other middlewares by catching the response
-		h.ServeHTTP(ww, r)
+		serveAfterBlock(h, ww, r)
 
 		if err := processResponse(tx, r); err != nil {
 			tx.DebugLogger().Error().Err(err).Msg("Failed to close the response")
@@ -173,16 +231,102 @@ func WrapHandler(waf coraza.WAF, h http.Handler) http.Handler {
 	return http.HandlerFunc(fn)
 }
 
+// serveAfterBlock calls the handler. A handler that aborts because a write failed
+// on a blocked response (for example a reverse proxy) must not turn the block
+// status into a closed connection; any other panic is passed on.
+func serveAfterBlock(h http.Handler, w http.ResponseWriter, r *http.Request) {
+	defer func() {
+		rec := recover()
+		if rec == nil {
+			return
+		}
+		if rw, ok := w.(interface{ refusedWrite() bool }); ok && rw.refusedWrite() && isBlockedWriteAbort(rec) {
+			return
+		}
+		panic(rec)
+	}()
+	h.ServeHTTP(w, r)
+}
+
+func isBlockedWriteAbort(rec any) bool {
+	if rec == http.ErrAbortHandler {
+		return true
+	}
+	if err, ok := rec.(error); ok && errors.Is(err, errResponseInterrupted) {
+		return true
+	}
+	return strings.Contains(fmt.Sprint(rec), errResponseInterrupted.Error())
+}
+
 // obtainStatusCodeFromInterruptionOrDefault returns the desired status code derived from the interruption
-// on a "deny" action or a default value.
+// on a "deny", "drop" or "redirect" action or a default value.
 func obtainStatusCodeFromInterruptionOrDefault(it *types.Interruption, defaultStatusCode int) int {
-	if it.Action == "deny" {
+	switch it.Action {
+	case "deny", "drop":
 		statusCode := it.Status
 		if statusCode == 0 {
 			statusCode = 403
 		}
 
 		return statusCode
+	case "redirect":
+		statusCode := it.Status
+		if statusCode == 0 {
+			statusCode = 302
+		}
+
+		return statusCode
 	}
 	return defaultStatusCode
+}
+
+// setInterruptionHeaders sets Location for a redirect and asks for the connection
+// to be closed for a drop.
+func setInterruptionHeaders(h http.Header, it *types.Interruption) {
+	switch it.Action {
+	case "redirect":
+		h.Set("Location", it.Data)
+	case "drop":
+		h.Set("Connection", "close")
+	}
+}
+
+// requestURI returns the target for tx.ProcessURI, which parses it again, so it
+// must lead back to the path the handler gets in u, which u.String() may not.
+// It is the URL as String() writes it, but with the path as received (RawPath)
+// when it is a valid encoding of Path, so client escapes are not rewritten.
+func requestURI(u *url.URL) string {
+	if u.OmitHost && strings.HasPrefix(u.EscapedPath(), "//") {
+		// Without an authority a leading "//" would make the first segment a host.
+		withHost := *u
+		withHost.OmitHost = false
+		u = &withHost
+	}
+	if u.Opaque != "" || u.RawPath == "" || u.RawPath == u.EscapedPath() || unescapedPath(u.RawPath) != u.Path {
+		return u.String()
+	}
+	c := *u
+	c.RawPath = ""
+	c.Path = ""
+	// A raw '#' stays escaped as in String(), because ProcessURI cuts at '#'.
+	rest := strings.ReplaceAll(u.RawPath, "#", "%23")
+	if c.Scheme != "" && c.Host == "" && c.User == nil && strings.HasPrefix(rest, "//") {
+		// String() writes the empty authority "//" only when the path is set:
+		// put it back, or the first path segment would read as the host.
+		rest = "//" + rest
+	}
+	s := c.String()
+	// c.String() holds the URL without its path: insert the path before the query.
+	if i := strings.IndexByte(s, '?'); i != -1 {
+		return s[:i] + rest + s[i:]
+	}
+	return s + rest
+}
+
+func unescapedPath(raw string) string {
+	p, err := url.PathUnescape(raw)
+	if err != nil {
+		return ""
+	}
+	return p
 }

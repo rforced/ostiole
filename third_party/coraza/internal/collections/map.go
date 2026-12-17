@@ -6,48 +6,49 @@ package collections
 import (
 	"regexp"
 	"strings"
+	"unsafe"
 
 	"github.com/corazawaf/coraza/v3/collection"
 	"github.com/corazawaf/coraza/v3/internal/corazarules"
+	utils "github.com/corazawaf/coraza/v3/internal/strings"
 	"github.com/corazawaf/coraza/v3/types"
 	"github.com/corazawaf/coraza/v3/types/variables"
 )
 
 // Map is a default collection.Map.
-//
-// Every read returns the keys in the order each was first added, and the
-// values of a key in the order they were added. A repeated key is grouped
-// under its first occurrence: ?a=1&b=2&a=3 reads a=1, a=3, b=2, where
-// ModSecurity v2 keeps a=1, b=2, a=3. What matters is that the order is the
-// same on every evaluation of the same request, so the last match a chained
-// rule reads through TX:0-9 or MATCHED_VAR does not change from one
-// transaction to the next. Ranging over a Go map gave a different order on
-// every evaluation (#1815).
-// Changed by Ostiole: collections keep a fixed order (upstream PR #1834).
 type Map struct {
 	isCaseSensitive bool
-	// index maps a key, lowercased unless the map is case sensitive, to its
-	// position in entries.
-	index map[string]int
-	// entries holds one slot per key, in first-insertion order. Remove
-	// leaves a deleted slot behind, reclaimed by compact.
-	entries []mapEntry
-	// deleted counts the deleted slots in entries.
-	deleted  int
-	variable variables.RuleVariable
+	data            map[string][]keyValue
+	variable        variables.RuleVariable
 	// totalValues tracks TotalValues incrementally so it stays O(1) to read;
 	// summing len(values) across every key on each call made checkArgumentLimit
 	// (called once per Add) quadratic in the number of distinct keys.
 	totalValues int
+	// maxLen is the most keys Remove saw since the last Reset; deleting keys does not shrink the table.
+	maxLen int
+	// appends holds the buffers of values extended by Append, by key.
+	appends map[string]*appendBuf
+	// aliases holds extra names for the same values. Key lookups and name
+	// listings see them; FindAll, sizes and limits do not.
+	aliases map[string][]keyValue
+	// Changed by Ostiole: collections keep a fixed order (upstream PR #1834).
+	// aliasKeys lists the keys of aliases in first-insertion order, as keys does for data.
+	aliasKeys []string
+	// keys lists the keys of data in first-insertion order, so output is deterministic.
+	keys []string
+	// totalSize tracks the summed len(key)+len(value) of every stored value
+	// incrementally, so SizeCollection (ARGS_COMBINED_SIZE) reads it in O(1)
+	// instead of walking every argument on each macro expansion.
+	totalSize int
+	// lastKey and lastLower remember the previous Add key, as given and as stored,
+	// so a repeated key is not lower-cased or looked up again.
+	lastKey, lastLower string
 }
 
-// mapEntry is the slot of one key in a Map.
-type mapEntry struct {
-	// key is the lookup key, lowercased unless the map is case sensitive.
-	key    string
-	values []keyValue
-	// deleted marks a slot whose key was removed.
-	deleted bool
+// appendBuf is a value being extended; last is the string it last stored.
+type appendBuf struct {
+	b    strings.Builder
+	last string
 }
 
 var _ collection.Map = &Map{}
@@ -57,7 +58,7 @@ func NewMap(variable variables.RuleVariable) *Map {
 	return &Map{
 		isCaseSensitive: false,
 		variable:        variable,
-		index:           map[string]int{},
+		data:            map[string][]keyValue{},
 	}
 }
 
@@ -66,43 +67,18 @@ func NewCaseSensitiveKeyMap(variable variables.RuleVariable) *Map {
 	return &Map{
 		isCaseSensitive: true,
 		variable:        variable,
-		index:           map[string]int{},
+		data:            map[string][]keyValue{},
 	}
-}
-
-// lookup returns the values stored under key, which must already be
-// normalised.
-func (c *Map) lookup(key string) []keyValue {
-	if i, ok := c.index[key]; ok {
-		return c.entries[i].values
-	}
-	return nil
-}
-
-// store sets the values of the slot at i, or appends a slot for key, which
-// must already be normalised, when ok is false.
-func (c *Map) store(i int, ok bool, key string, values []keyValue) {
-	if ok {
-		c.entries[i].values = values
-		return
-	}
-	if c.entries == nil {
-		// Start with room for a few keys: most collections hold only a
-		// handful, and growing from zero would allocate at 1, 2 and 4.
-		c.entries = make([]mapEntry, 0, 4)
-	}
-	c.index[key] = len(c.entries)
-	c.entries = append(c.entries, mapEntry{key: key, values: values})
 }
 
 func (c *Map) Get(key string) []string {
-	if len(c.entries) == 0 {
+	if len(c.data) == 0 {
 		return nil
 	}
 	if !c.isCaseSensitive {
-		key = strings.ToLower(key)
+		key = utils.ToLower(key)
 	}
-	values := c.lookup(key)
+	values := c.data[key]
 	if len(values) == 0 {
 		return nil
 	}
@@ -113,15 +89,56 @@ func (c *Map) Get(key string) []string {
 	return result
 }
 
+// GetFirst returns the first value stored for key without copying the others.
+func (c *Map) GetFirst(key string) (string, bool) {
+	if len(c.data) == 0 {
+		return "", false
+	}
+	if !c.isCaseSensitive {
+		key = utils.ToLower(key)
+	}
+	values := c.data[key]
+	if len(values) == 0 {
+		return "", false
+	}
+	return values[0].value, true
+}
+
+// First returns the first value in insertion order, without copying the others.
+func (c *Map) First() (string, bool) {
+	for _, k := range c.keys {
+		if values := c.data[k]; len(values) > 0 {
+			return values[0].value, true
+		}
+	}
+	return "", false
+}
+
+// CountValues returns how many values are stored under key, without copying them.
+func (c *Map) CountValues(key string) int {
+	if !c.isCaseSensitive {
+		key = utils.ToLower(key)
+	}
+	return len(c.data[key])
+}
+
 // FindRegex returns all map elements whose key matches the regular expression.
 func (c *Map) FindRegex(key *regexp.Regexp) []types.MatchData {
 	n := 0
 	// Collect matching data slices in a single pass to avoid evaluating the regex twice per key.
 	var matched [][]keyValue
-	for _, e := range c.entries {
-		if !e.deleted && key.MatchString(e.key) {
-			n += len(e.values)
-			matched = append(matched, e.values)
+	for _, k := range c.keys {
+		data := c.data[k]
+		if utils.MatchKeyRegex(key, k) {
+			n += len(data)
+			matched = append(matched, data)
+		}
+	}
+	for _, k := range c.aliasKeys {
+		data := c.aliases[k]
+		if utils.MatchKeyRegex(key, k) {
+			n += len(data)
+			matched = append(matched, data)
 		}
 	}
 	if n == 0 {
@@ -149,13 +166,16 @@ func (c *Map) FindString(key string) []types.MatchData {
 	if key == "" {
 		return c.FindAll()
 	}
-	if len(c.entries) == 0 {
+	if len(c.data) == 0 {
 		return nil
 	}
 	if !c.isCaseSensitive {
-		key = strings.ToLower(key)
+		key = utils.ToLower(key)
 	}
-	e := c.lookup(key)
+	e := c.data[key]
+	if al := c.aliases[key]; len(al) > 0 {
+		e = append(e[:len(e):len(e)], al...)
+	}
 	if len(e) == 0 {
 		return nil
 	}
@@ -175,8 +195,8 @@ func (c *Map) FindString(key string) []types.MatchData {
 // FindAll returns all map elements.
 func (c *Map) FindAll() []types.MatchData {
 	n := 0
-	for _, e := range c.entries {
-		n += len(e.values)
+	for _, data := range c.data {
+		n += len(data)
 	}
 	if n == 0 {
 		return nil
@@ -184,8 +204,8 @@ func (c *Map) FindAll() []types.MatchData {
 	buf := make([]corazarules.MatchData, n)
 	result := make([]types.MatchData, n)
 	i := 0
-	for _, e := range c.entries {
-		for _, d := range e.values {
+	for _, k := range c.keys {
+		for _, d := range c.data[k] {
 			buf[i] = corazarules.MatchData{
 				Variable_: c.variable,
 				Key_:      d.key,
@@ -198,33 +218,89 @@ func (c *Map) FindAll() []types.MatchData {
 	return result
 }
 
+// Copy returns an independent deep copy of the map.
+func (c *Map) Copy() *Map {
+	cp := &Map{
+		isCaseSensitive: c.isCaseSensitive,
+		variable:        c.variable,
+		data:            make(map[string][]keyValue, len(c.data)),
+		totalValues:     c.totalValues,
+		totalSize:       c.totalSize,
+		// keys preserves insertion order: FindAll/Format walk it, not c.data.
+		keys: append([]string(nil), c.keys...),
+	}
+	for k, v := range c.data {
+		cp.data[k] = append([]keyValue(nil), v...)
+	}
+	return cp
+}
+
 // Add adds a new key-value pair to the map.
 func (c *Map) Add(key string, value string) {
 	aVal := keyValue{key: key, value: value}
-	if !c.isCaseSensitive {
-		key = strings.ToLower(key)
+	// The key of the previous Add is already listed (Remove and Reset forget it),
+	// so a repeated key costs one map lookup and no lower-casing.
+	if key != c.lastKey || c.lastLower == "" {
+		stored := key
+		if !c.isCaseSensitive {
+			stored = utils.ToLower(key)
+		}
+		c.addKey(stored)
+		c.lastKey, c.lastLower = key, stored
 	}
-	if i, ok := c.index[key]; ok {
-		c.entries[i].values = append(c.entries[i].values, aVal)
-	} else {
-		c.store(0, false, key, []keyValue{aVal})
-	}
+	key = c.lastLower
+	c.data[key] = append(c.data[key], aVal)
 	c.totalValues++
+	c.totalSize += len(aVal.key) + len(aVal.value)
+}
+
+// AddAlias adds value under an extra name. It does not count toward
+// TotalValues and is not returned by FindAll.
+func (c *Map) AddAlias(key string, value string) {
+	aVal := keyValue{key: key, value: value}
+	if !c.isCaseSensitive {
+		key = utils.ToLower(key)
+	}
+	if c.aliases == nil {
+		c.aliases = map[string][]keyValue{}
+	}
+	if _, ok := c.aliases[key]; !ok {
+		c.aliasKeys = append(c.aliasKeys, key)
+	}
+	c.aliases[key] = append(c.aliases[key], aVal)
+}
+
+// EachRepeated calls f for every key that holds more than one value, with the
+// key as first stored and the values in order. Nothing is allocated otherwise.
+func (c *Map) EachRepeated(f func(key string, values []string)) {
+	for _, k := range c.keys {
+		data := c.data[k]
+		if len(data) < 2 {
+			continue
+		}
+		values := make([]string, len(data))
+		for i, d := range data {
+			values[i] = d.value
+		}
+		f(data[0].key, values)
+	}
 }
 
 // Sets the value of a key with the array of strings passed. If the key already exists, it will be overwritten.
 func (c *Map) Set(key string, values []string) {
 	originalKey := key
 	if !c.isCaseSensitive {
-		key = strings.ToLower(key)
+		key = utils.ToLower(key)
 	}
-	slot, ok := c.index[key]
-	var dataSlice []keyValue
-	if ok {
-		dataSlice = c.entries[slot].values
+	dataSlice, exists := c.data[key]
+	if !exists {
+		c.keys = append(c.keys, key)
 	}
 	oldLen := len(dataSlice)
-	if !ok || cap(dataSlice) < len(values) {
+	for _, old := range dataSlice {
+		c.totalSize -= len(old.key) + len(old.value)
+	}
+	if !exists || cap(dataSlice) < len(values) {
 		dataSlice = make([]keyValue, len(values))
 	} else {
 		dataSlice = dataSlice[:len(values)] // Reuse existing slice with the same length
@@ -232,70 +308,105 @@ func (c *Map) Set(key string, values []string) {
 	for i, v := range values {
 		dataSlice[i] = keyValue{key: originalKey, value: v}
 	}
-	c.store(slot, ok, key, dataSlice)
+	c.data[key] = dataSlice
 	c.totalValues += len(values) - oldLen
+	for _, v := range values {
+		c.totalSize += len(originalKey) + len(v)
+	}
+}
+
+// Append stores the first value of key followed by rest, as Set would, but extends
+// a buffer kept from the previous Append instead of copying the whole value.
+func (c *Map) Append(key, rest string) {
+	k := key
+	if !c.isCaseSensitive {
+		k = utils.ToLower(key)
+	}
+	cur := ""
+	if v := c.data[k]; len(v) > 0 {
+		cur = v[0].value
+	}
+	st := c.appends[k]
+	// The buffer is only reused if the stored value is still the string it produced.
+	if st == nil || len(st.last) != len(cur) || unsafe.StringData(st.last) != unsafe.StringData(cur) {
+		st = &appendBuf{}
+		st.b.WriteString(cur)
+		if c.appends == nil {
+			c.appends = map[string]*appendBuf{}
+		}
+		c.appends[k] = st
+	}
+	st.b.WriteString(rest)
+	st.last = st.b.String()
+	c.Set(key, []string{st.last})
 }
 
 // SetIndex sets the value of a key at the specified index. If the key already exists, it will be overwritten.
 func (c *Map) SetIndex(key string, index int, value string) {
 	originalKey := key
 	if !c.isCaseSensitive {
-		key = strings.ToLower(key)
+		key = utils.ToLower(key)
 	}
-	slot, ok := c.index[key]
-	var values []keyValue
-	if ok {
-		values = c.entries[slot].values
-	}
+	values := c.data[key]
 	av := keyValue{key: originalKey, value: value}
 
 	switch {
 	case len(values) == 0:
-		c.store(slot, ok, key, []keyValue{av})
+		c.addKey(key)
+		c.data[key] = []keyValue{av}
 		c.totalValues++
+		c.totalSize += len(av.key) + len(av.value)
 	case len(values) <= index:
-		c.store(slot, ok, key, append(values, av))
+		c.data[key] = append(c.data[key], av)
 		c.totalValues++
+		c.totalSize += len(av.key) + len(av.value)
 	default:
-		values[index] = av
+		old := c.data[key][index]
+		c.totalSize += len(av.key) + len(av.value) - len(old.key) - len(old.value)
+		c.data[key][index] = av
 	}
 }
 
 // Remove removes a key/value from the map.
 func (c *Map) Remove(key string) {
 	if !c.isCaseSensitive {
-		key = strings.ToLower(key)
+		key = utils.ToLower(key)
 	}
-	i, ok := c.index[key]
-	if !ok {
+	if len(c.data) == 0 {
 		return
 	}
-	c.totalValues -= len(c.entries[i].values)
-	delete(c.index, key)
-	// Mark the slot instead of shifting the later ones down, so removing
-	// many keys (setvar:!tx.%{MATCHED_VAR_NAME} over every argument) stays
-	// linear overall.
-	c.entries[i] = mapEntry{deleted: true}
-	c.deleted++
-	if c.deleted > len(c.entries)/2 {
-		c.compact()
+	if _, ok := c.data[key]; !ok {
+		return
+	}
+	c.maxLen = max(c.maxLen, len(c.data))
+	c.totalValues -= len(c.data[key])
+	for _, old := range c.data[key] {
+		c.totalSize -= len(old.key) + len(old.value)
+	}
+	delete(c.data, key)
+	if _, ok := c.aliases[key]; ok {
+		delete(c.aliases, key)
+		for i, k := range c.aliasKeys {
+			if k == key {
+				c.aliasKeys = append(c.aliasKeys[:i], c.aliasKeys[i+1:]...)
+				break
+			}
+		}
+	}
+	c.lastKey, c.lastLower = "", ""
+	for i, k := range c.keys {
+		if k == key {
+			c.keys = append(c.keys[:i], c.keys[i+1:]...)
+			break
+		}
 	}
 }
 
-// compact drops the deleted slots, keeping the order of the others.
-func (c *Map) compact() {
-	n := 0
-	for _, e := range c.entries {
-		if e.deleted {
-			continue
-		}
-		c.entries[n] = e
-		c.index[e.key] = n
-		n++
+// addKey records key in insertion order the first time it is seen.
+func (c *Map) addKey(key string) {
+	if _, ok := c.data[key]; !ok {
+		c.keys = append(c.keys, key)
 	}
-	clear(c.entries[n:])
-	c.entries = c.entries[:n]
-	c.deleted = 0
 }
 
 // Name returns the name of the map/collection.
@@ -303,39 +414,56 @@ func (c *Map) Name() string {
 	return c.variable.Name()
 }
 
-// Changed by Ostiole: bound pooled Map retention after Reset (upstream PR #1751, adapted for #1834).
-// maxRetainedKeys bounds what a pooled transaction keeps after Reset: Go maps
-// never shrink and large entry slices stay pinned in the pool.
-const maxRetainedKeys = 256
+// maxRetainedKeys is the key count up to which Reset keeps the Go map for reuse.
+const maxRetainedKeys = 128
 
 // Reset removes all key/value pairs from the map.
 func (c *Map) Reset() {
-	if len(c.index) > maxRetainedKeys || cap(c.entries) > maxRetainedKeys {
-		c.index = map[string]int{}
-		c.entries = nil
+	if max(c.maxLen, len(c.data)) > maxRetainedKeys {
+		// A grown Go map keeps its table after deletes and every range walks it all.
+		c.data = map[string][]keyValue{}
 	} else {
-		clear(c.index)
-		// Zero the slots so a pooled transaction does not keep the previous
-		// request's values alive through the backing array.
-		clear(c.entries)
-		c.entries = c.entries[:0]
+		for k := range c.data {
+			delete(c.data, k)
+		}
 	}
-	c.deleted = 0
+	c.maxLen = 0
+	clear(c.aliases)
+	// Changed by Ostiole: bound pooled Map retention after Reset (upstream PR
+	// #1751, adapted for #1834): zero the key slots so a pooled transaction
+	// does not keep the previous request's keys alive, and drop a grown slice.
+	// Remove leaves strings past len, so zero up to cap.
+	if cap(c.keys) > maxRetainedKeys {
+		c.keys = nil
+	} else {
+		clear(c.keys[:cap(c.keys)])
+		c.keys = c.keys[:0]
+	}
 	c.totalValues = 0
+	clear(c.appends)
+	c.totalSize = 0
+	// A pooled map must not keep the previous request's last key alive.
+	c.lastKey, c.lastLower = "", ""
+	// A grown alias table goes with its key list; Remove leaves strings past len.
+	if cap(c.aliasKeys) > maxRetainedKeys {
+		c.aliasKeys = nil
+		c.aliases = nil
+	} else {
+		clear(c.aliasKeys[:cap(c.aliasKeys)])
+		c.aliasKeys = c.aliasKeys[:0]
+	}
 }
 
 // Format updates the passed strings.Builder with the formatted map key/values.
 func (c *Map) Format(res *strings.Builder) {
 	res.WriteString(c.variable.Name())
 	res.WriteString(":\n")
-	for _, e := range c.entries {
-		if e.deleted {
-			continue
-		}
+	for _, k := range c.keys {
+		v := c.data[k]
 		res.WriteString("    ")
-		res.WriteString(e.key)
+		res.WriteString(k)
 		res.WriteString(": ")
-		for i, vv := range e.values {
+		for i, vv := range v {
 			if i > 0 {
 				res.WriteString(",")
 			}
@@ -356,7 +484,7 @@ func (c *Map) String() string {
 // values (via repeated Add calls) is counted once -- use TotalValues to count
 // every individual value instead.
 func (c *Map) Len() int {
-	return len(c.index)
+	return len(c.data)
 }
 
 // TotalValues returns the total number of individual values across every key
@@ -366,6 +494,12 @@ func (c *Map) Len() int {
 // and a per-call walk over every distinct key made that quadratic.
 func (c *Map) TotalValues() int {
 	return c.totalValues
+}
+
+// TotalSize returns the summed length of every key and value stored, kept
+// incrementally by Add/Set/SetIndex/Remove/Reset.
+func (c *Map) TotalSize() int {
+	return c.totalSize
 }
 
 // keyValue stores the case preserved original key and value

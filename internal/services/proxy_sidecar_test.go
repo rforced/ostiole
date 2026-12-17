@@ -566,12 +566,12 @@ func TestProxyReadsXMLBodiesAsXML(t *testing.T) {
 		return xss && link && broken
 	})
 	if ev, _ := event("/xss")(); !slices.ContainsFunc(ev.Rules, func(h wafevent.Hit) bool {
-		return h.ID == 941100 && strings.Contains(h.Data, "found within REQUEST_XML:/*:")
+		return h.ID == 941100 && strings.Contains(h.Data, "found within XML:/*:")
 	}) {
 		t.Errorf("the attack in the text was caught as %+v", ev.Rules)
 	}
 	if ev, _ := event("/link")(); !slices.ContainsFunc(ev.Rules, func(h wafevent.Hit) bool {
-		return strings.Contains(h.Data, "found within REQUEST_XML://@*:")
+		return strings.Contains(h.Data, "found within XML://@*:")
 	}) {
 		t.Errorf("the attack in an attribute was caught as %+v", ev.Rules)
 	}
