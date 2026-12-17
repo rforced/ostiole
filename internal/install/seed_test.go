@@ -151,6 +151,29 @@ func TestSeedInterfaceWritesTheTokenIntoTheUnit(t *testing.T) {
 // Several static addresses cannot all be kept; the one the default gateway
 // is reached through is, since a router with no way out has lost its
 // session.
+func TestSeedInterfacePicksTheIPv6AddressThatRoutes(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name  string
+		addrs []string
+		gw    string
+		want  string
+	}{
+		{"a unique-local address first, a link-local gateway", []string{"fd00::1/64", "2001:db8::10/64"}, "fe80::1", "2001:db8::10/64"},
+		{"the gateway is in the second", []string{"2001:db8:1::10/64", "2001:db8:2::10/64"}, "2001:db8:2::1", "2001:db8:2::10/64"},
+		{"only unique-local", []string{"fd00::1/64", "fd00:1::1/64"}, "fe80::1", "fd00::1/64"},
+		{"a /128 whose gateway is on-link", []string{"2001:db8:5::10/128"}, "2001:db8:5::1", "2001:db8:5::10/128"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			in, _ := seedInterface(network.Link{Name: "eth0", Kind: "ethernet", Addresses: c.addrs}, netip.Addr{}, netip.MustParseAddr(c.gw))
+			if in == nil || in.IPv6.Address != c.want {
+				t.Errorf("address = %+v, want %s", in, c.want)
+			}
+		})
+	}
+}
+
 func TestSeedInterfacePicksTheAddressThatRoutes(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {

@@ -228,7 +228,7 @@ func seedInterface(l network.Link, gw4, gw6 netip.Addr) (*model.Interface, []mod
 		// that changes the address is one the revert check refuses.
 		in.IPv6.Token = sharedToken(slaac64, l.MAC)
 	case len(static6) > 0:
-		in.IPv6.Mode, in.IPv6.Address = model.AddrStatic, static6[0]
+		in.IPv6.Mode, in.IPv6.Address = model.AddrStatic, routedAddress6(static6, gw6)
 		if gw6.IsValid() {
 			gws = append(gws, model.Gateway{
 				Name: gatewayName(l.Name, "v6"), Enabled: true, Interface: l.Name, Address: gw6.String(),
@@ -249,6 +249,24 @@ func routedAddress(addrs []string, gw netip.Addr) string {
 			if p, err := netip.ParsePrefix(a); err == nil && p.Contains(gw) {
 				return a
 			}
+		}
+	}
+	return addrs[0]
+}
+
+// routedAddress6 is routedAddress for IPv6, whose gateway is often link-local
+// and so inside no address's prefix. Then a global address stands before a
+// unique-local one, which routes nowhere beyond the site.
+func routedAddress6(addrs []string, gw netip.Addr) string {
+	for _, a := range addrs {
+		if p, err := netip.ParsePrefix(a); err == nil && gw.IsValid() && p.Contains(gw) {
+			return a
+		}
+	}
+	ula := netip.MustParsePrefix("fc00::/7")
+	for _, a := range addrs {
+		if p, err := netip.ParsePrefix(a); err == nil && !ula.Contains(p.Addr()) {
+			return a
 		}
 	}
 	return addrs[0]
