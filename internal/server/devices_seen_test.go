@@ -34,6 +34,10 @@ func newSeen(now *time.Time) *DevicesSeen {
 
 const keepWeek = 7 * 24 * time.Hour
 
+// seenDay is 08:00 UTC today. The ring expires by the wall clock, so a
+// fixed date would age out of it.
+var seenDay = time.Now().UTC().Truncate(24 * time.Hour).Add(8 * time.Hour)
+
 // see is one read of the lease file as the keys of leases that name no interface.
 func (d *DevicesSeen) see(leases []services.Lease, now time.Time) {
 	d.observe(leaseDeviceKeys(nil, leases, nil), now, keepWeek)
@@ -86,7 +90,7 @@ func TestDevicesSeenSeedsAtTheFirstRead(t *testing.T) {
 	links := []network.Link{{Name: "eth1", Addresses: []string{"2001:db8::1/64"}}}
 	keys := func(leases ...services.Lease) []string { return leaseDeviceKeys(cfg, leases, links) }
 
-	now := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	now := seenDay
 	d := newSeen(&now)
 	d.observe(nil, now, keepWeek)
 	if d.seeded {
@@ -110,7 +114,7 @@ func TestDevicesSeenSeedsAtTheFirstRead(t *testing.T) {
 	if len(list) != 1 || list[0].Key != "eth1|00005e005303" || !list[0].First.Equal(now) {
 		t.Errorf("sightings = %+v", list)
 	}
-	if !short || !since.Equal(time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)) {
+	if !short || !since.Equal(seenDay) {
 		t.Errorf("since %v short %v, want the start", since, short)
 	}
 	if list, _, _ := d.sightings(now.Add(time.Minute), now.Add(time.Hour)); len(list) != 0 {
@@ -122,7 +126,7 @@ func TestDevicesSeenSeedsAtTheFirstRead(t *testing.T) {
 // forgotten, and is new when it comes back.
 func TestDevicesSeenExpires(t *testing.T) {
 	t.Parallel()
-	now := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	now := seenDay
 	d := newSeen(&now)
 	a, b := v4Lease("00:00:5e:00:53:01"), v4Lease("00:00:5e:00:53:02")
 	d.see([]services.Lease{a, b}, now)
@@ -148,7 +152,7 @@ func seenMAC(i int) string {
 // with every one held now a new device waits.
 func TestDevicesSeenCap(t *testing.T) {
 	t.Parallel()
-	now := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	now := seenDay
 	d := newSeen(&now)
 	var all []services.Lease
 	for i := range devicesSeenCap {
@@ -177,7 +181,7 @@ func TestDevicesSeenCap(t *testing.T) {
 // the set says it has watched nothing.
 func TestDevicesSeenClearForgetsTheKeys(t *testing.T) {
 	t.Parallel()
-	now := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	now := seenDay
 	d := newSeen(&now)
 	here, gone := v4Lease("00:00:5e:00:53:01"), v4Lease("00:00:5e:00:53:03")
 	leases := []services.Lease{here, gone}
@@ -218,7 +222,7 @@ func TestDevicesSeenClearForgetsTheKeys(t *testing.T) {
 // rather than answering that no device is new.
 func TestDevicesSeenBeforeTheFirstRead(t *testing.T) {
 	t.Parallel()
-	now := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	now := seenDay
 	d := newSeen(&now)
 	if list, since, short := d.sightings(now.Add(-24*time.Hour), now); len(list) != 0 || !short || !since.Equal(now) {
 		t.Errorf("before any read: %v since %v short %v", list, since, short)
@@ -240,7 +244,7 @@ func TestDevicesSeenBeforeTheFirstRead(t *testing.T) {
 // serving it again seeds the set anew.
 func TestDevicesSeenForgetsWhenDHCPIsOff(t *testing.T) {
 	t.Parallel()
-	now := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	now := seenDay
 	cfg := &model.Config{}
 	cfg.Services.DHCP = model.DHCPService{Enabled: true, Servers: []model.DHCPServer{{Interface: "eth1", Enabled: true}}}
 	cfg.Interfaces = []model.Interface{{Name: "eth1", Enabled: true, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "192.0.2.1/24"}}}
@@ -308,7 +312,7 @@ func TestDevicesSeenKeysByInterface(t *testing.T) {
 		t.Errorf("split without an interface = %q %q", iface, client)
 	}
 
-	now := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	now := seenDay
 	d := newSeen(&now)
 	d.observe(leaseDeviceKeys(cfg, leases[:1], nil), now, keepWeek)
 	now = now.Add(5 * time.Minute)
@@ -322,7 +326,7 @@ func TestDevicesSeenKeysByInterface(t *testing.T) {
 // holds counts for nothing, and a pass without the links records nothing.
 func TestDevicesSeenIPv6LeasesAndTheLinks(t *testing.T) {
 	t.Parallel()
-	now := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	now := seenDay
 	cfg := &model.Config{Interfaces: []model.Interface{{Name: "eth1", Enabled: true, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "192.0.2.1/24"}}}}
 	cfg.Services.DHCP = model.DHCPService{Enabled: true, V6: []model.DHCPv6Server{{Interface: "eth1", Enabled: true}}}
 	prefix := "2001:db8:1::1/64"
@@ -364,7 +368,7 @@ func TestDevicesSeenIPv6LeasesAndTheLinks(t *testing.T) {
 // devices are known with their first times, and the window lists them.
 func TestDevicesSeenReadBack(t *testing.T) {
 	t.Parallel()
-	now := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	now := seenDay
 	d := newSeen(&now)
 	back := []DeviceSighting{
 		{Stamp: logring.Stamp{Seq: 4, Time: now.Add(-30 * time.Hour)}, Key: "00005e005301"},
@@ -393,7 +397,7 @@ func TestDevicesSeenReadBack(t *testing.T) {
 // hold reads back as the same sighting.
 func TestDevicesSeenFiles(t *testing.T) {
 	t.Parallel()
-	start := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	start := seenDay
 	// served is a configuration that keeps the log files as asked, with DHCP
 	// served or not.
 	served := func(files, dhcp bool) *model.Config {
@@ -466,7 +470,7 @@ func TestDevicesSeenFiles(t *testing.T) {
 // without a server.
 func TestDevicesSeenPass(t *testing.T) {
 	t.Parallel()
-	now := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	now := seenDay
 	cfg := &model.Config{Interfaces: []model.Interface{{Name: "eth1", Zone: "lan", Enabled: true}}}
 	reads, passes := 0, 0
 	d := NewDevicesSeen(func() *model.Config { return cfg }, func() ([]services.Lease, error) {
