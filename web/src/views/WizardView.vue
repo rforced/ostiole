@@ -299,7 +299,7 @@ const openFrom = computed(() => {
         <FormField
           id="wan"
           label="WAN interface"
-          hint="Optional. Takes its address by DHCP and NATs outbound traffic."
+          hint="Optional. Keeps a static address it routes through now, with its gateway. Otherwise it takes its addresses by DHCP and SLAAC. NATs outbound traffic."
         >
           <select id="wan" v-model="wan" class="input">
             <option value="">None for now</option>

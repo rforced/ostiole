@@ -90,6 +90,9 @@ func readConfigFile(path string) (*model.Config, error) {
 // replace it.
 var singleSeed = server.SeedSingleLink
 
+// wanSeed reads the WAN of a configuration with a LAN. Tests replace it.
+var wanSeed = server.SeedWANLink
+
 // hostSSHD reads the router's sshd configuration. Tests replace it.
 var hostSSHD = sshd.System{}
 
@@ -419,7 +422,9 @@ func newInitCmd(g *globals) *cobra.Command {
 		Use:   "init",
 		Short: "Write a starter configuration (does not apply it)",
 		Long: `Writes a starter configuration with a lan zone (anti-lockout, allow all)
-and an external wan zone with automatic outbound NAT. On a confirmed router a
+and an external wan zone with automatic outbound NAT. The WAN keeps a static
+address it has a default route through now, with its gateway; otherwise it
+takes its addresses by DHCP and SLAAC. On a confirmed router a
 reboot keeps the last confirmed configuration until you run "ostiole apply";
 before the first apply the rendered ruleset is saved as the boot ruleset.
 
@@ -491,6 +496,11 @@ session comes from (tmux, screen, mosh, run0), unless --allow-lockout is given.`
 					return err
 				}
 			} else {
+				if opts.WAN != "" {
+					if opts.WANSeed, err = wanSeed(opts.WAN); err != nil {
+						return err
+					}
+				}
 				cfg = model.Starter(opts)
 			}
 			err = guardSSHSource(savedConfig(st), cfg, allowLockout, func(c netip.Addr) string { return "add --management-source " + c.String() })
@@ -527,8 +537,11 @@ session comes from (tmux, screen, mosh, run0), unless --allow-lockout is given.`
 						opts.SSHPort, joinPorts(closedSSHPorts))
 				}
 			}
-			if single {
+			switch {
+			case single:
 				fmt.Fprint(cmd.OutOrStdout(), singleKept(cfg, len(dnsServers) > 0))
+			case opts.WAN != "":
+				fmt.Fprint(cmd.OutOrStdout(), wanKept(cfg, opts.WAN))
 			}
 			fmt.Fprint(cmd.OutOrStdout(), "next: ostiole check && ostiole apply\n")
 			return nil
@@ -537,13 +550,13 @@ session comes from (tmux, screen, mosh, run0), unless --allow-lockout is given.`
 	f := cmd.Flags()
 	f.StringVar(&opts.LAN, "lan", "", "LAN interface name (--lan or --wan is required; --wan alone is a router with one interface)")
 	f.StringVar(&opts.LANAddress, "lan-address", "", "LAN IPv4 address in CIDR form, e.g. 192.168.1.1/24 (required with --lan)")
-	f.StringVar(&opts.WAN, "wan", "", "WAN interface name (DHCP with --lan; without --lan it keeps the address, gateway and IPv6 setting the link has now)")
+	f.StringVar(&opts.WAN, "wan", "", "WAN interface name (with --lan it keeps a static address it has a default route through, else DHCP and SLAAC; without --lan it keeps the address, gateway and IPv6 setting the link has now)")
 	f.StringVar(&opts.Hostname, "hostname", "", "hostname")
 	f.BoolVar(&opts.ManagementFromWAN, "management-from-wan", false, "turn anti-lockout on for the wan zone, so the web UI and SSH answer on the public side (always on without --lan)")
 	f.BoolVar(&opts.Services, "services", false, "enable DHCP and DNS on the LAN (pool derived from the LAN address; needs --lan)")
 	f.BoolVar(&opts.SSHPasswords, "ssh-passwords", true, "allow password logins over SSH (default: as this router is set now)")
 	f.Uint16Var(&opts.SSHPort, "ssh-port", 0, "TCP port SSH listens on (default: sshd's port this session came in on, else 22, else sshd's first)")
-	f.StringSliceVar(&opts.DNSUpstreams, "dns-upstream", nil, "upstream resolvers for the DNS service (default Quad9, 9.9.9.9 and 149.112.112.112)")
+	f.StringSliceVar(&opts.DNSUpstreams, "dns-upstream", nil, "upstream resolvers for the DNS service (default Quad9, over IPv6 when the WAN routes only IPv6, unencrypted)")
 	f.StringSliceVar(&dnsServers, "dns-server", nil, "where the router's own lookups go, repeatable; without --lan only (default Quad9 in the family the link has, unencrypted)")
 	f.StringSliceVar(&sources, "management-source", nil, "limit the web UI and SSH to this address or network, repeatable; without --lan only (default any address; a list needs an address of yours that does not change)")
 	f.BoolVar(&force, "force", false, "overwrite an existing configuration")
@@ -638,6 +651,36 @@ func initSingleConfig(o model.StarterOptions, dnsServers, sources []string) (*mo
 // resolvers came from --dns-server.
 func singleKept(cfg *model.Config, dnsGiven bool) string {
 	in := cfg.Interfaces[0]
+	from := "from any address"
+	for _, z := range cfg.Zones {
+		if z.Name == in.Zone && len(z.AntiLockout.Sources) > 0 {
+			from = "only from " + strings.Join(z.AntiLockout.Sources, ", ") + " (if your address changes, the provider's console is the way back)"
+		}
+	}
+	dns := strings.Join(cfg.System.DNSServers, ", ")
+	if !dnsGiven {
+		dns = "Quad9 (" + dns + ")"
+	}
+	m := cfg.System.Management
+	return addressingKept(cfg, in) + fmt.Sprintf(`the web UI (port %d) and SSH (port %d) answer on %s %s
+the router's own lookups go to %s, unencrypted
+`, m.WebPort, m.SSHPort, in.Name, from, dns)
+}
+
+// wanKept says how a configuration with a LAN addresses its WAN, once a static
+// address is kept on it.
+func wanKept(cfg *model.Config, wan string) string {
+	for _, in := range cfg.Interfaces {
+		if in.Name == wan && (in.IPv4.Mode == model.AddrStatic || in.IPv6.Mode == model.AddrStatic) {
+			return addressingKept(cfg, in)
+		}
+	}
+	return ""
+}
+
+// addressingKept says how an interface of a first configuration is addressed,
+// in each family.
+func addressingKept(cfg *model.Config, in model.Interface) string {
 	gateway := func(v6 bool) string {
 		for _, gw := range cfg.Gateways {
 			if addr, err := netip.ParseAddr(gw.Address); err == nil && gw.Interface == in.Name && addr.Is6() == v6 {
@@ -665,21 +708,7 @@ func singleKept(cfg *model.Config, dnsGiven bool) string {
 	case model.AddrDHCP:
 		v6 = "DHCPv6"
 	}
-	from := "from any address"
-	for _, z := range cfg.Zones {
-		if z.Name == in.Zone && len(z.AntiLockout.Sources) > 0 {
-			from = "only from " + strings.Join(z.AntiLockout.Sources, ", ") + " (if your address changes, the provider's console is the way back)"
-		}
-	}
-	dns := strings.Join(cfg.System.DNSServers, ", ")
-	if !dnsGiven {
-		dns = "Quad9 (" + dns + ")"
-	}
-	m := cfg.System.Management
-	return fmt.Sprintf(`kept on %s: IPv4 %s; IPv6 %s
-the web UI (port %d) and SSH (port %d) answer on %s %s
-the router's own lookups go to %s, unencrypted
-`, in.Name, v4, v6, m.WebPort, m.SSHPort, in.Name, from, dns)
+	return fmt.Sprintf("kept on %s: IPv4 %s; IPv6 %s\n", in.Name, v4, v6)
 }
 
 func newCheckCmd(g *globals) *cobra.Command {

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"ostiole/internal/auth"
+	"ostiole/internal/model"
 	"ostiole/internal/sshd"
 )
 
@@ -18,6 +19,8 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	hostSSHD = sshd.System{FS: dir}
+	// No init reads the host's WAN: it starts on DHCP unless a test seeds it.
+	wanSeed = func(string) (*model.WANSeed, error) { return nil, nil }
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)

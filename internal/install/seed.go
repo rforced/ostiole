@@ -77,6 +77,14 @@ func seedSkipped(l network.Link) string {
 	return ""
 }
 
+// UnseededError is SeedInterface's refusal of a link it does not describe:
+// one that does not exist, is a kind a seed skips, or carries no global
+// address.
+type UnseededError struct{ Reason string }
+
+// Error names the link and why it was not seeded.
+func (e *UnseededError) Error() string { return e.Reason }
+
 // SeedInterface describes one link by its live addresses, in the form
 // SeedNetwork gives each interface, with the gateways its default routes
 // make, and says in which families it has a default route, from the same
@@ -101,14 +109,14 @@ func seedLink(links []network.Link, v4gw, v6gw map[string]netip.Addr, name strin
 			continue
 		}
 		if why := seedSkipped(l); why != "" {
-			return nil, nil, model.RoutedFamilies{}, fmt.Errorf("%s is %s", name, why)
+			return nil, nil, model.RoutedFamilies{}, &UnseededError{fmt.Sprintf("%s is %s", name, why)}
 		}
 		in, gws, err := seedRouted(l, v4gw, v6gw)
 		if err != nil {
 			return nil, nil, model.RoutedFamilies{}, err
 		}
 		if in == nil {
-			return nil, nil, model.RoutedFamilies{}, fmt.Errorf("%s carries no global address", name)
+			return nil, nil, model.RoutedFamilies{}, &UnseededError{name + " carries no global address"}
 		}
 		// A default route with no gateway is on-link and has a key with the
 		// zero Addr, which seedInterface turns into no gateway.
@@ -116,7 +124,7 @@ func seedLink(links []network.Link, v4gw, v6gw map[string]netip.Addr, name strin
 		_, routed6 := v6gw[name]
 		return in, gws, model.RoutedFamilies{IPv4: routed4, IPv6: routed6}, nil
 	}
-	return nil, nil, model.RoutedFamilies{}, fmt.Errorf("no interface named %s", name)
+	return nil, nil, model.RoutedFamilies{}, &UnseededError{"no interface named " + name}
 }
 
 // seedRouted is seedInterface with the routes of the router, and refuses a

@@ -235,21 +235,71 @@ func TestInitKeepsAnExistingConfiguration(t *testing.T) {
 	}
 }
 
-// A router with a lan is written as before, without reading any link.
-func TestInitWithALanIsUnchanged(t *testing.T) {
+// wanWith has init read this WAN instead of the router's, and collects the
+// names asked about.
+func wanWith(t *testing.T, seed *model.WANSeed, err error) *[]string {
+	t.Helper()
+	asked := new([]string)
+	old := wanSeed
+	wanSeed = func(name string) (*model.WANSeed, error) {
+		*asked = append(*asked, name)
+		return seed, err
+	}
+	t.Cleanup(func() { wanSeed = old })
+	return asked
+}
+
+func TestInitWithALanKeepsAStaticWAN(t *testing.T) {
 	in, gws := cloudLink()
-	asked := seedWith(t, in, gws, nil)
+	asked := wanWith(t, &model.WANSeed{Interface: in, Gateways: gws, Routed: model.RoutedFamilies{IPv4: true, IPv6: true}}, nil)
 	dir := t.TempDir()
-	out, err := runInit(t, dir, "--lan", "eth1", "--lan-address", "192.0.2.1/24", "--wan", "eth0", "--services")
+	out, err := runInit(t, dir, "--lan", "eth1", "--lan-address", "192.168.1.1/24", "--wan", "eth0", "--services")
 	if err != nil {
 		t.Fatalf("init: %v\n%s", err, out)
 	}
-	if strings.Contains(out, "kept on") || len(*asked) != 0 {
-		t.Errorf("a router with a lan printed what one interface keeps, or read a link %v:\n%s", *asked, out)
+	if !slices.Equal(*asked, []string{"eth0"}) {
+		t.Errorf("the seed was asked about %v, want eth0", *asked)
+	}
+	if !strings.Contains(out, "kept on eth0: IPv4 static 192.0.2.10/24, gateway 192.0.2.1") {
+		t.Errorf("init did not say what the WAN keeps:\n%s", out)
 	}
 	cfg := mustLoad(t, dir)
-	if len(cfg.Zones) != 2 || len(cfg.Interfaces) != 2 || !cfg.Services.DHCP.Enabled {
-		t.Errorf("config = %d zones, %d interfaces, dhcp %v", len(cfg.Zones), len(cfg.Interfaces), cfg.Services.DHCP.Enabled)
+	wan := cfg.Interfaces[1]
+	if wan.Name != "eth0" || wan.IPv4.Mode != model.AddrStatic || wan.IPv4.Address != "192.0.2.10/24" || wan.IPv6.Mode != model.AddrSLAAC {
+		t.Errorf("wan = %+v, want the static address and SLAAC", wan)
+	}
+	if len(cfg.Gateways) != 1 || cfg.Gateways[0].Address != "192.0.2.1" {
+		t.Errorf("gateways = %+v, want the one it routes through", cfg.Gateways)
+	}
+	if len(cfg.Zones) != 2 || !cfg.Services.DHCP.Enabled {
+		t.Errorf("config = %d zones, dhcp %v", len(cfg.Zones), cfg.Services.DHCP.Enabled)
+	}
+}
+
+func TestInitWithALanStartsAnUnseededWANOnDHCP(t *testing.T) {
+	wanWith(t, nil, nil)
+	dir := t.TempDir()
+	out, err := runInit(t, dir, "--lan", "eth1", "--lan-address", "192.168.1.1/24", "--wan", "eth0")
+	if err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "kept on") {
+		t.Errorf("init said it kept addressing on a WAN it did not read:\n%s", out)
+	}
+	if wan := mustLoad(t, dir).Interfaces[1]; wan.IPv4.Mode != model.AddrDHCP || wan.IPv6.Mode != model.AddrSLAAC {
+		t.Errorf("wan = %+v, want DHCP and SLAAC", wan)
+	}
+}
+
+func TestInitWithALanRefusesAWANItCannotKeep(t *testing.T) {
+	wanWith(t, nil, errors.New("eth0 has a static IPv4 address and a default route with no gateway"))
+	dir := t.TempDir()
+	out, err := runInit(t, dir, "--lan", "eth1", "--lan-address", "192.168.1.1/24", "--wan", "eth0")
+	if err == nil || !strings.Contains(err.Error(), "no gateway") {
+		t.Fatalf("init = %v, want the seed's refusal\n%s", err, out)
+	}
+	if store.New(dir).Exists() {
+		t.Error("init wrote a configuration after the refusal")
 	}
 }
 

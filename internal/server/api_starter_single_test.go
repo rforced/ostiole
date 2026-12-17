@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"ostiole/internal/auth"
 	"ostiole/internal/engine"
+	"ostiole/internal/install"
 	"ostiole/internal/model"
 	"ostiole/internal/nft/nfttest"
 	"ostiole/internal/store"
@@ -26,6 +28,16 @@ type seedStub struct {
 	routed model.RoutedFamilies
 	err    error
 	asked  []string
+	// wan and wanErr answer for the WAN of a starter with a lan, and
+	// wanAsked collects the asks.
+	wan      *model.WANSeed
+	wanErr   error
+	wanAsked []string
+}
+
+func (s *seedStub) seedWAN(name string) (*model.WANSeed, error) {
+	s.wanAsked = append(s.wanAsked, name)
+	return s.wan, s.wanErr
 }
 
 func (s *seedStub) seed(name string) (SingleSeed, error) {
@@ -60,7 +72,7 @@ func starterServer(t *testing.T, stub *seedStub) *httptest.Server {
 		t.Fatal(err)
 	}
 	h, a := build(Deps{Engine: eng, Auth: as})
-	a.seed = stub.seed
+	a.seed, a.seedWAN = stub.seed, stub.seedWAN
 	srv := httptest.NewServer(h)
 	jar, _ := cookiejar.New(nil)
 	srv.Client().Jar = jar
@@ -234,16 +246,17 @@ func TestStarterSingleRefusals(t *testing.T) {
 	}
 }
 
-// A router with a lan is built as before and never reads the link: the one
-// difference is the flood limit that management from the WAN needs.
-func TestStarterWithALanIsUnchanged(t *testing.T) {
+// A router with a lan whose WAN the seed does not describe starts it on DHCP,
+// never asks the single-link seed, and holds the management ports to the
+// flood limit only with management from the WAN.
+func TestStarterWithALanStartsAnUnseededWANOnDHCP(t *testing.T) {
 	t.Parallel()
 	stub := staticLink()
 	srv := starterServer(t, stub)
 	closed := starterConfig(t, srv, starterRequest{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0"})
 	open := starterConfig(t, srv, starterRequest{LAN: "eth1", LANAddress: "192.0.2.1/24", WAN: "eth0", ManagementFromWAN: true})
 	if len(stub.asked) != 0 {
-		t.Errorf("the seed was asked about %v for a router with a lan", stub.asked)
+		t.Errorf("the single-link seed was asked about %v for a router with a lan", stub.asked)
 	}
 	for name, cfg := range map[string]model.Config{"closed": closed, "open": open} {
 		if len(cfg.Zones) != 2 || len(cfg.Interfaces) != 2 || cfg.Interfaces[1].IPv4.Mode != model.AddrDHCP {
@@ -304,5 +317,54 @@ func TestSeedSingleNeedsADefaultRoute(t *testing.T) {
 	}
 	if _, err := seedSingle("eth9", failing); !errors.Is(err, want) {
 		t.Errorf("seed error = %v, want it passed on", err)
+	}
+}
+
+func TestStarterWithALanKeepsAStaticWAN(t *testing.T) {
+	t.Parallel()
+	link := staticLink()
+	stub := &seedStub{wan: &model.WANSeed{Interface: link.in, Gateways: link.gws, Routed: link.routed}}
+	cfg := starterConfig(t, starterServer(t, stub), starterRequest{LAN: "eth1", LANAddress: "192.168.1.1/24", WAN: "eth0"})
+	if !slices.Equal(stub.wanAsked, []string{"eth0"}) || len(stub.asked) != 0 {
+		t.Errorf("the WAN seed was asked about %v and the single seed about %v, want eth0 and none", stub.wanAsked, stub.asked)
+	}
+	if len(cfg.Interfaces) != 2 {
+		t.Fatalf("interfaces = %+v", cfg.Interfaces)
+	}
+	if wan := cfg.Interfaces[1]; wan.IPv4.Mode != model.AddrStatic || wan.IPv4.Address != "192.0.2.10/24" || wan.IPv6.Mode != model.AddrSLAAC {
+		t.Errorf("wan = %+v, want the address it has now and SLAAC", wan)
+	}
+	if len(cfg.Gateways) != 1 || cfg.Gateways[0].Address != "192.0.2.1" {
+		t.Errorf("gateways = %+v", cfg.Gateways)
+	}
+
+	refused := &seedStub{wanErr: errors.New("eth0 has a static IPv4 address and a default route with no gateway")}
+	resp, raw := do(t, starterServer(t, refused), http.MethodPost, "/api/v1/config/starter", starterRequest{LAN: "eth1", LANAddress: "192.168.1.1/24", WAN: "eth0"})
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "no gateway") {
+		t.Errorf("a WAN the seed cannot keep: %d %s, want 400 naming it", resp.StatusCode, raw)
+	}
+
+	none := &seedStub{}
+	starterConfig(t, starterServer(t, none), starterRequest{LAN: "eth1", LANAddress: "192.168.1.1/24"})
+	if len(none.wanAsked) != 0 {
+		t.Errorf("a starter without a WAN read %v", none.wanAsked)
+	}
+}
+
+// A WAN the seed does not describe starts on DHCP and SLAAC; any other
+// refusal stands.
+func TestSeedWAN(t *testing.T) {
+	t.Parallel()
+	unseeded := func(string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error) {
+		return nil, nil, model.RoutedFamilies{}, fmt.Errorf("reading eth0: %w", &install.UnseededError{Reason: "eth0 carries no global address"})
+	}
+	if got, err := seedWAN("eth0", unseeded); got != nil || err != nil {
+		t.Errorf("an unseeded link = %+v, %v; want nil, nil", got, err)
+	}
+	refused := func(string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error) {
+		return nil, nil, model.RoutedFamilies{}, errors.New("no gateway")
+	}
+	if _, err := seedWAN("eth0", refused); err == nil {
+		t.Error("a refusal was dropped")
 	}
 }

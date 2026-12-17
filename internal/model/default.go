@@ -43,13 +43,26 @@ type StarterOptions struct {
 	// router has it, so writing a first configuration never changes how
 	// the person writing it gets back in.
 	SSHPasswords bool
+	// WANSeed is the WAN as it is addressed now. Nil starts it on DHCP and
+	// SLAAC.
+	WANSeed *WANSeed
+}
+
+// WANSeed is a router's WAN link as it is addressed now, with the gateways
+// its default routes make and the families it has a default route in.
+type WANSeed struct {
+	Interface Interface
+	Gateways  []Gateway
+	Routed    RoutedFamilies
 }
 
 // Starter returns a sane first configuration: a lan zone with anti-lockout
 // and an allow-all rule, an external wan zone with DHCP, automatic outbound
-// NAT, and management on the web UI's and SSH's ports. With management from
-// the WAN it also holds new connections to those ports to the connection flood
-// limit. It is what `ostiole init` writes.
+// NAT, and management on the web UI's and SSH's ports. A WAN seeded with a
+// static address in a family it has a default route in keeps that address
+// and its gateway. With management from the WAN it also holds new connections
+// to those ports to the connection flood limit. It is what `ostiole init`
+// writes.
 func Starter(o StarterOptions) *Config {
 	web := o.WebPort
 	if web == 0 {
@@ -91,21 +104,29 @@ func Starter(o StarterOptions) *Config {
 			IPv6:    IPv6{Mode: AddrNone},
 		})
 	}
+	v6Only := false
 	if o.WAN != "" {
 		// Private sources are blocked from the start. A reply from a private
 		// upstream still passes, as the block sits after the state check;
 		// only unsolicited traffic from it stops. Management from the WAN
 		// keeps them, since the block sits before the anti-lockout rule and
 		// would lock out an operator on a private upstream network.
-		cfg.Interfaces = append(cfg.Interfaces, Interface{
+		wan := Interface{
 			Name:         o.WAN,
 			Zone:         "wan",
 			Enabled:      true,
 			IPv4:         IPv4{Mode: AddrDHCP},
 			IPv6:         IPv6{Mode: AddrSLAAC},
 			BlockPrivate: !o.ManagementFromWAN,
-		})
-		cfg.Gateways = append(cfg.Gateways, Gateway{Name: GatewayNameFor(o.WAN), Enabled: true, Interface: o.WAN})
+		}
+		gateways := []Gateway{{Name: GatewayNameFor(o.WAN), Enabled: true, Interface: o.WAN}}
+		if s := o.WANSeed; s != nil && s.Interface.Name == o.WAN {
+			wan, gateways = seededWAN(wan, gateways, s)
+			v4, v6 := s.routed()
+			v6Only = v6 && !v4
+		}
+		cfg.Interfaces = append(cfg.Interfaces, wan)
+		cfg.Gateways = append(cfg.Gateways, gateways...)
 		if o.ManagementFromWAN {
 			limit := DefaultSynFlood
 			cfg.Protection.SynFlood = &limit
@@ -120,7 +141,11 @@ func Starter(o StarterOptions) *Config {
 		// Forwarded in the clear: DNS over TLS and DNSSEC need the clock
 		// right, and the clock finds its time servers through DNS.
 		upstreams := o.DNSUpstreams
-		if len(upstreams) == 0 {
+		switch {
+		case len(upstreams) > 0:
+		case v6Only:
+			upstreams = Quad9v6()
+		default:
 			upstreams = Quad9()
 		}
 		cfg.Services.DNS = DNSServer{Enabled: true, Upstreams: upstreams, Domain: "lan"}
@@ -129,6 +154,54 @@ func Starter(o StarterOptions) *Config {
 		cfg.Services.NTP = NTP{Serve: true}
 	}
 	return cfg
+}
+
+// seededWAN keeps of the seed what a static WAN would lose on DHCP and SLAAC:
+// a static address with its gateway in a family the link has a default route
+// in, and the MTU of a link with a route. A static address with no route is
+// not the way out, as with a container bridge, and starts on DHCP or SLAAC.
+// A SLAAC host part is not kept, so the address stays RFC 7217's rather than
+// one carrying the hardware address.
+func seededWAN(wan Interface, gateways []Gateway, s *WANSeed) (Interface, []Gateway) {
+	in := s.Interface
+	routed4, routed6 := s.routed()
+	if routed4 || routed6 {
+		wan.MTU = in.MTU
+	}
+	if in.IPv4.Mode == AddrStatic && routed4 {
+		wan.IPv4 = in.IPv4
+	}
+	if in.IPv6.Mode == AddrStatic && routed6 {
+		wan.IPv6 = in.IPv6
+	}
+	// A WAN that is itself on a private network would cut itself off from
+	// its own upstream by blocking private sources.
+	if (wan.IPv4.Mode == AddrStatic && isPrivatePrefix(wan.IPv4.Address)) ||
+		(wan.IPv6.Mode == AddrStatic && isPrivatePrefix(wan.IPv6.Address)) {
+		wan.BlockPrivate = false
+	}
+	var kept []Gateway
+	for _, g := range s.Gateways {
+		a, err := netip.ParseAddr(g.Address)
+		if err != nil || g.Interface != wan.Name {
+			continue
+		}
+		if (a.Is4() && wan.IPv4.Mode == AddrStatic) || (a.Is6() && wan.IPv6.Mode == AddrStatic) {
+			kept = append(kept, g)
+		}
+	}
+	if len(kept) > 0 {
+		gateways = kept
+	}
+	return wan, gateways
+}
+
+// routed says in which families the seeded link has both an address and a
+// default route. A router advertisement can give a link a default route in a
+// family it has no address in, which is no way out.
+func (s *WANSeed) routed() (v4, v6 bool) {
+	has := func(m AddrMode) bool { return m != "" && m != AddrNone }
+	return s.Routed.IPv4 && has(s.Interface.IPv4.Mode), s.Routed.IPv6 && has(s.Interface.IPv6.Mode)
 }
 
 // RoutedFamilies says in which families a link has a default route.

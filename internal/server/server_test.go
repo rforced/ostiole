@@ -68,7 +68,10 @@ func newServerIn(t *testing.T) (*httptest.Server, *nfttest.Fake, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(Handler(Deps{Engine: eng, Auth: as}))
+	h, a := build(Deps{Engine: eng, Auth: as})
+	// No starter reads the host's WAN: it starts on DHCP unless a test seeds it.
+	a.seedWAN = func(string) (*model.WANSeed, error) { return nil, nil }
+	srv := httptest.NewServer(h)
 	jar, _ := cookiejar.New(nil)
 	srv.Client().Jar = jar
 	t.Cleanup(srv.Close)
@@ -812,7 +815,7 @@ func TestTimezones(t *testing.T) {
 
 func TestStarter(t *testing.T) {
 	t.Parallel()
-	srv, _ := newTestServer(t)
+	srv := starterServer(t, &seedStub{})
 	resp, raw := do(t, srv, http.MethodPost, "/api/v1/config/starter", starterRequest{Hostname: "fw", LAN: "eth1", LANAddress: "192.168.1.1/24", WAN: "eth0"})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("starter: %d %s", resp.StatusCode, raw)
