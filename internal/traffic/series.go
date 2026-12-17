@@ -48,11 +48,20 @@ type series struct {
 	written int64
 }
 
-func newSeries(since time.Time) *series { return &series{since: since} }
+// newSeries and add take the monotonic reading off since: Go compares two
+// times that carry one by it alone, which a clock stepped either way does
+// not move.
+func newSeries(since time.Time) *series { return &series{since: since.Round(0)} }
 
 // add counts what moved in the interval of dur that ended at end. loc is
 // the router's zone, which the hours start in.
 func (s *series) add(end time.Time, dur time.Duration, down, up uint64, loc *time.Location) {
+	end = end.Round(0)
+	// A clock stepped back to before counting began would leave the
+	// windows empty until it caught up.
+	if end.Before(s.since) {
+		s.since = end
+	}
 	s.fine = append(s.fine, sample{end: end.UnixMilli(), dur: dur.Milliseconds(), down: down, up: up})
 	cut := end.Add(-fineKept - time.Minute).UnixMilli()
 	drop := 0
@@ -87,13 +96,15 @@ func (s *series) touch(start int64) {
 }
 
 // hourStart is the start of the hour t falls in, in the router's zone, so
-// a month's days break at its midnight.
+// a month's days break at its midnight. It is taken back from the instant,
+// not built from the wall clock, which in the hour repeated when the clocks
+// go back names either of the two.
 func hourStart(t time.Time, loc *time.Location) time.Time {
 	if loc == nil {
 		loc = time.UTC
 	}
 	l := t.In(loc)
-	return time.Date(l.Year(), l.Month(), l.Day(), l.Hour(), 0, 0, 0, loc)
+	return time.Unix(t.Unix()-int64(l.Minute()*60+l.Second()), 0).In(loc)
 }
 
 // addBucket counts into the bucket from start, and lets go of those that
@@ -139,29 +150,44 @@ func (s *series) read(window string, now time.Time, loc *time.Location) ([]Point
 			step, bs, kept = time.Hour, s.hours, hourKept
 			start = func(t time.Time) time.Time { return hourStart(t, loc) }
 		}
-		from := start(now.Add(-kept)).Add(step)
-		if first := start(s.since); first.After(from) {
-			from = first
+		// The slots step back from the one now falls in, so they line up
+		// with the zone as it is now.
+		last := start(now)
+		cut := now.Add(-kept)
+		if c := s.since.Add(-step); c.After(cut) {
+			cut = c
 		}
-		i := 0
-		for i < len(bs) && bs[i].start < from.Unix() {
-			i++
+		if !last.After(cut) {
+			break
 		}
-		for t := from; !t.After(now); t = t.Add(step) {
-			var b bucket
-			if i < len(bs) && bs[i].start == t.Unix() {
-				b = bs[i]
-				i++
+		first := last.Add(-((last.Sub(cut) - 1) / step) * step)
+		// A bucket counts toward the slot it starts in. One from an
+		// earlier zone can start partway into a slot, and a clock stepped
+		// back leaves them out of order, or two for the same slot.
+		sums := make([]Totals, int(last.Sub(first)/step)+1)
+		pts = make([]Point, 0, len(sums))
+		for _, b := range bs {
+			if b.start < first.Unix() {
+				continue
 			}
+			k := (b.start - first.Unix()) / int64(step/time.Second)
+			if k >= int64(len(sums)) {
+				continue
+			}
+			sums[k].Down += b.down
+			sums[k].Up += b.up
+		}
+		for k, b := range sums {
+			t := first.Add(time.Duration(k) * step)
 			// The bucket that is still filling is a rate over what has
 			// passed of it.
 			secs := step.Seconds()
 			if elapsed := now.Sub(t).Seconds(); elapsed < secs {
 				secs = max(elapsed, 1)
 			}
-			pts = append(pts, Point{float64(t.Unix()), bits(b.down, secs), bits(b.up, secs)})
-			tot.Down += b.down
-			tot.Up += b.up
+			pts = append(pts, Point{float64(t.Unix()), bits(b.Down, secs), bits(b.Up, secs)})
+			tot.Down += b.Down
+			tot.Up += b.Up
 		}
 	default:
 		cut := now.Add(-fineKept).UnixMilli()

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	_ "time/tzdata"
 
 	"golang.org/x/sys/unix"
 
@@ -506,6 +507,144 @@ func TestBucketsRollOverAndAgeOut(t *testing.T) {
 	// Five minutes of samples, as they were taken.
 	if pts, _ := s.read(Window5m, start.Add(33*24*time.Hour), loc); len(pts) != 1 {
 		t.Errorf("five minutes = %v", pts)
+	}
+}
+
+func TestAMonthReadsAcrossAHalfHourZoneChange(t *testing.T) {
+	t.Parallel()
+	before := time.FixedZone("UTC+5:30", 5*3600+1800)
+	after := time.FixedZone("UTC+5", 5*3600)
+	start := time.Date(2026, 9, 1, 0, 10, 0, 0, time.UTC)
+	s := newSeries(start.Add(-3 * time.Hour))
+	s.add(start, time.Minute, 100, 10, before)
+	s.add(start.Add(3*time.Hour), time.Minute, 200, 20, after)
+	s.add(start.Add(5*time.Hour), time.Minute, 300, 30, after)
+	now := start.Add(5*time.Hour + time.Minute)
+	pts, tot := s.read(Window30d, now, after)
+	if tot != (Totals{Down: 600, Up: 60}) {
+		t.Errorf("a month = %+v", tot)
+	}
+	if n := len(pts); n == 0 || int64(pts[n-1][0]) != hourStart(now, after).Unix() {
+		t.Fatalf("points = %v", pts)
+	}
+	// 00:10 UTC was 05:40 in the old zone, so its hour began at 23:30 UTC
+	// the day before, which counts toward the 23:00 UTC slot.
+	if at := 2; int64(pts[at][0]) != start.Add(-70*time.Minute).Unix() || pts[at][1] != bits(100, 3600) {
+		t.Errorf("the hour from the old zone = %v", pts)
+	}
+}
+
+func TestADayReadsMinutesAClockSteppedBackLeftOutOfOrder(t *testing.T) {
+	t.Parallel()
+	start := time.Date(2026, 9, 1, 0, 0, 30, 0, time.UTC)
+	s := newSeries(start)
+	s.add(start.Add(5*time.Minute), time.Minute, 1, 0, time.UTC)
+	s.add(start.Add(2*time.Minute), time.Minute, 2, 0, time.UTC)
+	s.add(start.Add(3*time.Minute), time.Minute, 4, 0, time.UTC)
+	s.add(start.Add(2*time.Minute+10*time.Second), time.Minute, 8, 0, time.UTC)
+	s.add(start.Add(6*time.Minute), time.Minute, 16, 0, time.UTC)
+	now := start.Add(6 * time.Minute)
+	pts, tot := s.read(Window24h, now, time.UTC)
+	if tot.Down != 31 {
+		t.Errorf("a day = %+v, %v", tot, pts)
+	}
+	if len(pts) != 7 || pts[2][1] != bits(10, 60) {
+		t.Errorf("points = %v", pts)
+	}
+}
+
+func TestAMonthReadsAcrossTheClocksChanging(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		zone string
+		at   time.Time
+	}{
+		{"America/New_York", time.Date(2026, 11, 1, 6, 0, 0, 0, time.UTC)},
+		{"Europe/Berlin", time.Date(2026, 10, 25, 1, 0, 0, 0, time.UTC)},
+		{"Australia/Lord_Howe", time.Date(2026, 4, 4, 15, 0, 0, 0, time.UTC)},
+		{"Australia/Lord_Howe", time.Date(2026, 10, 3, 15, 30, 0, 0, time.UTC)},
+	} {
+		loc, err := time.LoadLocation(tc.zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		from := tc.at.Add(-2 * time.Hour)
+		_, before := from.In(loc).Zone()
+		if _, after := tc.at.Add(2 * time.Hour).In(loc).Zone(); before == after {
+			t.Fatalf("%s: no change of clocks around %v", tc.zone, tc.at)
+		}
+		s := newSeries(from)
+		var moved uint64
+		prev := hourStart(from, loc)
+		for end := from.Add(time.Minute); end.Before(tc.at.Add(2 * time.Hour)); end = end.Add(10 * time.Minute) {
+			s.add(end, time.Minute, 1, 0, loc)
+			moved++
+			h := hourStart(end, loc)
+			if d := end.Sub(h); d < 0 || d >= time.Hour || h.Before(prev) {
+				t.Fatalf("%s: the hour of %v starts at %v", tc.zone, end, h)
+			}
+			prev = h
+			pts, tot := s.read(Window30d, end, loc)
+			if n := len(pts); n == 0 || pts[n-1][0] > float64(end.Unix()) || tot.Down != moved {
+				t.Fatalf("%s at %v: %d moved, read %+v over %v", tc.zone, end, moved, tot, pts)
+			}
+		}
+	}
+}
+
+func TestADayReadsAfterTheClockSteppedBackBeforeCountingBegan(t *testing.T) {
+	t.Parallel()
+	start := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	s := newSeries(start)
+	back := start.Add(-2 * time.Hour)
+	s.add(back, time.Second, 5, 0, time.UTC)
+	idle := newSeries(start)
+	idle.add(back, time.Second, 0, 0, time.UTC)
+	for _, w := range []string{Window24h, Window30d} {
+		if _, tot := s.read(w, back.Add(time.Second), time.UTC); tot.Down != 5 {
+			t.Errorf("%s = %+v", w, tot)
+		}
+		if pts, _ := idle.read(w, back.Add(time.Second), time.UTC); len(pts) != 1 {
+			t.Errorf("%s of an idle link = %v", w, pts)
+		}
+	}
+}
+
+func TestASeriesKeepsNoMonotonicReading(t *testing.T) {
+	t.Parallel()
+	s := newSeries(time.Now())
+	if strings.Contains(s.since.String(), "m=") {
+		t.Fatalf("since = %v", s.since)
+	}
+	back := time.Now().Add(-2 * time.Hour)
+	s.add(back, time.Second, 0, 0, nil)
+	if strings.Contains(s.since.String(), "m=") || !s.since.Equal(back) {
+		t.Errorf("since after the clock stepped back = %v", s.since)
+	}
+}
+
+func TestAFullWindowHasEverySlotAndNoMore(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC)
+	s := newSeries(now.Add(-40 * 24 * time.Hour))
+	// A clock that ran ahead counted into a slot still to come.
+	s.add(now.Add(time.Hour), time.Minute, 1000, 0, nil)
+	for i, end := range []time.Time{now.Add(-hourKept), now.Add(-hourKept + time.Hour), now.Add(-minuteKept), now.Add(-minuteKept + time.Minute), now} {
+		s.add(end, time.Minute, 1<<i, 0, nil)
+	}
+	pts, tot := s.read(Window30d, now, nil)
+	if len(pts) != 720 {
+		t.Fatalf("a month = %d points", len(pts))
+	}
+	if tot.Down != 2+4+8+16 || pts[0][1] != bits(2, 3600) || pts[719][1] != bits(16, 1) {
+		t.Errorf("a month from %v, %+v", pts[0], tot)
+	}
+	pts, tot = s.read(Window24h, now, nil)
+	if len(pts) != 1440 {
+		t.Fatalf("a day = %d points", len(pts))
+	}
+	if tot.Down != 8+16 || pts[0][1] != bits(8, 60) {
+		t.Errorf("a day from %v, %+v", pts[0], tot)
 	}
 }
 
