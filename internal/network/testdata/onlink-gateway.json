@@ -10,12 +10,16 @@
     { "name": "eth1", "zone": "wan", "enabled": true, "ipv4": { "mode": "static", "address": "198.51.100.5/32" }, "ipv6": { "mode": "static", "address": "2001:db8:1::2/64" } },
     { "name": "eth2", "zone": "wan", "enabled": true, "ipv4": { "mode": "static", "address": "192.0.2.10/24", "gateway": "192.0.2.1" }, "ipv6": { "mode": "static", "address": "2001:db8:2::2/64", "gateway": "fe80::1" } },
     { "name": "eth3", "zone": "wan", "enabled": true, "ipv4": { "mode": "static", "address": "198.18.0.10/24" }, "ipv6": { "mode": "none" } },
+    { "name": "eth5", "zone": "wan", "enabled": true, "ipv4": { "mode": "none" }, "ipv6": { "mode": "static", "address": "2001:db8:5::10/128", "gateway": "2001:db8:5::1" } },
+    { "name": "eth6", "zone": "wan", "enabled": true, "ipv4": { "mode": "none" }, "ipv6": { "mode": "static", "address": "2001:db8:6::10/64" } },
+    { "name": "eth7", "zone": "wan", "enabled": true, "ipv4": { "mode": "none" }, "ipv6": { "mode": "static", "address": "2001:db8:8::10/64", "gateway": "2001:db8:8::1" } },
     { "name": "eth4", "zone": "lan", "enabled": true, "ipv4": { "mode": "static", "address": "192.168.1.1/24" }, "ipv6": { "mode": "none" } }
   ],
   "gateways": [
     { "name": "gw_eth1_v4", "enabled": true, "interface": "eth1", "address": "198.51.100.1" },
     { "name": "gw_eth1_v6", "enabled": true, "interface": "eth1", "address": "fe80::1" },
-    { "name": "gw_eth3_v4", "enabled": true, "interface": "eth3", "address": "198.18.0.1" }
+    { "name": "gw_eth3_v4", "enabled": true, "interface": "eth3", "address": "198.18.0.1" },
+    { "name": "gw_eth6_v6", "enabled": true, "interface": "eth6", "address": "2001:db8:7::1" }
   ],
   "routes": [
     { "id": "via-eth0", "enabled": true, "destination": "198.18.64.0/24", "gateway": "203.0.113.1", "interface": "eth0" },

@@ -290,10 +290,7 @@ func (i *Installer) routesFor(t Target, family int) []*netlink.Route {
 // later tier's line take what the tunnel was meant to hide.
 func (i *Installer) routeFor(t Target, family int) *netlink.Route {
 	v4 := family == unix.AF_INET
-	var addrs []netlink.Addr
-	if v4 {
-		addrs, _ = netlink.Addrs(unix.AF_INET)
-	}
+	addrs, _ := netlink.Addrs(family)
 	for _, tier := range t.Tiers {
 		var hops []netlink.Nexthop
 		tunnel := false
@@ -321,7 +318,7 @@ func (i *Installer) routeFor(t Target, family int) *netlink.Route {
 				continue
 			}
 			hop := netlink.Nexthop{LinkIndex: link.Index, Gw: ip}
-			if v4 && offNetwork(addrs, link.Index, ip) {
+			if !linkLocal6(ip) && offNetwork(addrs, link.Index, ip) {
 				hop.Flags = unix.RTNH_F_ONLINK
 			}
 			hops = append(hops, hop)
@@ -350,14 +347,15 @@ func (i *Installer) routeFor(t Target, family int) *netlink.Route {
 	return nil
 }
 
-// offNetwork reports whether the IPv4 gateway lies outside every network
-// the link has an address in, as with a provider's /32 and a gateway next to
+// offNetwork reports whether the gateway lies outside every network the link
+// has an address in, as with a provider's /32 or /128 and a gateway next to
 // it. The kernel takes such a next hop only when told it is on the link. A
-// link with no IPv4 address is left as it is.
+// link with no address in the family, IPv6 link-local ones aside, is left as
+// it is.
 func offNetwork(addrs []netlink.Addr, link int, gw net.IP) bool {
 	has := false
 	for _, a := range addrs {
-		if a.LinkIndex != link {
+		if a.LinkIndex != link || (a.IPNet != nil && linkLocal6(a.IPNet.IP)) {
 			continue
 		}
 		has = true
@@ -366,6 +364,13 @@ func offNetwork(addrs []netlink.Addr, link int, gw net.IP) bool {
 		}
 	}
 	return has
+}
+
+// linkLocal6 reports an IPv6 link-local address, which is on every link. Go
+// counts IPv4's 169.254.0.0/16 as link-local too, but the kernel does not
+// take such a gateway beside a /32 unless it is marked on-link.
+func linkLocal6(ip net.IP) bool {
+	return ip.To4() == nil && ip.IsLinkLocalUnicast()
 }
 
 // rulesFor returns the two ip rules a target needs. The first sends the

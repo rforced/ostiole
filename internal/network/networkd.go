@@ -446,10 +446,13 @@ func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRout
 	if own4 != "" && !own4OnLink {
 		fmt.Fprintf(&b, "Gateway=%s\n", own4)
 	}
+	own6 := ""
 	if !hasGateway(gateways, 6) {
-		if own6 := model.FormatIP(in.IPv6.Gateway); own6 != "" {
-			fmt.Fprintf(&b, "Gateway=%s\n", own6)
-		}
+		own6 = model.FormatIP(in.IPv6.Gateway)
+	}
+	own6OnLink := own6 != "" && outsideNetwork(in, own6)
+	if own6 != "" && !own6OnLink {
+		fmt.Fprintf(&b, "Gateway=%s\n", own6)
 	}
 	// Every plain key belongs to [Network], so the VLANs have to be written
 	// before the first sub-section opens.
@@ -460,6 +463,9 @@ func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRout
 	b.WriteString(delegationSections(in, gateways))
 	if own4OnLink {
 		fmt.Fprintf(&b, "\n[Route]\nGateway=%s\nGatewayOnLink=yes\n", own4)
+	}
+	if own6OnLink {
+		fmt.Fprintf(&b, "\n[Route]\nGateway=%s\nGatewayOnLink=yes\n", own6)
 	}
 	for _, g := range gateways {
 		if g.Address == "" {
@@ -499,19 +505,25 @@ func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRout
 	return b.String()
 }
 
-// outsideNetwork reports whether gw is an IPv4 gateway beyond the network
-// of the interface's static IPv4 address, as with a provider's /32 and a
-// gateway next to it. The kernel refuses that route unless it is marked
-// on-link. IPv6 needs no mark: a link-local gateway is always on the link.
+// outsideNetwork reports whether gw is a gateway beyond the network of the
+// interface's static address in its family, as with a provider's /32 or /128
+// and a gateway next to it. The kernel refuses that route unless it is marked
+// on-link. A link-local IPv6 gateway is always on the link.
 func outsideNetwork(in model.Interface, gw string) bool {
-	if in.IPv4.Mode != model.AddrStatic {
-		return false
-	}
 	g, err := model.ParseIP(gw)
-	if err != nil || !g.Is4() {
+	if err != nil {
 		return false
 	}
-	p, err := netip.ParsePrefix(in.IPv4.Address)
+	var addr string
+	switch {
+	case g.Is4() && in.IPv4.Mode == model.AddrStatic:
+		addr = in.IPv4.Address
+	case g.Is6() && !g.IsLinkLocalUnicast() && in.IPv6.Mode == model.AddrStatic:
+		addr = in.IPv6.Address
+	default:
+		return false
+	}
+	p, err := netip.ParsePrefix(addr)
 	return err == nil && !p.Contains(g)
 }
 

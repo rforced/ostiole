@@ -24,6 +24,7 @@ func TestPolicyRoutesThroughAGatewayOutsideTheNetworkAreOnLink(t *testing.T) {
 	netnstest.Dummy(t, "wan0", "203.0.113.5/32")
 	netnstest.Dummy(t, "wan1", "198.51.100.5/32")
 	netnstest.Dummy(t, "wan2", "192.0.2.2/24")
+	netnstest.Dummy(t, "wan3", "203.0.113.9/32")
 
 	cfg := &model.Config{
 		Version: model.SchemaVersion,
@@ -31,6 +32,7 @@ func TestPolicyRoutesThroughAGatewayOutsideTheNetworkAreOnLink(t *testing.T) {
 			{Name: "alone", Enabled: true, Interface: "wan0", Address: "203.0.113.1"},
 			{Name: "second", Enabled: true, Interface: "wan1", Address: "198.51.100.1"},
 			{Name: "near", Enabled: true, Interface: "wan2", Address: "192.0.2.1"},
+			{Name: "transit", Enabled: true, Interface: "wan3", Address: "169.254.1.1"},
 		},
 		GatewayGroups: []model.GatewayGroup{{Name: "both", Enabled: true, Members: []model.GatewayMember{
 			{Gateway: "alone"}, {Gateway: "second"},
@@ -64,6 +66,9 @@ func TestPolicyRoutesThroughAGatewayOutsideTheNetworkAreOnLink(t *testing.T) {
 	if r := single("near"); r.Flags&unix.RTNH_F_ONLINK != 0 {
 		t.Errorf("a gateway inside its network was marked on-link: %+v", r)
 	}
+	if r := single("transit"); r.Flags&unix.RTNH_F_ONLINK == 0 {
+		t.Errorf("the route through a 169.254 gateway beside a /32 is not on-link: %+v", r)
+	}
 	both := single("both")
 	if len(both.MultiPath) != 2 {
 		t.Fatalf("shared route = %+v", both)
@@ -82,6 +87,58 @@ func TestPolicyRoutesThroughAGatewayOutsideTheNetworkAreOnLink(t *testing.T) {
 		}
 	}); len(changes) != 0 {
 		t.Errorf("a pass with nothing to do made %d changes, the first %+v", len(changes), changes[0])
+	}
+}
+
+// The same holds for an IPv6 /128 or /64 with a global gateway outside it. A
+// link-local gateway or one inside the prefix is left as it is.
+func TestPolicyRoutesThroughAnIPv6GatewayOutsideThePrefixAreOnLink(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	netnstest.Dummy(t, "wan0", "2001:db8:5::10/128")
+	netnstest.Dummy(t, "wan1", "2001:db8:2::2/64")
+	netnstest.Dummy(t, "wan2", "2001:db8:3::2/64")
+
+	cfg := &model.Config{
+		Version: model.SchemaVersion,
+		Gateways: []model.Gateway{
+			{Name: "alone", Enabled: true, Interface: "wan0", Address: "2001:db8:5::1"},
+			{Name: "near", Enabled: true, Interface: "wan1", Address: "2001:db8:2::1"},
+			{Name: "local", Enabled: true, Interface: "wan2", Address: "fe80::1"},
+		},
+	}
+	hops := map[string]Hop{}
+	for _, g := range cfg.Gateways {
+		hops[g.Name] = Hop{Gateway: g.Name, Address: g.Address, Interface: g.Interface, Online: true}
+	}
+	targets := Plan(cfg, hops)
+	inst := NewInstaller(slog.New(slog.DiscardHandler))
+	if err := inst.Sync(targets); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if changes := routeChanges(t, func() {
+		if err := inst.Sync(targets); err != nil {
+			t.Errorf("second sync: %v", err)
+		}
+	}); len(changes) != 0 {
+		t.Errorf("a pass with nothing to do made %d changes, the first %+v", len(changes), changes[0])
+	}
+	for name, onLink := range map[string]bool{"alone": true, "near": false, "local": false} {
+		target, ok := targetByName(targets, name)
+		if !ok {
+			t.Fatalf("no target %s", name)
+		}
+		routes, err := netlink.Routes(unix.AF_INET6, netlink.RouteFilter{Table: target.Table})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(routes) != 1 {
+			t.Fatalf("table of %s = %+v", name, routes)
+		}
+		if got := routes[0].Flags&unix.RTNH_F_ONLINK != 0; got != onLink {
+			t.Errorf("%s: on-link %v, want %v: %+v", name, got, onLink, routes[0])
+		}
 	}
 }
 
@@ -247,10 +304,17 @@ func TestOffNetwork(t *testing.T) {
 	_, wide, _ := net.ParseCIDR("192.0.2.2/24")
 	_, host, _ := net.ParseCIDR("203.0.113.5/32")
 	_, peer, _ := net.ParseCIDR("203.0.113.1/32")
+	_, transit, _ := net.ParseCIDR("169.254.10.1/32")
+	_, local6, _ := net.ParseCIDR("fe80::1/64")
+	_, host6, _ := net.ParseCIDR("2001:db8:5::10/128")
 	addrs := []netlink.Addr{
 		{LinkIndex: 1, IPNet: wide},
 		{LinkIndex: 2, IPNet: host},
 		{LinkIndex: 3, IPNet: host, Peer: peer},
+		{LinkIndex: 4, IPNet: transit},
+		{LinkIndex: 5, IPNet: local6},
+		{LinkIndex: 6, IPNet: local6},
+		{LinkIndex: 6, IPNet: host6},
 	}
 	for _, c := range []struct {
 		name string
@@ -263,6 +327,10 @@ func TestOffNetwork(t *testing.T) {
 		{"a point-to-point peer", 3, "203.0.113.1", false},
 		{"outside the network", 1, "198.51.100.1", true},
 		{"a link with no address", 9, "203.0.113.1", false},
+		{"a 169.254 gateway beside a /32", 2, "169.254.1.1", true},
+		{"outside a 169.254 transit address", 4, "169.254.10.2", true},
+		{"an IPv6 link with only its link-local address", 5, "2001:db8:5::1", false},
+		{"outside an IPv6 /128", 6, "2001:db8:5::1", true},
 	} {
 		if got := offNetwork(addrs, c.link, net.ParseIP(c.gw)); got != c.want {
 			t.Errorf("%s: offNetwork = %v, want %v", c.name, got, c.want)
