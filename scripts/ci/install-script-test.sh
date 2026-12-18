@@ -27,25 +27,26 @@ BASE="${1:?base url}"
 VERSION="${2:?version}"
 export OSTIOLE_VERSION="$VERSION"
 
-# hide_curl and show_curl move the command aside rather than removing the
+# hide_cmd and show_cmd move a command aside rather than removing its
 # package, because on some of these distributions curl is what the
 # package manager fetches with.
-hide_curl() {
+hide_cmd() {
 	for dir in /usr/bin /bin /usr/local/bin; do
-		if [ -e "$dir/curl" ]; then mv "$dir/curl" "$dir/curl.hidden"; fi
+		if [ -e "$dir/$1" ]; then mv "$dir/$1" "$dir/$1.hidden"; fi
 	done
 }
-show_curl() {
+show_cmd() {
 	for dir in /usr/bin /bin /usr/local/bin; do
-		if [ -e "$dir/curl.hidden" ]; then mv "$dir/curl.hidden" "$dir/curl"; fi
+		if [ -e "$dir/$1.hidden" ]; then mv "$dir/$1.hidden" "$dir/$1"; fi
 	done
 }
 
 step "preparing $(distro)"
-# Only what install.sh asks a router to have already, and only when it
-# is missing: the images differ over which of these they arrive with,
-# and asking for one that is there is its own kind of failure.
-ensure_tools curl tar openssl
+# What install.sh asks a router to have already, and what placing the
+# binary alone needs, since that installs no packages. Only when missing:
+# the images differ over which of these they arrive with, and asking for
+# one that is there is its own kind of failure.
+ensure_tools curl tar gzip openssl
 
 # Fetched once and checked, rather than curled into sh at each step. In
 # `curl … | sh` the exit status is the shell's, and a shell handed
@@ -75,6 +76,7 @@ if ! OSTIOLE_BASE_URL="$BASE" sh /tmp/install.sh --dry-run >/tmp/plan.txt 2>&1; 
 fi
 cat /tmp/plan.txt
 grep -q "nftables" /tmp/plan.txt || fail "the plan does not install nftables"
+grep -Eq '^  install: .* tar gzip ' /tmp/plan.txt || fail "the plan does not install tar and gzip, which unpack the release"
 grep -qi "miniupnpd\|no UPnP" /tmp/plan.txt || fail "the plan says nothing about UPnP"
 [ ! -e /usr/local/bin/ostiole ] || fail "--dry-run installed a binary"
 ! grep -q "tailscale" /tmp/plan.txt || fail "the plan names Tailscale, which is not the installer's to install"
@@ -306,14 +308,34 @@ grep -q "unknown OSTIOLE_TAILSCALE mode: bogus" /tmp/ts-bogus.err ||
 [ ! -e /usr/local/bin/ostiole ] || fail "an unknown mode still placed a binary"
 
 step "a router without curl is told so"
-hide_curl
+hide_cmd curl
 if OSTIOLE_BASE_URL="$BASE" sh /tmp/install.sh --yes 2>/tmp/err.txt; then
-	show_curl
+	show_cmd curl
 	fail "a router with no curl installed something"
 fi
-show_curl
+show_cmd curl
 grep -q "curl is required" /tmp/err.txt ||
 	{ cat /tmp/err.txt; fail "the refusal does not name curl"; }
+
+step "a router without tar plans its install, and placing the binary alone is refused before it starts"
+# A package install brings tar only when the package is missing; placing
+# the binary alone installs nothing. A full install cannot be tried here,
+# since this container has no systemd and that refusal comes first.
+hide_cmd tar
+if ! OSTIOLE_BASE_URL="$BASE" sh /tmp/install.sh --dry-run >/dev/null 2>/tmp/err.txt; then
+	show_cmd tar
+	cat /tmp/err.txt
+	fail "a router with no tar could not plan an install"
+fi
+if OSTIOLE_BASE_URL="$BASE" OSTIOLE_NO_INSTALL=1 sh /tmp/install.sh --yes >/tmp/out.txt 2>/tmp/err.txt; then
+	show_cmd tar
+	fail "a router with no tar placed a binary"
+fi
+show_cmd tar
+grep -q "tar is required to unpack the release" /tmp/err.txt ||
+	{ cat /tmp/out.txt /tmp/err.txt; fail "the refusal is not the one before anything starts"; }
+! grep -q "downloading" /tmp/out.txt || fail "a router with no tar downloaded the release first"
+[ ! -e /usr/local/bin/ostiole ] || fail "a router with no tar was left a binary"
 
 step "every golden ruleset passes nft -c on $(distro)"
 # Whether this distribution's nft reads what the renderer writes is for its

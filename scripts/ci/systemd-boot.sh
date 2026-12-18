@@ -31,7 +31,7 @@ pacman)
 	exit 1
 	;;
 esac
-ensure_tools curl tar openssl
+ensure_tools curl openssl
 
 # A privileged container sees the host's sysfs, so the installer's wifi
 # detection finds whatever card the workstation running this has and asks

@@ -108,9 +108,7 @@ if [ "$(id -u)" -ne 0 ]; then
 	echo "run as root (sudo sh)" >&2
 	exit 1
 fi
-for tool in curl tar; do
-	command -v "$tool" >/dev/null 2>&1 || { echo "$tool is required" >&2; exit 1; }
-done
+command -v curl >/dev/null 2>&1 || { echo "curl is required" >&2; exit 1; }
 
 # Ostiole writes and drives systemd units, so a router without systemd is
 # refused here rather than most of the way through an install it cannot
@@ -201,7 +199,7 @@ case "$MANAGER" in
 apt-get)
 	# unbound-anchor is a package of its own here, and without it nothing
 	# writes the DNSSEC root key unless the distribution's unbound ran once.
-	WANT="nftables dnsmasq unbound unbound-anchor miniupnpd-nftables ppp iproute2 smartmontools openssl chrony ca-certificates tzdata curl tar kmod dbus"
+	WANT="nftables dnsmasq unbound unbound-anchor miniupnpd-nftables ppp iproute2 smartmontools openssl chrony ca-certificates tzdata curl tar gzip kmod dbus"
 	# Newer Debian and Ubuntu split networkd out of the systemd package.
 	if apt-cache show systemd-networkd >/dev/null 2>&1; then
 		WANT="$WANT systemd-networkd"
@@ -212,7 +210,7 @@ dnf)
 	# curl is whichever build the image has: curl and curl-minimal conflict,
 	# and the script came down one of them.
 	if [ "$EL" -eq 1 ]; then
-		WANT="systemd-networkd nftables dnsmasq unbound ppp iproute iproute-tc cpio smartmontools openssl chrony ca-certificates tzdata tar kmod dbus dnf-plugins-core"
+		WANT="systemd-networkd nftables dnsmasq unbound ppp iproute iproute-tc cpio smartmontools openssl chrony ca-certificates tzdata tar gzip kmod dbus dnf-plugins-core"
 		UPNP_NOTE="miniupnpd unpacked from Fedora $FEDORA_UPNP"
 		if [ "$FEDORA_UPNP" -eq 0 ]; then
 			UPNP_NOTE="no UPnP: no Fedora build runs on this release"
@@ -221,12 +219,12 @@ dnf)
 		# Fedora splits networkd out of systemd and only recommends it, so a
 		# router installed with NetworkManager has nothing to hand
 		# addressing to once that goes.
-		WANT="systemd-networkd nftables dnsmasq unbound miniupnpd ppp iproute iproute-tc smartmontools openssl chrony ca-certificates tzdata tar kmod dbus dnf5-plugins"
+		WANT="systemd-networkd nftables dnsmasq unbound miniupnpd ppp iproute iproute-tc smartmontools openssl chrony ca-certificates tzdata tar gzip kmod dbus dnf5-plugins"
 		UPNP_NOTE="miniupnpd"
 	fi
 	;;
 pacman)
-	WANT="nftables dnsmasq unbound ppp iproute2 smartmontools openssl chrony ca-certificates tzdata curl tar kmod dbus"
+	WANT="nftables dnsmasq unbound ppp iproute2 smartmontools openssl chrony ca-certificates tzdata curl tar gzip kmod dbus"
 	UPNP_NOTE="miniupnpd-nft $AUR_UPNP_VERSION built from the AUR at $(printf %.7s "$AUR_UPNP_COMMIT") (base-devel goes on to build it)"
 	;;
 esac
@@ -1256,6 +1254,19 @@ echo "  keep the time with chrony in place of the distribution's time service"
 if [ "$DRY_RUN" -eq 1 ]; then
 	exit 0
 fi
+# tar and gzip unpack the release. Only a package install that finds one
+# missing brings it, so without it, and with nothing to bring it, the
+# install stops before anything changes.
+if [ "${OSTIOLE_NO_DOWNLOAD:-}" != "1" ]; then
+	for tool in tar gzip; do
+		command -v "$tool" >/dev/null 2>&1 && continue
+		if [ "${OSTIOLE_NO_INSTALL:-}" != "1" ]; then
+			case " $MISSING " in *" $tool "*) continue ;; esac
+		fi
+		echo "$tool is required to unpack the release" >&2
+		exit 1
+	done
+fi
 if [ "$YES" -ne 1 ]; then
 	# stdin is the pipe this script came down, so the question goes to the
 	# terminal directly. A router with no terminal has to say --yes.
@@ -1751,6 +1762,9 @@ verify_release_checksums() {
 fetch_release_binary() {
 	name="$1"
 	tarball="${name}_${PLAIN}_linux_${ARCH}.tar.gz"
+	for tool in tar gzip; do
+		command -v "$tool" >/dev/null 2>&1 || { echo "$tool is required to unpack $tarball" >&2; exit 1; }
+	done
 	verify_release_checksums || return 1
 	want="$(grep " $tarball\$" "$TMP/checksums.txt" | awk '{print $1}')"
 	[ -n "$want" ] || { echo "$tarball missing from checksums.txt" >&2; return 1; }

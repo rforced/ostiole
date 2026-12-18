@@ -22,24 +22,24 @@ case "$(manager)" in
 apt-get)
 	tc_package=iproute2
 	upnp_package=miniupnpd-nftables
-	base_packages="unbound-anchor ca-certificates tzdata curl tar kmod dbus"
+	base_packages="unbound-anchor ca-certificates tzdata curl tar gzip kmod dbus"
 	;;
 dnf)
 	tc_package=iproute-tc
 	upnp_package=miniupnpd
-	base_packages="iproute ca-certificates tzdata tar kmod dbus dnf5-plugins"
+	base_packages="iproute ca-certificates tzdata tar gzip kmod dbus dnf5-plugins"
 	case "$(distro_id)" in
 	# Unpacked from a Fedora rpm rather than installed.
 	rocky | rhel | almalinux | centos)
 		upnp_package=""
-		base_packages="iproute ca-certificates tzdata tar kmod dbus dnf-plugins-core"
+		base_packages="iproute ca-certificates tzdata tar gzip kmod dbus dnf-plugins-core"
 		;;
 	esac
 	;;
 pacman)
 	tc_package=iproute2
 	upnp_package=miniupnpd-nft # built from the AUR, but pacman knows it
-	base_packages="ca-certificates tzdata curl tar kmod dbus"
+	base_packages="ca-certificates tzdata curl tar gzip kmod dbus"
 	;;
 *) fail "no package manager, or one with no systemd" ;;
 esac
