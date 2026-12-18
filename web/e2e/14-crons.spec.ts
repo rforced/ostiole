@@ -18,8 +18,9 @@ test('schedule a nightly backup and see what the router does by itself', async (
   const system = page.getByRole('region', { name: "Ostiole's Cron Jobs" })
   await expect(system).toContainText('Refresh firewall alias lists')
   await expect(system).toContainText('Refresh DNS block lists')
-  // One gateway has nowhere to fail over to, so only the probing is promised.
-  await expect(system).toContainText('Probe the gateway')
+  // A gateway alone in its family has nowhere to fail over to, so only the
+  // probing is promised.
+  await expect(system).toContainText('Probe each gateway and report whether it answers')
   await expect(system).toContainText('Expire idle web sessions')
   await expect(system).toContainText('Firewall packet collector')
   await expect(system).toContainText('Renew and issue certificates')
