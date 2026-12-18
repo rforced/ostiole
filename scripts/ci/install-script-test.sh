@@ -270,12 +270,18 @@ printf 'tailscale:\n  Installed: 1.0\n  Candidate: 1.2\n  Version table:\n     1
 	fail "a version that is not the installed one is taken for the installed one"
 rm -rf "$policy_dir"
 
-step "install.sh recognizes ifupdown and ifupdown2 as network managers and names their units"
+step "install.sh recognizes ifupdown, ifupdown2 and netplan's generator as network managers and names their units"
 ifup_dir=$(mktemp -d)
-sed -n '/^network_manager() {$/,/^}$/p; /^units_for() {$/,/^}$/p' /tmp/install.sh >"$ifup_dir/functions.sh"
+sed -n '/^network_manager() {$/,/^}$/p; /^units_for() {$/,/^}$/p; /^kept() {$/,/^}$/p' /tmp/install.sh >"$ifup_dir/functions.sh"
 grep -q '^network_manager() {$' "$ifup_dir/functions.sh" || fail "install.sh has no network_manager"
 grep -q '^units_for() {$' "$ifup_dir/functions.sh" || fail "install.sh has no units_for"
-for pkg in ifupdown ifupdown2; do
+grep -q '^kept() {$' "$ifup_dir/functions.sh" || fail "install.sh has no kept"
+grep -q 'netplan.io netplan-generator' /tmp/install.sh || fail "install.sh does not remove netplan's generator with netplan.io"
+KEEP=netplan.io sh -c '. "$1" && kept netplan-generator' sh "$ifup_dir/functions.sh" ||
+	fail "keeping netplan.io did not keep the generator it needs"
+! KEEP=netplan-generator sh -c '. "$1" && kept netplan.io' sh "$ifup_dir/functions.sh" ||
+	fail "keeping netplan's generator kept netplan.io"
+for pkg in ifupdown ifupdown2 netplan-generator; do
 	sh -c '. "$1" && network_manager "$2"' sh "$ifup_dir/functions.sh" "$pkg" ||
 		fail "network_manager did not recognize $pkg"
 done
@@ -285,6 +291,8 @@ out=$(sh -c '. "$1" && units_for ifupdown' sh "$ifup_dir/functions.sh")
 out=$(sh -c '. "$1" && units_for ifupdown2' sh "$ifup_dir/functions.sh")
 [ "$out" = "networking.service ifup@.service" ] ||
 	fail "units_for ifupdown2 said '$out', want 'networking.service ifup@.service'"
+out=$(sh -c '. "$1" && units_for netplan-generator' sh "$ifup_dir/functions.sh")
+[ -z "$out" ] || fail "units_for netplan-generator said '$out', want nothing"
 rm -rf "$ifup_dir"
 
 step "an unknown OSTIOLE_TAILSCALE mode is refused without running the installer"

@@ -234,7 +234,7 @@ esac
 # matched against the package database, so the names that do not exist on
 # this distribution cost nothing.
 UNWANTED="bluez firewalld ufw iptables-services iptables-persistent netfilter-persistent shorewall shorewall6
-NetworkManager network-manager networkmanager cockpit* netplan.io dhcpcd dhcpcd-base connman ifupdown ifupdown2
+NetworkManager network-manager networkmanager cockpit* netplan.io netplan-generator dhcpcd dhcpcd-base connman ifupdown ifupdown2
 unattended-upgrades dnf-automatic yum-cron PackageKit packagekit
 snapd ModemManager modemmanager udisks2 upower fwupd multipath-tools device-mapper-multipath lxd-installer
 rsyslog syslog-ng apport whoopsie popularity-contest abrt* kdump-tools kdump-utils kexec-tools avahi avahi-daemon geoclue geoclue2 geoclue-2.0 reportbug
@@ -257,7 +257,7 @@ esac
 # addresses, which a handover not yet confirmed brings back.
 network_manager() {
 	case "$1" in
-	NetworkManager | network-manager | networkmanager | netplan.io | dhcpcd | dhcpcd-base | connman | ifupdown | ifupdown2) return 0 ;;
+	NetworkManager | network-manager | networkmanager | netplan.io | netplan-generator | dhcpcd | dhcpcd-base | connman | ifupdown | ifupdown2) return 0 ;;
 	esac
 	return 1
 }
@@ -279,7 +279,7 @@ units_for() {
 	connman) echo "connman.service" ;;
 	ifupdown) echo "networking.service ifup@.service ifupdown-wait-online.service" ;;
 	ifupdown2) echo "networking.service ifup@.service" ;;
-	netplan.io) echo "" ;;
+	netplan.io | netplan-generator) echo "" ;;
 	unattended-upgrades) echo "unattended-upgrades.service" ;;
 	dnf-automatic) echo "dnf-automatic.timer dnf-automatic-install.timer" ;;
 	yum-cron) echo "yum-cron.service" ;;
@@ -425,6 +425,8 @@ protected() {
 kept() {
 	for k in $KEEP; do
 		[ "$k" != "$1" ] || return 0
+		# Removing the generator would take netplan.io with it.
+		[ "$k:$1" != netplan.io:netplan-generator ] || return 0
 	done
 	return 1
 }
@@ -548,6 +550,20 @@ if [ -n "${OSTIOLE_REMOVE:-}" ]; then
 		# shellcheck disable=SC2086 # the list is built to be split
 		remove_packages $LEFT
 		pkg_autoremove >/dev/null 2>&1 || true
+	fi
+	# netplan writes networkd units from a generator at boot. With the
+	# generator gone, those from this boot would still take a link the
+	# configuration leaves out until the next one.
+	if [ ! -e /usr/lib/systemd/system-generators/netplan ] && [ ! -e /lib/systemd/system-generators/netplan ]; then
+		STALE=0
+		for f in /run/systemd/network/10-netplan-*; do
+			[ -e "$f" ] || continue
+			rm -rf "$f"
+			STALE=1
+		done
+		if [ "$STALE" -ne 0 ] && systemctl is-active --quiet systemd-networkd.service 2>/dev/null; then
+			networkctl reload >/dev/null 2>&1 || true
+		fi
 	fi
 	exit 0
 fi
