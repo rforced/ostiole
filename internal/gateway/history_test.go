@@ -533,7 +533,7 @@ func TestAFamilySwitchedOffIsNotProbed(t *testing.T) {
 	delete(r.resolve6, "wan")
 	r.mu.Unlock()
 	m.Configure(&model.Config{
-		Interfaces: []model.Interface{{Name: "eth0", IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrNone}}},
+		Interfaces: []model.Interface{{Name: "eth0", Enabled: true, IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrNone}}},
 		Gateways:   []model.Gateway{g},
 	})
 	if s := m.Statuses()[0]; len(s.Lossy) != 0 || len(s.Families) != 1 {

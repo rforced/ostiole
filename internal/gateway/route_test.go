@@ -637,3 +637,58 @@ func TestADualStackLinkKeepsItsOnlyIPv6RouteWhenIPv6Dies(t *testing.T) {
 		t.Errorf("IPv6 metrics on wan0 = %v, want IPv6 left at 10", got)
 	}
 }
+
+// A gateway on a disabled interface does not count as a failover partner in
+// the kernel, even while a lingering default route sits on that link; once
+// the backup interface is enabled failover works, and switching it off again
+// restores a demoted primary route.
+func TestAGatewayOnADisabledInterfaceNeverDemotesTheOnlyActiveWAN(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	wan0 := netnstest.Dummy(t, "wan0", "203.0.113.2/24")
+	wan1 := netnstest.Dummy(t, "wan1", "198.51.100.2/24")
+	addDefault(t, wan0, "203.0.113.1", 10, unix.RTPROT_DHCP)
+	addDefault(t, wan1, "198.51.100.1", 20, unix.RTPROT_DHCP)
+
+	prober := &fakeProber{fail: map[string]bool{"203.0.113.1": true}}
+	m := New(prober, NewNetlinkRouter(), slog.New(slog.DiscardHandler))
+	m.NeighbourAlive = func(string, string) bool { return true }
+
+	cfgWith := func(wan1On bool) *model.Config {
+		return &model.Config{
+			Interfaces: []model.Interface{
+				{Name: "wan0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrDHCP}},
+				{Name: "wan1", Zone: "wan", Enabled: wan1On, IPv4: model.IPv4{Mode: model.AddrDHCP}},
+			},
+			Gateways: []model.Gateway{
+				{Name: "gw_wan0", Enabled: true, Interface: "wan0", Priority: 0},
+				{Name: "gw_wan1", Enabled: true, Interface: "wan1", Priority: 1},
+			},
+		}
+	}
+
+	m.Configure(cfgWith(false))
+	tick(m, FailAfter+1)
+	if got := m.Statuses(); len(got) != 1 || got[0].Name != "gw_wan0" || !got[0].QuietNever {
+		t.Fatalf("statuses with wan1 off = %+v, want only quiet gw_wan0", got)
+	}
+	if got := metricsOn(t, wan0, unix.AF_INET); !slices.Equal(got, []int{10}) {
+		t.Fatalf("wan0 metrics with wan1 off = %v, want [10]", got)
+	}
+
+	m.Configure(cfgWith(true))
+	tick(m, RiseAfter+1)
+	if got := nextHop(t, "1.1.1.1"); got != "198.51.100.1" {
+		t.Fatalf("with wan1 on traffic leaves via %s, want 198.51.100.1", got)
+	}
+	if got := metricsOn(t, wan0, unix.AF_INET); !slices.Equal(got, []int{DemoteMetric + 10}) {
+		t.Fatalf("wan0 metrics with wan1 on = %v, want demoted", got)
+	}
+
+	m.Configure(cfgWith(false))
+	tick(m, 1)
+	if got := metricsOn(t, wan0, unix.AF_INET); !slices.Equal(got, []int{10}) {
+		t.Errorf("wan0 metrics after wan1 off = %v, want restored to [10]", got)
+	}
+}

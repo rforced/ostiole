@@ -503,3 +503,87 @@ func TestLosingTheOnlyIPv6PartnerRestoresIPv6Alone(t *testing.T) {
 		t.Errorf("events = %v, want no recovery noted", kinds(m.History))
 	}
 }
+
+// A gateway whose interface is switched off is neither probed nor counted as
+// a failover partner: the sole active WAN stays quiet when its hop drops
+// ICMP, the skipped gateway's history is kept, and switching the interface
+// back on resumes failover.
+func TestAGatewayOnADisabledInterfaceIsNotAFailoverPartner(t *testing.T) {
+	t.Parallel()
+	var log bytes.Buffer
+	p := &fakeProber{fail: map[string]bool{"192.0.2.1": true}}
+	r := &fakeRouter{resolveTo: map[string]string{"wan1": "192.0.2.1", "wan2": "198.51.100.1"}}
+	m := New(p, r, slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	m.History = NewHistory()
+	m.NeighbourAlive = func(string, string) bool { return true }
+
+	off := wanLink("eth1", model.AddrDHCP, model.AddrNone)
+	off.Enabled = false
+	offStatic := wanLink("eth2", model.AddrStatic, model.AddrNone)
+	offStatic.Enabled = false
+	gws := []model.Gateway{
+		gw("wan1", "eth0", "", 0),
+		gw("wan2", "eth1", "", 1),
+		gw("wan3", "eth2", "203.0.113.1", 2),
+	}
+	m.Configure(&model.Config{
+		Interfaces: []model.Interface{wanLink("eth0", model.AddrDHCP, model.AddrNone), off, offStatic},
+		Gateways:   gws,
+	})
+	tick(m, FailAfter+1)
+	if got := m.Statuses(); len(got) != 1 || got[0].Name != "wan1" {
+		t.Fatalf("statuses = %+v, want only wan1", got)
+	}
+	if s := statusOf(t, m, "wan1"); !s.NeverAnswered || !s.QuietNever {
+		t.Errorf("wan1 = %+v, want quiet never-answered", s)
+	}
+	if r.isDown("wan1", FamilyIPv4) {
+		t.Errorf("wan1 was demoted with only disabled-interface backups: %v", r.moved())
+	}
+	if got := log.String(); got != "" {
+		t.Errorf("warnings for a sole active gateway:\n%s", got)
+	}
+	p.mu.Lock()
+	probesOff := p.probes
+	p.mu.Unlock()
+	if want := FailAfter + 1; probesOff != want {
+		t.Errorf("probes with disabled backups = %d, want %d (only wan1)", probesOff, want)
+	}
+
+	// Bring eth1 on: wan2 starts probing, records history, and takes over.
+	on := wanLink("eth1", model.AddrDHCP, model.AddrNone)
+	m.Configure(&model.Config{
+		Interfaces: []model.Interface{wanLink("eth0", model.AddrDHCP, model.AddrNone), on, offStatic},
+		Gateways:   gws,
+	})
+	tick(m, RiseAfter+1)
+	if !r.isDown("wan1", FamilyIPv4) {
+		t.Fatalf("moves = %v, want wan1 demoted once eth1 is on", r.moved())
+	}
+	if ans, _, ok := m.History.Probes("wan2", FamilyIPv4); !ok || ans == 0 {
+		t.Fatal("want history samples recorded for wan2 while eth1 is on")
+	}
+
+	// Switch eth1 back off: wan2 stops probing without losing its history,
+	// and wan1 gets its route back because nothing is left to fail over to.
+	m.Configure(&model.Config{
+		Interfaces: []model.Interface{wanLink("eth0", model.AddrDHCP, model.AddrNone), off, offStatic},
+		Gateways:   gws,
+	})
+	tick(m, 1)
+	if got := m.Statuses(); len(got) != 1 || got[0].Name != "wan1" {
+		t.Fatalf("statuses after switching eth1 off = %+v, want only wan1", got)
+	}
+	if r.isDown("wan1", FamilyIPv4) {
+		t.Errorf("moves = %v, want wan1 restored once eth1 is off", r.moved())
+	}
+	if ans, _, ok := m.History.Probes("wan2", FamilyIPv4); !ok || ans == 0 {
+		t.Error("switching eth1 off dropped wan2's history")
+	}
+	r.mu.Lock()
+	forgotten := slices.Clone(r.forgotten)
+	r.mu.Unlock()
+	if !slices.Contains(forgotten, "wan2") {
+		t.Errorf("forgotten = %v, want wan2 cleaned up when eth1 turned off", forgotten)
+	}
+}

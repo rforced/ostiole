@@ -260,19 +260,21 @@ const LEARNS_ROUTE = new Set(['dhcp', 'slaac', 'ppp'])
 /**
  * The families a gateway carries the main table's default route in, as
  * the server's Config.DefaultRouteFamilies reads them: its address's, or
- * each its interface learns a route in. A tunnel carries none.
+ * each its interface learns a route in. A tunnel or disabled interface
+ * carries none.
  */
 export function gatewayDefaultRouteFamilies(
   cfg: Config | null | undefined,
   g: Pick<Gateway, 'interface' | 'address'>,
 ): { v4: boolean; v6: boolean } {
   if (!cfg) return { v4: false, v6: false }
+  const iface = (cfg.interfaces ?? []).find((i) => i.name === g.interface)
+  if (iface && !iface.enabled) return { v4: false, v6: false }
   const address = (g.address ?? '').trim()
   if (address) {
     const bits = parseAddress(address)?.bits
     return { v4: bits === 32, v6: bits === 128 }
   }
-  const iface = (cfg.interfaces ?? []).find((i) => i.name === g.interface)
   if (!iface) return { v4: true, v6: true }
   if (isTunnel(iface) || iface.tailscale) return { v4: false, v6: false }
   const learns = (mode?: string) => !mode || LEARNS_ROUTE.has(mode)
@@ -302,6 +304,8 @@ export function gatewayClaimsRoute(
   d: Pick<DetectedGatewayReply, 'interface' | 'address' | 'family'>,
 ): boolean {
   if (g.interface !== d.interface) return false
+  const iface = (cfg?.interfaces ?? []).find((i) => i.name === g.interface)
+  if (iface && !iface.enabled) return false
   const address = (g.address ?? '').trim()
   if (address) {
     const parsed = parseAddress(address)

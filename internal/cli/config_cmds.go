@@ -1359,6 +1359,9 @@ func policyHops(_ context.Context, cfg *model.Config) map[string]policy.Hop {
 		if !gw.Enabled {
 			continue
 		}
+		if in, ok := cfg.Interface(gw.Interface); ok && !in.Enabled {
+			continue
+		}
 		addr := gw.Address
 		if v4, _ := router.Resolve(gateway.Status{Name: gw.Name, Interface: gw.Interface, Address: gw.Address}); v4 != "" {
 			addr = v4
@@ -1577,6 +1580,9 @@ func soleUnmonitoredGateway(cfg *model.Config) (model.Gateway, bool) {
 		if !gw.Enabled || isTunnelOrTailscaleGateway(cfg, gw) {
 			continue
 		}
+		if in, ok := cfg.Interface(gw.Interface); ok && !in.Enabled {
+			continue
+		}
 		count++
 		sole = gw
 	}
@@ -1623,9 +1629,13 @@ func newGatewaysSuggestCmd(g *globals) *cobra.Command {
 			} else if iface == "" {
 				var picked []model.Gateway
 				for _, cand := range cfg.Gateways {
-					if cand.Enabled && !isTunnelOrTailscaleGateway(cfg, cand) {
-						picked = append(picked, cand)
+					if !cand.Enabled || isTunnelOrTailscaleGateway(cfg, cand) {
+						continue
 					}
+					if in, ok := cfg.Interface(cand.Interface); ok && !in.Enabled {
+						continue
+					}
+					picked = append(picked, cand)
 				}
 				if len(picked) != 1 {
 					return errors.New("name a gateway or pass --interface")

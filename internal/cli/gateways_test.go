@@ -69,9 +69,16 @@ func TestGatewaysFooterHintReadsConfiguredMonitor(t *testing.T) {
 	}
 	gatewayRouter = func() gateway.Router { return cliFakeRouter{} }
 
-	// Sole unmonitored gateway with 100% loss prints the suggest hint.
+	// Sole unmonitored gateway with 100% loss prints the suggest hint, even
+	// alongside an enabled gateway on a disabled interface.
 	cfg := model.Starter(model.StarterOptions{Hostname: "fw", LAN: "eth1", LANAddress: "10.0.0.1/24", WAN: "eth0"})
-	cfg.Gateways = []model.Gateway{{Name: "wan", Enabled: true, Interface: "eth0", Address: "192.0.2.1"}}
+	cfg.Interfaces = append(cfg.Interfaces, model.Interface{
+		Name: "eth2", Zone: "wan", Enabled: false, IPv4: model.IPv4{Mode: model.AddrDHCP},
+	})
+	cfg.Gateways = []model.Gateway{
+		{Name: "wan", Enabled: true, Interface: "eth0", Address: "192.0.2.1"},
+		{Name: "backup_off", Enabled: true, Interface: "eth2"},
+	}
 	g := saveTestConfig(t, cfg)
 	cmd := newGatewaysCmd(g)
 	var out bytes.Buffer
@@ -145,11 +152,13 @@ func TestGatewaysSuggestCommand(t *testing.T) {
 			WireGuard: &model.WireGuard{Peers: []model.WireGuardPeer{{Name: "p", Enabled: true, AllowedIPs: []string{"0.0.0.0/0"}}}},
 		},
 		model.Interface{Name: model.TailscaleDevice, Enabled: true, Tailscale: &model.Tailscale{Port: 41641}},
+		model.Interface{Name: "eth2", Zone: "wan", Enabled: false, IPv4: model.IPv4{Mode: model.AddrDHCP}},
 	)
 	cfg.Gateways = []model.Gateway{
 		{Name: "wan", Enabled: true, Interface: "eth0"},
 		{Name: "vpn", Enabled: true, Interface: "wg0", Monitor: "10.64.0.1"},
 		{Name: "ts", Enabled: true, Interface: model.TailscaleDevice, ExitNode: "ams-1"},
+		{Name: "backup_off", Enabled: true, Interface: "eth2"},
 	}
 	g := saveTestConfig(t, cfg)
 
@@ -212,5 +221,30 @@ func TestGatewaysSuggestCommand(t *testing.T) {
 	}
 	if gotOpts.Interface != "eth1" || gotOpts.GatewayAddress != "" {
 		t.Errorf("override opts = %+v, want interface eth1 and empty gateway address", gotOpts)
+	}
+}
+
+func TestPolicyHopsSkipsDisabledInterface(t *testing.T) {
+	t.Parallel()
+	cfg := &model.Config{
+		Interfaces: []model.Interface{
+			{Name: "eth0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "192.0.2.2/24"}},
+			{Name: "eth1", Zone: "wan", Enabled: false, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.2/24"}},
+			{Name: "wg0", Zone: "vpn", Enabled: false, WireGuard: &model.WireGuard{}},
+		},
+		Gateways: []model.Gateway{
+			{Name: "wan", Enabled: true, Interface: "eth0", Address: "192.0.2.1"},
+			{Name: "backup_off", Enabled: true, Interface: "eth1", Address: "198.51.100.1"},
+			{Name: "vpn_off", Enabled: true, Interface: "wg0", Monitor: "10.64.0.1"},
+		},
+	}
+	hops := policyHops(t.Context(), cfg)
+	if _, ok := hops["wan"]; !ok {
+		t.Fatalf("hops = %+v, want wan", hops)
+	}
+	for _, skipped := range []string{"backup_off", "vpn_off"} {
+		if _, ok := hops[skipped]; ok {
+			t.Errorf("hops included disabled-interface gateway %q: %+v", skipped, hops)
+		}
 	}
 }

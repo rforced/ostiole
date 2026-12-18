@@ -62,25 +62,34 @@ func TestCoveredByTheFamiliesAGatewayLearns(t *testing.T) {
 	cfg := detectConfig(
 		model.Gateway{Name: "learned", Enabled: true, Interface: "eth0"},
 		model.Gateway{Name: "vpn", Enabled: true, Interface: "wg0"},
+		model.Gateway{Name: "off_dhcp", Enabled: true, Interface: "eth1"},
+		model.Gateway{Name: "off_static", Enabled: true, Interface: "eth2", Address: "198.51.100.1"},
+		model.Gateway{Name: "off_disabled", Enabled: false, Interface: "eth3", Address: "203.0.113.9"},
 	)
 	cfg.Interfaces = []model.Interface{
 		{Name: "eth0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "203.0.113.2/24"}, IPv6: model.IPv6{Mode: model.AddrSLAAC}},
 		{Name: "wg0", Enabled: true, WireGuard: &model.WireGuard{}, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "10.9.0.1/24"}, IPv6: model.IPv6{Mode: model.AddrNone}},
+		{Name: "eth1", Zone: "wan", Enabled: false, IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrSLAAC}},
+		{Name: "eth2", Zone: "wan", Enabled: false, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.2/24"}, IPv6: model.IPv6{Mode: model.AddrNone}},
+		{Name: "eth3", Zone: "wan", Enabled: false, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "203.0.113.10/24"}, IPv6: model.IPv6{Mode: model.AddrNone}},
 	}
 	cases := map[string]struct {
 		in   Detected
 		want string
 	}{
-		"an advertised IPv6 route":           {Detected{Address: "fe80::1", Interface: "eth0", Family: FamilyIPv6}, "learned"},
-		"an IPv6 route with no family given": {Detected{Address: "fe80::1", Interface: "eth0"}, "learned"},
-		"a static IPv4 route":                {Detected{Address: "203.0.113.1", Interface: "eth0", Family: FamilyIPv4}, ""},
-		"a route on a tunnel":                {Detected{Address: "10.9.0.2", Interface: "wg0"}, ""},
+		"an advertised IPv6 route":                   {Detected{Address: "fe80::1", Interface: "eth0", Family: FamilyIPv6}, "learned"},
+		"an IPv6 route with no family given":         {Detected{Address: "fe80::1", Interface: "eth0"}, "learned"},
+		"a static IPv4 route":                        {Detected{Address: "203.0.113.1", Interface: "eth0", Family: FamilyIPv4}, ""},
+		"a route on a tunnel":                        {Detected{Address: "10.9.0.2", Interface: "wg0"}, ""},
+		"a learned route on a disabled link":         {Detected{Address: "192.0.2.1", Interface: "eth1", Family: FamilyIPv4}, ""},
+		"a static route on a disabled interface":     {Detected{Address: "198.51.100.1", Interface: "eth2", Family: FamilyIPv4}, ""},
+		"a disabled gateway on a disabled interface": {Detected{Address: "203.0.113.9", Interface: "eth3", Family: FamilyIPv4}, ""},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			if got, _ := coveredBy(cfg, tc.in); got != tc.want {
-				t.Errorf("coveredBy = %q, want %q", got, tc.want)
+			if got, disabled := coveredBy(cfg, tc.in); got != tc.want || disabled != "" {
+				t.Errorf("coveredBy = %q, %q, want %q, %q", got, disabled, tc.want, "")
 			}
 		})
 	}

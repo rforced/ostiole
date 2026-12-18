@@ -192,6 +192,11 @@ describe('failover by family', () => {
       gw('b', 'eth1', '198.51.100.1', false),
     ])
     expect(canFailover(off)).toBe(false)
+    const ifaceOff = cfg(
+      [link('eth0', 'dhcp', 'slaac'), link('eth1', 'dhcp', 'slaac', { enabled: false })],
+      [gw('a', 'eth0'), gw('b', 'eth1')],
+    )
+    expect(canFailover(ifaceOff)).toBe(false)
     expect(canFailover(null)).toBe(false)
     expect(canFailover(undefined)).toBe(false)
   })
@@ -200,6 +205,7 @@ describe('failover by family', () => {
     const c = cfg(
       [
         link('eth0', 'static', 'slaac'),
+        link('eth1', 'dhcp', 'slaac', { enabled: false }),
         link('wg0', 'static', 'none', { wireguard: fixture({}) }),
         link('ts0', 'none', 'none', { tailscale: fixture({}) }),
       ],
@@ -209,6 +215,14 @@ describe('failover by family', () => {
     expect(gatewayDefaultRouteFamilies(c, gw('blank', 'eth0', '   '))).toEqual({
       v4: false,
       v6: true,
+    })
+    expect(gatewayDefaultRouteFamilies(c, gw('offLearned', 'eth1'))).toEqual({
+      v4: false,
+      v6: false,
+    })
+    expect(gatewayDefaultRouteFamilies(c, gw('offStatic', 'eth1', '198.51.100.1'))).toEqual({
+      v4: false,
+      v6: false,
     })
     expect(gatewayDefaultRouteFamilies(c, gw('vpn', 'wg0'))).toEqual({ v4: false, v6: false })
     expect(gatewayDefaultRouteFamilies(c, gw('exit', 'ts0'))).toEqual({ v4: false, v6: false })
@@ -259,7 +273,11 @@ describe('failover by family', () => {
 
   it('lets a learning gateway claim only routes of a family it learns', () => {
     const c = cfg(
-      [link('eth0', 'static', 'slaac'), link('wg0', 'static', 'none', { wireguard: fixture({}) })],
+      [
+        link('eth0', 'static', 'slaac'),
+        link('eth1', 'dhcp', 'slaac', { enabled: false }),
+        link('wg0', 'static', 'none', { wireguard: fixture({}) }),
+      ],
       [],
     )
     const learned = gw('learned', 'eth0')
@@ -293,5 +311,19 @@ describe('failover by family', () => {
         family: 'IPv6',
       }),
     ).toBe(true)
+    expect(
+      gatewayClaimsRoute(c, gw('offLearned', 'eth1'), {
+        interface: 'eth1',
+        address: '198.51.100.1',
+        family: 'IPv4',
+      }),
+    ).toBe(false)
+    expect(
+      gatewayClaimsRoute(c, gw('offStatic', 'eth1', '198.51.100.1'), {
+        interface: 'eth1',
+        address: '198.51.100.1',
+        family: 'IPv4',
+      }),
+    ).toBe(false)
   })
 })

@@ -57,6 +57,7 @@ const gatewayRows = computed(() =>
     const iface = config.interfaces.find((i) => i.name === g.interface)
     return {
       ...g,
+      interfaceOff: Boolean(iface && !iface.enabled),
       live: props.live.find((l) => l.name === g.name) ?? null,
       // No address on a tunnel or Tailscale exit node: rules send traffic
       // into it, and it never carries the default route.
@@ -131,8 +132,8 @@ function editGroup(g: GatewayGroup) {
 }
 
 /** The kernel's default route that this gateway is claiming, if any. */
-function detectedFor(g: Gateway) {
-  if (!g.enabled) return null
+function detectedFor(g: Gateway & { interfaceOff?: boolean }) {
+  if (!g.enabled || g.interfaceOff) return null
   return props.detected.find((d) => d.configured === g.name || claims(g, d)) ?? null
 }
 
@@ -221,7 +222,7 @@ function tierSummary(group: GatewayGroup) {
             v-for="g in gatewayRows"
             :key="g.name"
             :class="{
-              'opacity-50': !g.enabled,
+              'opacity-50': !g.enabled || g.interfaceOff,
               'row-changed': config.isChanged('gateways', g.name),
             }"
           >
@@ -229,7 +230,12 @@ function tierSummary(group: GatewayGroup) {
               <div class="font-mono font-medium">{{ g.name }}</div>
               <div class="text-xs text-ink-muted">{{ g.description }}</div>
             </td>
-            <td class="font-mono text-code" data-label="Interface">{{ g.interface }}</td>
+            <td class="font-mono text-code" data-label="Interface">
+              <span class="inline-flex items-center gap-1.5">
+                {{ g.interface }}
+                <span v-if="g.interfaceOff" class="badge font-sans">interface off</span>
+              </span>
+            </td>
             <td class="font-mono text-code" data-label="Address">
               <template v-if="g.exitNode">{{ g.exitNode }}</template>
               <span v-else-if="g.tunnel" class="font-sans">through the tunnel</span>

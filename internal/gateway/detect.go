@@ -90,6 +90,9 @@ func coveredBy(cfg *model.Config, d Detected) (enabled, disabled string) {
 	if cfg == nil {
 		return "", ""
 	}
+	if in, ok := cfg.Interface(d.Interface); ok && !in.Enabled {
+		return "", ""
+	}
 	family := cmp.Or(d.Family, familyOf(d.Address))
 	for _, g := range cfg.Gateways {
 		g.Address = model.FormatIP(g.Address)

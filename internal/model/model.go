@@ -1972,13 +1972,18 @@ func (c *Config) ExitNode() (Gateway, bool) {
 
 // DefaultRouteFamilies reports the families g carries the main table's
 // default route in: its address's family, or every family its interface
-// learns a route in when it has none. A tunnel gateway carries none.
+// learns a route in when it has none. A tunnel gateway or one on a
+// disabled interface carries none.
 func (c *Config) DefaultRouteFamilies(g Gateway) (v4, v6 bool) {
 	if c == nil {
 		return false, false
 	}
 	g.Address = FormatIP(g.Address)
 	if c.TunnelGateway(g) {
+		return false, false
+	}
+	in, ok := c.Interface(g.Interface)
+	if ok && !in.Enabled {
 		return false, false
 	}
 	if g.Address != "" {
@@ -1988,7 +1993,6 @@ func (c *Config) DefaultRouteFamilies(g Gateway) (v4, v6 bool) {
 		}
 		return a.Is4(), a.Is6()
 	}
-	in, ok := c.Interface(g.Interface)
 	if !ok {
 		return true, true
 	}

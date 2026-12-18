@@ -488,6 +488,9 @@ func (m *Monitor) Configure(cfg *model.Config) {
 		if !g.Enabled {
 			continue
 		}
+		if in, ok := cfg.Interface(g.Interface); ok && !in.Enabled {
+			continue
+		}
 		g.Address = model.FormatIP(g.Address)
 		g.Monitor = model.FormatIP(g.Monitor)
 		tunnel := cfg.TunnelGateway(g)
