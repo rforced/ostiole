@@ -69,8 +69,10 @@ func newServerIn(t *testing.T) (*httptest.Server, *nfttest.Fake, string) {
 		t.Fatal(err)
 	}
 	h, a := build(Deps{Engine: eng, Auth: as})
-	// No starter reads the host's WAN: it starts on DHCP unless a test seeds it.
+	// No starter reads the host's links: the WAN starts on DHCP and the LAN
+	// as a plain link unless a test seeds them.
 	a.seedWAN = func(string) (*model.WANSeed, error) { return nil, nil }
+	a.seedLAN = func(string) (*model.LANSeed, error) { return nil, nil }
 	srv := httptest.NewServer(h)
 	jar, _ := cookiejar.New(nil)
 	srv.Client().Jar = jar

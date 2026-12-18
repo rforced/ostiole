@@ -19,8 +19,10 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	hostSSHD = sshd.System{FS: dir}
-	// No init reads the host's WAN: it starts on DHCP unless a test seeds it.
+	// No init reads the host's links: the WAN starts on DHCP and the LAN as
+	// a plain link unless a test seeds them.
 	wanSeed = func(string) (*model.WANSeed, error) { return nil, nil }
+	lanSeed = func(string) (*model.LANSeed, error) { return nil, nil }
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)

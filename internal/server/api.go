@@ -132,6 +132,9 @@ type api struct {
 	// seedWAN reads the WAN a starter with a lan is built on; nil reads this
 	// router's.
 	seedWAN func(name string) (*model.WANSeed, error)
+	// seedLAN reads the shape of the LAN a starter is built on; nil reads
+	// this router's.
+	seedLAN func(name string) (*model.LANSeed, error)
 	// modems keeps the last status read from a cable modem for a minute.
 	modems *modem.Cache
 	// dial probes the DNS over TLS upstreams; dot remembers the answer
@@ -1214,13 +1217,20 @@ func (a *api) starter(w http.ResponseWriter, r *http.Request) error {
 	}
 	// How sshd lets people in now is what the first configuration keeps:
 	// the wizard is not the place to discover that SSH stopped working.
+	seedLAN := a.seedLAN
+	if seedLAN == nil {
+		seedLAN = SeedLANLink
+	}
+	lan, err := seedLAN(req.LAN)
+	if err != nil {
+		return &badRequest{err}
+	}
 	var wan *model.WANSeed
 	if req.WAN != "" {
 		seed := a.seedWAN
 		if seed == nil {
 			seed = SeedWANLink
 		}
-		var err error
 		if wan, err = seed(req.WAN); err != nil {
 			return &badRequest{err}
 		}
@@ -1237,6 +1247,7 @@ func (a *api) starter(w http.ResponseWriter, r *http.Request) error {
 		SSHPasswords:      ssh.Passwords,
 		WebPort:           uiPort(r),
 		WANSeed:           wan,
+		LANSeed:           lan,
 	})
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -1270,6 +1281,7 @@ func (a *api) starterSingle(w http.ResponseWriter, r *http.Request, req starterR
 		Hostname:          req.Hostname,
 		Interface:         *link.Interface,
 		Gateways:          link.Gateways,
+		Supporting:        link.Supporting,
 		Routed:            &link.Routed,
 		WebPort:           uiPort(r),
 		SSHPort:           ssh.Port(),
@@ -1291,6 +1303,8 @@ func (a *api) starterSingle(w http.ResponseWriter, r *http.Request, req starterR
 // it is addressed now.
 type SingleSeed struct {
 	Interface *model.Interface
+	// Supporting are the lower virtual links networkd needs to make it.
+	Supporting []model.Interface
 	// Gateways are the ones its static default routes make.
 	Gateways []model.Gateway
 	// Routed says in which of the families the link has an address in it also
@@ -1305,17 +1319,15 @@ type SingleSeed struct {
 // with no default route in a family it has an address in, which would leave
 // the router unreachable or without a way out.
 func SeedSingleLink(name string) (SingleSeed, error) {
-	return seedSingle(name, install.SeedInterface)
+	return seedSingle(name, func(name string) (install.SeededLink, error) { return install.SeedLink(name, true) })
 }
 
-func seedSingle(
-	name string,
-	seed func(string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error),
-) (SingleSeed, error) {
-	in, gateways, routes, err := seed(name)
+func seedSingle(name string, seed func(string) (install.SeededLink, error)) (SingleSeed, error) {
+	res, err := seed(name)
 	if err != nil {
 		return SingleSeed{}, err
 	}
+	in, routes := res.Interface, res.Routed
 	addressed := func(m model.AddrMode) bool { return m != "" && m != model.AddrNone }
 	routed := model.RoutedFamilies{
 		IPv4: addressed(in.IPv4.Mode) && routes.IPv4,
@@ -1323,7 +1335,7 @@ func seedSingle(
 	}
 	switch {
 	case routed.IPv4 || routed.IPv6:
-		return SingleSeed{Interface: in, Gateways: gateways, Routed: routed}, nil
+		return SingleSeed{Interface: in, Supporting: res.Supporting, Gateways: res.Gateways, Routed: routed}, nil
 	case routes.IPv4 || routes.IPv6:
 		// The first configuration gives the link the addresses it has, so a
 		// route in the other family is one nothing sends traffic to.
@@ -1332,27 +1344,53 @@ func seedSingle(
 	return SingleSeed{}, fmt.Errorf("%s has no default route", name)
 }
 
-// SeedWANLink describes a router's WAN as it is addressed now, so its first
-// configuration keeps a static address. It is nil for a link that does not
-// exist, is one a seed skips or carries no global address, which starts on
-// DHCP and SLAAC. It refuses a link with a static address and a default route
-// with no gateway, which a seeded configuration cannot keep.
+// SeedWANLink describes a router's WAN as it is addressed and made now, so
+// its first configuration keeps a static address and a VLAN, bridge or bond
+// keeps its shape. It is nil for a link that does not exist or is one a seed
+// skips, and for a plain link with no global address, which starts on DHCP
+// and SLAAC. It refuses a link with a static address and a default route with
+// no gateway, which a seeded configuration cannot keep, and a shape the model
+// cannot say.
 func SeedWANLink(name string) (*model.WANSeed, error) {
-	return seedWAN(name, install.SeedInterface)
+	return seedWAN(name, func(name string) (install.SeededLink, error) { return install.SeedLink(name, false) })
 }
 
-func seedWAN(
-	name string,
-	seed func(string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error),
-) (*model.WANSeed, error) {
-	in, gateways, routed, err := seed(name)
+func seedWAN(name string, seed func(string) (install.SeededLink, error)) (*model.WANSeed, error) {
+	res, err := seed(name)
 	if unseeded := (*install.UnseededError)(nil); errors.As(err, &unseeded) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return &model.WANSeed{Interface: *in, Gateways: gateways, Routed: routed}, nil
+	in := res.Interface
+	if in.Kind() == model.KindPhysical && in.IPv4.Mode == model.AddrNone && in.IPv6.Mode == model.AddrNone {
+		return nil, nil
+	}
+	return &model.WANSeed{Interface: *in, Supporting: res.Supporting, Gateways: res.Gateways, Routed: res.Routed}, nil
+}
+
+// SeedLANLink describes the shape of a router's LAN as it is made now, so a
+// VLAN, bridge or bond is made again as one: networkd deletes a virtual link
+// whose .netdev the first apply would drop. It is nil for a plain link and
+// one a seed skips, and refuses a shape the model cannot say. The LAN's
+// addresses and routes are the starter's, so they are not read.
+func SeedLANLink(name string) (*model.LANSeed, error) {
+	return seedLAN(name, install.SeedLinkShape)
+}
+
+func seedLAN(name string, seed func(string) (*model.Interface, []model.Interface, error)) (*model.LANSeed, error) {
+	in, supporting, err := seed(name)
+	if unseeded := (*install.UnseededError)(nil); errors.As(err, &unseeded) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if in.Kind() == model.KindPhysical {
+		return nil, nil
+	}
+	return &model.LANSeed{Interface: *in, Supporting: supporting}, nil
 }
 
 // uiPort is the port this request reached the UI on, which is the one the

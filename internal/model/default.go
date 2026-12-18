@@ -46,14 +46,27 @@ type StarterOptions struct {
 	// WANSeed is the WAN as it is addressed now. Nil starts it on DHCP and
 	// SLAAC.
 	WANSeed *WANSeed
+	// LANSeed is the LAN's shape as it is now. Nil starts it as a plain
+	// link.
+	LANSeed *LANSeed
 }
 
-// WANSeed is a router's WAN link as it is addressed now, with the gateways
-// its default routes make and the families it has a default route in.
+// WANSeed is a router's WAN link as it is addressed now, with the lower
+// virtual links networkd needs to make it, the gateways its default routes
+// make and the families it has a default route in.
 type WANSeed struct {
-	Interface Interface
-	Gateways  []Gateway
-	Routed    RoutedFamilies
+	Interface  Interface
+	Supporting []Interface
+	Gateways   []Gateway
+	Routed     RoutedFamilies
+}
+
+// LANSeed is a router's LAN link as it is made now: a VLAN, bridge or bond,
+// with the lower virtual links networkd needs to make it. Its addresses are
+// the starter's to choose.
+type LANSeed struct {
+	Interface  Interface
+	Supporting []Interface
 }
 
 // Starter returns a sane first configuration: a lan zone with anti-lockout
@@ -95,14 +108,21 @@ func Starter(o StarterOptions) *Config {
 		},
 		NAT: NAT{Outbound: OutboundNAT{Mode: OutboundAutomatic}},
 	}
+	var supporting []Interface
 	if o.LAN != "" {
-		cfg.Interfaces = append(cfg.Interfaces, Interface{
+		lan := Interface{
 			Name:    o.LAN,
 			Zone:    "lan",
 			Enabled: true,
 			IPv4:    IPv4{Mode: AddrStatic, Address: o.LANAddress},
 			IPv6:    IPv6{Mode: AddrNone},
-		})
+		}
+		if s := o.LANSeed; s != nil && s.Interface.Name == o.LAN {
+			in := s.Interface
+			lan.VLAN, lan.Bridge, lan.Bond, lan.MACAddress, lan.MTU = in.VLAN, in.Bridge, in.Bond, in.MACAddress, in.MTU
+			supporting = append(supporting, s.Supporting...)
+		}
+		cfg.Interfaces = append(cfg.Interfaces, lan)
 	}
 	v6Only := false
 	if o.WAN != "" {
@@ -124,6 +144,7 @@ func Starter(o StarterOptions) *Config {
 			wan, gateways = seededWAN(wan, gateways, s)
 			v4, v6 := s.routed()
 			v6Only = v6 && !v4
+			supporting = append(supporting, s.Supporting...)
 		}
 		cfg.Interfaces = append(cfg.Interfaces, wan)
 		cfg.Gateways = append(cfg.Gateways, gateways...)
@@ -132,6 +153,7 @@ func Starter(o StarterOptions) *Config {
 			cfg.Protection.SynFlood = &limit
 		}
 	}
+	cfg.Interfaces = withSupporting(cfg.Interfaces, supporting)
 	if o.Services && o.LAN != "" {
 		if start, end, ok := DefaultPool(o.LANAddress); ok {
 			cfg.Services.DHCP = DHCPService{Enabled: true, Servers: []DHCPServer{{
@@ -156,16 +178,28 @@ func Starter(o StarterOptions) *Config {
 	return cfg
 }
 
+// withSupporting adds the lower virtual links a seeded interface is made
+// from, each once and none that is already there.
+func withSupporting(ifaces, supporting []Interface) []Interface {
+	for _, in := range supporting {
+		if !slices.ContainsFunc(ifaces, func(have Interface) bool { return have.Name == in.Name }) {
+			ifaces = append(ifaces, in)
+		}
+	}
+	return ifaces
+}
+
 // seededWAN keeps of the seed what a static WAN would lose on DHCP and SLAAC:
-// a static address with its gateway in a family the link has a default route
-// in, and the MTU of a link with a route. A static address with no route is
-// not the way out, as with a container bridge, and starts on DHCP or SLAAC.
-// A SLAAC host part is not kept, so the address stays RFC 7217's rather than
-// one carrying the hardware address.
+// its shape, a static address with its gateway in a family the link has a
+// default route in, and the MTU of a virtual link or one with a route. A
+// static address with no route is not the way out, as with a container
+// bridge, and starts on DHCP or SLAAC. A SLAAC host part is not kept, so the
+// address stays RFC 7217's rather than one carrying the hardware address.
 func seededWAN(wan Interface, gateways []Gateway, s *WANSeed) (Interface, []Gateway) {
 	in := s.Interface
+	wan.VLAN, wan.Bridge, wan.Bond, wan.MACAddress = in.VLAN, in.Bridge, in.Bond, in.MACAddress
 	routed4, routed6 := s.routed()
-	if routed4 || routed6 {
+	if routed4 || routed6 || wan.Kind() != KindPhysical {
 		wan.MTU = in.MTU
 	}
 	if in.IPv4.Mode == AddrStatic && routed4 {
@@ -236,6 +270,9 @@ type SingleOptions struct {
 	// ManagementSources limits the web UI and SSH to these addresses or
 	// networks. Empty means any address.
 	ManagementSources []string
+	// Supporting are the lower virtual links networkd needs to make the
+	// interface: a bond under its VLAN, say.
+	Supporting []Interface
 }
 
 // StarterSingle returns the first configuration of a router with one
@@ -294,7 +331,7 @@ func StarterSingle(o SingleOptions) (*Config, error) {
 			Name: "wan", Description: "Internet", External: true,
 			AntiLockout: AntiLockout{Enabled: true, Sources: slices.Clone(o.ManagementSources)},
 		}},
-		Interfaces: []Interface{in},
+		Interfaces: withSupporting([]Interface{in}, o.Supporting),
 		Gateways:   gateways,
 		Protection: Protection{SynFlood: &limit},
 		NAT:        NAT{Outbound: OutboundNAT{Mode: OutboundAutomatic}},

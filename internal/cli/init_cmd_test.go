@@ -546,3 +546,70 @@ func TestInitForceMarksTheStoreUnapplied(t *testing.T) {
 		t.Errorf("init --force with copy output lacks confirmed-reboot line:\n%s", outCopy)
 	}
 }
+
+// lanWith has init read this LAN shape instead of the router's.
+func lanWith(t *testing.T, seed *model.LANSeed, err error) {
+	t.Helper()
+	old := lanSeed
+	lanSeed = func(string) (*model.LANSeed, error) { return seed, err }
+	t.Cleanup(func() { lanSeed = old })
+}
+
+func TestInitKeepsAVirtualLANAndWAN(t *testing.T) {
+	none := func(in model.Interface) model.Interface {
+		in.Enabled, in.IPv4, in.IPv6 = true, model.IPv4{Mode: model.AddrNone}, model.IPv6{Mode: model.AddrNone}
+		return in
+	}
+	br0 := none(model.Interface{Name: "br0", Bridge: &model.Bridge{Members: []string{"eth1", "eth2"}}})
+	lanWith(t, &model.LANSeed{Interface: br0}, nil)
+	wanWith(t, &model.WANSeed{Interface: none(model.Interface{Name: "br0.10", VLAN: &model.VLAN{Parent: "br0", ID: 10}}),
+		Supporting: []model.Interface{br0}}, nil)
+	dir := t.TempDir()
+	out, err := runInit(t, dir, "--lan", "br0", "--lan-address", "192.168.1.1/24", "--wan", "br0.10")
+	if err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	for _, want := range []string{"br0 stays a bridge of eth1, eth2\n", "br0.10 stays VLAN 10 on br0\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("init did not say %q:\n%s", want, out)
+		}
+	}
+	cfg := mustLoad(t, dir)
+	if len(cfg.Interfaces) != 2 || cfg.Interfaces[0].Bridge == nil || cfg.Interfaces[1].VLAN == nil {
+		t.Errorf("interfaces = %+v", cfg.Interfaces)
+	}
+}
+
+func TestInitRefusesALANShapeItCannotKeep(t *testing.T) {
+	lanWith(t, nil, errors.New("br0 has VLAN filtering on"))
+	out, err := runInit(t, t.TempDir(), "--lan", "br0", "--lan-address", "192.168.1.1/24")
+	if err == nil || !strings.Contains(err.Error(), "VLAN filtering") {
+		t.Fatalf("init = %v, want the seed's refusal\n%s", err, out)
+	}
+}
+
+func TestInitWithOneInterfaceKeepsTheLinksUnderIt(t *testing.T) {
+	in, gws := cloudLink()
+	in.Name, in.VLAN = "bond0.10", &model.VLAN{Parent: "bond0", ID: 10}
+	gws[0].Interface, gws[0].Name = "bond0.10", "gw_bond0_10_v4"
+	seedWith(t, in, gws, nil)
+	old := singleSeed
+	singleSeed = func(name string) (server.SingleSeed, error) {
+		seed, err := old(name)
+		seed.Supporting = []model.Interface{{Name: "bond0", Enabled: true, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone},
+			Bond: &model.Bond{Members: []string{"eth0"}, Mode: model.BondActiveBackup}}}
+		return seed, err
+	}
+	t.Cleanup(func() { singleSeed = old })
+	dir := t.TempDir()
+	out, err := runInit(t, dir, "--wan", "bond0.10")
+	if err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "bond0.10 stays VLAN 10 on bond0\n") {
+		t.Errorf("init did not say what the link stays:\n%s", out)
+	}
+	if cfg := mustLoad(t, dir); len(cfg.Interfaces) != 2 || cfg.Interfaces[1].Name != "bond0" || cfg.Interfaces[1].Bond == nil {
+		t.Errorf("interfaces = %+v, want bond0 under bond0.10", cfg.Interfaces)
+	}
+}

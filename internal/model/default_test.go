@@ -139,12 +139,12 @@ func TestStarterKeepsAStaticWAN(t *testing.T) {
 		blocks   bool
 		quad9v6  bool
 	}{
-		{"static in both, routed in both", WANSeed{static, []Gateway{gw4, gw6}, RoutedFamilies{true, true}}, AddrStatic, AddrStatic, []string{"192.0.2.1", "2001:db8::1"}, 1492, true, false},
-		{"static IPv4 and SLAAC", WANSeed{slaac, []Gateway{gw4}, RoutedFamilies{true, true}}, AddrStatic, AddrSLAAC, []string{"192.0.2.1"}, 1492, true, false},
-		{"routed in IPv6 only", WANSeed{static, []Gateway{gw6}, RoutedFamilies{IPv6: true}}, AddrDHCP, AddrStatic, []string{"2001:db8::1"}, 1492, true, true},
-		{"behind a private upstream", WANSeed{private, []Gateway{gwPrivate}, RoutedFamilies{IPv4: true}}, AddrStatic, AddrSLAAC, []string{"10.0.0.1"}, 1492, false, false},
-		{"a bridge with no route", WANSeed{static, nil, RoutedFamilies{}}, AddrDHCP, AddrSLAAC, []string{""}, 0, true, false},
-		{"an advertised route and no IPv6 address", WANSeed{unaddressed6, nil, RoutedFamilies{IPv6: true}}, AddrDHCP, AddrSLAAC, []string{""}, 0, true, false},
+		{"static in both, routed in both", WANSeed{Interface: static, Gateways: []Gateway{gw4, gw6}, Routed: RoutedFamilies{true, true}}, AddrStatic, AddrStatic, []string{"192.0.2.1", "2001:db8::1"}, 1492, true, false},
+		{"static IPv4 and SLAAC", WANSeed{Interface: slaac, Gateways: []Gateway{gw4}, Routed: RoutedFamilies{true, true}}, AddrStatic, AddrSLAAC, []string{"192.0.2.1"}, 1492, true, false},
+		{"routed in IPv6 only", WANSeed{Interface: static, Gateways: []Gateway{gw6}, Routed: RoutedFamilies{IPv6: true}}, AddrDHCP, AddrStatic, []string{"2001:db8::1"}, 1492, true, true},
+		{"behind a private upstream", WANSeed{Interface: private, Gateways: []Gateway{gwPrivate}, Routed: RoutedFamilies{IPv4: true}}, AddrStatic, AddrSLAAC, []string{"10.0.0.1"}, 1492, false, false},
+		{"a bridge with no route", WANSeed{Interface: static, Routed: RoutedFamilies{}}, AddrDHCP, AddrSLAAC, []string{""}, 0, true, false},
+		{"an advertised route and no IPv6 address", WANSeed{Interface: unaddressed6, Routed: RoutedFamilies{IPv6: true}}, AddrDHCP, AddrSLAAC, []string{""}, 0, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -194,5 +194,86 @@ func TestStarterIgnoresASeedOfAnotherLink(t *testing.T) {
 	cfg := Starter(StarterOptions{LAN: "eth1", LANAddress: "192.168.1.1/24", WAN: "eth0", WANSeed: &seed})
 	if wan := cfg.Interfaces[1]; wan.IPv4.Mode != AddrDHCP {
 		t.Errorf("wan = %+v, want DHCP", wan)
+	}
+}
+
+// A LAN or WAN that is a VLAN, bridge or bond keeps its shape, and the
+// lower virtual links it is made from come along once each.
+func TestStarterKeepsAVirtualLinksShape(t *testing.T) {
+	t.Parallel()
+	vlan := func(name, parent string, id uint16) Interface {
+		return Interface{Name: name, Enabled: true, IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone}, VLAN: &VLAN{Parent: parent, ID: id}}
+	}
+	bond0 := Interface{Name: "bond0", Enabled: true, IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone}, MTU: 9000,
+		MACAddress: "02:00:5e:00:53:02", Bond: &Bond{Members: []string{"eth2", "eth3"}, Mode: BondLACP, MIIMonitorMS: 100}}
+	br0 := Interface{Name: "br0", Enabled: true, IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+		MACAddress: "02:00:5e:00:53:01", Bridge: &Bridge{Members: []string{"eth1", "eth2"}}}
+	for _, tc := range []struct {
+		name     string
+		opts     StarterOptions
+		want     []string
+		lanShape func(Interface) bool
+		wanShape func(Interface) bool
+	}{
+		{"a WAN VLAN on the LAN", StarterOptions{LAN: "eth0", WAN: "eth0.10",
+			WANSeed: &WANSeed{Interface: vlan("eth0.10", "eth0", 10)}},
+			[]string{"eth0", "eth0.10"}, nil,
+			func(in Interface) bool { return in.VLAN != nil && in.VLAN.Parent == "eth0" }},
+		{"an unaddressed WAN VLAN on a bond", StarterOptions{LAN: "eth1", WAN: "bond0.10",
+			WANSeed: &WANSeed{Interface: vlan("bond0.10", "bond0", 10), Supporting: []Interface{bond0}}},
+			[]string{"eth1", "bond0.10", "bond0"}, nil,
+			func(in Interface) bool {
+				return in.VLAN != nil && in.IPv4.Mode == AddrDHCP && in.IPv6.Mode == AddrSLAAC
+			}},
+		{"a LAN bridge with the WAN a VLAN on it", StarterOptions{LAN: "br0", WAN: "br0.10",
+			LANSeed: &LANSeed{Interface: br0},
+			WANSeed: &WANSeed{Interface: vlan("br0.10", "br0", 10), Supporting: []Interface{br0}}},
+			[]string{"br0", "br0.10"},
+			func(in Interface) bool {
+				return in.Bridge != nil && in.MACAddress == br0.MACAddress && in.Zone == "lan" && in.IPv4.Mode == AddrStatic
+			},
+			func(in Interface) bool { return in.VLAN != nil }},
+		{"a WAN bond keeps its MTU with no route", StarterOptions{LAN: "eth1", WAN: "bond0",
+			WANSeed: &WANSeed{Interface: bond0}},
+			[]string{"eth1", "bond0"}, nil,
+			func(in Interface) bool { return in.Bond != nil && in.MTU == 9000 && in.MACAddress == bond0.MACAddress }},
+		{"seeds of other links", StarterOptions{LAN: "eth1", WAN: "eth0",
+			LANSeed: &LANSeed{Interface: Interface{Name: "eth9"}, Supporting: []Interface{bond0}},
+			WANSeed: &WANSeed{Interface: Interface{Name: "eth8"}, Supporting: []Interface{br0}}},
+			[]string{"eth1", "eth0"},
+			func(in Interface) bool { return in.Kind() == KindPhysical },
+			func(in Interface) bool { return in.Kind() == KindPhysical }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tc.opts.LANAddress = "192.168.1.1/24"
+			cfg := Starter(tc.opts)
+			var names []string
+			for _, in := range cfg.Interfaces {
+				names = append(names, in.Name)
+			}
+			if !slices.Equal(names, tc.want) {
+				t.Fatalf("interfaces = %v, want %v", names, tc.want)
+			}
+			if tc.lanShape != nil && !tc.lanShape(cfg.Interfaces[0]) {
+				t.Errorf("lan = %+v", cfg.Interfaces[0])
+			}
+			if !tc.wanShape(cfg.Interfaces[1]) {
+				t.Errorf("wan = %+v", cfg.Interfaces[1])
+			}
+			if err := cfg.Validate(); err != nil {
+				t.Errorf("validate: %v", err)
+			}
+		})
+	}
+}
+
+// A LAN that is a port of the WAN bridge is refused, not seeded twice.
+func TestStarterRefusesALANInsideTheWAN(t *testing.T) {
+	t.Parallel()
+	br0 := Interface{Name: "br0", Bridge: &Bridge{Members: []string{"eth1", "eth2"}}}
+	cfg := Starter(StarterOptions{LAN: "eth1", LANAddress: "192.168.1.1/24", WAN: "br0", WANSeed: &WANSeed{Interface: br0}})
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), `"eth1" is part of "br0"`) {
+		t.Errorf("a LAN inside the WAN bridge: %v", err)
 	}
 }

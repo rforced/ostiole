@@ -242,3 +242,23 @@ func TestQuad9v6(t *testing.T) {
 		}
 	}
 }
+
+// The one interface stays first, with the lower links it is made from after.
+func TestStarterSingleAddsTheLinksUnderTheInterface(t *testing.T) {
+	t.Parallel()
+	bond0 := Interface{Name: "bond0", Enabled: true, IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone},
+		Bond: &Bond{Members: []string{"eth0", "eth1"}, Mode: BondActiveBackup}}
+	cfg, err := StarterSingle(SingleOptions{
+		Interface:  Interface{Name: "bond0.10", IPv4: IPv4{Mode: AddrDHCP}, IPv6: IPv6{Mode: AddrSLAAC}, VLAN: &VLAN{Parent: "bond0", ID: 10}},
+		Supporting: []Interface{bond0, bond0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Interfaces) != 2 || cfg.Interfaces[0].Name != "bond0.10" || cfg.Interfaces[0].Zone != "wan" || cfg.Interfaces[1].Name != "bond0" {
+		t.Errorf("interfaces = %+v, want bond0.10 in wan, then bond0 once", cfg.Interfaces)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("validate: %v", err)
+	}
+}

@@ -992,6 +992,60 @@ func TestRenderWritesParsedIPs(t *testing.T) {
 	}
 }
 
+// A starter whose LAN or WAN is a VLAN, bridge or bond renders the units
+// networkd makes each of them from.
+func TestRenderAStarterOfVirtualLinks(t *testing.T) {
+	t.Parallel()
+	none := func(in model.Interface) model.Interface {
+		in.Enabled, in.IPv4, in.IPv6 = true, model.IPv4{Mode: model.AddrNone}, model.IPv6{Mode: model.AddrNone}
+		return in
+	}
+	bond0 := none(model.Interface{Name: "bond0", Bond: &model.Bond{Members: []string{"eth2", "eth3"}, Mode: model.BondLACP}})
+	br0 := none(model.Interface{Name: "br0", Bridge: &model.Bridge{Members: []string{"eth1"}}, MACAddress: "02:00:5e:00:53:01"})
+	for _, c := range []struct {
+		name   string
+		opts   model.StarterOptions
+		netdev []string
+		vlanOn map[string]string
+	}{
+		{"a WAN VLAN on the LAN", model.StarterOptions{LAN: "eth0", WAN: "eth0.10",
+			WANSeed: &model.WANSeed{Interface: none(model.Interface{Name: "eth0.10", VLAN: &model.VLAN{Parent: "eth0", ID: 10}})}},
+			[]string{"eth0.10"}, map[string]string{"eth0": "eth0.10"}},
+		{"a WAN VLAN on a bond", model.StarterOptions{LAN: "eth1", WAN: "bond0.10",
+			WANSeed: &model.WANSeed{Interface: none(model.Interface{Name: "bond0.10", VLAN: &model.VLAN{Parent: "bond0", ID: 10}}),
+				Supporting: []model.Interface{bond0}}},
+			[]string{"bond0", "bond0.10"}, map[string]string{"bond0": "bond0.10"}},
+		{"a LAN bridge with the WAN on it", model.StarterOptions{LAN: "br0", WAN: "br0.10",
+			LANSeed: &model.LANSeed{Interface: br0},
+			WANSeed: &model.WANSeed{Interface: none(model.Interface{Name: "br0.10", VLAN: &model.VLAN{Parent: "br0", ID: 10}}),
+				Supporting: []model.Interface{br0}}},
+			[]string{"br0", "br0.10"}, map[string]string{"br0": "br0.10"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			c.opts.LANAddress = "192.168.1.1/24"
+			cfg := model.Starter(c.opts)
+			if err := cfg.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			files, err := (&Networkd{}).Render(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range c.netdev {
+				if _, ok := files["00-ostiole-"+name+".netdev"]; !ok {
+					t.Errorf("no netdev for %s: %v", name, files.Names())
+				}
+			}
+			for parent, vlan := range c.vlanOn {
+				if u := files["00-ostiole-"+parent+".network"]; !strings.Contains(u, "VLAN="+vlan+"\n") {
+					t.Errorf("%s does not carry %s:\n%s", parent, vlan, u)
+				}
+			}
+		})
+	}
+}
+
 // A handover reconfigures only the links that are there: networkctl refuses
 // a name it cannot resolve, and networkd configures the rest as they appear.
 func TestExistingLinksLeavesOutWhatIsNotThere(t *testing.T) {

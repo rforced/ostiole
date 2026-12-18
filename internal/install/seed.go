@@ -385,12 +385,6 @@ func SeedLink(name string, requireAddress bool) (SeededLink, error) {
 	return seedLink(links, v4gw, v6gw, name, requireAddress)
 }
 
-// SeedInterface is SeedLink for a link that must carry a global address.
-func SeedInterface(name string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error) {
-	res, err := SeedLink(name, true)
-	return res.Interface, res.Gateways, res.Routed, err
-}
-
 // SeedLinkShape describes one link's shape alone: what it is stacked on or
 // made of, its hardware address and its MTU, with the lower virtual links
 // networkd needs to make it. Its addresses and routes are not read.

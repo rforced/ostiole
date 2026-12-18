@@ -17,6 +17,7 @@ import (
 	"ostiole/internal/engine"
 	"ostiole/internal/install"
 	"ostiole/internal/model"
+	"ostiole/internal/nft"
 	"ostiole/internal/nft/nfttest"
 	"ostiole/internal/store"
 )
@@ -33,11 +34,23 @@ type seedStub struct {
 	wan      *model.WANSeed
 	wanErr   error
 	wanAsked []string
+	// lan and lanErr answer for the LAN's shape, and lanAsked collects the
+	// asks.
+	lan      *model.LANSeed
+	lanErr   error
+	lanAsked []string
+	// supporting are the lower links the single seed's link is made from.
+	supporting []model.Interface
 }
 
 func (s *seedStub) seedWAN(name string) (*model.WANSeed, error) {
 	s.wanAsked = append(s.wanAsked, name)
 	return s.wan, s.wanErr
+}
+
+func (s *seedStub) seedLAN(name string) (*model.LANSeed, error) {
+	s.lanAsked = append(s.lanAsked, name)
+	return s.lan, s.lanErr
 }
 
 func (s *seedStub) seed(name string) (SingleSeed, error) {
@@ -46,7 +59,7 @@ func (s *seedStub) seed(name string) (SingleSeed, error) {
 		return SingleSeed{}, s.err
 	}
 	in := s.in
-	return SingleSeed{Interface: &in, Gateways: s.gws, Routed: s.routed}, nil
+	return SingleSeed{Interface: &in, Supporting: s.supporting, Gateways: s.gws, Routed: s.routed}, nil
 }
 
 // staticLink is a link as a cloud server has it: a static IPv4 address with
@@ -72,7 +85,7 @@ func starterServer(t *testing.T, stub *seedStub) *httptest.Server {
 		t.Fatal(err)
 	}
 	h, a := build(Deps{Engine: eng, Auth: as})
-	a.seed, a.seedWAN = stub.seed, stub.seedWAN
+	a.seed, a.seedWAN, a.seedLAN = stub.seed, stub.seedWAN, stub.seedLAN
 	srv := httptest.NewServer(h)
 	jar, _ := cookiejar.New(nil)
 	srv.Client().Jar = jar
@@ -275,9 +288,9 @@ func TestSeedSingleNeedsADefaultRoute(t *testing.T) {
 	}
 	// The seed says in which families the link has a default route, from its
 	// one reading of the routes.
-	seeding := func(in *model.Interface, found model.RoutedFamilies) func(string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error) {
-		return func(string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error) {
-			return in, nil, found, nil
+	seeding := func(in *model.Interface, found model.RoutedFamilies) func(string) (install.SeededLink, error) {
+		return func(string) (install.SeededLink, error) {
+			return install.SeededLink{Interface: in, Routed: found}, nil
 		}
 	}
 	v4, v6, both := model.RoutedFamilies{IPv4: true}, model.RoutedFamilies{IPv6: true}, model.RoutedFamilies{IPv4: true, IPv6: true}
@@ -312,9 +325,7 @@ func TestSeedSingleNeedsADefaultRoute(t *testing.T) {
 		}
 	}
 	want := errors.New("no interface named eth9")
-	failing := func(string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error) {
-		return nil, nil, model.RoutedFamilies{}, want
-	}
+	failing := func(string) (install.SeededLink, error) { return install.SeededLink{}, want }
 	if _, err := seedSingle("eth9", failing); !errors.Is(err, want) {
 		t.Errorf("seed error = %v, want it passed on", err)
 	}
@@ -351,20 +362,117 @@ func TestStarterWithALanKeepsAStaticWAN(t *testing.T) {
 	}
 }
 
-// A WAN the seed does not describe starts on DHCP and SLAAC; any other
-// refusal stands.
+// A WAN the seed does not describe, or a plain link with no address, starts
+// on DHCP and SLAAC; a VLAN, bridge or bond keeps its shape even with no
+// address; any other refusal stands.
 func TestSeedWAN(t *testing.T) {
 	t.Parallel()
-	unseeded := func(string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error) {
-		return nil, nil, model.RoutedFamilies{}, fmt.Errorf("reading eth0: %w", &install.UnseededError{Reason: "eth0 carries no global address"})
+	unseeded := func(string) (install.SeededLink, error) {
+		return install.SeededLink{}, fmt.Errorf("reading eth0: %w", &install.UnseededError{Reason: "eth0 is a tun link"})
 	}
 	if got, err := seedWAN("eth0", unseeded); got != nil || err != nil {
 		t.Errorf("an unseeded link = %+v, %v; want nil, nil", got, err)
 	}
-	refused := func(string) (*model.Interface, []model.Gateway, model.RoutedFamilies, error) {
-		return nil, nil, model.RoutedFamilies{}, errors.New("no gateway")
+	none := model.Interface{Name: "eth0", IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone}}
+	plain := func(string) (install.SeededLink, error) { return install.SeededLink{Interface: &none}, nil }
+	if got, err := seedWAN("eth0", plain); got != nil || err != nil {
+		t.Errorf("a plain link with no address = %+v, %v; want nil, nil", got, err)
 	}
+	vlan := none
+	vlan.Name, vlan.VLAN = "bond0.10", &model.VLAN{Parent: "bond0", ID: 10}
+	bond0 := model.Interface{Name: "bond0", Bond: &model.Bond{Members: []string{"eth0"}, Mode: model.BondLACP}}
+	shaped := func(string) (install.SeededLink, error) {
+		return install.SeededLink{Interface: &vlan, Supporting: []model.Interface{bond0}}, nil
+	}
+	if got, err := seedWAN("bond0.10", shaped); err != nil || got == nil || got.Interface.VLAN == nil || len(got.Supporting) != 1 {
+		t.Errorf("a VLAN with no address = %+v, %v; want it seeded with bond0 under it", got, err)
+	}
+	refused := func(string) (install.SeededLink, error) { return install.SeededLink{}, errors.New("no gateway") }
 	if _, err := seedWAN("eth0", refused); err == nil {
 		t.Error("a refusal was dropped")
+	}
+}
+
+// A LAN that is a VLAN, bridge or bond keeps its shape; a plain link, or one
+// the seed does not describe, needs none; a shape the model cannot say stands.
+func TestSeedLAN(t *testing.T) {
+	t.Parallel()
+	br0 := &model.Interface{Name: "br0", Bridge: &model.Bridge{Members: []string{"eth1"}}}
+	for _, c := range []struct {
+		name string
+		in   *model.Interface
+		err  error
+		want bool
+		bad  bool
+	}{
+		{"a bridge", br0, nil, true, false},
+		{"a plain link", &model.Interface{Name: "eth1", MTU: 9000}, nil, false, false},
+		{"a link the seed skips", nil, &install.UnseededError{Reason: "docker0 is a bridge with no host ports"}, false, false},
+		{"a shape it cannot say", nil, errors.New("br0 has VLAN filtering on"), false, true},
+	} {
+		got, err := seedLAN("x", func(string) (*model.Interface, []model.Interface, error) { return c.in, nil, c.err })
+		if (got != nil) != c.want || (err != nil) != c.bad {
+			t.Errorf("%s: %+v, %v", c.name, got, err)
+		}
+	}
+}
+
+// A LAN or WAN that is a VLAN, bridge or bond is built as one, with the lower
+// links under it, and a LAN whose shape the seed refuses is a bad request.
+func TestStarterWithALanKeepsVirtualLinks(t *testing.T) {
+	t.Parallel()
+	none := func(in model.Interface) model.Interface {
+		in.Enabled, in.IPv4, in.IPv6 = true, model.IPv4{Mode: model.AddrNone}, model.IPv6{Mode: model.AddrNone}
+		return in
+	}
+	br0 := none(model.Interface{Name: "br0", Bridge: &model.Bridge{Members: []string{"eth1"}}, MACAddress: "02:00:5e:00:53:01"})
+	bond0 := none(model.Interface{Name: "bond0", Bond: &model.Bond{Members: []string{"eth2"}, Mode: model.BondActiveBackup}})
+	stub := &seedStub{
+		lan: &model.LANSeed{Interface: br0},
+		wan: &model.WANSeed{Interface: none(model.Interface{Name: "bond0.10", VLAN: &model.VLAN{Parent: "bond0", ID: 10}}),
+			Supporting: []model.Interface{bond0}},
+	}
+	cfg := starterConfig(t, starterServer(t, stub), starterRequest{LAN: "br0", LANAddress: "192.168.1.1/24", WAN: "bond0.10", Services: true})
+	if !slices.Equal(stub.lanAsked, []string{"br0"}) {
+		t.Errorf("the LAN seed was asked about %v, want br0", stub.lanAsked)
+	}
+	var names []string
+	for _, in := range cfg.Interfaces {
+		names = append(names, in.Name)
+	}
+	if !slices.Equal(names, []string{"br0", "bond0.10", "bond0"}) {
+		t.Fatalf("interfaces = %v", names)
+	}
+	if lan := cfg.Interfaces[0]; lan.Bridge == nil || lan.MACAddress != br0.MACAddress || lan.IPv4.Address != "192.168.1.1/24" {
+		t.Errorf("lan = %+v, want the bridge with the LAN address", lan)
+	}
+	if wan := cfg.Interfaces[1]; wan.VLAN == nil || wan.IPv4.Mode != model.AddrDHCP || wan.Zone != "wan" {
+		t.Errorf("wan = %+v, want the VLAN on DHCP", wan)
+	}
+	if _, err := nft.Render(&cfg); err != nil {
+		t.Errorf("the ruleset of a starter with a link under its WAN: %v", err)
+	}
+
+	refused := &seedStub{lanErr: errors.New("br0 has VLAN filtering on")}
+	resp, raw := do(t, starterServer(t, refused), http.MethodPost, "/api/v1/config/starter", starterRequest{LAN: "br0", LANAddress: "192.168.1.1/24"})
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "VLAN filtering") {
+		t.Errorf("a LAN the seed cannot keep: %d %s, want 400 naming it", resp.StatusCode, raw)
+	}
+}
+
+// A single interface made of lower virtual links brings them along.
+func TestStarterSingleKeepsTheLinksUnderTheInterface(t *testing.T) {
+	t.Parallel()
+	stub := staticLink()
+	stub.in.Name, stub.in.VLAN = "bond0.10", &model.VLAN{Parent: "bond0", ID: 10}
+	stub.gws[0].Interface, stub.gws[0].Name = "bond0.10", "gw_bond0_10_v4"
+	stub.supporting = []model.Interface{{Name: "bond0", Enabled: true, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone},
+		Bond: &model.Bond{Members: []string{"eth0"}, Mode: model.BondActiveBackup}}}
+	cfg := starterConfig(t, starterServer(t, stub), starterRequest{WAN: "bond0.10", ManagementFromWAN: true})
+	if len(cfg.Interfaces) != 2 || cfg.Interfaces[0].Name != "bond0.10" || cfg.Interfaces[1].Name != "bond0" || cfg.Interfaces[1].Zone != "" {
+		t.Errorf("interfaces = %+v, want bond0.10 then bond0 with no zone", cfg.Interfaces)
+	}
+	if _, err := nft.Render(&cfg); err != nil {
+		t.Errorf("render: %v", err)
 	}
 }

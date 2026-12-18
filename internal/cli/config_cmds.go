@@ -93,6 +93,9 @@ var singleSeed = server.SeedSingleLink
 // wanSeed reads the WAN of a configuration with a LAN. Tests replace it.
 var wanSeed = server.SeedWANLink
 
+// lanSeed reads the shape of the LAN of a configuration. Tests replace it.
+var lanSeed = server.SeedLANLink
+
 // hostSSHD reads the router's sshd configuration. Tests replace it.
 var hostSSHD = sshd.System{}
 
@@ -424,7 +427,8 @@ func newInitCmd(g *globals) *cobra.Command {
 		Long: `Writes a starter configuration with a lan zone (anti-lockout, allow all)
 and an external wan zone with automatic outbound NAT. The WAN keeps a static
 address it has a default route through now, with its gateway; otherwise it
-takes its addresses by DHCP and SLAAC. On a confirmed router a
+takes its addresses by DHCP and SLAAC. A LAN or WAN that is a VLAN, bridge or
+bond stays one, with the links it is made of. On a confirmed router a
 reboot keeps the last confirmed configuration until you run "ostiole apply";
 before the first apply the rendered ruleset is saved as the boot ruleset.
 
@@ -496,6 +500,9 @@ session comes from (tmux, screen, mosh, run0), unless --allow-lockout is given.`
 					return err
 				}
 			} else {
+				if opts.LANSeed, err = lanSeed(opts.LAN); err != nil {
+					return err
+				}
 				if opts.WAN != "" {
 					if opts.WANSeed, err = wanSeed(opts.WAN); err != nil {
 						return err
@@ -537,11 +544,13 @@ session comes from (tmux, screen, mosh, run0), unless --allow-lockout is given.`
 						opts.SSHPort, joinPorts(closedSSHPorts))
 				}
 			}
-			switch {
-			case single:
+			if single {
 				fmt.Fprint(cmd.OutOrStdout(), singleKept(cfg, len(dnsServers) > 0))
-			case opts.WAN != "":
-				fmt.Fprint(cmd.OutOrStdout(), wanKept(cfg, opts.WAN))
+			} else {
+				fmt.Fprint(cmd.OutOrStdout(), lanKept(cfg, opts.LAN))
+				if opts.WAN != "" {
+					fmt.Fprint(cmd.OutOrStdout(), wanKept(cfg, opts.WAN))
+				}
 			}
 			fmt.Fprint(cmd.OutOrStdout(), "next: ostiole check && ostiole apply\n")
 			return nil
@@ -629,6 +638,7 @@ func initSingleConfig(o model.StarterOptions, dnsServers, sources []string) (*mo
 	cfg, err := model.StarterSingle(model.SingleOptions{
 		Hostname:          o.Hostname,
 		Interface:         *seed.Interface,
+		Supporting:        seed.Supporting,
 		Gateways:          seed.Gateways,
 		Routed:            &seed.Routed,
 		WebPort:           o.WebPort,
@@ -662,18 +672,47 @@ func singleKept(cfg *model.Config, dnsGiven bool) string {
 		dns = "Quad9 (" + dns + ")"
 	}
 	m := cfg.System.Management
-	return addressingKept(cfg, in) + fmt.Sprintf(`the web UI (port %d) and SSH (port %d) answer on %s %s
+	return shapeKept(in) + addressingKept(cfg, in) + fmt.Sprintf(`the web UI (port %d) and SSH (port %d) answer on %s %s
 the router's own lookups go to %s, unencrypted
 `, m.WebPort, m.SSHPort, in.Name, from, dns)
 }
 
-// wanKept says how a configuration with a LAN addresses its WAN, once a static
-// address is kept on it.
+// wanKept says what a configuration with a LAN keeps of its WAN: its shape,
+// and its addressing once a static address is kept on it.
 func wanKept(cfg *model.Config, wan string) string {
 	for _, in := range cfg.Interfaces {
-		if in.Name == wan && (in.IPv4.Mode == model.AddrStatic || in.IPv6.Mode == model.AddrStatic) {
-			return addressingKept(cfg, in)
+		if in.Name != wan {
+			continue
 		}
+		kept := shapeKept(in)
+		if in.IPv4.Mode == model.AddrStatic || in.IPv6.Mode == model.AddrStatic {
+			kept += addressingKept(cfg, in)
+		}
+		return kept
+	}
+	return ""
+}
+
+// lanKept says what a configuration keeps of its LAN's shape.
+func lanKept(cfg *model.Config, lan string) string {
+	for _, in := range cfg.Interfaces {
+		if in.Name == lan {
+			return shapeKept(in)
+		}
+	}
+	return ""
+}
+
+// shapeKept says what a VLAN, bridge or bond is kept as, and is empty for
+// any other interface.
+func shapeKept(in model.Interface) string {
+	switch {
+	case in.VLAN != nil:
+		return fmt.Sprintf("%s stays VLAN %d on %s\n", in.Name, in.VLAN.ID, in.VLAN.Parent)
+	case in.Bridge != nil:
+		return fmt.Sprintf("%s stays a bridge of %s\n", in.Name, strings.Join(in.Bridge.Members, ", "))
+	case in.Bond != nil:
+		return fmt.Sprintf("%s stays a bond of %s in mode %s\n", in.Name, strings.Join(in.Bond.Members, ", "), in.Bond.Mode)
 	}
 	return ""
 }
