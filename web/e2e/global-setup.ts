@@ -4,6 +4,7 @@ import { join } from 'node:path'
 
 import { request } from '@playwright/test'
 
+import { seedCandidates } from '../src/lib/seedLinks'
 import type { LiveLink } from '../src/lib/types.gen'
 
 import { PASSWORD, setupCode } from './helpers'
@@ -12,9 +13,10 @@ import { startServer } from './server'
 /**
  * Makes the router every file but 01-first-run.spec.ts starts from, with
  * the requests the wizard makes there: an admin, then edge with the first
- * wired link as LAN and the second as WAN. The fixtures copy its directory
- * for each file; it goes when the run ends. The WAN's gateway answers at
- * a made-up next hop, through the probes file serve.sh hands the server.
+ * link the wizard offers as LAN and the second as WAN. The fixtures copy
+ * its directory for each file; it goes when the run ends. The WAN's gateway
+ * answers at a made-up next hop, through the probes file serve.sh hands the
+ * server.
  */
 export default async function globalSetup() {
   const dir = mkdtempSync(join(tmpdir(), 'ostiole-e2e-seed-'))
@@ -51,8 +53,7 @@ async function configure(baseURL: string, dir: string) {
   }
   await call('POST', '/setup', { username: 'admin', password: PASSWORD, code: setupCode(dir) })
   const links = (await call('GET', '/interfaces/live')) as LiveLink[]
-  const wired = links.filter((l) => l.kind !== 'loopback' && !l.wireless)
-  const [lan, wan] = wired
+  const [lan, wan] = seedCandidates(links)
   if (!lan || !wan) throw new Error('the wizard needs two wired links, a LAN and a WAN')
   const config = await call('POST', '/config/starter', {
     hostname: 'edge',

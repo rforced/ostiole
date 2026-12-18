@@ -245,6 +245,68 @@ describe('WizardView router', () => {
     await preview(w)
     expect(w.text()).toContain('stay open from the LAN.')
   })
+
+  it('offers a VLAN, bridge or bond by its shape, and not a bridge of containers', async () => {
+    const w = await page([
+      eth0,
+      fixture<LiveLink>({ name: 'eth3', kind: 'ethernet', master: 'bond0', addresses: [] }),
+      fixture<LiveLink>({
+        name: 'bond0',
+        kind: 'bond',
+        bondMode: '802.3ad',
+        carrier: true,
+        addresses: [],
+      }),
+      fixture<LiveLink>({
+        name: 'bond0.10',
+        kind: 'vlan',
+        parent: 'bond0',
+        vlanId: 10,
+        carrier: true,
+        addresses: ['203.0.113.2/24'],
+      }),
+      fixture<LiveLink>({
+        name: 'docker0',
+        kind: 'bridge',
+        carrier: false,
+        addresses: ['198.51.100.1/24'],
+      }),
+    ])
+    const options = w.findAll('#lan option').map((o) => o.text())
+    expect(options).toContain('bond0 (802.3ad bond of eth3, up, no address)')
+    expect(options).toContain('bond0.10 (VLAN 10 on bond0, up, 203.0.113.2/24)')
+    expect(options.some((o) => o.startsWith('docker0'))).toBe(false)
+  })
+
+  it('shows the shape of each interface and what a supporting link is under', async () => {
+    const reply = routerReply(false)
+    const none = { enabled: true, ipv4: { mode: 'none' }, ipv6: { mode: 'none' } } as const
+    reply.interfaces = [
+      {
+        name: 'eth0',
+        zone: 'lan',
+        enabled: true,
+        ipv4: { mode: 'static', address: '192.168.1.1/24' },
+        ipv6: { mode: 'none' },
+      },
+      {
+        name: 'bond0.10',
+        zone: 'wan',
+        enabled: true,
+        ipv4: { mode: 'dhcp' },
+        ipv6: { mode: 'slaac' },
+        vlan: { parent: 'bond0', id: 10 },
+      },
+      { name: 'bond0', ...none, bond: { members: ['eth2', 'eth3'], mode: '802.3ad' } },
+    ]
+    vi.mocked(api.config.starter).mockResolvedValue(reply)
+    const w = await page([eth0, eth2])
+    await preview(w)
+    const items = w.findAll('li').map((li) => li.text().replace(/\s+/g, ' '))
+    expect(items).toContain('eth0 in lan: IPv4 static 192.168.1.1/24, IPv6 none')
+    expect(items).toContain('bond0.10 (VLAN 10 on bond0) in wan: IPv4 dhcp, IPv6 slaac')
+    expect(items).toContain('bond0 (802.3ad bond of eth2, eth3): under bond0.10')
+  })
 })
 
 describe('WizardView single interface', () => {

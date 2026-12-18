@@ -15,6 +15,7 @@ import type { ApiIssue } from '@/lib/api'
 import { applyWithConfirm } from '@/lib/apply'
 import type { ApplyOutcome } from '@/lib/apply'
 import { errorMessage } from '@/lib/async'
+import { interfaceShape, linkShape, seedCandidates } from '@/lib/seedLinks'
 import type { Config, HostReport, Interface, LiveLink, TailscaleStatus } from '@/lib/types.gen'
 import { VIA_TAILNET_NOTICE } from '@/lib/tailscaleStatus'
 import { useAuthStore } from '@/stores/auth'
@@ -51,14 +52,7 @@ const busy = ref('')
 /** Set once the apply is confirmed, while the status is re-read. */
 const finishing = ref(false)
 
-// What the router's own seed leaves out (internal/install/seed.go): a daemon or a bridge owns these.
-const SKIPPED_KINDS = new Set(['loopback', 'wireguard', 'ppp', 'tun'])
-const TAILSCALE_DEVICE = 'tailscale0'
-const candidates = computed(() =>
-  links.value.filter(
-    (l) => !SKIPPED_KINDS.has(l.kind) && l.name !== TAILSCALE_DEVICE && !l.master && !l.wireless,
-  ),
-)
+const candidates = computed(() => seedCandidates(links.value))
 const single = computed(() => mode.value === 'single')
 const canPreview = computed(() =>
   single.value
@@ -123,8 +117,21 @@ watch(
 )
 
 function describe(l: LiveLink) {
+  const shape = linkShape(l, links.value)
   const addrs = l.addresses?.length ? l.addresses.join(', ') : 'no address'
-  return `${l.name} (${l.carrier ? 'up' : 'down'}${l.mac ? ', ' + l.mac : ''}, ${addrs})`
+  return `${l.name} (${shape ? shape + ', ' : ''}${l.carrier ? 'up' : 'down'}${l.mac ? ', ' + l.mac : ''}, ${addrs})`
+}
+
+/** The preview's interfaces built on one with no zone: the VLANs on it, the bridge or bond it is a port of. */
+function above(i: Interface) {
+  return (preview.value?.interfaces ?? [])
+    .filter(
+      (o) =>
+        o.vlan?.parent === i.name ||
+        o.bridge?.members?.includes(i.name) ||
+        o.bond?.members?.includes(i.name),
+    )
+    .map((o) => o.name)
 }
 
 const words = (text: string) => text.split(/[\s,]+/).filter(Boolean)
@@ -426,8 +433,12 @@ const openFrom = computed(() => {
           ><span v-if="config.antiLockoutOn(z)">, anti-lockout on</span>
         </li>
         <li v-for="i in preview.interfaces" :key="i.name">
-          <span class="font-mono">{{ i.name }}</span> in <span class="font-mono">{{ i.zone }}</span
-          >: {{ addressing(i) }}
+          <span class="font-mono">{{ i.name }}</span
+          ><template v-if="interfaceShape(i)"> ({{ interfaceShape(i) }})</template
+          ><template v-if="i.zone">
+            in <span class="font-mono">{{ i.zone }}</span
+            >: {{ addressing(i) }}</template
+          ><template v-else>: under {{ above(i).join(', ') || 'no other interface' }}</template>
         </li>
         <li v-for="r in preview.rules" :key="r.id">
           Rule <span class="font-mono">{{ r.id }}</span
