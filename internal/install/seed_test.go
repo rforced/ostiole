@@ -1,7 +1,9 @@
 package install
 
 import (
+	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -204,7 +206,7 @@ func TestSeedInterfacePicksTheAddressThatRoutes(t *testing.T) {
 
 func TestSeedInterfaceRefusesALinkItCannotSeed(t *testing.T) {
 	t.Parallel()
-	if _, _, _, err := SeedInterface("ostiole-no-such-link"); err == nil {
+	if _, err := SeedLink("ostiole-no-such-link", true); err == nil {
 		t.Error("an interface that does not exist was seeded")
 	}
 }
@@ -233,22 +235,22 @@ func TestSeedInterfaceRefusesTheLinksSeedNetworkSkips(t *testing.T) {
 		{"tailscale0", "tailscale0 is a tun link, which keeps its own addresses"},
 		{"eth1", "eth1 is a port of br0, which carries the addresses"},
 	} {
-		in, gws, routed, err := seedLink(links, gw4, nil, c.name)
-		if err == nil || err.Error() != c.want || in != nil || gws != nil || routed != (model.RoutedFamilies{}) {
-			t.Errorf("%s: seeded %+v %+v %+v, err = %v, want %q", c.name, in, gws, routed, err, c.want)
+		res, err := seedLink(links, gw4, nil, c.name, true)
+		if err == nil || err.Error() != c.want || res.Interface != nil || res.Gateways != nil || res.Routed != (model.RoutedFamilies{}) {
+			t.Errorf("%s: seeded %+v, err = %v, want %q", c.name, res, err, c.want)
 		}
 	}
-	in, gws, routed, err := seedLink(links, gw4, nil, "eth0")
-	if err != nil || in == nil || in.Name != "eth0" || len(gws) != 1 || routed != (model.RoutedFamilies{IPv4: true}) {
-		t.Errorf("eth0: %+v %+v %+v %v, want it seeded with its gateway and an IPv4 route", in, gws, routed, err)
+	res, err := seedLink(links, gw4, nil, "eth0", true)
+	if in := res.Interface; err != nil || in == nil || in.Name != "eth0" || len(res.Gateways) != 1 || res.Routed != (model.RoutedFamilies{IPv4: true}) {
+		t.Errorf("eth0: %+v %v, want it seeded with its gateway and an IPv4 route", res, err)
 	}
-	// What SeedNetwork skips and SeedInterface refuses is one rule.
+	// What SeedNetwork skips and SeedLink refuses is one rule.
 	for _, l := range links[:5] {
-		if seedSkipped(l) == "" {
+		if seedSkipped(l, linksByName(links), links) == "" {
 			t.Errorf("%s is not skipped", l.Name)
 		}
 	}
-	if _, _, _, err := seedLink(links, gw4, nil, "eth9"); err == nil || err.Error() != "no interface named eth9" {
+	if _, err := seedLink(links, gw4, nil, "eth9", true); err == nil || err.Error() != "no interface named eth9" {
 		t.Errorf("a link that does not exist: %v", err)
 	}
 }
@@ -277,9 +279,9 @@ func TestSeedLinkSaysWhichFamiliesAreRouted(t *testing.T) {
 		{"a route on another link", other, nil, model.RoutedFamilies{}},
 		{"none", nil, nil, model.RoutedFamilies{}},
 	} {
-		in, _, routed, err := seedLink(links, c.v4, c.v6, "eth0")
-		if err != nil || in == nil || routed != c.want {
-			t.Errorf("%s: %+v %+v %v, want routed %+v", c.name, in, routed, err, c.want)
+		res, err := seedLink(links, c.v4, c.v6, "eth0", true)
+		if err != nil || res.Interface == nil || res.Routed != c.want {
+			t.Errorf("%s: %+v %v, want routed %+v", c.name, res, err, c.want)
 		}
 	}
 }
@@ -296,12 +298,12 @@ func TestSeedLinkCountsADefaultRouteWithNoGateway(t *testing.T) {
 		DynamicAddresses: []string{"203.0.113.10/24", "2001:db8::10/64"},
 	}}
 	onLink := map[string]netip.Addr{"eth0": {}}
-	in, gws, routed, err := seedLink(links, onLink, onLink, "eth0")
-	if err != nil || in == nil || routed != (model.RoutedFamilies{IPv4: true, IPv6: true}) {
-		t.Fatalf("%+v %+v %v, want it seeded and routed in both families", in, routed, err)
+	res, err := seedLink(links, onLink, onLink, "eth0", true)
+	if err != nil || res.Interface == nil || res.Routed != (model.RoutedFamilies{IPv4: true, IPv6: true}) {
+		t.Fatalf("%+v %v, want it seeded and routed in both families", res, err)
 	}
-	if len(gws) != 0 {
-		t.Errorf("gateways = %+v, want none", gws)
+	if len(res.Gateways) != 0 {
+		t.Errorf("gateways = %+v, want none", res.Gateways)
 	}
 }
 
@@ -331,7 +333,7 @@ func TestSeedRefusesAStaticAddressWithADefaultRouteThatNamesNoGateway(t *testing
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			links := []network.Link{c.link}
-			_, _, _, errLink := seedLink(links, c.v4, c.v6, "eth0")
+			_, errLink := seedLink(links, c.v4, c.v6, "eth0", true)
 			cfg, errConfig := seedConfig(links, c.v4, c.v6)
 			if c.want == "" {
 				if errLink != nil || errConfig != nil {
@@ -441,5 +443,369 @@ func TestSeedInterfaceCountsAgreeingSuffixesAsOne(t *testing.T) {
 				t.Errorf("token = %+v, want %q", in, c.want)
 			}
 		})
+	}
+}
+
+// shapeWorld is a router with a VLAN, a bridge and a bond, and the bridges a
+// container runtime and a hypervisor leave behind.
+func shapeWorld() []network.Link {
+	return []network.Link{
+		{Name: "eth0", Kind: "ethernet", MTU: 1500},
+		{Name: "eth0.10", Kind: "vlan", MTU: 1500, Parent: "eth0", VLANID: 10, VLANProtocol: "802.1q",
+			Addresses: []string{"192.0.2.2/24"}},
+		{Name: "br0", Kind: "bridge", MTU: 1500, MAC: "02:00:5e:00:53:01", Addresses: []string{"198.51.100.1/24"}},
+		{Name: "eth1", Kind: "ethernet", MTU: 1500, Master: "br0"},
+		{Name: "eth2", Kind: "ethernet", MTU: 1500, Master: "br0", Up: false},
+		{Name: "vnet0", Kind: "tun", MTU: 1500, Master: "br0"},
+		{Name: "ap0", Kind: "ethernet", MTU: 1500, Master: "br0", Wireless: true},
+		{Name: "bond0", Kind: "bond", MTU: 9000, MAC: "02:00:5e:00:53:02", BondMode: "802.3ad", BondMIIMonitorMS: 100},
+		{Name: "eth3", Kind: "ethernet", MTU: 9000, Master: "bond0"},
+		{Name: "eth4", Kind: "ethernet", MTU: 9000, Master: "bond0"},
+		{Name: "bond0.20", Kind: "vlan", MTU: 1500, Parent: "bond0", VLANID: 20, VLANProtocol: "802.1q",
+			Addresses: []string{"203.0.113.2/24"}},
+		{Name: "docker0", Kind: "bridge", MTU: 1500, Addresses: []string{"2001:db8:d0c::1/64"}},
+		{Name: "veth1", Kind: "veth", MTU: 1500, Master: "docker0"},
+		{Name: "docker0.5", Kind: "vlan", MTU: 1500, Parent: "docker0", VLANID: 5, Addresses: []string{"2001:db8:d0c:5::1/64"}},
+		{Name: "virbr0", Kind: "bridge", MTU: 1500, Addresses: []string{"2001:db8:f00::1/64"}},
+		{Name: "veth9", Kind: "veth", MTU: 1500, Addresses: []string{"2001:db8:e7::2/64"}},
+	}
+}
+
+// A VLAN, bridge or bond is seeded with what networkd needs to make it again
+// after a reboot, a lower virtual link it is made from comes along unaddressed,
+// and the bridges a runtime owns are left to it.
+func TestSeedNetworkKeepsAVirtualLinksShape(t *testing.T) {
+	t.Parallel()
+	gw4 := map[string]netip.Addr{"bond0.20": netip.MustParseAddr("203.0.113.1")}
+	cfg, err := seedConfig(shapeWorld(), gw4, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	byName := map[string]model.Interface{}
+	for _, in := range cfg.Interfaces {
+		names = append(names, in.Name)
+		byName[in.Name] = in
+	}
+	if want := []string{"eth0.10", "br0", "bond0.20", "veth9", "bond0"}; !slices.Equal(names, want) {
+		t.Fatalf("interfaces = %v, want %v", names, want)
+	}
+	if v := byName["eth0.10"].VLAN; v == nil || *v != (model.VLAN{Parent: "eth0", ID: 10}) {
+		t.Errorf("eth0.10 VLAN = %+v", v)
+	}
+	br := byName["br0"]
+	if br.Bridge == nil || !slices.Equal(br.Bridge.Members, []string{"eth1", "eth2"}) || br.MACAddress != "02:00:5e:00:53:01" {
+		t.Errorf("br0 = %+v %+v, want eth1 and eth2 as ports and its address pinned", br, br.Bridge)
+	}
+	bond := byName["bond0"]
+	if b := bond.Bond; b == nil || !slices.Equal(b.Members, []string{"eth3", "eth4"}) || b.Mode != model.BondLACP || b.MIIMonitorMS != 100 {
+		t.Errorf("bond0 = %+v", bond.Bond)
+	}
+	if bond.MACAddress != "02:00:5e:00:53:02" || bond.MTU != 9000 || bond.Description != "" || bond.Zone != "" ||
+		bond.IPv4.Mode != model.AddrNone || bond.IPv6.Mode != model.AddrNone {
+		t.Errorf("bond0 = %+v, want it unaddressed with its MAC and MTU", bond)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("the seed does not validate: %v", err)
+	}
+	files, err := network.NewNetworkd().Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, unit := range []string{"eth0.10.netdev", "br0.netdev", "bond0.netdev", "bond0.20.netdev", "eth0.network", "eth3.network"} {
+		if _, ok := files["00-ostiole-"+unit]; !ok {
+			t.Errorf("no %s: %v", unit, files.Names())
+		}
+	}
+	if u := files["00-ostiole-bond0.network"]; !strings.Contains(u, "VLAN=bond0.20") {
+		t.Errorf("bond0 does not carry its VLAN:\n%s", u)
+	}
+	if u := files["00-ostiole-eth0.network"]; !strings.Contains(u, "VLAN=eth0.10") {
+		t.Errorf("eth0 does not carry its VLAN:\n%s", u)
+	}
+	for _, skipped := range []string{"docker0", "docker0.5", "virbr0", "vnet0", "ap0"} {
+		for name := range files {
+			if strings.Contains(name, "-"+skipped+".") {
+				t.Errorf("%s has a unit: %s", skipped, name)
+			}
+		}
+	}
+}
+
+func TestSeedStacksVirtualLinks(t *testing.T) {
+	t.Parallel()
+	addr := []string{"192.0.2.2/24"}
+	for _, c := range []struct {
+		name  string
+		links []network.Link
+		root  string
+		want  []string
+	}{
+		{"a VLAN on a bridge", []network.Link{
+			{Name: "eth0", Kind: "ethernet", Master: "br0"},
+			{Name: "br0", Kind: "bridge"},
+			{Name: "br0.30", Kind: "vlan", Parent: "br0", VLANID: 30, Addresses: addr},
+		}, "br0.30", []string{"br0"}},
+		{"a VLAN on a VLAN", []network.Link{
+			{Name: "eth0", Kind: "ethernet"},
+			{Name: "eth0.100", Kind: "vlan", Parent: "eth0", VLANID: 100},
+			{Name: "eth0.100.200", Kind: "vlan", Parent: "eth0.100", VLANID: 200, VLANProtocol: "802.1q", Addresses: addr},
+		}, "eth0.100.200", []string{"eth0.100"}},
+		{"a bond and a VLAN in a bridge", []network.Link{
+			{Name: "eth0", Kind: "ethernet"},
+			{Name: "eth0.20", Kind: "vlan", Parent: "eth0", VLANID: 20, Master: "br0"},
+			{Name: "eth1", Kind: "ethernet", Master: "bond0"},
+			{Name: "bond0", Kind: "bond", BondMode: "active-backup", Master: "br0"},
+			{Name: "br0", Kind: "bridge", Addresses: addr},
+		}, "br0", []string{"eth0.20", "bond0"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			res, err := seedLink(c.links, nil, nil, c.root, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, in := range res.Supporting {
+				got = append(got, in.Name)
+				if in.Description != "" || in.IPv4.Mode != model.AddrNone || in.IPv6.Mode != model.AddrNone {
+					t.Errorf("%s = %+v, want it unaddressed with no description", in.Name, in)
+				}
+			}
+			if !slices.Equal(got, c.want) {
+				t.Errorf("supporting = %v, want %v", got, c.want)
+			}
+			cfg, err := seedConfig(c.links, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("the seed does not validate: %v", err)
+			}
+			files, err := network.NewNetworkd().Render(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range append(c.want, c.root) {
+				if _, ok := files["00-ostiole-"+name+".netdev"]; !ok {
+					t.Errorf("no netdev for %s: %v", name, files.Names())
+				}
+			}
+		})
+	}
+}
+
+// A lower link that carries addresses of its own is seeded once, as itself.
+func TestSeedNetworkDescribesAnAddressedParentOnce(t *testing.T) {
+	t.Parallel()
+	links := []network.Link{
+		{Name: "eth0", Kind: "ethernet", Master: "bond0"},
+		{Name: "bond0", Kind: "bond", BondMode: "balance-rr", Addresses: []string{"192.0.2.2/24"}},
+		{Name: "bond0.10", Kind: "vlan", Parent: "bond0", VLANID: 10, Addresses: []string{"198.51.100.2/24"}},
+	}
+	cfg, err := seedConfig(links, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Interfaces) != 2 || cfg.Interfaces[0].Bond == nil || cfg.Interfaces[0].Bond.Mode != model.BondRoundRobin ||
+		cfg.Interfaces[0].IPv4.Mode != model.AddrStatic {
+		t.Errorf("interfaces = %+v, want bond0 once, addressed, in balance-rr", cfg.Interfaces)
+	}
+}
+
+// A shape the model cannot say would come back as something else after a
+// reboot, so the seed refuses it by name rather than lose the uplink.
+func TestSeedRefusesAShapeItCannotKeep(t *testing.T) {
+	t.Parallel()
+	addr := []string{"192.0.2.2/24"}
+	eth := func(name, master string) network.Link {
+		return network.Link{Name: name, Kind: "ethernet", Master: master}
+	}
+	for _, c := range []struct {
+		name  string
+		links []network.Link
+		want  string
+	}{
+		{"a bond mode it could not read", []network.Link{
+			eth("eth0", "bond0"), {Name: "bond0", Kind: "bond", Addresses: addr}},
+			"bond0: its bond mode could not be read"},
+		{"a bond mode it has no name for", []network.Link{
+			eth("eth0", "bond0"), {Name: "bond0", Kind: "bond", BondMode: "unknown(99)", Addresses: addr}},
+			"bond0 has bond mode unknown(99)"},
+		{"a monitor interval out of range", []network.Link{
+			eth("eth0", "bond0"), {Name: "bond0", Kind: "bond", BondMode: "802.3ad", BondMIIMonitorMS: 20000, Addresses: addr}},
+			"outside 0 to 10000"},
+		{"a bond with no ports", []network.Link{
+			{Name: "bond0", Kind: "bond", BondMode: "802.3ad", Addresses: addr}},
+			"bond0 is a bond with no ports"},
+		{"an 802.1ad VLAN", []network.Link{
+			eth("eth0", ""), {Name: "bond0", Kind: "vlan", Parent: "eth0", VLANID: 7, VLANProtocol: "802.1ad", Addresses: addr}},
+			"802.1ad"},
+		{"a bridge filtering by VLAN", []network.Link{
+			eth("eth0", "bond0"), {Name: "bond0", Kind: "bridge", BridgeVLANFiltering: true, Addresses: addr}},
+			"VLAN filtering"},
+		{"a VLAN on a bridge port", []network.Link{
+			eth("eth0", "br9"), {Name: "br9", Kind: "bridge"},
+			{Name: "bond0", Kind: "vlan", Parent: "eth0", VLANID: 7, Addresses: addr}},
+			"a port of br9, which networkd cannot give a VLAN"},
+		{"an ovpn device in a bridge", []network.Link{
+			eth("eth0", "bond0"), {Name: "ovpn0", Kind: "ovpn", Master: "bond0"}, {Name: "bond0", Kind: "bridge", Addresses: addr}},
+			"is a link of kind ovpn"},
+		{"a bridge in a bridge", []network.Link{
+			eth("eth0", "br9"), {Name: "br9", Kind: "bridge", Master: "bond0"}, {Name: "bond0", Kind: "bridge", Addresses: addr}},
+			"is a link of kind bridge"},
+		{"a bond in a bond", []network.Link{
+			eth("eth0", "bond9"), {Name: "bond9", Kind: "bond", BondMode: "802.3ad", Master: "bond0"},
+			{Name: "bond0", Kind: "bond", BondMode: "802.3ad", Addresses: addr}},
+			"is a link of kind bond"},
+		{"a radio in a bond", []network.Link{
+			{Name: "ap0", Kind: "ethernet", Wireless: true, Master: "bond0"},
+			{Name: "bond0", Kind: "bond", BondMode: "active-backup", Addresses: addr}},
+			"a wireless link cannot be one"},
+		{"a bridge port on a VM's tap", []network.Link{
+			eth("eth0", "bond0"), {Name: "tap0", Kind: "tun"},
+			{Name: "tap0.10", Kind: "vlan", Parent: "tap0", VLANID: 10, Master: "bond0"},
+			{Name: "bond0", Kind: "bridge", Addresses: addr}},
+			"tap0.10 is a VLAN on tap0, a tun link"},
+		{"a VLAN on a team", []network.Link{
+			{Name: "team0", Kind: "team"},
+			{Name: "bond0", Kind: "vlan", Parent: "team0", VLANID: 10, Addresses: addr}},
+			"team0, a team link, which Ostiole cannot make again"},
+		{"a macvlan in a bridge", []network.Link{
+			eth("eth0", "bond0"), {Name: "mv0", Kind: "macvlan", Master: "bond0"}, {Name: "bond0", Kind: "bridge", Addresses: addr}},
+			"is a link of kind macvlan"},
+		{"VLANs stacked in a loop", []network.Link{
+			{Name: "a0", Kind: "vlan", Parent: "bond0", VLANID: 1, Addresses: addr},
+			{Name: "bond0", Kind: "vlan", Parent: "a0", VLANID: 2, Addresses: addr}},
+			"stacked on itself"},
+		{"a bridge port on a runtime's bridge", []network.Link{
+			eth("eth0", "bond0"), {Name: "docker0", Kind: "bridge"},
+			{Name: "docker0.10", Kind: "vlan", Parent: "docker0", VLANID: 10, Master: "bond0"},
+			{Name: "bond0", Kind: "bridge", Addresses: addr}},
+			"docker0.10 is a VLAN on docker0, a bridge with no host ports"},
+		{"a team", []network.Link{{Name: "bond0", Kind: "team", Addresses: addr}},
+			"bond0 is a team link, which Ostiole cannot make again"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			var unseeded *UnseededError
+			_, err := seedLink(c.links, nil, nil, "bond0", true)
+			if err == nil || !strings.Contains(err.Error(), c.want) || errors.As(err, &unseeded) {
+				t.Errorf("seedLink: %v, want a refusal with %q", err, c.want)
+			}
+			if _, _, err := seedLinkShape(c.links, "bond0"); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("seedLinkShape: %v, want %q", err, c.want)
+			}
+			if cfg, err := seedConfig(c.links, nil, nil); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("seedConfig: %+v %v, want %q", cfg, err, c.want)
+			}
+		})
+	}
+}
+
+// A runtime's bridge, or a VLAN on a link a seed leaves alone, is skipped:
+// asked for by name it is unseeded, and a handover goes on without it.
+func TestSeedSkipsWhatARuntimeOwns(t *testing.T) {
+	t.Parallel()
+	addr := []string{"2001:db8:d0c::1/64"}
+	for _, c := range []struct {
+		name  string
+		links []network.Link
+	}{
+		{"an empty bridge", []network.Link{{Name: "x0", Kind: "bridge", Addresses: addr}}},
+		{"a bridge of containers", []network.Link{
+			{Name: "x0", Kind: "bridge", Addresses: addr}, {Name: "veth1", Kind: "veth", Master: "x0"}}},
+		{"a bridge of VMs", []network.Link{
+			{Name: "x0", Kind: "bridge", Addresses: addr}, {Name: "vnet0", Kind: "tun", Master: "x0"}}},
+		{"a bridge of radios", []network.Link{
+			{Name: "x0", Kind: "bridge", Addresses: addr}, {Name: "ap0", Kind: "ethernet", Wireless: true, Master: "x0"}}},
+		{"a VLAN on a runtime's bridge", []network.Link{
+			{Name: "docker0", Kind: "bridge"}, {Name: "x0", Kind: "vlan", Parent: "docker0", VLANID: 5, Addresses: addr}}},
+		{"a VLAN on a tap", []network.Link{
+			{Name: "tap0", Kind: "tun"}, {Name: "x0", Kind: "vlan", Parent: "tap0", VLANID: 5, Addresses: addr}}},
+		{"a VLAN on a VLAN on an ovpn device", []network.Link{
+			{Name: "ovpn0", Kind: "ovpn"}, {Name: "ovpn0.5", Kind: "vlan", Parent: "ovpn0", VLANID: 5},
+			{Name: "x0", Kind: "vlan", Parent: "ovpn0.5", VLANID: 6, Addresses: addr}}},
+		{"a VLAN on a link in another namespace", []network.Link{
+			{Name: "x0", Kind: "vlan", VLANID: 5, Addresses: addr}}},
+		{"a bridge of an overlay network", []network.Link{
+			{Name: "x0", Kind: "bridge", Addresses: addr}, {Name: "vxlan0", Kind: "vxlan", Master: "x0"}}},
+		{"a VLAN on a container's end of a pair", []network.Link{
+			{Name: "docker0", Kind: "bridge"}, {Name: "veth1", Kind: "veth", Master: "docker0"},
+			{Name: "x0", Kind: "vlan", Parent: "veth1", VLANID: 10, Addresses: addr}}},
+		{"a VLAN on a radio", []network.Link{
+			{Name: "ap0", Kind: "ethernet", Wireless: true}, {Name: "x0", Kind: "vlan", Parent: "ap0", VLANID: 10, Addresses: addr}}},
+		{"a radio", []network.Link{{Name: "x0", Kind: "ethernet", Wireless: true, Addresses: addr}}},
+		{"an overlay tunnel", []network.Link{{Name: "x0", Kind: "vxlan", Addresses: addr}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			var unseeded *UnseededError
+			if _, err := seedLink(c.links, nil, nil, "x0", false); !errors.As(err, &unseeded) {
+				t.Errorf("seedLink: %v, want it unseeded", err)
+			}
+			if _, _, err := seedLinkShape(c.links, "x0"); !errors.As(err, &unseeded) {
+				t.Errorf("seedLinkShape: %v, want it unseeded", err)
+			}
+			links := append(slices.Clone(c.links), network.Link{Name: "eth9", Kind: "ethernet", Addresses: []string{"192.0.2.9/24"}})
+			cfg, err := seedConfig(links, nil, nil)
+			if err != nil || len(cfg.Interfaces) != 1 || cfg.Interfaces[0].Name != "eth9" {
+				t.Errorf("seedConfig: %+v %v, want eth9 alone", cfg, err)
+			}
+		})
+	}
+	// A container's own end of a veth pair is its interface.
+	if res, err := seedLink([]network.Link{{Name: "veth0", Kind: "veth", Addresses: addr}}, nil, nil, "veth0", true); err != nil || res.Interface == nil {
+		t.Errorf("a lone veth: %+v %v, want it seeded", res, err)
+	}
+}
+
+// A hardware address validation would refuse is left for networkd to choose.
+func TestSeedPinsOnlyAUnicastAddress(t *testing.T) {
+	t.Parallel()
+	for mac, want := range map[string]string{
+		"02:00:5e:00:53:01": "02:00:5e:00:53:01",
+		"00:00:00:00:00:00": "",
+		"03:00:5e:00:53:01": "",
+		"":                  "",
+	} {
+		links := []network.Link{
+			{Name: "eth0", Kind: "ethernet", Master: "br0"},
+			{Name: "br0", Kind: "bridge", MAC: mac},
+		}
+		in, _, err := seedLinkShape(links, "br0")
+		if err != nil || in.MACAddress != want {
+			t.Errorf("%q: %+v %v, want %q pinned", mac, in, err, want)
+		}
+	}
+}
+
+// A LAN's shape is read without its routes, which the starter replaces, so
+// an on-link default route that a seed of its addresses refuses does not
+// stop it; a WAN with no address yet keeps its shape and starts unaddressed.
+func TestSeedLinkShapeIgnoresAddressesAndRoutes(t *testing.T) {
+	t.Parallel()
+	links := []network.Link{
+		{Name: "eth0", Kind: "ethernet", Master: "bond0"},
+		{Name: "bond0", Kind: "bond", BondMode: "802.3ad", MTU: 9000, Addresses: []string{"192.0.2.2/24"}},
+		{Name: "bond0.10", Kind: "vlan", Parent: "bond0", VLANID: 10},
+	}
+	onLink := map[string]netip.Addr{"bond0": {}}
+	if _, err := seedLink(links, onLink, nil, "bond0", true); err == nil {
+		t.Fatal("a static address with an on-link default route was seeded")
+	}
+	in, supporting, err := seedLinkShape(links, "bond0")
+	if err != nil || in.Bond == nil || in.MTU != 9000 || in.IPv4.Mode != model.AddrNone || len(supporting) != 0 {
+		t.Errorf("shape of bond0: %+v %+v %v", in, supporting, err)
+	}
+
+	var unseeded *UnseededError
+	if _, err := seedLink(links, nil, nil, "bond0.10", true); !errors.As(err, &unseeded) {
+		t.Errorf("an unaddressed link with an address required: %v", err)
+	}
+	res, err := seedLink(links, nil, nil, "bond0.10", false)
+	if err != nil || res.Interface.VLAN == nil || res.Interface.IPv4.Mode != model.AddrNone ||
+		len(res.Supporting) != 1 || res.Supporting[0].Name != "bond0" || res.Supporting[0].Bond == nil {
+		t.Errorf("unaddressed bond0.10: %+v %v, want it shaped with bond0 under it", res, err)
 	}
 }
