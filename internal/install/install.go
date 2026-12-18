@@ -1906,6 +1906,63 @@ func unmaskIfupTemplate(ctx context.Context, sc Systemctl) error {
 	return nil
 }
 
+// UnmaskPurgedManagers removes masks left behind by network managers whose
+// package was purged, so reinstalling one later does not inherit a dead mask.
+func UnmaskPurgedManagers(ctx context.Context, sc Systemctl, managers []string, log *slog.Logger) error {
+	var units []string
+	addUnit := func(unit string) {
+		if unit != "" && !slices.Contains(units, unit) {
+			units = append(units, unit)
+		}
+	}
+	for _, name := range slices.Concat(managers, NetworkManagers) {
+		if name == "" {
+			continue
+		}
+		addUnit(UnitName(name))
+		if name == IfupManager || name == UnitName(IfupManager) {
+			addUnit(ifupTemplate)
+		}
+	}
+	out, err := sc.Run(ctx, append([]string{"list-unit-files", "--no-legend", "--plain"}, units...)...)
+	if ctx.Err() != nil {
+		return fmt.Errorf("list unit files: %w", ctx.Err())
+	}
+	files := map[string]string{}
+	for line := range strings.SplitSeq(out, "\n") {
+		if f := strings.Fields(line); len(f) >= 2 && slices.Contains(units, f[0]) {
+			files[f[0]] = f[1]
+		}
+	}
+	if err != nil && len(files) == 0 {
+		if msg := strings.TrimSpace(out); msg != "" {
+			return fmt.Errorf("list unit files: %w: %s", err, msg)
+		}
+		// systemctl list-unit-files exits 1 with empty output when none of
+		// the queried units has a file.
+		return nil
+	}
+	var unmasked []string
+	var errs []error
+	for _, unit := range units {
+		if files[unit] != "masked" {
+			continue
+		}
+		if hasUnitFile(unit) {
+			continue
+		}
+		if out, err := sc.Run(ctx, "unmask", unit); err != nil {
+			errs = append(errs, fmt.Errorf("unmask %s: %w: %s", unit, err, strings.TrimSpace(out)))
+			continue
+		}
+		unmasked = append(unmasked, unit)
+	}
+	if len(unmasked) > 0 && log != nil {
+		log.Info("unmasked purged network manager units", "units", strings.Join(unmasked, " "))
+	}
+	return errors.Join(errs...)
+}
+
 // ScheduleNetworkRevert arms a transient systemd timer that runs
 // `ostiole takeover --network --revert` after window unless cancelled.
 func ScheduleNetworkRevert(ctx context.Context, run Runner, binary, configDir string, window time.Duration) error {

@@ -611,6 +611,11 @@ var (
 	handoverScript                      = runScript
 	purgeTailscale                      = purgeTailscaleRepoOnSignal
 	uninstallHost                       = install.Uninstall
+	clearShaper                         = func(ctx context.Context, g *globals) error { return g.shaper().Clear(ctx) }
+	clearPolicy                         = func() error { return policy.NewInstaller(slog.Default()).Clear() }
+	clearNft                            = func(ctx context.Context, nftBin string) error {
+		return (&nft.Exec{Bin: nftBin}).Apply(ctx, nft.EmptyRuleset())
+	}
 )
 
 // Transient unit names for the detached switch.
@@ -1462,7 +1467,9 @@ func purgeRouter(ctx context.Context, g *globals, lay install.Layout, opts insta
 	// Undo a network takeover first, detached, so the router keeps its
 	// addressing even if this session drops during the switch.
 	var maskedNonManagers []string
+	var recManagers []string
 	if rec, err := install.LoadTakeoverRecord(g.configDir); err == nil && rec != nil {
+		recManagers = rec.Managers
 		restorable := install.Restorable(ctx, handoverSystemctl, rec.Managers)
 		if restoresAddressing(restorable) {
 			install.CancelNetworkRevert(ctx, handoverRunner)
@@ -1482,6 +1489,9 @@ func purgeRouter(ctx context.Context, g *globals, lay install.Layout, opts insta
 		}
 		_ = os.Remove(filepath.Join(g.configDir, install.TakeoverRecordFile))
 	}
+	if err := install.UnmaskPurgedManagers(ctx, handoverSystemctl, recManagers, slog.Default()); err != nil {
+		fmt.Fprintf(errOut, "warning: could not unmask purged network manager units: %v\n", err)
+	}
 	stays := lay.Leftovers.StaysMasked(lay.UnitDir)
 	if err := uninstallHost(ctx, handoverSystemctl, handoverRunner, lay, opts, slog.Default()); err != nil {
 		return err
@@ -1489,13 +1499,13 @@ func purgeRouter(ctx context.Context, g *globals, lay install.Layout, opts insta
 	// The queues and ip rules come off before the table does: they
 	// hang off the kernel rather than off anything the uninstall
 	// removes, so nobody else would ever take them away.
-	if err := g.shaper().Clear(ctx); err != nil {
+	if err := clearShaper(ctx, g); err != nil {
 		fmt.Fprintf(errOut, "warning: could not remove traffic shaping: %v\n", err)
 	}
-	if err := policy.NewInstaller(slog.Default()).Clear(); err != nil {
+	if err := clearPolicy(); err != nil {
 		fmt.Fprintf(errOut, "warning: could not remove policy routing: %v\n", err)
 	}
-	if err := (&nft.Exec{Bin: g.nftBin}).Apply(ctx, nft.EmptyRuleset()); err != nil {
+	if err := clearNft(ctx, g.nftBin); err != nil {
 		return fmt.Errorf("remove nftables table: %w", err)
 	}
 	fmt.Fprintln(out, "uninstalled")

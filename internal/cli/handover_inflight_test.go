@@ -909,3 +909,251 @@ func TestTakeoverDryRunReportsPendingHandoverRefusal(t *testing.T) {
 		t.Errorf("dry-run changed state: timer=%v started=%v", w.active[revertTimer], w.started)
 	}
 }
+
+type unmaskTrackingSystemctl struct {
+	enabled    map[string]string
+	active     map[string]string
+	unmaskFail map[string]error
+	unmasked   []string
+}
+
+func (s *unmaskTrackingSystemctl) Run(ctx context.Context, args ...string) (string, error) {
+	if len(args) == 2 && args[0] == "unmask" {
+		if err := s.unmaskFail[args[1]]; err != nil {
+			return "permission denied", err
+		}
+		s.unmasked = append(s.unmasked, args[1])
+		delete(s.enabled, args[1])
+		return "", nil
+	}
+	return ifupSystemctl{enabled: s.enabled, active: s.active}.Run(ctx, args...)
+}
+
+func TestPurgeRouterUnmasksPurgedManagers(t *testing.T) {
+	savedUnits, savedState, savedDir, savedIfaces, savedCloud := install.SystemUnitDirs, install.IfupStateFile, install.Ifupdown2Dir, install.IfupInterfacesFile, install.CloudInitDropIn
+	savedSC, savedRun, savedTS, savedUninstall := handoverSystemctl, handoverRunner, purgeTailscale, uninstallHost
+	savedShaper, savedPolicy, savedNft := clearShaper, clearPolicy, clearNft
+	t.Cleanup(func() {
+		install.SystemUnitDirs = savedUnits
+		install.IfupStateFile = savedState
+		install.Ifupdown2Dir = savedDir
+		install.IfupInterfacesFile = savedIfaces
+		install.CloudInitDropIn = savedCloud
+		handoverSystemctl = savedSC
+		handoverRunner = savedRun
+		purgeTailscale = savedTS
+		uninstallHost = savedUninstall
+		clearShaper = savedShaper
+		clearPolicy = savedPolicy
+		clearNft = savedNft
+	})
+
+	purgeTailscale = func(context.Context, io.Writer, io.Writer) error { return nil }
+	uninstallHost = func(context.Context, install.Systemctl, install.Runner, install.Layout, install.UninstallOptions, *slog.Logger) error {
+		return nil
+	}
+	clearShaper = func(context.Context, *globals) error { return nil }
+	clearPolicy = func() error { return nil }
+	clearNft = func(context.Context, string) error { return nil }
+
+	isolateHostPaths := func(t *testing.T) {
+		t.Helper()
+		dir := t.TempDir()
+		install.SystemUnitDirs = []string{t.TempDir()}
+		install.IfupStateFile = filepath.Join(dir, "missing-ifstate")
+		install.Ifupdown2Dir = filepath.Join(dir, "no-ifupdown2")
+		install.IfupInterfacesFile = filepath.Join(dir, "missing-interfaces")
+		install.CloudInitDropIn = filepath.Join(dir, "cloud-init.cfg")
+	}
+
+	t.Run("purged NetworkManager is unmasked while installed cockpit stays masked", func(t *testing.T) {
+		isolateHostPaths(t)
+		vendorDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(vendorDir, "cockpit.socket"), []byte("[Socket]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		install.SystemUnitDirs = []string{vendorDir}
+
+		cfgDir := t.TempDir()
+		rec := install.TakeoverRecord{Managers: []string{"NetworkManager", "NetworkManager-wait-online", "cockpit.socket"}}
+		if err := install.SaveTakeoverRecord(cfgDir, rec); err != nil {
+			t.Fatal(err)
+		}
+		sc := &unmaskTrackingSystemctl{
+			enabled: map[string]string{
+				"NetworkManager.service":             "masked",
+				"NetworkManager-wait-online.service": "masked",
+				"cockpit.socket":                     "masked",
+			},
+		}
+		handoverSystemctl = sc
+		w := &handoverWorld{}
+		handoverRunner = worldRunner{w}
+
+		var out, errOut bytes.Buffer
+		lay := install.Layout{ConfigDir: cfgDir, UnitDir: t.TempDir()}
+		g := &globals{configDir: cfgDir}
+		if err := purgeRouter(t.Context(), g, lay, install.UninstallOptions{Purge: true}, &out, &errOut); err != nil {
+			t.Fatalf("purgeRouter failed: %v", err)
+		}
+		if errOut.Len() != 0 {
+			t.Errorf("errOut = %q, want empty", errOut.String())
+		}
+		wantUnmasked := []string{"NetworkManager.service", "NetworkManager-wait-online.service"}
+		if !slices.Equal(sc.unmasked, wantUnmasked) {
+			t.Errorf("unmasked = %v, want %v", sc.unmasked, wantUnmasked)
+		}
+		text := out.String()
+		if !strings.Contains(text, "cockpit.socket stays masked") {
+			t.Errorf("output = %q, want cockpit.socket stays masked", text)
+		}
+		if strings.Contains(text, "NetworkManager-wait-online.service stays masked") {
+			t.Errorf("output = %q, should not report unmasked purged wait-online unit", text)
+		}
+	})
+
+	t.Run("purged ifupdown unmasks networking template and wait-online", func(t *testing.T) {
+		isolateHostPaths(t)
+
+		cfgDir := t.TempDir()
+		rec := install.TakeoverRecord{Managers: []string{install.IfupManager, "ifupdown-wait-online"}}
+		if err := install.SaveTakeoverRecord(cfgDir, rec); err != nil {
+			t.Fatal(err)
+		}
+		sc := &unmaskTrackingSystemctl{
+			enabled: map[string]string{
+				"networking.service":           "masked",
+				"ifup@.service":                "masked",
+				"ifupdown-wait-online.service": "masked",
+			},
+		}
+		handoverSystemctl = sc
+		w := &handoverWorld{}
+		handoverRunner = worldRunner{w}
+
+		var out, errOut bytes.Buffer
+		lay := install.Layout{ConfigDir: cfgDir, UnitDir: t.TempDir()}
+		g := &globals{configDir: cfgDir}
+		if err := purgeRouter(t.Context(), g, lay, install.UninstallOptions{Purge: true}, &out, &errOut); err != nil {
+			t.Fatalf("purgeRouter failed: %v", err)
+		}
+		if errOut.Len() != 0 {
+			t.Errorf("errOut = %q, want empty", errOut.String())
+		}
+		wantUnmasked := []string{"networking.service", "ifup@.service", "ifupdown-wait-online.service"}
+		if !slices.Equal(sc.unmasked, wantUnmasked) {
+			t.Errorf("unmasked = %v, want %v", sc.unmasked, wantUnmasked)
+		}
+		if strings.Contains(out.String(), "stays masked") {
+			t.Errorf("output = %q, want no stays-masked lines", out.String())
+		}
+	})
+
+	t.Run("mixed restorable and purged managers reverts restorable and unmasks purged", func(t *testing.T) {
+		isolateHostPaths(t)
+		vendorDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(vendorDir, "NetworkManager.service"), []byte("[Unit]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		install.SystemUnitDirs = []string{vendorDir}
+
+		cfgDir := t.TempDir()
+		rec := install.TakeoverRecord{Managers: []string{"NetworkManager", install.IfupManager}}
+		if err := install.SaveTakeoverRecord(cfgDir, rec); err != nil {
+			t.Fatal(err)
+		}
+		sc := &unmaskTrackingSystemctl{
+			enabled: map[string]string{
+				"NetworkManager.service": "masked",
+				"networking.service":     "masked",
+				"ifup@.service":          "masked",
+			},
+		}
+		handoverSystemctl = sc
+		w := &handoverWorld{}
+		handoverRunner = worldRunner{w}
+
+		var out, errOut bytes.Buffer
+		lay := install.Layout{ConfigDir: cfgDir, UnitDir: t.TempDir()}
+		g := &globals{configDir: cfgDir}
+		if err := purgeRouter(t.Context(), g, lay, install.UninstallOptions{Purge: true}, &out, &errOut); err != nil {
+			t.Fatalf("purgeRouter failed: %v", err)
+		}
+		if errOut.Len() != 0 {
+			t.Errorf("errOut = %q, want empty", errOut.String())
+		}
+		if !slices.Equal(w.started, []string{revertUnit}) {
+			t.Errorf("started = %v, want [%s]", w.started, revertUnit)
+		}
+		wantUnmasked := []string{"networking.service", "ifup@.service"}
+		if !slices.Equal(sc.unmasked, wantUnmasked) {
+			t.Errorf("unmasked = %v, want %v", sc.unmasked, wantUnmasked)
+		}
+	})
+
+	t.Run("leftover purged mask is unmasked even without takeover record", func(t *testing.T) {
+		isolateHostPaths(t)
+
+		cfgDir := t.TempDir()
+		sc := &unmaskTrackingSystemctl{
+			enabled: map[string]string{
+				"NetworkManager.service": "masked",
+			},
+		}
+		handoverSystemctl = sc
+		w := &handoverWorld{}
+		handoverRunner = worldRunner{w}
+
+		var out, errOut bytes.Buffer
+		lay := install.Layout{ConfigDir: cfgDir, UnitDir: t.TempDir()}
+		g := &globals{configDir: cfgDir}
+		if err := purgeRouter(t.Context(), g, lay, install.UninstallOptions{Purge: true}, &out, &errOut); err != nil {
+			t.Fatalf("purgeRouter failed: %v", err)
+		}
+		if errOut.Len() != 0 {
+			t.Errorf("errOut = %q, want empty", errOut.String())
+		}
+		if !slices.Equal(sc.unmasked, []string{"NetworkManager.service"}) {
+			t.Errorf("unmasked = %v, want [NetworkManager.service]", sc.unmasked)
+		}
+	})
+
+	t.Run("unmask failure warns on stderr without aborting purge", func(t *testing.T) {
+		isolateHostPaths(t)
+
+		cfgDir := t.TempDir()
+		rec := install.TakeoverRecord{Managers: []string{"NetworkManager", "NetworkManager-wait-online"}}
+		if err := install.SaveTakeoverRecord(cfgDir, rec); err != nil {
+			t.Fatal(err)
+		}
+		sc := &unmaskTrackingSystemctl{
+			enabled: map[string]string{
+				"NetworkManager.service":             "masked",
+				"NetworkManager-wait-online.service": "masked",
+			},
+			unmaskFail: map[string]error{
+				"NetworkManager-wait-online.service": errors.New("exit status 1"),
+			},
+		}
+		handoverSystemctl = sc
+		w := &handoverWorld{}
+		handoverRunner = worldRunner{w}
+
+		var out, errOut bytes.Buffer
+		lay := install.Layout{ConfigDir: cfgDir, UnitDir: t.TempDir()}
+		g := &globals{configDir: cfgDir}
+		if err := purgeRouter(t.Context(), g, lay, install.UninstallOptions{Purge: true}, &out, &errOut); err != nil {
+			t.Fatalf("purgeRouter failed: %v", err)
+		}
+		if !slices.Equal(sc.unmasked, []string{"NetworkManager.service"}) {
+			t.Errorf("unmasked = %v, want [NetworkManager.service]", sc.unmasked)
+		}
+		if !strings.Contains(errOut.String(), "warning: could not unmask purged network manager units") ||
+			!strings.Contains(errOut.String(), "NetworkManager-wait-online.service") {
+			t.Errorf("errOut = %q, want unmask warning", errOut.String())
+		}
+		if !strings.Contains(out.String(), "NetworkManager-wait-online.service stays masked") {
+			t.Errorf("out = %q, want failed wait-online unit reported as staying masked", out.String())
+		}
+	})
+}

@@ -2063,3 +2063,151 @@ func TestIfupUnitEscapesLikeSystemdEscape(t *testing.T) {
 		}
 	}
 }
+
+func TestUnmaskPurgedManagers(t *testing.T) {
+	saved := SystemUnitDirs
+	t.Cleanup(func() { SystemUnitDirs = saved })
+
+	t.Run("unmasks purged managers and keeps still-installed masked units", func(t *testing.T) {
+		vendorDir := t.TempDir()
+		etcDir := t.TempDir()
+		SystemUnitDirs = []string{vendorDir, etcDir}
+		if err := os.WriteFile(filepath.Join(vendorDir, "cockpit.socket"), []byte("[Socket]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, unit := range []string{
+			"NetworkManager.service",
+			"NetworkManager-wait-online.service",
+			"networking.service",
+			ifupTemplate,
+			"ifupdown-wait-online.service",
+			"cockpit.socket",
+		} {
+			if err := os.Symlink("/dev/null", filepath.Join(etcDir, unit)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// A 0-byte regular file is also a systemd mask and has no real unit file.
+		if err := os.WriteFile(filepath.Join(etcDir, "connman.service"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sc := &fakeSystemctl{
+			enabled: map[string]string{
+				"NetworkManager.service":             "masked",
+				"NetworkManager-wait-online.service": "masked",
+				"networking.service":                 "masked",
+				ifupTemplate:                         "masked",
+				"ifupdown-wait-online.service":       "masked",
+				"connman.service":                    "masked",
+				"netplan.service":                    "masked-runtime",
+				"cockpit.socket":                     "masked",
+				"dhcpcd.service":                     "disabled",
+			},
+		}
+		var logged strings.Builder
+		err := UnmaskPurgedManagers(t.Context(), sc, []string{"NetworkManager", "NetworkManager-wait-online", UnitName(IfupManager), ifupWaitOnline, "cockpit.socket"},
+			slog.New(slog.NewTextHandler(&logged, nil)))
+		if err != nil {
+			t.Fatalf("UnmaskPurgedManagers returned error: %v", err)
+		}
+		for _, want := range []string{
+			"NetworkManager.service",
+			"NetworkManager-wait-online.service",
+			"networking.service",
+			ifupTemplate,
+			"ifupdown-wait-online.service",
+			"connman.service",
+		} {
+			if !sc.has("unmask", want) {
+				t.Errorf("did not unmask purged %s; calls = %v", want, sc.calls)
+			}
+		}
+		for _, keep := range []string{"cockpit.socket", "dhcpcd.service", "netplan.service"} {
+			if sc.has("unmask", keep) {
+				t.Errorf("unexpectedly unmasked %s; calls = %v", keep, sc.calls)
+			}
+		}
+		for _, call := range sc.calls {
+			if len(call) > 0 && call[0] == "is-active" {
+				t.Errorf("unexpected is-active call: %v", call)
+			}
+		}
+		if !strings.Contains(logged.String(), "unmasked purged network manager units") {
+			t.Errorf("log = %q, want unmask log line", logged.String())
+		}
+	})
+
+	t.Run("unmasks purged managers even when takeover record list is empty", func(t *testing.T) {
+		SystemUnitDirs = []string{t.TempDir()}
+		sc := &fakeSystemctl{
+			enabled: map[string]string{
+				"NetworkManager.service": "masked",
+				"networking.service":     "masked",
+				ifupTemplate:             "masked",
+			},
+		}
+		if err := UnmaskPurgedManagers(t.Context(), sc, nil, slog.New(slog.DiscardHandler)); err != nil {
+			t.Fatalf("UnmaskPurgedManagers(nil) returned error: %v", err)
+		}
+		for _, want := range []string{"NetworkManager.service", "networking.service", ifupTemplate} {
+			if !sc.has("unmask", want) {
+				t.Errorf("did not unmask %s; calls = %v", want, sc.calls)
+			}
+		}
+	})
+
+	t.Run("returns nil when no queried unit files exist", func(t *testing.T) {
+		SystemUnitDirs = []string{t.TempDir()}
+		sc := &fakeSystemctl{}
+		if err := UnmaskPurgedManagers(t.Context(), sc, nil, slog.New(slog.DiscardHandler)); err != nil {
+			t.Fatalf("UnmaskPurgedManagers(empty) = %v, want nil", err)
+		}
+		if len(sc.calls) != 1 || sc.calls[0][0] != "list-unit-files" {
+			t.Errorf("calls = %v, want single list-unit-files call", sc.calls)
+		}
+	})
+
+	t.Run("reports list-unit-files errors and cancelled context", func(t *testing.T) {
+		SystemUnitDirs = []string{t.TempDir()}
+		var units []string
+		for _, name := range NetworkManagers {
+			units = append(units, UnitName(name))
+			if name == IfupManager {
+				units = append(units, ifupTemplate)
+			}
+		}
+		key := strings.Join(append([]string{"list-unit-files", "--no-legend", "--plain"}, units...), " ")
+		sc := &fakeSystemctl{
+			fail: map[string]error{key: errors.New("dbus unavailable")},
+		}
+		if err := UnmaskPurgedManagers(t.Context(), sc, nil, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "list unit files") {
+			t.Errorf("err = %v, want list unit files error", err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := UnmaskPurgedManagers(ctx, &fakeSystemctl{}, nil, slog.New(slog.DiscardHandler)); !errors.Is(err, context.Canceled) {
+			t.Errorf("cancelled err = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("continues after an unmask error and returns it", func(t *testing.T) {
+		SystemUnitDirs = []string{t.TempDir()}
+		sc := &fakeSystemctl{
+			enabled: map[string]string{
+				"NetworkManager.service": "masked",
+				"networking.service":     "masked",
+			},
+			fail: map[string]error{
+				"unmask NetworkManager.service": errors.New("permission denied"),
+			},
+		}
+		err := UnmaskPurgedManagers(t.Context(), sc, []string{"NetworkManager", IfupManager}, slog.New(slog.DiscardHandler))
+		if err == nil || !strings.Contains(err.Error(), "unmask NetworkManager.service") {
+			t.Fatalf("err = %v, want unmask NetworkManager.service error", err)
+		}
+		if !sc.has("unmask", "networking.service") {
+			t.Errorf("did not continue to unmask networking.service after error; calls = %v", sc.calls)
+		}
+	})
+}
