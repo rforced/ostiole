@@ -179,7 +179,7 @@ func otherDefaults(route netlink.Route) (int, error) {
 	}
 	n := 0
 	for _, r := range all {
-		if !isUnicastDefault(r) && !((r.Type == unix.RTN_UNICAST || r.Type == 0) && (r.Dst == nil || isDefault(r.Dst)) && len(r.MultiPath) > 0) {
+		if !isUnicastDefault(r) && !isMultipathDefault(r) {
 			continue
 		}
 		if r.LinkIndex == route.LinkIndex && r.Priority == route.Priority && r.Gw.Equal(route.Gw) {
@@ -188,6 +188,10 @@ func otherDefaults(route netlink.Route) (int, error) {
 		n++
 	}
 	return n, nil
+}
+
+func isMultipathDefault(r netlink.Route) bool {
+	return (r.Type == unix.RTN_UNICAST || r.Type == 0) && (r.Dst == nil || isDefault(r.Dst)) && len(r.MultiPath) > 0
 }
 
 // defaultRoutes finds a gateway's default routes in a family, or in both
@@ -229,7 +233,7 @@ func (r *NetlinkRouter) defaultRoutes(g Status, family string) ([]netlink.Route,
 				if route.Priority%DemoteMetric != g.Metric {
 					continue
 				}
-			case want != nil && !(g.learned && route.Gw == nil):
+			case want != nil && (!g.learned || route.Gw != nil):
 				if !route.Gw.Equal(want) {
 					continue
 				}

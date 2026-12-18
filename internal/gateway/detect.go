@@ -112,7 +112,7 @@ func coveredBy(cfg *model.Config, d Detected) (enabled, disabled string) {
 			continue
 		}
 		v4, v6 := cfg.DefaultRouteFamilies(g)
-		if !(family == FamilyIPv4 && v4 || family == FamilyIPv6 && v6) {
+		if (family != FamilyIPv4 || !v4) && (family != FamilyIPv6 || !v6) {
 			continue
 		}
 		if g.Enabled {
