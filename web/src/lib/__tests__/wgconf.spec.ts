@@ -68,7 +68,7 @@ describe('wgconf', () => {
       expect(formatAddress(addressOf(s))).toBe(s === '2001:db8:0:1:0:0:0:1' ? '2001:db8:0:1::1' : s)
     }
     expect(formatAddress(addressOf('1:0:0:2:0:0:0:3'))).toBe('1:0:0:2::3')
-    for (const bad of ['10.66.0.256', '1::2::3', 'nope', '1:2:3:4:5:6:7:8:9', '']) {
+    for (const bad of ['10.66.0.256', '10.66.0.01', '1::2::3', 'nope', '1:2:3:4:5:6:7:8:9', '']) {
       expect(parseAddress(bad)).toBeNull()
     }
   })

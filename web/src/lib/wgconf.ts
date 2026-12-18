@@ -46,7 +46,7 @@ export function deviceFile({ privateKey, addresses, dns = [], peer }: DeviceFile
 /** An address as a number and its width in bits, or null. */
 export function parseAddress(text: string | null | undefined): Address | null {
   const s = String(text ?? '').trim()
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) {
+  if (/^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$/.test(s)) {
     const parts = s.split('.').map(Number)
     if (parts.some((p) => p > 255)) return null
     return { value: parts.reduce((acc, p) => (acc << 8n) | BigInt(p), 0n), bits: 32 }
