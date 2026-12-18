@@ -47,6 +47,12 @@ type validator struct {
 	issues    []Issue
 	peers     map[peerKey]peerFacts
 	wgTunnels map[string]wgTunnelFacts
+	aliases   map[string]aliasFacts
+}
+
+type aliasFacts struct {
+	typ     AliasType
+	fetched bool
 }
 
 type peerKey struct {
@@ -197,6 +203,7 @@ func (c *Config) Validate() error {
 	v.logKeep("vpn.tailscaleLog", c.VPN.TailscaleLog, MaxPeerLogEntries, DefaultPeerLogEntries)
 
 	aliases := map[string]AliasType{}
+	v.aliases = make(map[string]aliasFacts, len(c.Aliases))
 	for i, a := range c.Aliases {
 		path := fmt.Sprintf("aliases[%d]", i)
 		if !nameRe.MatchString(a.Name) {
@@ -205,12 +212,14 @@ func (c *Config) Validate() error {
 			v.add(path+".name", "duplicate alias %q", a.Name)
 		}
 		aliases[a.Name] = a.Type
+		hasURL := false
 		switch a.Type {
 		case AliasHosts:
 			urls := map[string]bool{}
 			for j, e := range a.Entries {
 				at := fmt.Sprintf("%s.entries[%d]", path, j)
 				if IsURLEntry(e) {
+					hasURL = true
 					v.urlEntry(at, e, urls)
 				} else if _, err := ParseAddress(e); err != nil {
 					v.add(at, "%v", err)
@@ -221,6 +230,7 @@ func (c *Config) Validate() error {
 			for j, e := range a.Entries {
 				at := fmt.Sprintf("%s.entries[%d]", path, j)
 				if IsURLEntry(e) {
+					hasURL = true
 					v.urlEntry(at, e, urls)
 				} else if _, err := ParsePortRange(e); err != nil {
 					v.add(at, "%v", err)
@@ -259,6 +269,10 @@ func (c *Config) Validate() error {
 			}
 		default:
 			v.add(path+".type", "unknown alias type %q", a.Type)
+			hasURL = slices.ContainsFunc(a.Entries, IsURLEntry)
+		}
+		if _, exists := v.aliases[a.Name]; !exists {
+			v.aliases[a.Name] = aliasFacts{typ: a.Type, fetched: a.Keyed() || hasURL}
 		}
 		if a.RefreshHours < 0 || a.RefreshHours > 24*30 {
 			v.add(path+".refreshHours", "%d must be 0-720 (0 means once a day)", a.RefreshHours)
@@ -1547,7 +1561,7 @@ func (v *validator) proxySite(path string, s ProxySite, c *Config, ids map[strin
 	if s.HostHeader != "" && s.HostHeader != "upstream" {
 		v.add(path+".hostHeader", "%q must be upstream or empty", s.HostHeader)
 	}
-	v.proxyAllowFrom(path, s.AllowFrom, c)
+	v.proxyAllowFrom(path, s.AllowFrom)
 	v.proxyRedactPaths(path, s.RedactPaths)
 	if s.WAF != "" {
 		if _, ok := p.Profile(s.WAF); !ok {
@@ -1605,16 +1619,16 @@ func (v *validator) proxyRedactCap(sites []ProxySite) {
 // every range for every request, so a hosts alias with written entries may
 // stand in for them, but not an alias that is fetched and can run to
 // thousands of networks.
-func (v *validator) proxyAllowFrom(path string, from []string, c *Config) {
+func (v *validator) proxyAllowFrom(path string, from []string) {
 	for i, a := range from {
 		apath := fmt.Sprintf("%s.allowFrom[%d]", path, i)
 		if _, err := ParseAddress(a); err != nil {
-			switch alias, ok := c.Alias(a); {
+			switch alias, ok := v.aliases[a]; {
 			case !ok:
 				v.add(apath, "%q is neither an address, a network nor an alias", a)
-			case alias.Type == AliasPorts:
+			case alias.typ == AliasPorts:
 				v.add(apath, "alias %q holds ports, not addresses", a)
-			case alias.Fetched():
+			case alias.fetched:
 				v.add(apath, "alias %q is fetched and can run to thousands of networks; "+
 					"use the access list under Services › Reverse proxy › Settings for large lists", a)
 			}
