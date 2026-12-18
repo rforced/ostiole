@@ -6,10 +6,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"ostiole/internal/atomicfile"
 )
@@ -25,15 +29,96 @@ func holdTokensLock(t *testing.T, dir string) (release func()) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	var released bool
-	release = func() {
-		if !released {
-			released = true
-			_ = f.Close()
-		}
-	}
+	release = sync.OnceFunc(func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	})
 	t.Cleanup(release)
 	return release
+}
+
+func dupOpenFD(t *testing.T, path string) {
+	t.Helper()
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		t.Fatalf("abs %s: %v", path, err)
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", abs, err)
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("read /proc/self/fd: %v", err)
+	}
+	for _, e := range entries {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", e.Name()))
+		if err != nil || target != resolved {
+			continue
+		}
+		fd, err := strconv.Atoi(e.Name())
+		if err != nil || fd < 0 {
+			continue
+		}
+		dupFD, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
+		if err != nil {
+			t.Fatalf("F_DUPFD_CLOEXEC(%d): %v", fd, err)
+		}
+		t.Cleanup(func() { _ = unix.Close(dupFD) })
+		return
+	}
+	t.Fatalf("could not find open descriptor for %s", resolved)
+}
+
+func TestLockTokensReleasesWithInheritedFD(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	release, err := lockTokensWithin(dir, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	dupOpenFD(t, filepath.Join(dir, tokensLockFile))
+
+	release()
+	again, err := lockTokensWithin(dir, 0)
+	if err != nil {
+		t.Fatalf("re-locking tokens while duplicated fd is open failed: %v", err)
+	}
+	defer again()
+}
+
+func TestRecordUseReleasesWithInheritedFD(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	tk, err := NewTokens(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	tk.now = func() time.Time { return at }
+	_, secret, err := tk.Create("monitor", RoleViewer, 0, "", "", Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Advance past the last-used debounce window so Authenticate runs recordUse.
+	at = at.Add(2 * time.Minute)
+	duped := false
+	tk.beforeSave = func() {
+		dupOpenFD(t, filepath.Join(dir, tokensLockFile))
+		duped = true
+	}
+	if _, err := tk.Authenticate(secret); err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	if !duped {
+		t.Fatal("beforeSave was not reached during Authenticate")
+	}
+	again, err := lockTokensWithin(dir, 0)
+	if err != nil {
+		t.Fatalf("re-locking tokens after recordUse while duplicated fd is open failed: %v", err)
+	}
+	defer again()
 }
 
 // addTokenByHand puts a token into the tokens file the way an outside edit

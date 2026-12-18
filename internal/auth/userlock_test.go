@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -22,15 +23,34 @@ func holdUsersLock(t *testing.T, dir string) (release func()) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	var released bool
-	release = func() {
-		if !released {
-			released = true
-			_ = f.Close()
-		}
-	}
+	release = sync.OnceFunc(func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	})
 	t.Cleanup(release)
 	return release
+}
+
+func TestLockFileReleasesWithInheritedFD(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	release, err := lockFile(dir, usersLockFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	dupOpenFD(t, filepath.Join(dir, usersLockFile))
+
+	release()
+	f, err := os.OpenFile(filepath.Join(dir, usersLockFile), os.O_CREATE|os.O_RDONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("re-locking users file while duplicated fd is open failed: %v", err)
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 }
 
 // addByHand puts an account into the users file the way an outside edit

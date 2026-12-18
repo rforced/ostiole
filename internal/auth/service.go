@@ -691,7 +691,12 @@ func lockFile(dir, name string) (release func(), err error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("lock %s: %w", path, err)
 	}
-	return func() { _ = f.Close() }, nil
+	// Unlock explicitly before Close so an inherited copy in a concurrently
+	// forked child pre-exec cannot keep the flock held.
+	return sync.OnceFunc(func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}), nil
 }
 
 // CreateUser adds an account. It is separate from SetPassword so that

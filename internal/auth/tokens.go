@@ -283,7 +283,12 @@ func lockTokensWithin(dir string, wait time.Duration) (release func(), err error
 	for {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
-			return func() { _ = f.Close() }, nil
+			// Unlock explicitly before Close so an inherited copy in a concurrently
+			// forked child pre-exec cannot keep the flock held.
+			return sync.OnceFunc(func() {
+				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				_ = f.Close()
+			}), nil
 		}
 		busy := errors.Is(err, syscall.EWOULDBLOCK)
 		if !busy || !time.Now().Before(deadline) {
@@ -616,6 +621,9 @@ func (t *Tokens) recordUse(id, sum string, seen Token) (Token, error) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return withoutHash(seen), nil
 	}
+	// Unlock explicitly before Close so an inherited copy in a concurrently
+	// forked child pre-exec cannot keep the flock held.
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	// A file that will not parse is a hand edit in progress: saving from
