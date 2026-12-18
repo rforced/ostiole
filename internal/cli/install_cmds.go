@@ -1077,7 +1077,7 @@ func networkTakeover(cmd *cobra.Command, g *globals, o networkTakeoverOptions) e
 			return err
 		}
 		// Apply the units now even if networkd was already running (re-runs).
-		return nd.Reload(ctx, nd.LinkNames(files))
+		return nd.Reload(ctx, nd.ExistingLinks(files))
 	}
 	time.Sleep(3 * time.Second)
 	after, err := network.Discover()

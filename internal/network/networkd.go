@@ -763,13 +763,7 @@ func (n *Networkd) Apply(ctx context.Context, files Files) error {
 	// which configures a link the moment it appears: hostapd and pppd
 	// create theirs after this, and networkctl refuses to reconfigure a
 	// name it cannot resolve.
-	var links []string
-	for _, name := range n.linkNames(files) {
-		if n.linkExists(name) {
-			links = append(links, name)
-		}
-	}
-	if err := n.Reload(ctx, links); err != nil {
+	if err := n.Reload(ctx, n.ExistingLinks(files)); err != nil {
 		return err
 	}
 	if err := n.dropDelegated(delegated); err != nil {
@@ -995,8 +989,20 @@ func (n *Networkd) Renew(ctx context.Context, link string, release bool) error {
 	return nil
 }
 
-// LinkNames lists interfaces that have a .network unit in files.
-func (n *Networkd) LinkNames(files Files) []string { return n.linkNames(files) }
+// ExistingLinks lists the interfaces that have a .network unit in files and
+// are there now, the ones networkctl can reconfigure. A handover stops the
+// old manager first, and ifupdown takes the virtual links it made down with
+// it; networkd makes them again from their .netdev and configures them as
+// they appear.
+func (n *Networkd) ExistingLinks(files Files) []string {
+	var links []string
+	for _, name := range n.linkNames(files) {
+		if n.linkExists(name) {
+			links = append(links, name)
+		}
+	}
+	return links
+}
 
 // linkNames lists interfaces that have a .network unit in files.
 func (n *Networkd) linkNames(files Files) []string {

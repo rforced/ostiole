@@ -992,3 +992,13 @@ func TestRenderWritesParsedIPs(t *testing.T) {
 	}
 }
 
+// A handover reconfigures only the links that are there: networkctl refuses
+// a name it cannot resolve, and networkd configures the rest as they appear.
+func TestExistingLinksLeavesOutWhatIsNotThere(t *testing.T) {
+	t.Parallel()
+	n := &Networkd{LinkExists: func(name string) bool { return name != "bond0" }}
+	files := Files{"00-ostiole-bond0.netdev": "", "00-ostiole-bond0.network": "", "00-ostiole-eth0.network": "", "00-ostiole-eth1.network": ""}
+	if got := n.ExistingLinks(files); !slices.Equal(got, []string{"eth0", "eth1"}) {
+		t.Errorf("ExistingLinks = %v, want eth0 and eth1", got)
+	}
+}
