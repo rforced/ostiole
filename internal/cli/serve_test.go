@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"ostiole/internal/logging"
 	"ostiole/internal/notify"
 )
@@ -36,6 +38,53 @@ func TestOneDaemonPerConfiguration(t *testing.T) {
 		t.Fatalf("after the first stopped: %v", err)
 	}
 	again()
+}
+
+// Releasing the daemon lock must unlock the open file description even if a
+// concurrently forked child still holds a duplicated descriptor before exec.
+func TestLockDaemonReleasesWithInheritedFD(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	release, err := lockDaemon(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	lockPath, err := filepath.EvalSymlinks(filepath.Join(dir, ".serve.lock"))
+	if err != nil {
+		t.Fatalf("resolve lock path: %v", err)
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("read /proc/self/fd: %v", err)
+	}
+	dupFD := -1
+	for _, e := range entries {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", e.Name()))
+		if err != nil || target != lockPath {
+			continue
+		}
+		fd, err := strconv.Atoi(e.Name())
+		if err != nil || fd < 0 {
+			continue
+		}
+		dupFD, err = unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
+		if err != nil {
+			t.Fatalf("F_DUPFD_CLOEXEC(%d): %v", fd, err)
+		}
+		break
+	}
+	if dupFD < 0 {
+		t.Fatalf("could not find open descriptor for %s", lockPath)
+	}
+	defer func() { _ = unix.Close(dupFD) }()
+
+	release()
+	again, err := lockDaemon(dir)
+	if err != nil {
+		t.Fatalf("re-locking while duplicated fd is open failed: %v", err)
+	}
+	defer again()
 }
 
 // ostiole status reports the backend of the daemon holding the

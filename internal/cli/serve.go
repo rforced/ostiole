@@ -1063,7 +1063,13 @@ func lockDaemon(dir string) (func(), error) {
 	if err := f.Truncate(0); err == nil {
 		_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0)
 	}
-	return func() { _ = f.Close() }, nil
+	// The flock is let go before the file is closed: a child forked in that
+	// instant holds a copy of the file until it execs, and closing alone would
+	// leave the lock held until then.
+	return sync.OnceFunc(func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}), nil
 }
 
 // daemonArgs is the command line of the daemon serving dir, read through
