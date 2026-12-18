@@ -17,7 +17,7 @@ import {
   stateOf,
   unfollowableReason,
 } from '@/lib/gateways'
-import type { AddrMode, Config, Gateway, Interface } from '@/lib/types.gen'
+import type { AddrMode, Bond, Config, Gateway, Interface, PPPoE } from '@/lib/types.gen'
 import { fixture, type DeepPartial } from '@/test/fixtures'
 
 const report = {
@@ -206,7 +206,10 @@ describe('failover by family', () => {
       [
         link('eth0', 'static', 'slaac'),
         link('eth1', 'dhcp', 'slaac', { enabled: false }),
+        link('br0', 'dhcp', 'none', { bridge: fixture({ members: ['eth3'] }) }),
+        link('eth3', 'none', 'none'),
         link('wg0', 'static', 'none', { wireguard: fixture({}) }),
+        link('ovpn0', 'none', 'none', { openvpn: fixture({}) }),
         link('ts0', 'none', 'none', { tailscale: fixture({}) }),
       ],
       [],
@@ -224,8 +227,24 @@ describe('failover by family', () => {
       v4: false,
       v6: false,
     })
+    expect(gatewayDefaultRouteFamilies(c, gw('portStatic', 'eth3', '198.51.100.1'))).toEqual({
+      v4: false,
+      v6: false,
+    })
     expect(gatewayDefaultRouteFamilies(c, gw('vpn', 'wg0'))).toEqual({ v4: false, v6: false })
+    expect(gatewayDefaultRouteFamilies(c, gw('wgStatic', 'wg0', '10.66.1.1'))).toEqual({
+      v4: true,
+      v6: false,
+    })
+    expect(gatewayDefaultRouteFamilies(c, gw('ovpnStatic', 'ovpn0', '10.8.0.1'))).toEqual({
+      v4: false,
+      v6: false,
+    })
     expect(gatewayDefaultRouteFamilies(c, gw('exit', 'ts0'))).toEqual({ v4: false, v6: false })
+    expect(gatewayDefaultRouteFamilies(c, gw('exitStatic', 'ts0', '100.64.0.1'))).toEqual({
+      v4: false,
+      v6: false,
+    })
     expect(gatewayDefaultRouteFamilies(c, gw('gone', 'eth9'))).toEqual({ v4: true, v6: true })
     for (const bad of ['192.0.2', 'example.com', 'fe80::1%eth0', '192.0.2.1/24', '192.0.2.01']) {
       expect(gatewayDefaultRouteFamilies(c, gw('bad', 'eth0', bad))).toEqual({
@@ -245,7 +264,16 @@ describe('failover by family', () => {
         link('eth0', 'static', 'slaac'),
         link('eth1', 'dhcp', 'none'),
         link('eth2', 'dhcp', 'slaac', { enabled: false }),
+        link('br0', 'dhcp', 'none', { bridge: fixture({ members: ['eth3', 'eth6'] }) }),
+        link('eth3', 'none', 'none'),
+        link('bond0', 'dhcp', 'none', { bond: fixture<Bond>({ members: ['eth4'] }) }),
+        link('eth4', 'none', 'none'),
+        link('ppp0', 'ppp', 'none', { pppoe: fixture<PPPoE>({ parent: 'eth5' }) }),
+        link('eth5', 'none', 'none'),
         link('wg0', 'dhcp', 'slaac', { wireguard: fixture({}) }),
+        link('wg1', 'static', 'none', { enabled: false, wireguard: fixture({}) }),
+        link('ovpn0', 'none', 'none', { openvpn: fixture({}) }),
+        link('tailscale0', 'none', 'none', { tailscale: fixture({}) }),
       ],
       [],
     )
@@ -262,6 +290,16 @@ describe('failover by family', () => {
     expect(why(route('eth1', 'fe80::1', '', 'ra'))).toMatch(/eth1.*IPv6/)
     expect(why(route('wg0', '198.51.100.9', 'IPv4', 'dhcp'))).toContain('wg0')
     expect(why(route('wg0', 'fe80::9', 'IPv6', 'ra'))).toContain('wg0')
+    expect(why(route('wg0', '10.66.1.1', 'IPv4', 'static'))).toMatch(/wg0.*tunnel/)
+    expect(why(route('wg1', '10.66.1.1', 'IPv4', 'static'))).toMatch(/wg1.*tunnel/)
+    expect(why(route('ovpn0', '10.8.0.1', 'IPv4', 'static'))).toMatch(/ovpn0.*tunnel/)
+    expect(why(route('tailscale0', '100.64.0.1', 'IPv4', 'kernel'))).toMatch(
+      /tailscale0.*Tailscale/,
+    )
+    expect(why(route('eth3', '198.51.100.1', 'IPv4', 'static'))).toMatch(/eth3.*br0/)
+    expect(why(route('eth6', '198.51.100.1', 'IPv4', 'static'))).toMatch(/eth6.*br0/)
+    expect(why(route('eth4', '198.51.100.1', 'IPv4', 'static'))).toMatch(/eth4.*bond0/)
+    expect(why(route('eth5', '198.51.100.1', 'IPv4', 'static'))).toMatch(/eth5.*ppp0/)
     expect(why(route('eth2', '198.51.100.1', 'IPv4', 'dhcp'))).toContain('eth2')
     expect(why(route('eth9', '198.51.100.1', 'IPv4', 'static'))).toContain('eth9')
 
@@ -276,7 +314,11 @@ describe('failover by family', () => {
       [
         link('eth0', 'static', 'slaac'),
         link('eth1', 'dhcp', 'slaac', { enabled: false }),
+        link('br0', 'dhcp', 'none', { bridge: fixture({ members: ['eth3'] }) }),
+        link('eth3', 'none', 'none'),
         link('wg0', 'static', 'none', { wireguard: fixture({}) }),
+        link('ovpn0', 'none', 'none', { openvpn: fixture({}) }),
+        link('tailscale0', 'none', 'none', { tailscale: fixture({}) }),
       ],
       [],
     )
@@ -325,5 +367,33 @@ describe('failover by family', () => {
         family: 'IPv4',
       }),
     ).toBe(false)
+    expect(
+      gatewayClaimsRoute(c, gw('portStatic', 'eth3', '198.51.100.1'), {
+        interface: 'eth3',
+        address: '198.51.100.1',
+        family: 'IPv4',
+      }),
+    ).toBe(false)
+    expect(
+      gatewayClaimsRoute(c, gw('ovpnStatic', 'ovpn0', '10.8.0.1'), {
+        interface: 'ovpn0',
+        address: '10.8.0.1',
+        family: 'IPv4',
+      }),
+    ).toBe(false)
+    expect(
+      gatewayClaimsRoute(c, gw('tsStatic', 'tailscale0', '100.64.0.1'), {
+        interface: 'tailscale0',
+        address: '100.64.0.1',
+        family: 'IPv4',
+      }),
+    ).toBe(false)
+    expect(
+      gatewayClaimsRoute(c, gw('wgStatic', 'wg0', '10.9.0.2'), {
+        interface: 'wg0',
+        address: '10.9.0.2',
+        family: 'IPv4',
+      }),
+    ).toBe(true)
   })
 })

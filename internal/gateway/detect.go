@@ -90,20 +90,15 @@ func coveredBy(cfg *model.Config, d Detected) (enabled, disabled string) {
 	if cfg == nil {
 		return "", ""
 	}
-	if in, ok := cfg.Interface(d.Interface); ok && !in.Enabled {
-		return "", ""
-	}
 	family := cmp.Or(d.Family, familyOf(d.Address))
 	for _, g := range cfg.Gateways {
 		g.Address = model.FormatIP(g.Address)
 		if g.Interface != d.Interface || (g.Address != "" && g.Address != d.Address) {
 			continue
 		}
-		if g.Address == "" {
-			v4, v6 := cfg.DefaultRouteFamilies(g)
-			if learns := family == FamilyIPv4 && v4 || family == FamilyIPv6 && v6; !learns {
-				continue
-			}
+		v4, v6 := cfg.DefaultRouteFamilies(g)
+		if !(family == FamilyIPv4 && v4 || family == FamilyIPv6 && v6) {
+			continue
 		}
 		if g.Enabled {
 			return g.Name, ""
@@ -161,13 +156,17 @@ func Suggest(cfg *model.Config, d Detected) model.Gateway {
 }
 
 // Followable reports whether the gateway Suggest makes of d would carry d:
-// its interface is configured and on, and a dynamic route, adopted without
-// its address, is in a family the interface learns routes in.
+// its interface is configured, on, not a tunnel, Tailscale, or a port of a
+// bridge, bond, or PPPoE session, and a dynamic route, adopted without its
+// address, is in a family the interface learns routes in.
 func Followable(cfg *model.Config, d Detected) bool {
 	if !Adoptable(cfg, d) {
 		return false
 	}
 	if in, _ := cfg.Interface(d.Interface); !in.Enabled {
+		return false
+	}
+	if _, enslaved := cfg.PortMaster(d.Interface); enslaved {
 		return false
 	}
 	if !dynamic(d) {
@@ -178,14 +177,16 @@ func Followable(cfg *model.Config, d Detected) bool {
 	return family == FamilyIPv4 && v4 || family == FamilyIPv6 && v6
 }
 
-// Adoptable reports whether a gateway on d's interface could be configured
-// at all. Whether it would follow d under a draft is the UI's to work out.
+// Adoptable reports whether a detected route on d's interface could ever be
+// adopted as an ordinary gateway. Tunnels and Tailscale take tunnel or exit
+// node gateways instead; whether a remaining interface would follow d under
+// a draft is Followable's and the UI's to work out.
 func Adoptable(cfg *model.Config, d Detected) bool {
 	if cfg == nil {
 		return false
 	}
-	_, ok := cfg.Interface(d.Interface)
-	return ok
+	in, ok := cfg.Interface(d.Interface)
+	return ok && !in.Tunnel() && in.Tailscale == nil
 }
 
 func dynamic(d Detected) bool {

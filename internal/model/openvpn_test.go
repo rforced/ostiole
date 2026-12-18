@@ -60,6 +60,14 @@ func TestAnOpenVPNTunnelValidates(t *testing.T) {
 	if !cfg.TunnelGateway(*vpn) {
 		t.Error("a gateway on an OpenVPN tunnel is not a tunnel gateway")
 	}
+	addressed := *vpn
+	addressed.Address = "10.8.0.1"
+	if !cfg.TunnelGateway(addressed) {
+		t.Error("an OpenVPN gateway with an address stopped counting as a tunnel gateway")
+	}
+	if v4, v6 := cfg.DefaultRouteFamilies(addressed); v4 || v6 {
+		t.Errorf("DefaultRouteFamilies for addressed OpenVPN = (%v, %v), want (false, false)", v4, v6)
+	}
 	if v4, v6 := cfg.TunnelFamilies(*vpn); !v4 || v6 {
 		t.Errorf("families = %v, %v; want IPv4 alone", v4, v6)
 	}
@@ -167,6 +175,8 @@ func TestValidateCatchesOpenVPNMistakes(t *testing.T) {
 				IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone}})
 			c.Gateways = c.Gateways[:1]
 		}, "interfaces[3].bridge.members[0]", "an OpenVPN tunnel carries routed traffic"},
+		{"a gateway with an address", func(c *Config) { c.Gateways[1].Address = "10.8.0.1" },
+			"gateways[1].address", "leave the address empty"},
 		{"a tunnel gateway in an internal zone", func(c *Config) { c.Zones[len(c.Zones)-1].External = false },
 			"gateways[1].interface", "has to be in an external zone"},
 		{"lookups through a tunnel dialled by name", func(c *Config) { c.Services.DNS.Via = "vpn" },

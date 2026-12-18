@@ -461,6 +461,12 @@ func TestAGatewayWithAnAddressOnATunnelIsOrdinary(t *testing.T) {
 	if cfg.TunnelGateway(cfg.Gateways[1]) {
 		t.Error("a gateway with an address counts as a tunnel gateway")
 	}
+	if v4, v6 := cfg.DefaultRouteFamilies(cfg.Gateways[1]); !v4 || v6 {
+		t.Errorf("DefaultRouteFamilies for addressed WireGuard = (%v, %v), want (true, false)", v4, v6)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("an addressed WireGuard gateway failed validation: %v", err)
+	}
 }
 
 // A family the tunnel has no address in, or no peer takes the default

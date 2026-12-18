@@ -62,6 +62,10 @@ func TestCoveredByTheFamiliesAGatewayLearns(t *testing.T) {
 	cfg := detectConfig(
 		model.Gateway{Name: "learned", Enabled: true, Interface: "eth0"},
 		model.Gateway{Name: "vpn", Enabled: true, Interface: "wg0"},
+		model.Gateway{Name: "wg_static", Enabled: true, Interface: "wg0", Address: "10.9.0.2"},
+		model.Gateway{Name: "ovpn_static", Enabled: true, Interface: "ovpn0", Address: "10.8.0.1"},
+		model.Gateway{Name: "ts_static", Enabled: true, Interface: model.TailscaleDevice, Address: "100.64.0.1"},
+		model.Gateway{Name: "port_static", Enabled: true, Interface: "eth4", Address: "198.51.100.9"},
 		model.Gateway{Name: "off_dhcp", Enabled: true, Interface: "eth1"},
 		model.Gateway{Name: "off_static", Enabled: true, Interface: "eth2", Address: "198.51.100.1"},
 		model.Gateway{Name: "off_disabled", Enabled: false, Interface: "eth3", Address: "203.0.113.9"},
@@ -69,6 +73,10 @@ func TestCoveredByTheFamiliesAGatewayLearns(t *testing.T) {
 	cfg.Interfaces = []model.Interface{
 		{Name: "eth0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "203.0.113.2/24"}, IPv6: model.IPv6{Mode: model.AddrSLAAC}},
 		{Name: "wg0", Enabled: true, WireGuard: &model.WireGuard{}, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "10.9.0.1/24"}, IPv6: model.IPv6{Mode: model.AddrNone}},
+		{Name: "ovpn0", Enabled: true, OpenVPN: &model.OpenVPN{}, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone}},
+		{Name: model.TailscaleDevice, Enabled: true, Tailscale: &model.Tailscale{Port: 41641}, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone}},
+		{Name: "br0", Zone: "wan", Enabled: true, Bridge: &model.Bridge{Members: []string{"eth4"}}, IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrNone}},
+		{Name: "eth4", Enabled: true, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone}},
 		{Name: "eth1", Zone: "wan", Enabled: false, IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrSLAAC}},
 		{Name: "eth2", Zone: "wan", Enabled: false, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.2/24"}, IPv6: model.IPv6{Mode: model.AddrNone}},
 		{Name: "eth3", Zone: "wan", Enabled: false, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "203.0.113.10/24"}, IPv6: model.IPv6{Mode: model.AddrNone}},
@@ -80,7 +88,11 @@ func TestCoveredByTheFamiliesAGatewayLearns(t *testing.T) {
 		"an advertised IPv6 route":                   {Detected{Address: "fe80::1", Interface: "eth0", Family: FamilyIPv6}, "learned"},
 		"an IPv6 route with no family given":         {Detected{Address: "fe80::1", Interface: "eth0"}, "learned"},
 		"a static IPv4 route":                        {Detected{Address: "203.0.113.1", Interface: "eth0", Family: FamilyIPv4}, ""},
-		"a route on a tunnel":                        {Detected{Address: "10.9.0.2", Interface: "wg0"}, ""},
+		"an unaddressed route on a WireGuard tunnel": {Detected{Address: "10.9.0.9", Interface: "wg0"}, ""},
+		"an addressed WireGuard gateway claims it":   {Detected{Address: "10.9.0.2", Interface: "wg0", Family: FamilyIPv4}, "wg_static"},
+		"an addressed OpenVPN gateway claims none":   {Detected{Address: "10.8.0.1", Interface: "ovpn0", Family: FamilyIPv4}, ""},
+		"an addressed Tailscale gateway claims none": {Detected{Address: "100.64.0.1", Interface: model.TailscaleDevice, Family: FamilyIPv4}, ""},
+		"an addressed port gateway claims none":      {Detected{Address: "198.51.100.9", Interface: "eth4", Family: FamilyIPv4}, ""},
 		"a learned route on a disabled link":         {Detected{Address: "192.0.2.1", Interface: "eth1", Family: FamilyIPv4}, ""},
 		"a static route on a disabled interface":     {Detected{Address: "198.51.100.1", Interface: "eth2", Family: FamilyIPv4}, ""},
 		"a disabled gateway on a disabled interface": {Detected{Address: "203.0.113.9", Interface: "eth3", Family: FamilyIPv4}, ""},
@@ -132,8 +144,15 @@ func TestFollowable(t *testing.T) {
 		},
 		{Name: "eth1", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrNone}},
 		{Name: "eth2", Zone: "wan", IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrSLAAC}},
-		{Name: "ppp0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrPPP}, IPv6: model.IPv6{Mode: model.AddrPPP}},
-		{Name: "wg0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrSLAAC}, WireGuard: &model.WireGuard{}},
+		{Name: "ppp0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrPPP}, IPv6: model.IPv6{Mode: model.AddrPPP}, PPPoE: &model.PPPoE{Parent: "eth5", Username: "u", Password: "p"}},
+		{Name: "eth5", Enabled: true, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone}},
+		{Name: "br0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrNone}, Bridge: &model.Bridge{Members: []string{"eth3"}}},
+		{Name: "eth3", Enabled: true, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone}},
+		{Name: "bond0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrNone}, Bond: &model.Bond{Mode: model.BondLACP, Members: []string{"eth4"}}},
+		{Name: "eth4", Enabled: true, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone}},
+		{Name: "wg0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "10.66.1.2/32"}, IPv6: model.IPv6{Mode: model.AddrNone}, WireGuard: &model.WireGuard{}},
+		{Name: "ovpn0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone}, OpenVPN: &model.OpenVPN{}},
+		{Name: model.TailscaleDevice, Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone}, Tailscale: &model.Tailscale{Port: 41641}},
 	}
 	for _, tc := range []struct {
 		name string
@@ -149,8 +168,14 @@ func TestFollowable(t *testing.T) {
 		{"RA on IPv6 off", Detected{Address: "fe80::1", Interface: "eth1", Protocol: "ra", Family: FamilyIPv6}, false},
 		{"on a disabled interface", Detected{Address: "198.51.100.1", Interface: "eth2", Protocol: "dhcp", Family: FamilyIPv4}, false},
 		{"PPP in both families", Detected{Address: "fe80::1", Interface: "ppp0", Protocol: "ra", Family: FamilyIPv6}, true},
-		{"DHCP through a tunnel", Detected{Address: "198.51.100.9", Interface: "wg0", Protocol: "dhcp", Family: FamilyIPv4}, false},
-		{"RA through a tunnel", Detected{Address: "fe80::9", Interface: "wg0", Protocol: "ra", Family: FamilyIPv6}, false},
+		{"DHCP through a WireGuard tunnel", Detected{Address: "198.51.100.9", Interface: "wg0", Protocol: "dhcp", Family: FamilyIPv4}, false},
+		{"RA through a WireGuard tunnel", Detected{Address: "fe80::9", Interface: "wg0", Protocol: "ra", Family: FamilyIPv6}, false},
+		{"static through a WireGuard tunnel", Detected{Address: "10.66.1.1", Interface: "wg0", Protocol: "static", Family: FamilyIPv4}, false},
+		{"static through OpenVPN", Detected{Address: "10.8.0.1", Interface: "ovpn0", Protocol: "static", Family: FamilyIPv4}, false},
+		{"kernel route on Tailscale", Detected{Address: "100.64.0.1", Interface: model.TailscaleDevice, Protocol: "kernel", Family: FamilyIPv4}, false},
+		{"static on a bridge port", Detected{Address: "198.51.100.1", Interface: "eth3", Protocol: "static", Family: FamilyIPv4}, false},
+		{"static on a bond port", Detected{Address: "198.51.100.1", Interface: "eth4", Protocol: "static", Family: FamilyIPv4}, false},
+		{"static on a PPPoE parent", Detected{Address: "198.51.100.1", Interface: "eth5", Protocol: "static", Family: FamilyIPv4}, false},
 		{"on an interface not configured", Detected{Address: "198.51.100.1", Interface: "eth9", Protocol: "static", Family: FamilyIPv4}, false},
 	} {
 		if got := Followable(cfg, tc.d); got != tc.want {
@@ -165,6 +190,14 @@ func TestFollowable(t *testing.T) {
 		if enabled, _ := coveredBy(&cfg, tc.d); enabled != g.Name {
 			t.Errorf("%s: the suggested gateway does not claim its route", tc.name)
 		}
+	}
+	for _, iface := range []string{"wg0", "ovpn0", model.TailscaleDevice} {
+		if Adoptable(cfg, Detected{Address: "198.51.100.1", Interface: iface, Protocol: "static"}) {
+			t.Errorf("Adoptable(%s) = true, want false", iface)
+		}
+	}
+	if !Adoptable(cfg, Detected{Address: "198.51.100.1", Interface: "eth3", Protocol: "static"}) {
+		t.Error("Adoptable on a configured port = false, want true so freeing it in draft works")
 	}
 	if Followable(nil, Detected{Address: "192.0.2.1", Interface: "eth0", Protocol: "static"}) {
 		t.Error("a route is followable with no configuration")

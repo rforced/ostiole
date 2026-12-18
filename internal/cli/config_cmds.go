@@ -1653,6 +1653,9 @@ func newGatewaysSuggestCmd(g *globals) *cobra.Command {
 			if isTunnelOrTailscaleGateway(cfg, model.Gateway{Interface: iface, Address: gwAddr}) {
 				return errors.New("monitor address suggestion is not available for tunnel gateways")
 			}
+			if master, enslaved := cfg.PortMaster(iface); enslaved {
+				return fmt.Errorf("monitor address suggestion is not available for %s, which is part of %s", iface, master)
+			}
 
 			famGW := gw
 			if gw != nil && iface != gw.Interface {

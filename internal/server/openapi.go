@@ -168,7 +168,7 @@ var routeDocs = map[string]routeDoc{
 	"GET /api/v1/wireless/log/stream":      {summary: "Wireless clients joining and leaving, as it happens (server-sent events).", role: auth.RoleViewer},
 	"DELETE /api/v1/wireless/log":          {summary: "Empty the wireless log and delete its files. The journal keeps the access points' own lines.", role: auth.RoleAdmin},
 	"GET /api/v1/gateways":                 {summary: "Gateway health from the multi-WAN monitor.", role: auth.RoleViewer},
-	"GET /api/v1/gateways/detected":        {summary: "Default routes the kernel already has, and the gateway each would become on a configured interface. Whether that gateway would carry the route depends on the interface being on and learning the route's family.", role: auth.RoleViewer},
+	"GET /api/v1/gateways/detected":        {summary: "Default routes the kernel already has, and the gateway each would become on a configured non-tunnel interface. Whether that gateway would carry the route depends on the interface being on, not enslaved as a port, and learning the route's family.", role: auth.RoleViewer},
 	"GET /api/v1/gateways/{name}/history":  {summary: "A gateway's latency and loss over a window (5m, 24h or 30d) for each family it is probed in, with its events in the window.", role: auth.RoleViewer},
 	"GET /api/v1/gateways/stream":          {summary: "Every probe of every gateway as it lands (server-sent events).", role: auth.RoleViewer},
 	"GET /api/v1/gateways/strips":          {summary: "Each watched gateway's last day in ten-minute cells, judged against its thresholds, with the day's time down and worst minutes.", role: auth.RoleViewer},

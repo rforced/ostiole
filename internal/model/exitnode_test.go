@@ -46,6 +46,11 @@ func TestExitNodeGatewayValidatesAndActsAsTunnel(t *testing.T) {
 	if cfg.CanFailover() {
 		t.Error("an exit-node gateway must not trigger default-route failover")
 	}
+	addressed := gw
+	addressed.Address = "100.64.0.1"
+	if v4, v6 := cfg.DefaultRouteFamilies(addressed); v4 || v6 {
+		t.Errorf("DefaultRouteFamilies for addressed Tailscale = (%v, %v), want (false, false)", v4, v6)
+	}
 	if !slices.ContainsFunc(cfg.BlockingTargets(), func(b BlockingTarget) bool { return b.Name == "amsterdam" }) {
 		t.Error("a lone exit-node gateway must be a blocking target")
 	}

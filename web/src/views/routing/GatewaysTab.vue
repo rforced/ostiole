@@ -59,9 +59,11 @@ const gatewayRows = computed(() =>
       ...g,
       interfaceOff: Boolean(iface && !iface.enabled),
       live: props.live.find((l) => l.name === g.name) ?? null,
-      // No address on a tunnel or Tailscale exit node: rules send traffic
-      // into it, and it never carries the default route.
-      tunnel: !g.address && (isTunnel(iface) || Boolean(iface?.tailscale && g.exitNode)),
+      // OpenVPN is always a tunnel gateway; WireGuard and Tailscale exit nodes
+      // carry rule traffic without an address and never take the default route.
+      tunnel:
+        Boolean(iface?.openvpn) ||
+        (!g.address && (isTunnel(iface) || Boolean(iface?.tailscale && g.exitNode))),
     }
   }),
 )
@@ -134,7 +136,7 @@ function editGroup(g: GatewayGroup) {
 /** The kernel's default route that this gateway is claiming, if any. */
 function detectedFor(g: Gateway & { interfaceOff?: boolean }) {
   if (!g.enabled || g.interfaceOff) return null
-  return props.detected.find((d) => d.configured === g.name || claims(g, d)) ?? null
+  return props.detected.find((d) => claims(g, d)) ?? null
 }
 
 function showHistory(g: Gateway) {

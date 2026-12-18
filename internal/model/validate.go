@@ -161,7 +161,8 @@ func (c *Config) Validate() error {
 		}
 	}
 	v.sharedNetworks(c)
-	v.shaping(c, v.enslaved(c, ifaces))
+	masters := v.enslaved(c, ifaces)
+	v.shaping(c, masters)
 	v.interfaceCycles(c)
 	v.delegation(c)
 	v.wireless(c, ifaces)
@@ -447,7 +448,10 @@ func (c *Config) Validate() error {
 		}
 		gateways[g.Name] = true
 		in, ifaceOK := c.Interface(g.Interface)
-		if !ifaceOK {
+		master, enslaved := masters[g.Interface]
+		if enslaved {
+			v.add(path+".interface", "%q is part of %q; put the gateway on %q instead", g.Interface, master, master)
+		} else if !ifaceOK {
 			v.add(path+".interface", "unknown interface %q", g.Interface)
 		}
 		var addr netip.Addr
@@ -466,6 +470,17 @@ func (c *Config) Validate() error {
 				v.add(path+".exitNode", "only a Tailscale interface can use an exit node")
 			}
 			switch {
+			case enslaved:
+				if g.Address != "" {
+					if _, err := ParseIP(g.Address); err != nil {
+						v.add(path+".address", "%v", err)
+					}
+				}
+			case ifaceOK && in.OpenVPN != nil:
+				if g.Address != "" {
+					v.add(path+".address", "an OpenVPN gateway sends traffic through the tunnel; leave the address empty")
+				}
+				v.tunnelGateway(c, path, g)
 			case g.Address != "":
 				a, err := ParseIP(g.Address)
 				if err != nil {

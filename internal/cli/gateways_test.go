@@ -153,6 +153,7 @@ func TestGatewaysSuggestCommand(t *testing.T) {
 		},
 		model.Interface{Name: model.TailscaleDevice, Enabled: true, Tailscale: &model.Tailscale{Port: 41641}},
 		model.Interface{Name: "eth2", Zone: "wan", Enabled: false, IPv4: model.IPv4{Mode: model.AddrDHCP}},
+		model.Interface{Name: "br0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrDHCP}, Bridge: &model.Bridge{Members: []string{"eth3"}}},
 	)
 	cfg.Gateways = []model.Gateway{
 		{Name: "wan", Enabled: true, Interface: "eth0"},
@@ -193,12 +194,13 @@ func TestGatewaysSuggestCommand(t *testing.T) {
 		t.Errorf("json result = %+v", parsed)
 	}
 
-	// Tunnel and Tailscale gateways are refused, including via --interface override.
+	// Tunnel, Tailscale, and enslaved port gateways are refused, including via --interface override.
 	for _, args := range [][]string{
 		{"suggest", "vpn"},
 		{"suggest", "ts"},
 		{"suggest", "wan", "--interface", "wg0"},
 		{"suggest", "wan", "--interface", model.TailscaleDevice},
+		{"suggest", "wan", "--interface", "eth3"},
 	} {
 		cmd = newGatewaysCmd(g)
 		cmd.SetOut(&bytes.Buffer{})

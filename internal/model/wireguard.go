@@ -127,16 +127,24 @@ func (p WireGuardPeer) defaultRoutes() (v4, v6 bool) {
 
 // TunnelGateway reports whether g sends what rules route through it into
 // a tunnel (WireGuard, OpenVPN, or a Tailscale exit node) rather than to a
-// next hop. Such a gateway never carries the default route.
+// next hop. Such a gateway never carries the default route. An OpenVPN
+// gateway is always a tunnel gateway; a WireGuard gateway with an address
+// is an ordinary next-hop gateway.
 func (c *Config) TunnelGateway(g Gateway) bool {
-	if g.Address != "" {
+	if c == nil {
 		return false
 	}
 	in, ok := c.Interface(g.Interface)
 	if !ok {
 		return false
 	}
-	return in.Tunnel() || (in.Tailscale != nil && g.ExitNode != "")
+	if in.OpenVPN != nil {
+		return true
+	}
+	if g.Address != "" {
+		return false
+	}
+	return in.WireGuard != nil || (in.Tailscale != nil && g.ExitNode != "")
 }
 
 // TunnelFamilies reports the families a tunnel gateway carries: those its

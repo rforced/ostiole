@@ -1,7 +1,7 @@
 import type { ChartSeries } from '@/components/chartTypes'
 import { SPANS } from '@/lib/chart'
 import { formatDuration, formatMs } from '@/lib/format'
-import { isTunnel } from '@/lib/interfaces'
+import { isTunnel, portMaster } from '@/lib/interfaces'
 import type { Config, DetectedGatewayReply, Gateway, GatewayEvent } from '@/lib/types.gen'
 import { formatAddress, parseAddress } from '@/lib/wgconf'
 
@@ -260,8 +260,8 @@ const LEARNS_ROUTE = new Set(['dhcp', 'slaac', 'ppp'])
 /**
  * The families a gateway carries the main table's default route in, as
  * the server's Config.DefaultRouteFamilies reads them: its address's, or
- * each its interface learns a route in. A tunnel or disabled interface
- * carries none.
+ * each its interface learns a route in. A tunnel, Tailscale, OpenVPN,
+ * disabled interface, or port carries none.
  */
 export function gatewayDefaultRouteFamilies(
   cfg: Config | null | undefined,
@@ -269,14 +269,17 @@ export function gatewayDefaultRouteFamilies(
 ): { v4: boolean; v6: boolean } {
   if (!cfg) return { v4: false, v6: false }
   const iface = (cfg.interfaces ?? []).find((i) => i.name === g.interface)
-  if (iface && !iface.enabled) return { v4: false, v6: false }
+  if (iface && (!iface.enabled || iface.openvpn || iface.tailscale)) {
+    return { v4: false, v6: false }
+  }
+  if (portMaster(cfg, g.interface)) return { v4: false, v6: false }
   const address = (g.address ?? '').trim()
   if (address) {
     const bits = parseAddress(address)?.bits
     return { v4: bits === 32, v6: bits === 128 }
   }
   if (!iface) return { v4: true, v6: true }
-  if (isTunnel(iface) || iface.tailscale) return { v4: false, v6: false }
+  if (isTunnel(iface)) return { v4: false, v6: false }
   const learns = (mode?: string) => !mode || LEARNS_ROUTE.has(mode)
   return { v4: learns(iface.ipv4?.mode), v6: learns(iface.ipv6?.mode) }
 }
@@ -304,12 +307,10 @@ export function gatewayClaimsRoute(
   d: Pick<DetectedGatewayReply, 'interface' | 'address' | 'family'>,
 ): boolean {
   if (g.interface !== d.interface) return false
-  const iface = (cfg?.interfaces ?? []).find((i) => i.name === g.interface)
-  if (iface && !iface.enabled) return false
   const address = (g.address ?? '').trim()
   if (address) {
     const parsed = parseAddress(address)
-    return (parsed ? formatAddress(parsed) : address) === d.address
+    if ((parsed ? formatAddress(parsed) : address) !== d.address) return false
   }
   const family = routeFamily(d)
   const { v4, v6 } = gatewayDefaultRouteFamilies(cfg, g)
@@ -331,8 +332,12 @@ export function unfollowableReason(
   d: Pick<DetectedGatewayReply, 'interface' | 'address' | 'family' | 'protocol'>,
 ): string {
   if (!cfg) return ''
+  const master = portMaster(cfg, d.interface)
+  if (master) return `${d.interface} is part of ${master}, so no gateway can follow this route.`
   const iface = (cfg.interfaces ?? []).find((i) => i.name === d.interface)
   if (!iface) return `${d.interface} is not set up here, so no gateway can follow this route.`
+  if (isTunnel(iface)) return `${d.interface} is a tunnel, so no gateway can follow this route.`
+  if (iface.tailscale) return `${d.interface} is Tailscale, so no gateway can follow this route.`
   if (!iface.enabled) return `${d.interface} is off, so no gateway can follow this route.`
   if (d.protocol !== 'dhcp' && d.protocol !== 'ra') return ''
   const family = routeFamily(d)

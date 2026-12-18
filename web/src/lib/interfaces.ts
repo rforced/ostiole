@@ -19,6 +19,19 @@ export function isTunnel(i?: Pick<Interface, 'wireguard' | 'openvpn'> | null): b
 }
 
 /**
+ * The bridge, bond, or PPPoE session that owns name as a port, or '' when
+ * none does. Mirrors the server's Config.PortMaster.
+ */
+export function portMaster(cfg: Config | null | undefined, name: string): string {
+  if (!cfg || !name) return ''
+  for (const i of cfg.interfaces ?? []) {
+    if ((i.bridge ?? i.bond)?.members?.includes(name)) return i.name
+    if (i.pppoe?.parent === name) return i.name
+  }
+  return ''
+}
+
+/**
  * Where a LAN-side service answers when no interface is picked: every
  * enabled interface in a zone that is not external. Mirrors the server's
  * own reading of an empty list.

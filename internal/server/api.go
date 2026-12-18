@@ -529,9 +529,10 @@ func (a *api) gatewayStatus(w http.ResponseWriter, _ *http.Request) error {
 
 type detectedGatewayReply struct {
 	gateway.Detected
-	// Suggested is the gateway this route would become, on any configured
-	// interface. Whether it would carry the route depends on the draft it
-	// lands in (gateway.Followable), which the caller checks.
+	// Suggested is the gateway this route would become on an adoptable
+	// interface (gateway.Adoptable, excluding tunnels and Tailscale).
+	// Whether it would carry the route depends on the draft it lands in
+	// (gateway.Followable), which the caller checks.
 	Suggested *model.Gateway `json:"suggested,omitempty"`
 }
 

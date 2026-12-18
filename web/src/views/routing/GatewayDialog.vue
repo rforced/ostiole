@@ -9,7 +9,7 @@ import FormField from '@/components/FormField.vue'
 import ToggleRow from '@/components/ToggleRow.vue'
 import { api } from '@/lib/api'
 import { errorMessage, useAsync } from '@/lib/async'
-import { interfaceLabel, isTunnel } from '@/lib/interfaces'
+import { interfaceLabel, isTunnel, portMaster } from '@/lib/interfaces'
 import { nameProblem } from '@/lib/names'
 import type { Gateway, GatewayStatus, MonitorSuggestion, TailscalePeer } from '@/lib/types.gen'
 import { useAuthStore } from '@/stores/auth'
@@ -60,6 +60,11 @@ function blank(): GatewayForm {
   }
 }
 
+const gatewayInterfaces = computed(() =>
+  config.interfaces.filter(
+    (i) => !portMaster(config.draft, i.name) || i.name === form.value.interface,
+  ),
+)
 const error = ref('')
 watch(
   () => [open.value, props.gateway],
@@ -78,7 +83,7 @@ watch(
         }
       : blank()
     if (!props.gateway) {
-      const wan = config.interfaces.find((i) => {
+      const wan = gatewayInterfaces.value.find((i) => {
         const zone = config.zones.find((z) => z.name === i.zone)
         return zone?.external
       })
@@ -90,12 +95,13 @@ watch(
 )
 
 const selectedIface = computed(() => config.interfaces.find((i) => i.name === form.value.interface))
-/** A WireGuard or OpenVPN tunnel: with no address, rules send traffic into it. */
+/** A WireGuard or OpenVPN tunnel. OpenVPN is always a tunnel gateway; WireGuard is when left without an address. */
 const onTunnel = computed(() => isTunnel(selectedIface.value))
+const onOpenVPN = computed(() => Boolean(selectedIface.value?.openvpn))
 /** The Tailscale interface: gateways on it route through an exit node. */
 const onTailscale = computed(() => Boolean(selectedIface.value?.tailscale))
 const tunnelGateway = computed(
-  () => (onTunnel.value && !form.value.address.trim()) || onTailscale.value,
+  () => (onTunnel.value && !form.value.address.trim()) || onOpenVPN.value || onTailscale.value,
 )
 
 /** What gets saved for a Tailscale peer: its MagicDNS label, falling back to hostName. */
@@ -214,7 +220,7 @@ function save() {
   if (f.description) out.description = f.description
   if (onTailscale.value) {
     if (f.exitNode.trim()) out.exitNode = f.exitNode.trim()
-  } else if (f.address) {
+  } else if (!onOpenVPN.value && f.address) {
     out.address = f.address.trim()
   }
   if (f.monitor) out.monitor = f.monitor.trim()
@@ -258,7 +264,7 @@ function save() {
         <FormField id="gw-if" label="Interface">
           <select id="gw-if" v-model="form.interface" class="input" required>
             <option value="" disabled>Choose</option>
-            <option v-for="i in config.interfaces" :key="i.name" :value="i.name">
+            <option v-for="i in gatewayInterfaces" :key="i.name" :value="i.name">
               {{ interfaceLabel(i) }}
             </option>
           </select>
@@ -295,7 +301,7 @@ function save() {
           />
         </FormField>
         <FormField
-          v-else
+          v-else-if="!onOpenVPN"
           id="gw-addr"
           label="Gateway address"
           :hint="
@@ -334,7 +340,12 @@ function save() {
             Use {{ upstream }}, the DNS upstream
           </button>
           <div
-            v-if="!tunnelGateway && !auth.readOnly && form.interface"
+            v-if="
+              !tunnelGateway &&
+              !auth.readOnly &&
+              form.interface &&
+              !portMaster(config.draft, form.interface)
+            "
             class="mt-1.5 space-y-1 text-sm"
           >
             <ActionButton

@@ -222,12 +222,14 @@ describe('GatewayDialog', () => {
     expect(must(config.gateways[0]).downAfterProbes).toBe(5)
     expect(must(config.gateways[0]).upAfterProbes).toBe(1)
   })
-  it('treats an OpenVPN tunnel with no address as a tunnel gateway too', async () => {
+  it('treats an OpenVPN tunnel as a tunnel gateway even when switching from an addressed form', async () => {
     const { wrapper, config } = open()
+    await wrapper.find('#gw-addr').setValue('192.0.2.1')
     await wrapper.find('#gw-if').setValue('tun0')
+    expect(wrapper.find('#gw-addr').exists()).toBe(false)
     expect(wrapper.find('#gw-prio').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Find a nearby hop')
     expect(wrapper.find('#gw-monitor').attributes('required')).toBeDefined()
-    expect(wrapper.text()).toContain('Empty sends traffic from rules into the tunnel.')
 
     await wrapper.find('#gw-name').setValue('ovpn')
     await wrapper.find('#gw-monitor').setValue('10.8.0.1')
@@ -238,6 +240,85 @@ describe('GatewayDialog', () => {
       interface: 'tun0',
       monitor: '10.8.0.1',
     })
+
+    // Reopening and saving untouched leaves the OpenVPN gateway unchanged.
+    const untouched = open({ name: 'ovpn', enabled: true, interface: 'tun0', monitor: '10.8.0.1' })
+    await flushPromises()
+    await untouched.wrapper.find('form').trigger('submit')
+    expect(untouched.config.gateways).toEqual([
+      { name: 'ovpn', enabled: true, interface: 'tun0', monitor: '10.8.0.1' },
+    ])
+  })
+
+  it('hides bridge, bond, and PPPoE ports unless already selected on the edited gateway', async () => {
+    const portDraft = configOf({
+      version: 19,
+      zones: [{ name: 'wan', external: true }],
+      interfaces: [
+        {
+          name: 'eth1',
+          zone: 'wan',
+          enabled: true,
+          ipv4: { mode: 'none' },
+          ipv6: { mode: 'none' },
+        },
+        {
+          name: 'br0',
+          zone: 'wan',
+          enabled: true,
+          ipv4: { mode: 'dhcp' },
+          ipv6: { mode: 'none' },
+          bridge: { members: ['eth1'] },
+        },
+        { name: 'eth2', enabled: true, ipv4: { mode: 'none' }, ipv6: { mode: 'none' } },
+        {
+          name: 'bond0',
+          zone: 'wan',
+          enabled: true,
+          ipv4: { mode: 'dhcp' },
+          ipv6: { mode: 'none' },
+          bond: { mode: '802.3ad', members: ['eth2'] },
+        },
+        { name: 'eth3', enabled: true, ipv4: { mode: 'none' }, ipv6: { mode: 'none' } },
+        {
+          name: 'ppp0',
+          zone: 'wan',
+          enabled: true,
+          ipv4: { mode: 'ppp' },
+          ipv6: { mode: 'none' },
+          pppoe: { parent: 'eth3', username: 'u', password: 'p' },
+        },
+      ],
+      gateways: [],
+    })
+
+    // Adding a gateway skips the port listed first and picks the first usable WAN.
+    const config = useConfigStore()
+    config.replaceDraft(portDraft)
+    const adding = mount(GatewayDialog, {
+      props: { open: true, gateway: null, status: null },
+      global: { stubs },
+    })
+    await flushPromises()
+    expect(adding.find<HTMLSelectElement>('#gw-if').element.value).toBe('br0')
+    const values = adding.findAll('#gw-if option').map((o) => o.attributes('value'))
+    expect(values).toEqual(expect.arrayContaining(['br0', 'bond0', 'ppp0']))
+    expect(values).not.toContain('eth1')
+    expect(values).not.toContain('eth2')
+    expect(values).not.toContain('eth3')
+
+    // Editing an existing gateway on a port keeps that port visible and saves untouched.
+    const legacy = { name: 'old', enabled: true, interface: 'eth1', address: '198.51.100.1' }
+    config.replaceDraft({ ...portDraft, gateways: [legacy] })
+    const editing = mount(GatewayDialog, {
+      props: { open: true, gateway: config.gateways[0], status: null },
+      global: { stubs },
+    })
+    await flushPromises()
+    expect(editing.findAll('#gw-if option').map((o) => o.attributes('value'))).toContain('eth1')
+    expect(editing.text()).not.toContain('Find a nearby hop')
+    await editing.find('form').trigger('submit')
+    expect(config.gateways).toEqual([legacy])
   })
 
   it('swaps address for an exit node select when Tailscale is running with exit-node peers', async () => {

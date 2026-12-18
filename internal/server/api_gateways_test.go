@@ -261,6 +261,21 @@ func TestGatewaySuggestMonitorEndpoint(t *testing.T) {
 			IPv6:      model.IPv6{Mode: model.AddrNone},
 			Tailscale: &model.Tailscale{Port: 41641},
 		},
+		model.Interface{
+			Name: "ovpn0", Zone: "wan", Enabled: true,
+			IPv4: model.IPv4{Mode: model.AddrNone},
+			IPv6: model.IPv6{Mode: model.AddrNone},
+			OpenVPN: &model.OpenVPN{
+				Remotes: []model.OpenVPNRemote{{Host: "vpn.example", Port: 1194, Proto: "udp"}},
+				CAPEM:   "-----BEGIN CERTIFICATE-----\nTGFi\n-----END CERTIFICATE-----\n",
+			},
+		},
+		model.Interface{
+			Name: "br0", Zone: "wan", Enabled: true,
+			IPv4:   model.IPv4{Mode: model.AddrDHCP},
+			IPv6:   model.IPv6{Mode: model.AddrNone},
+			Bridge: &model.Bridge{Members: []string{"eth2"}},
+		},
 	)
 	cfg.Services.DNS.Upstreams = []string{"9.9.9.9", "2620:fe::fe"}
 
@@ -315,6 +330,9 @@ func TestGatewaySuggestMonitorEndpoint(t *testing.T) {
 		{Interface: "lo"},
 		{Interface: "no-such-iface99"},
 		{Interface: "wg0"},
+		{Interface: "ovpn0"},
+		{Interface: "ovpn0", Address: "10.8.0.1"},
+		{Interface: "eth2"},
 		{Interface: model.TailscaleDevice},
 		{Interface: model.TailscaleDevice, Address: "100.64.0.1"},
 		{Interface: "eth0", Target: "127.0.0.1"},

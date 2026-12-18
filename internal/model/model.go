@@ -1270,6 +1270,23 @@ func (c *Config) MasterOf() map[string]string {
 	return out
 }
 
+// PortMaster reports the bridge, bond, or PPPoE session that owns name as a
+// port, if any. Such a link carries no addresses or routes of its own.
+func (c *Config) PortMaster(name string) (string, bool) {
+	if c == nil || name == "" {
+		return "", false
+	}
+	for _, in := range c.Interfaces {
+		if slices.Contains(in.Members(), name) {
+			return in.Name, true
+		}
+		if in.PPPoE != nil && in.PPPoE.Parent == name {
+			return in.Name, true
+		}
+	}
+	return "", false
+}
+
 // FacesInternet reports whether the link named is read from the
 // internet's side: its zone is external, or it has no zone, listed or
 // not, and something carried over it does. Shaping and traffic take
@@ -1972,8 +1989,8 @@ func (c *Config) ExitNode() (Gateway, bool) {
 
 // DefaultRouteFamilies reports the families g carries the main table's
 // default route in: its address's family, or every family its interface
-// learns a route in when it has none. A tunnel gateway or one on a
-// disabled interface carries none.
+// learns a route in when it has none. A tunnel gateway, Tailscale, an
+// OpenVPN interface, a disabled interface, or a port carries none.
 func (c *Config) DefaultRouteFamilies(g Gateway) (v4, v6 bool) {
 	if c == nil {
 		return false, false
@@ -1983,7 +2000,10 @@ func (c *Config) DefaultRouteFamilies(g Gateway) (v4, v6 bool) {
 		return false, false
 	}
 	in, ok := c.Interface(g.Interface)
-	if ok && !in.Enabled {
+	if ok && (!in.Enabled || in.OpenVPN != nil || in.Tailscale != nil) {
+		return false, false
+	}
+	if _, enslaved := c.PortMaster(g.Interface); enslaved {
 		return false, false
 	}
 	if g.Address != "" {
@@ -1995,9 +2015,6 @@ func (c *Config) DefaultRouteFamilies(g Gateway) (v4, v6 bool) {
 	}
 	if !ok {
 		return true, true
-	}
-	if in.Tailscale != nil {
-		return false, false
 	}
 	// An unset mode is no validated configuration's, only a test's, and the
 	// monitor probes it as learning.

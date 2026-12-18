@@ -206,6 +206,9 @@ func (a *api) gatewaySuggestMonitor(w http.ResponseWriter, r *http.Request) erro
 		if in, ok := cfg.Interface(iface); ok && in.Tailscale != nil {
 			return &badRequest{errors.New("monitor address suggestion is not available for Tailscale gateways")}
 		}
+		if master, enslaved := cfg.PortMaster(iface); enslaved {
+			return &badRequest{fmt.Errorf("monitor address suggestion is not available for %s, which is part of %s", iface, master)}
+		}
 	}
 	family := strings.TrimSpace(req.Family)
 	switch family {

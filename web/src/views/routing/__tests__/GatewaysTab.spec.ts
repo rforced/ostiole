@@ -85,4 +85,79 @@ describe('GatewaysTab', () => {
     expect(detectedRow?.text()).toContain('eth1 is off')
     expect(detectedRow?.find('button').exists()).toBe(false)
   })
+
+  it('drops stale claims on draft-enslaved ports and renders OpenVPN as a tunnel', () => {
+    const config = useConfigStore()
+    config.replaceDraft(
+      configOf({
+        version: 19,
+        zones: [{ name: 'wan', external: true }],
+        interfaces: [
+          {
+            name: 'br0',
+            zone: 'wan',
+            enabled: true,
+            ipv4: { mode: 'dhcp' },
+            ipv6: { mode: 'none' },
+            bridge: { members: ['eth3'] },
+          },
+          {
+            name: 'eth3',
+            enabled: true,
+            ipv4: { mode: 'none' },
+            ipv6: { mode: 'none' },
+          },
+          {
+            name: 'ovpn0',
+            zone: 'wan',
+            enabled: true,
+            ipv4: { mode: 'none' },
+            ipv6: { mode: 'none' },
+            openvpn: { remotes: [{ host: 'vpn.example', port: 1194, proto: 'udp' }], caPem: 'x' },
+          },
+        ],
+        gateways: [
+          { name: 'gw_eth3', enabled: true, interface: 'eth3', address: '198.51.100.1' },
+          {
+            name: 'ovpn',
+            enabled: true,
+            interface: 'ovpn0',
+            address: '10.8.0.1',
+            monitor: '10.8.0.1',
+          },
+        ],
+      }),
+    )
+
+    const detected = [
+      fixture<DetectedGatewayReply>({
+        interface: 'eth3',
+        address: '198.51.100.1',
+        family: 'IPv4',
+        metric: 20,
+        protocol: 'static',
+        configured: 'gw_eth3',
+        suggested: { name: 'gw_eth32', enabled: true, interface: 'eth3', address: '198.51.100.1' },
+      }),
+    ]
+
+    const wrapper = mount(GatewaysTab, {
+      props: {
+        live: [],
+        policy: [],
+        detected,
+        refresh: useAsync(async () => {}),
+      },
+      global: { stubs },
+    })
+
+    const gwRows = wrapper.findAll('table')[0]?.findAll('tbody tr') ?? []
+    expect(gwRows[0]?.text()).not.toContain('kernel:')
+    expect(gwRows[1]?.text()).toContain('through the tunnel')
+
+    const detectedRow = wrapper.findAll('table')[1]?.find('tbody tr')
+    expect(detectedRow?.text()).toContain('not watched')
+    expect(detectedRow?.text()).toContain('eth3 is part of br0')
+    expect(detectedRow?.find('button').exists()).toBe(false)
+  })
 })

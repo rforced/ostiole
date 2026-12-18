@@ -3412,3 +3412,77 @@ func TestATunnelGatewayIsNoBackup(t *testing.T) {
 		t.Errorf("the exit node serves %v, %v and CanFailover = %v", v4, v6, cfg.CanFailover())
 	}
 }
+
+func TestValidateRefusesGatewaysOnPorts(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		setup  func(*Config)
+		iface  string
+		master string
+	}{
+		{
+			name: "bridge port",
+			setup: func(c *Config) {
+				c.Interfaces = append(c.Interfaces,
+					Interface{Name: "br0", Zone: "wan", Enabled: true, IPv4: IPv4{Mode: AddrDHCP}, IPv6: IPv6{Mode: AddrNone}, Bridge: &Bridge{Members: []string{"eth2"}}},
+					Interface{Name: "eth2", Enabled: true, IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone}},
+				)
+			},
+			iface: "eth2", master: "br0",
+		},
+		{
+			name: "unlisted bridge port",
+			setup: func(c *Config) {
+				c.Interfaces = append(c.Interfaces,
+					Interface{Name: "br0", Zone: "wan", Enabled: true, IPv4: IPv4{Mode: AddrDHCP}, IPv6: IPv6{Mode: AddrNone}, Bridge: &Bridge{Members: []string{"eth2"}}},
+				)
+			},
+			iface: "eth2", master: "br0",
+		},
+		{
+			name: "bond port",
+			setup: func(c *Config) {
+				c.Interfaces = append(c.Interfaces,
+					Interface{Name: "bond0", Zone: "wan", Enabled: true, IPv4: IPv4{Mode: AddrDHCP}, IPv6: IPv6{Mode: AddrNone}, Bond: &Bond{Mode: BondLACP, Members: []string{"eth2"}}},
+					Interface{Name: "eth2", Enabled: true, IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone}},
+				)
+			},
+			iface: "eth2", master: "bond0",
+		},
+		{
+			name: "PPPoE parent",
+			setup: func(c *Config) {
+				c.Interfaces = append(c.Interfaces,
+					Interface{Name: "ppp0", Zone: "wan", Enabled: true, IPv4: IPv4{Mode: AddrPPP}, IPv6: IPv6{Mode: AddrNone}, PPPoE: &PPPoE{Parent: "eth2", Username: "u", Password: "p"}},
+					Interface{Name: "eth2", Enabled: true, IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone}},
+				)
+			},
+			iface: "eth2", master: "ppp0",
+		},
+	} {
+		for _, addr := range []string{"", "198.51.100.1"} {
+			t.Run(tc.name+"/"+addr, func(t *testing.T) {
+				t.Parallel()
+				cfg := Starter(StarterOptions{Hostname: "fw", LAN: "eth1", LANAddress: "192.168.1.1/24", WAN: "eth0"})
+				tc.setup(cfg)
+				gw := Gateway{Name: "portgw", Enabled: true, Interface: tc.iface, Address: addr}
+				cfg.Gateways = append(cfg.Gateways, gw)
+				if master, ok := cfg.PortMaster(tc.iface); !ok || master != tc.master {
+					t.Fatalf("PortMaster(%s) = %q, %v; want %q, true", tc.iface, master, ok, tc.master)
+				}
+				if v4, v6 := cfg.DefaultRouteFamilies(gw); v4 || v6 {
+					t.Errorf("DefaultRouteFamilies on port = (%v, %v), want (false, false)", v4, v6)
+				}
+				err := cfg.Validate()
+				if err == nil {
+					t.Fatal("gateway on port validated, want error")
+				}
+				var verr *ValidationError
+				if !errors.As(err, &verr) || len(verr.Issues) != 1 || verr.Issues[0].Path != "gateways[1].interface" || !strings.Contains(verr.Issues[0].Message, tc.master) {
+					t.Errorf("errors = %v, want single gateways[1].interface naming %s", err, tc.master)
+				}
+			})
+		}
+	}
+}

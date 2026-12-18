@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 
-import { facesInternet, isTunnel } from '@/lib/interfaces'
+import { facesInternet, isTunnel, portMaster } from '@/lib/interfaces'
 import type { Config } from '@/lib/types.gen'
+import { fixture } from '@/test/fixtures'
 
 import cases from './faces-internet.json'
 
@@ -22,5 +23,23 @@ describe('facesInternet', () => {
 
   it('reads nothing into a missing configuration', () => {
     expect(facesInternet(null, 'eth0')).toBe(false)
+  })
+})
+
+describe('portMaster', () => {
+  it('finds the bridge, bond, or PPPoE session owning a port', () => {
+    const cfg = fixture<Config>({
+      interfaces: [
+        fixture({ name: 'br0', bridge: { members: ['eth1'] } }),
+        fixture({ name: 'bond0', bond: { members: ['eth2'] } }),
+        fixture({ name: 'ppp0', pppoe: { parent: 'eth3' } }),
+        fixture({ name: 'eth0' }),
+      ],
+    })
+    expect(portMaster(cfg, 'eth1')).toBe('br0')
+    expect(portMaster(cfg, 'eth2')).toBe('bond0')
+    expect(portMaster(cfg, 'eth3')).toBe('ppp0')
+    expect(portMaster(cfg, 'eth0')).toBe('')
+    expect(portMaster(null, 'eth1')).toBe('')
   })
 })
