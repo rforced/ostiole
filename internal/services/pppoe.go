@@ -88,16 +88,29 @@ func (p *PPPoE) Render(cfg *model.Config) (network.Files, error) {
 	return files, nil
 }
 
-// gatewayMetric is the route metric a gateway on this interface asks for,
-// or zero when none is configured. pppd installs the default route, so it
-// is the one that has to know the metric.
+// gatewayMetric is the lowest route metric among the enabled, address-less
+// IPv4 gateways on iface, or zero when none learns an IPv4 route. renderPeer
+// enables only IPv4 defaultroute (never defaultroute6), so an IPv6-only or
+// statically addressed gateway on the same link does not set pppd's
+// defaultroute-metric.
 func gatewayMetric(cfg *model.Config, iface string) int {
+	if cfg == nil {
+		return 0
+	}
+	best := 0
 	for _, g := range cfg.Gateways {
-		if g.Enabled && g.Interface == iface {
-			return g.GatewayMetric()
+		if !g.Enabled || g.Interface != iface || model.FormatIP(g.Address) != "" {
+			continue
+		}
+		if v4, _ := cfg.DefaultRouteFamilies(g); !v4 {
+			continue
+		}
+		m := g.GatewayMetric()
+		if best == 0 || m < best {
+			best = m
 		}
 	}
-	return 0
+	return best
 }
 
 // renderPeer writes the options pppd reads for one session. The password

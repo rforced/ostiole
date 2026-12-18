@@ -852,6 +852,66 @@ func TestPeerFileQuotesTheSecret(t *testing.T) {
 	}
 }
 
+// renderPeer enables only IPv4 defaultroute, so only enabled, address-less
+// IPv4 gateways on ppp0 set defaultroute-metric, picking the lowest metric.
+func TestPPPoEGatewayMetricUsesIPv4Gateway(t *testing.T) {
+	t.Parallel()
+	cfg := loadConfig(t, "testdata/pppoe.json")
+	cfg.Gateways = []model.Gateway{
+		{Name: "dsl_v6", Enabled: true, Interface: "ppp0", Address: "fe80::1", Priority: 0},
+		{Name: "dsl_v4_static", Enabled: true, Interface: "ppp0", Address: "198.51.100.1", Priority: 0},
+		{Name: "dsl_v4_off", Enabled: false, Interface: "ppp0", Priority: 0},
+		{Name: "dsl_v4_slow", Enabled: true, Interface: "ppp0", Priority: 2},
+		{Name: "dsl_v4_fast", Enabled: true, Interface: "ppp0", Priority: 1},
+	}
+	files, err := (&PPPoE{Dir: PPPoEDir}).Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := files[PeerFile("ppp0")]
+	if !strings.Contains(peer, "\ndefaultroute-metric 20\n") {
+		t.Errorf("peer file = \n%s\nwant defaultroute-metric 20 from lowest-priority learned IPv4 gateway", peer)
+	}
+
+	// Addressed gateways alone do not set pppd's learned route metric.
+	cfg.Gateways = cfg.Gateways[:2]
+	files, err = (&PPPoE{Dir: PPPoEDir}).Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer = files[PeerFile("ppp0")]
+	if strings.Contains(peer, "defaultroute-metric") {
+		t.Errorf("addressed gateways set pppd defaultroute-metric:\n%s", peer)
+	}
+	if !strings.Contains(peer, "\ndefaultroute\n") {
+		t.Errorf("addressed gateways dropped defaultroute:\n%s", peer)
+	}
+
+	// Without IPv4 on ppp0, gatewayMetric is zero and renderPeer emits noipdefault without defaultroute.
+	cfg.Gateways = []model.Gateway{
+		{Name: "dsl_v6_learned", Enabled: true, Interface: "ppp0", Priority: 1},
+	}
+	for i := range cfg.Interfaces {
+		if cfg.Interfaces[i].Name == "ppp0" {
+			cfg.Interfaces[i].IPv4.Mode = model.AddrNone
+		}
+	}
+	if got := gatewayMetric(cfg, "ppp0"); got != 0 {
+		t.Errorf("gatewayMetric on IPv6-only ppp0 = %d, want 0", got)
+	}
+	files, err = (&PPPoE{Dir: PPPoEDir}).Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer = files[PeerFile("ppp0")]
+	if !strings.Contains(peer, "\nnoipdefault\n") {
+		t.Errorf("IPv6-only ppp0 did not emit noipdefault:\n%s", peer)
+	}
+	if strings.Contains(peer, "defaultroute") {
+		t.Errorf("IPv6-only ppp0 emitted defaultroute:\n%s", peer)
+	}
+}
+
 // Under SELinux, NoNewPrivileges keeps pppd out of pppd_t, and init_t may
 // not read /etc/ppp, so pppd never dials. A session came up on Fedora 44
 // with these two capabilities alone.
