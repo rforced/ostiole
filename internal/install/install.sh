@@ -23,7 +23,8 @@ main() {
 REPO="${OSTIOLE_REPO:-rforced/ostiole}"
 BIN_DIR="${OSTIOLE_BIN_DIR:-/usr/local/bin}"
 # Enterprise Linux packages no miniupnpd and EPEL has no branch for it.
-# The Fedora build runs there unchanged; this is where it comes from.
+# The Fedora build runs there unchanged; this is where it comes from. It
+# stays behind Fedora's current release while EL 10's glibc runs it.
 FEDORA_RELEASE=44
 # Arch packages miniupnpd in the AUR only, and this is the nftables build.
 AUR_UPNP=miniupnpd-nft
@@ -172,7 +173,7 @@ EL=0
 case "$OS_ID" in rocky | rhel | almalinux | centos) EL=1 ;; esac
 case " $OS_LIKE " in *rhel*) EL=1 ;; esac
 # Which Fedora build of miniupnpd this Enterprise Linux can run. Its glibc
-# decides: EL 10 is 2.39 and takes the current one. An older release gets
+# decides: EL 10 is 2.39 and takes FEDORA_RELEASE's. An older release gets
 # no UPnP.
 FEDORA_UPNP=0
 if [ "$EL" -eq 1 ]; then

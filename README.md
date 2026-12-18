@@ -97,7 +97,7 @@ CI installs Ostiole on each of these on every push:
 
 - Debian 13
 - Ubuntu 26.04
-- Fedora 44
+- Fedora 45
 - Rocky Linux 10
 - Arch Linux
 
