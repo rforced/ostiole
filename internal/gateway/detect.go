@@ -24,7 +24,7 @@ type Detected struct {
 	// Metric is the route's metric, which is how the kernel chooses
 	// between several.
 	Metric int `json:"metric"`
-	// Protocol says where the route came from: dhcp, ra, static, kernel.
+	// Protocol says where the route came from: dhcp, ra, static, boot, kernel.
 	Protocol string `json:"protocol"`
 	// Configured names the gateway in the configuration that covers this
 	// route, empty when nothing does. Disabled names a gateway that would
@@ -114,28 +114,7 @@ func coveredBy(cfg *model.Config, d Detected) (enabled, disabled string) {
 // routeProtocol names where a route came from, in the words people use
 // rather than the kernel's numbers.
 func routeProtocol(p netlink.Protocol) string {
-	switch int(p) {
-	case 2:
-		return "kernel"
-	case 3:
-		return "static"
-	case 9:
-		return "ra"
-	case 16:
-		return "dhcp"
-	case 186:
-		return "bgp"
-	case 187:
-		return "isis"
-	case 188:
-		return "ospf"
-	case 189:
-		return "rip"
-	}
-	if s := p.String(); s != "" {
-		return s
-	}
-	return fmt.Sprintf("proto-%d", int(p))
+	return p.String()
 }
 
 // Suggest turns a detected route into the gateway it would become, so the

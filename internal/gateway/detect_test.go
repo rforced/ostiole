@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"ostiole/internal/model"
 	"ostiole/internal/netlink"
 	"ostiole/internal/netnstest"
@@ -246,7 +248,13 @@ func TestSuggestFindsAFreeName(t *testing.T) {
 
 func TestRouteProtocolNames(t *testing.T) {
 	t.Parallel()
-	for proto, want := range map[int]string{16: "dhcp", 9: "ra", 3: "static", 2: "kernel"} {
+	for proto, want := range map[int]string{
+		unix.RTPROT_DHCP:   "dhcp",
+		unix.RTPROT_RA:     "ra",
+		unix.RTPROT_BOOT:   "boot",
+		unix.RTPROT_STATIC: "static",
+		unix.RTPROT_KERNEL: "kernel",
+	} {
 		if got := routeProtocol(netlink.Protocol(proto)); got != want {
 			t.Errorf("protocol %d = %q, want %q", proto, got, want)
 		}
