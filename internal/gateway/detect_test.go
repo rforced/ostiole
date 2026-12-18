@@ -109,6 +109,59 @@ func TestSuggestLeavesDynamicAddressesAlone(t *testing.T) {
 	}
 }
 
+// A gateway is offered for a route only where it would carry it: on a
+// configured interface that is on, and, for a dynamic route adopted without
+// its address, in a family the interface learns.
+func TestFollowable(t *testing.T) {
+	t.Parallel()
+	cfg := detectConfig()
+	cfg.Interfaces = []model.Interface{
+		{
+			Name: "eth0", Zone: "wan", Enabled: true,
+			IPv4: model.IPv4{Mode: model.AddrStatic, Address: "192.0.2.2/24"},
+			IPv6: model.IPv6{Mode: model.AddrSLAAC},
+		},
+		{Name: "eth1", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrNone}},
+		{Name: "eth2", Zone: "wan", IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrSLAAC}},
+		{Name: "ppp0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrPPP}, IPv6: model.IPv6{Mode: model.AddrPPP}},
+		{Name: "wg0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrSLAAC}, WireGuard: &model.WireGuard{}},
+	}
+	for _, tc := range []struct {
+		name string
+		d    Detected
+		want bool
+	}{
+		{"DHCP on static IPv4", Detected{Address: "192.0.2.1", Interface: "eth0", Protocol: "dhcp", Family: FamilyIPv4}, false},
+		{"DHCP on static IPv4, family from the address", Detected{Address: "192.0.2.1", Interface: "eth0", Protocol: "dhcp"}, false},
+		{"static on static IPv4", Detected{Address: "192.0.2.1", Interface: "eth0", Protocol: "static", Family: FamilyIPv4}, true},
+		{"RA on SLAAC", Detected{Address: "fe80::1", Interface: "eth0", Protocol: "ra", Family: FamilyIPv6}, true},
+		{"RA on SLAAC, family from the address", Detected{Address: "fe80::1", Interface: "eth0", Protocol: "ra"}, true},
+		{"DHCP on DHCP", Detected{Address: "198.51.100.1", Interface: "eth1", Protocol: "dhcp", Family: FamilyIPv4}, true},
+		{"RA on IPv6 off", Detected{Address: "fe80::1", Interface: "eth1", Protocol: "ra", Family: FamilyIPv6}, false},
+		{"on a disabled interface", Detected{Address: "198.51.100.1", Interface: "eth2", Protocol: "dhcp", Family: FamilyIPv4}, false},
+		{"PPP in both families", Detected{Address: "fe80::1", Interface: "ppp0", Protocol: "ra", Family: FamilyIPv6}, true},
+		{"DHCP through a tunnel", Detected{Address: "198.51.100.9", Interface: "wg0", Protocol: "dhcp", Family: FamilyIPv4}, false},
+		{"RA through a tunnel", Detected{Address: "fe80::9", Interface: "wg0", Protocol: "ra", Family: FamilyIPv6}, false},
+		{"on an interface not configured", Detected{Address: "198.51.100.1", Interface: "eth9", Protocol: "static", Family: FamilyIPv4}, false},
+	} {
+		if got := Followable(cfg, tc.d); got != tc.want {
+			t.Errorf("%s: Followable = %v, want %v", tc.name, got, tc.want)
+		}
+		if !tc.want {
+			continue
+		}
+		g := Suggest(cfg, tc.d)
+		cfg := *cfg
+		cfg.Gateways = []model.Gateway{g}
+		if enabled, _ := coveredBy(&cfg, tc.d); enabled != g.Name {
+			t.Errorf("%s: the suggested gateway does not claim its route", tc.name)
+		}
+	}
+	if Followable(nil, Detected{Address: "192.0.2.1", Interface: "eth0", Protocol: "static"}) {
+		t.Error("a route is followable with no configuration")
+	}
+}
+
 func TestSuggestFindsAFreeName(t *testing.T) {
 	t.Parallel()
 	cfg := detectConfig(model.Gateway{Name: "gw_eth0", Interface: "eth0"})

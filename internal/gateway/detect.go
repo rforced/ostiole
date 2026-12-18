@@ -151,10 +151,42 @@ func Suggest(cfg *model.Config, d Detected) model.Gateway {
 	}
 	// A route from DHCP or a router advertisement will change; pinning the
 	// address it happens to have today would break on the next lease.
-	if d.Protocol != "dhcp" && d.Protocol != "ra" {
+	if !dynamic(d) {
 		g.Address = d.Address
 	}
 	return g
+}
+
+// Followable reports whether the gateway Suggest makes of d would carry d:
+// its interface is configured and on, and a dynamic route, adopted without
+// its address, is in a family the interface learns routes in.
+func Followable(cfg *model.Config, d Detected) bool {
+	if !Adoptable(cfg, d) {
+		return false
+	}
+	if in, _ := cfg.Interface(d.Interface); !in.Enabled {
+		return false
+	}
+	if !dynamic(d) {
+		return true
+	}
+	v4, v6 := cfg.DefaultRouteFamilies(model.Gateway{Interface: d.Interface})
+	family := cmp.Or(d.Family, familyOf(d.Address))
+	return family == FamilyIPv4 && v4 || family == FamilyIPv6 && v6
+}
+
+// Adoptable reports whether a gateway on d's interface could be configured
+// at all. Whether it would follow d under a draft is the UI's to work out.
+func Adoptable(cfg *model.Config, d Detected) bool {
+	if cfg == nil {
+		return false
+	}
+	_, ok := cfg.Interface(d.Interface)
+	return ok
+}
+
+func dynamic(d Detected) bool {
+	return d.Protocol == "dhcp" || d.Protocol == "ra"
 }
 
 // suggestName picks a name that is free, based on the interface.

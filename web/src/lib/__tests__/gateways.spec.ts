@@ -15,6 +15,7 @@ import {
   neverHint,
   probeFigures,
   stateOf,
+  unfollowableReason,
 } from '@/lib/gateways'
 import type { AddrMode, Config, Gateway, Interface } from '@/lib/types.gen'
 import { fixture, type DeepPartial } from '@/test/fixtures'
@@ -222,6 +223,38 @@ describe('failover by family', () => {
       v4: false,
       v6: false,
     })
+  })
+
+  it('says why no gateway can follow a route', () => {
+    const c = cfg(
+      [
+        link('eth0', 'static', 'slaac'),
+        link('eth1', 'dhcp', 'none'),
+        link('eth2', 'dhcp', 'slaac', { enabled: false }),
+        link('wg0', 'dhcp', 'slaac', { wireguard: fixture({}) }),
+      ],
+      [],
+    )
+    const route = (iface: string, address: string, family: string, protocol: string) => ({
+      interface: iface,
+      address,
+      family,
+      protocol,
+    })
+    const why = (r: ReturnType<typeof route>) => unfollowableReason(c, r)
+    expect(why(route('eth0', '192.0.2.1', 'IPv4', 'dhcp'))).toMatch(/eth0.*IPv4/)
+    expect(why(route('eth0', '192.0.2.1', '', 'dhcp'))).toMatch(/eth0.*IPv4/)
+    expect(why(route('eth1', 'fe80::1', 'IPv6', 'ra'))).toMatch(/eth1.*IPv6/)
+    expect(why(route('eth1', 'fe80::1', '', 'ra'))).toMatch(/eth1.*IPv6/)
+    expect(why(route('wg0', '198.51.100.9', 'IPv4', 'dhcp'))).toContain('wg0')
+    expect(why(route('wg0', 'fe80::9', 'IPv6', 'ra'))).toContain('wg0')
+    expect(why(route('eth2', '198.51.100.1', 'IPv4', 'dhcp'))).toContain('eth2')
+    expect(why(route('eth9', '198.51.100.1', 'IPv4', 'static'))).toContain('eth9')
+
+    expect(why(route('eth0', '192.0.2.1', 'IPv4', 'static'))).toBe('')
+    expect(why(route('eth0', 'fe80::1', 'IPv6', 'ra'))).toBe('')
+    expect(why(route('eth1', '198.51.100.1', 'IPv4', 'dhcp'))).toBe('')
+    expect(unfollowableReason(null, route('eth0', '192.0.2.1', 'IPv4', 'dhcp'))).toBe('')
   })
 
   it('lets a learning gateway claim only routes of a family it learns', () => {

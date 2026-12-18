@@ -1274,8 +1274,10 @@ func printDetected(cmd *cobra.Command, cfg *model.Config) {
 		case as != "":
 		case d.Disabled != "":
 			as = d.Disabled + ", disabled"
-		default:
+		case gateway.Followable(cfg, d):
 			as = "not configured (" + gateway.Suggest(cfg, d).Name + " would cover it)"
+		default:
+			as = "not configured (no gateway on " + d.Interface + " can follow it)"
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\n", d.Address, d.Interface, d.Family, d.Metric, d.Protocol, as)
 	}

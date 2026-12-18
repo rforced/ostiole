@@ -198,6 +198,9 @@ jobs:
         run: |
           sudo ip link add spare0 type dummy
           sudo ip link set spare0 up
+          # The seed's WAN, with the DHCP default route 45-detected-routes adopts. Its
+          # metric leaves the runner's own route in charge.
+          sudo ip route add default via 192.0.2.1 dev spare0 proto dhcp metric 4000 onlink
       - run: bun run e2e
         env:
           OSTIOLE_BIN: ../bin/ostiole

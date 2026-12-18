@@ -120,40 +120,6 @@ test('deleting a gateway warns that a group uses it', async ({ page }) => {
   await expect(dialog).toHaveCount(0)
 })
 
-test('a default route the kernel already has is offered as a gateway', async ({ page }) => {
-  await login(page)
-  await page.goto('/routing')
-  const gateways = page.getByRole('region', { name: 'Gateways', exact: true }).getByRole('table')
-  const detected = page
-    .getByRole('region', { name: 'Detected Routes', exact: true })
-    .getByRole('table')
-
-  // This machine has a default route of its own; no configured gateway
-  // covers it, so it is listed unwatched with an offer to adopt it.
-  await expect(detected.getByText('not watched').first()).toBeVisible()
-  const adopt = detected.getByRole('button', { name: /^Add as gw_/ }).first()
-  const name = (await adopt.innerText()).replace('Add as ', '').trim()
-  await page.screenshot({ path: shot('73-detected-gateway'), fullPage: true })
-  await adopt.click()
-
-  // It lands in the draft, and the route stops being offered because the
-  // new gateway now claims it.
-  const row = gateways.getByRole('row').filter({ hasText: name })
-  await expect(row).toBeVisible()
-  await expect(detected.getByRole('button', { name: `Add as ${name}` })).toHaveCount(0)
-  await expect(detected.getByText(name).first()).toBeVisible()
-
-  // Adopted from DHCP, so no address is pinned: the next lease would
-  // otherwise break it.
-  await row.getByRole('button', { name: 'Edit' }).click()
-  const dialog = page.getByRole('dialog')
-  await expect(dialog.getByLabel('Gateway address')).toHaveValue('')
-  await dialog.getByRole('button', { name: 'Cancel' }).click()
-
-  await page.getByRole('button', { name: 'Discard' }).click()
-  await expect(page.getByText('Unapplied changes.')).toHaveCount(0)
-})
-
 /** A provider's wg-quick file, keys from the wg(8) man page. */
 const PROVIDER = `[Interface]
 PrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=

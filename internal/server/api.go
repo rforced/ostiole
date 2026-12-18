@@ -529,8 +529,9 @@ func (a *api) gatewayStatus(w http.ResponseWriter, _ *http.Request) error {
 
 type detectedGatewayReply struct {
 	gateway.Detected
-	// Suggested is the gateway this route would become, ready for the
-	// UI to put straight into the draft.
+	// Suggested is the gateway this route would become, on any configured
+	// interface. Whether it would carry the route depends on the draft it
+	// lands in (gateway.Followable), which the caller checks.
 	Suggested *model.Gateway `json:"suggested,omitempty"`
 }
 
@@ -547,7 +548,7 @@ func (a *api) detectedGateways(w http.ResponseWriter, _ *http.Request) error {
 	out := make([]detectedGatewayReply, 0, len(found))
 	for _, d := range found {
 		row := detectedGatewayReply{Detected: d}
-		if d.Configured == "" && d.Disabled == "" && cfg != nil {
+		if d.Configured == "" && d.Disabled == "" && gateway.Adoptable(cfg, d) {
 			g := gateway.Suggest(cfg, d)
 			row.Suggested = &g
 		}

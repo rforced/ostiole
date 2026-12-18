@@ -264,7 +264,7 @@ const LEARNS_ROUTE = new Set(['dhcp', 'slaac', 'ppp'])
  */
 export function gatewayDefaultRouteFamilies(
   cfg: Config | null | undefined,
-  g: Gateway,
+  g: Pick<Gateway, 'interface' | 'address'>,
 ): { v4: boolean; v6: boolean } {
   if (!cfg) return { v4: false, v6: false }
   const address = (g.address ?? '').trim()
@@ -307,7 +307,32 @@ export function gatewayClaimsRoute(
     const parsed = parseAddress(address)
     return (parsed ? formatAddress(parsed) : address) === d.address
   }
-  const family = d.family || (parseAddress(d.address)?.bits === 128 ? 'IPv6' : 'IPv4')
+  const family = routeFamily(d)
   const { v4, v6 } = gatewayDefaultRouteFamilies(cfg, g)
   return (family === 'IPv4' && v4) || (family === 'IPv6' && v6)
+}
+
+function routeFamily(d: Pick<DetectedGatewayReply, 'address' | 'family'>) {
+  return d.family || (parseAddress(d.address)?.bits === 128 ? 'IPv6' : 'IPv4')
+}
+
+/**
+ * Why no gateway can follow a detected route, or '' when one can, as
+ * gateway.Followable decides. A route from DHCP or an advertisement is
+ * adopted without its address, and such a gateway carries only the families
+ * its interface learns.
+ */
+export function unfollowableReason(
+  cfg: Config | null | undefined,
+  d: Pick<DetectedGatewayReply, 'interface' | 'address' | 'family' | 'protocol'>,
+): string {
+  if (!cfg) return ''
+  const iface = (cfg.interfaces ?? []).find((i) => i.name === d.interface)
+  if (!iface) return `${d.interface} is not set up here, so no gateway can follow this route.`
+  if (!iface.enabled) return `${d.interface} is off, so no gateway can follow this route.`
+  if (d.protocol !== 'dhcp' && d.protocol !== 'ra') return ''
+  const family = routeFamily(d)
+  const { v4, v6 } = gatewayDefaultRouteFamilies(cfg, { interface: d.interface })
+  if ((family === 'IPv4' && v4) || (family === 'IPv6' && v6)) return ''
+  return `${d.interface} learns no ${family} routes, so no gateway can follow this route.`
 }

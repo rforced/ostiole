@@ -10,7 +10,13 @@ import SectionCard from '@/components/SectionCard.vue'
 import { api } from '@/lib/api'
 import { type AsyncLoad, emptyText, useAsync } from '@/lib/async'
 import { tone } from '@/lib/badge'
-import { canFailover, gatewayClaimsRoute, neverHint, stateOf } from '@/lib/gateways'
+import {
+  canFailover,
+  gatewayClaimsRoute,
+  neverHint,
+  stateOf,
+  unfollowableReason,
+} from '@/lib/gateways'
 import { isTunnel } from '@/lib/interfaces'
 import type {
   DetectedGatewayReply,
@@ -91,6 +97,15 @@ function disabledFor(d: DetectedGatewayReply) {
 
 function claims(g: Gateway, d: DetectedGatewayReply) {
   return gatewayClaimsRoute(config.draft, g, d)
+}
+
+/** Whether the gateway offered for a route would claim it in the draft. */
+function canAdopt(d: DetectedGatewayReply) {
+  return !!d.suggested && !unfollowable(d) && claims(d.suggested, d)
+}
+
+function unfollowable(d: DetectedGatewayReply) {
+  return unfollowableReason(config.draft, d)
 }
 
 /** Adds a detected route as a gateway, ready to apply. */
@@ -323,18 +338,19 @@ function tierSummary(group: GatewayGroup) {
                   <span v-if="disabledFor(d)" class="font-mono text-code"
                     >{{ disabledFor(d) }}, disabled.
                   </span>
+                  <span v-else-if="unfollowable(d)">{{ unfollowable(d) }} </span>
                   Keeps no history.
                 </div>
               </template>
             </td>
             <td class="actions" data-label="">
               <button
-                v-if="!coveredBy(d) && !disabledFor(d) && d.suggested && !auth.readOnly"
+                v-if="!coveredBy(d) && !disabledFor(d) && canAdopt(d) && !auth.readOnly"
                 type="button"
                 class="link-action"
                 @click="adopt(d)"
               >
-                Add as {{ d.suggested.name }}
+                Add as {{ d.suggested?.name }}
               </button>
             </td>
           </tr>

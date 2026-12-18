@@ -126,7 +126,7 @@ const stripOf = (g: GatewayStatus) => props.strips?.find((s) => s.name === g.nam
     <p v-else class="card-strip border-t border-line">
       <template v-if="unwatched.length">
         A route nobody watches keeps no history and cannot fail over.
-        <RouterLink to="/routing" class="link">Add it under Routing › Gateways</RouterLink>
+        <RouterLink to="/routing" class="link">See Routing › Gateways</RouterLink>
       </template>
       <RouterLink v-else to="/routing" class="link">Manage gateways</RouterLink>
     </p>
