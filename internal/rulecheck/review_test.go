@@ -964,8 +964,9 @@ func TestReviewLargePeerAcceptsBounded(t *testing.T) {
 		r.Destination = model.Endpoint{Ports: []string{"443"}}
 		cfg.Rules = append(cfg.Rules, r)
 	}
-	// Validate is skipped here because validator.endpoint currently calls
-	// WireGuardPeer.TakesDefaultRoute per rule (~3s on this shape).
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
 	start := time.Now()
 	rep, err := Review(t.Context(), cfg)
 	elapsed := time.Since(start)

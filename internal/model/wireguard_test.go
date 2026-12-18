@@ -11,11 +11,11 @@ import (
 
 // newKey is a fresh WireGuard key. A peer's public key only has to have the
 // shape of one.
-func newKey(t *testing.T) string {
-	t.Helper()
+func newKey(tb testing.TB) string {
+	tb.Helper()
 	k, err := wg.GenerateKey()
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	return k
 }
@@ -685,5 +685,215 @@ func TestAShowingPeerCannotBeInverted(t *testing.T) {
 	}
 	if msg != `peer "wg2/cabin" shows networks under other prefixes, so it cannot be inverted` {
 		t.Errorf("message = %q", msg)
+	}
+}
+
+// Precomputed peer facts in Validate must preserve Config.Peer semantics
+// across disabled peers, duplicate names, slash edge cases, and tunnel gateways.
+func TestValidatePeerFactsMatchConfigPeer(t *testing.T) {
+	t.Parallel()
+
+	t.Run("disabled default-route peer refused in rule and ignored by tunnel gateway", func(t *testing.T) {
+		t.Parallel()
+		cfg := tunnelConfig(t)
+		cfg.Zones[len(cfg.Zones)-1].External = true
+		tunnel(cfg).WireGuard.Peers = []WireGuardPeer{
+			{Name: "off", Enabled: false, PublicKey: newKey(t), AllowedIPs: []string{"0.0.0.0/0"}},
+		}
+		cfg.Rules = append(cfg.Rules, Rule{
+			ID: "r1", Enabled: true, Zone: "wg0", Action: ActionAccept, Protocol: ProtocolAny,
+			Source: Endpoint{Peer: "wg0/off"},
+		})
+		cfg.Gateways = append(cfg.Gateways, Gateway{
+			Name: "vpn", Enabled: true, Interface: "wg0", Monitor: "1.1.1.1",
+		})
+		issues := tunnelIssues(t, cfg)
+		rulePath := fmt.Sprintf("rules[%d].source.peer", len(cfg.Rules)-1)
+		if !strings.Contains(issues[rulePath], "takes a default route") {
+			t.Errorf("%s = %q, want default-route error", rulePath, issues[rulePath])
+		}
+		gwPath := fmt.Sprintf("gateways[%d].interface", len(cfg.Gateways)-1)
+		if !strings.Contains(issues[gwPath], "no peer on wg0 takes a default route") {
+			t.Errorf("%s = %q, want no-default-route gateway error", gwPath, issues[gwPath])
+		}
+	})
+
+	t.Run("duplicate peer and interface names keep first-match semantics", func(t *testing.T) {
+		t.Parallel()
+		cfg := tunnelConfig(t)
+		cfg.Zones[len(cfg.Zones)-1].External = true
+		// Duplicate peer "laptop": first takes a default route, second does not.
+		tunnel(cfg).WireGuard.Peers = []WireGuardPeer{
+			{Name: "laptop", Enabled: true, PublicKey: newKey(t), AllowedIPs: []string{"0.0.0.0/0"}},
+			{Name: "laptop", Enabled: true, PublicKey: newKey(t), AllowedIPs: []string{"10.66.0.2/32"}},
+		}
+		// Duplicate interface "wg0" with a distinct peer "second" and no default route.
+		cfg.Interfaces = append(cfg.Interfaces, Interface{
+			Name: "wg0", Zone: "lan", Enabled: true,
+			IPv4: IPv4{Mode: AddrStatic, Address: "10.67.0.1/24"},
+			IPv6: IPv6{Mode: AddrNone},
+			WireGuard: &WireGuard{
+				PrivateKey: newKey(t),
+				Peers: []WireGuardPeer{
+					{Name: "second", Enabled: true, PublicKey: newKey(t), AllowedIPs: []string{"10.67.0.2/32"}},
+				},
+			},
+		})
+		// Duplicate tunnel "wg1" in inverse order: first has no default route,
+		// second does; a tunnel gateway on wg1 must read the first wg1's facts.
+		cfg.Interfaces = append(cfg.Interfaces,
+			Interface{
+				Name: "wg1", Zone: "wg0", Enabled: true,
+				IPv4: IPv4{Mode: AddrStatic, Address: "10.69.0.1/24"},
+				IPv6: IPv6{Mode: AddrNone},
+				WireGuard: &WireGuard{
+					PrivateKey: newKey(t),
+					Peers:      []WireGuardPeer{{Name: "p1", Enabled: true, PublicKey: newKey(t), AllowedIPs: []string{"10.69.0.2/32"}}},
+				},
+			},
+			Interface{
+				Name: "wg1", Zone: "wg0", Enabled: true,
+				IPv4: IPv4{Mode: AddrStatic, Address: "10.70.0.1/24"},
+				IPv6: IPv6{Mode: AddrNone},
+				WireGuard: &WireGuard{
+					PrivateKey: newKey(t),
+					Peers:      []WireGuardPeer{{Name: "p2", Enabled: true, PublicKey: newKey(t), AllowedIPs: []string{"0.0.0.0/0"}}},
+				},
+			},
+		)
+		cfg.Gateways = append(cfg.Gateways,
+			Gateway{Name: "vpn0", Enabled: true, Interface: "wg0", Monitor: "1.1.1.1"},
+			Gateway{Name: "vpn1", Enabled: true, Interface: "wg1", Monitor: "1.1.1.1"},
+		)
+		cfg.Rules = append(cfg.Rules,
+			Rule{ID: "r1", Enabled: true, Zone: "wg0", Action: ActionAccept, Protocol: ProtocolAny, Source: Endpoint{Peer: "wg0/laptop"}},
+			Rule{ID: "r2", Enabled: true, Zone: "wg0", Action: ActionAccept, Protocol: ProtocolAny, Source: Endpoint{Peer: "wg0/second"}},
+		)
+		issues := tunnelIssues(t, cfg)
+		r1Path := fmt.Sprintf("rules[%d].source.peer", len(cfg.Rules)-2)
+		if !strings.Contains(issues[r1Path], "takes a default route") {
+			t.Errorf("%s = %q, want first laptop's default-route error", r1Path, issues[r1Path])
+		}
+		r2Path := fmt.Sprintf("rules[%d].source.peer", len(cfg.Rules)-1)
+		if !strings.Contains(issues[r2Path], `wg0 is in zone "lan"`) {
+			t.Errorf("%s = %q, want second wg0's zone mismatch", r2Path, issues[r2Path])
+		}
+		gw0Path := fmt.Sprintf("gateways[%d].interface", len(cfg.Gateways)-2)
+		if issues[gw0Path] != "" {
+			t.Errorf("%s = %q, want first wg0 to satisfy tunnel gateway", gw0Path, issues[gw0Path])
+		}
+		gw1Path := fmt.Sprintf("gateways[%d].interface", len(cfg.Gateways)-1)
+		if !strings.Contains(issues[gw1Path], "no peer on wg1 takes a default route") {
+			t.Errorf("%s = %q, want first wg1's no-default-route error", gw1Path, issues[gw1Path])
+		}
+	})
+
+	t.Run("peer name containing slash matches strings.Cut without confusing tunnel slash", func(t *testing.T) {
+		t.Parallel()
+		cfg := tunnelConfig(t)
+		cfg.Interfaces = append(cfg.Interfaces,
+			Interface{
+				Name: "a/b", Zone: "wg0", Enabled: true,
+				IPv4: IPv4{Mode: AddrStatic, Address: "10.68.0.1/24"},
+				IPv6: IPv6{Mode: AddrNone},
+				WireGuard: &WireGuard{
+					PrivateKey: newKey(t),
+					Peers:      []WireGuardPeer{{Name: "c", Enabled: true, PublicKey: newKey(t), AllowedIPs: []string{"10.68.0.2/32"}}},
+				},
+			},
+			Interface{
+				Name: "x", Zone: "lan", Enabled: true,
+				IPv4: IPv4{Mode: AddrStatic, Address: "10.71.0.1/24"},
+				IPv6: IPv6{Mode: AddrNone},
+				WireGuard: &WireGuard{
+					PrivateKey: newKey(t),
+					Peers:      []WireGuardPeer{{Name: "y/z", Enabled: true, PublicKey: newKey(t), AllowedIPs: []string{"0.0.0.0/0"}}},
+				},
+			},
+		)
+		cfg.Rules = append(cfg.Rules,
+			Rule{ID: "r1", Enabled: true, Zone: "wg0", Action: ActionAccept, Protocol: ProtocolAny, Source: Endpoint{Peer: "a/b/c"}},
+			Rule{ID: "r2", Enabled: true, Zone: "wg0", Action: ActionAccept, Protocol: ProtocolAny, Source: Endpoint{Peer: "x/y/z"}},
+		)
+		issues := tunnelIssues(t, cfg)
+		r1Path := fmt.Sprintf("rules[%d].source.peer", len(cfg.Rules)-2)
+		if !strings.Contains(issues[r1Path], "unknown WireGuard peer") {
+			t.Errorf("%s = %q, want unknown peer (matches Config.Peer strings.Cut)", r1Path, issues[r1Path])
+		}
+		r2Path := fmt.Sprintf("rules[%d].source.peer", len(cfg.Rules)-1)
+		if !strings.Contains(issues[r2Path], `x is in zone "lan"`) {
+			t.Errorf("%s = %q, want positive slash peer match on tunnel x", r2Path, issues[r2Path])
+		}
+	})
+
+	t.Run("proxy access rules use precomputed peer facts", func(t *testing.T) {
+		t.Parallel()
+		cfg := tunnelConfig(t)
+		tunnel(cfg).WireGuard.Peers = []WireGuardPeer{
+			{Name: "exit", Enabled: true, PublicKey: newKey(t), AllowedIPs: []string{"0.0.0.0/0"}},
+			{Name: "laptop", Enabled: true, PublicKey: newKey(t), AllowedIPs: []string{"10.66.0.2/32"}},
+		}
+		cfg.Services.Proxy.Access = []ProxyAccess{
+			{ID: "p1", Enabled: true, Zone: "wg0", Ports: []string{"https"}, Action: ActionAccept, Source: Endpoint{Peer: "wg0/exit"}},
+			{ID: "p2", Enabled: true, Zone: "lan", Ports: []string{"https"}, Action: ActionAccept, Source: Endpoint{Peer: "wg0/laptop"}},
+		}
+		issues := tunnelIssues(t, cfg)
+		if !strings.Contains(issues["services.proxy.access[0].source.peer"], "takes a default route") {
+			t.Errorf("proxy access[0] = %q, want default-route error", issues["services.proxy.access[0].source.peer"])
+		}
+		if !strings.Contains(issues["services.proxy.access[1].source.peer"], `wg0 is in zone "wg0"`) {
+			t.Errorf("proxy access[1] = %q, want zone mismatch", issues["services.proxy.access[1].source.peer"])
+		}
+	})
+}
+
+func largePeerRulesConfig(tb testing.TB, allowedCount, ruleCount int) *Config {
+	tb.Helper()
+	allowed := make([]string, allowedCount)
+	for i := range allowedCount {
+		allowed[i] = fmt.Sprintf("198.18.%d.%d/32", i/256, i%256)
+	}
+	cfg := Starter(StarterOptions{Hostname: "fw", LAN: "eth1", LANAddress: "192.168.1.1/24", WAN: "eth0"})
+	cfg.Zones = append(cfg.Zones, Zone{Name: "vpn"})
+	cfg.Interfaces = append(cfg.Interfaces, Interface{
+		Name: "wg0", Zone: "vpn", Enabled: true,
+		IPv4: IPv4{Mode: AddrStatic, Address: "10.66.0.1/24"},
+		IPv6: IPv6{Mode: AddrNone},
+		WireGuard: &WireGuard{
+			PrivateKey: newKey(tb),
+			Peers: []WireGuardPeer{
+				{Name: "p", Enabled: true, PublicKey: newKey(tb), AllowedIPs: allowed},
+			},
+		},
+	})
+	for i := range ruleCount {
+		cfg.Rules = append(cfg.Rules, Rule{
+			ID:          fmt.Sprintf("peer-%04d", i),
+			Enabled:     true,
+			Zone:        "vpn",
+			Action:      ActionAccept,
+			Protocol:    ProtocolTCP,
+			Source:      Endpoint{Peer: "wg0/p"},
+			Destination: Endpoint{Ports: []string{"443"}},
+		})
+	}
+	return cfg
+}
+
+func TestValidateLargePeerRules(t *testing.T) {
+	t.Parallel()
+	cfg := largePeerRulesConfig(t, 30000, 4000)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+}
+
+func BenchmarkValidateLargePeerRules(b *testing.B) {
+	cfg := largePeerRulesConfig(b, 30000, 4000)
+	b.ResetTimer()
+	for b.Loop() {
+		if err := cfg.Validate(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

@@ -44,7 +44,34 @@ func (e *ValidationError) Error() string {
 }
 
 type validator struct {
-	issues []Issue
+	issues    []Issue
+	peers     map[peerKey]peerFacts
+	wgTunnels map[string]wgTunnelFacts
+}
+
+type peerKey struct {
+	tunnel, name string
+}
+
+type peerFacts struct {
+	iface             string
+	zone              string
+	takesDefaultRoute bool
+	hasTheirs         bool
+}
+
+type wgTunnelFacts struct {
+	defaultV4 bool
+	defaultV6 bool
+}
+
+func (v *validator) peer(ref string) (peerFacts, bool) {
+	tunnel, name, ok := strings.Cut(ref, "/")
+	if !ok {
+		return peerFacts{}, false
+	}
+	f, ok := v.peers[peerKey{tunnel: tunnel, name: name}]
+	return f, ok
 }
 
 // urlEntry checks a list's URL line: http or https with a host, no spaces,
@@ -332,9 +359,9 @@ func (c *Config) Validate() error {
 		default:
 			v.add(path+".protocol", "unknown protocol %q", r.Protocol)
 		}
-		v.endpoint(c, path+".source", r.Source, aliases, hasPorts, false)
-		v.endpoint(c, path+".destination", r.Destination, aliases, hasPorts, true)
-		v.peerZone(c, path+".source.peer", r.Source.Peer, r.Zone)
+		v.endpoint(path+".source", r.Source, aliases, hasPorts, false)
+		v.endpoint(path+".destination", r.Destination, aliases, hasPorts, true)
+		v.peerZone(path+".source.peer", r.Source.Peer, r.Zone)
 	}
 
 	if !slices.Contains(OutboundModes, c.NAT.Outbound.Mode) {
@@ -1308,9 +1335,9 @@ func (v *validator) proxyAccess(c *Config, zones map[string]bool) {
 		if src.Self {
 			v.add(path+".source.self", "this router is not a source")
 		}
-		v.endpoint(c, path+".source", Endpoint{Addresses: src.Addresses, Alias: src.Alias, Peer: src.Peer, NotAddresses: src.NotAddresses},
+		v.endpoint(path+".source", Endpoint{Addresses: src.Addresses, Alias: src.Alias, Peer: src.Peer, NotAddresses: src.NotAddresses},
 			aliases, false, false)
-		v.peerZone(c, path+".source.peer", src.Peer, a.Zone)
+		v.peerZone(path+".source.peer", src.Peer, a.Zone)
 	}
 	if c.ProxyEnabled() && !slices.ContainsFunc(p.Access, ProxyAccess.Opens) {
 		v.add("services.proxy.access", "nothing reaches the proxy until an access rule accepts it")
@@ -1838,7 +1865,9 @@ func (v *validator) sharedNetworks(c *Config) {
 		if !in.Enabled {
 			continue
 		}
-		for _, r := range in.TunnelRoutes() {
+		routes := in.TunnelRoutes()
+		ifaceClaims := make([]claim, 0, len(routes))
+		for _, r := range routes {
 			for _, other := range claims {
 				// A tunnel's peers may nest inside each other and its own
 				// network: WireGuard picks the most specific.
@@ -1869,8 +1898,9 @@ func (v *validator) sharedNetworks(c *Config) {
 				v.add(path, "%s is on %s; list only the peer's tunnel address and the networks behind it, "+
 					"or renumber one side if the far end uses these numbers too", r.Prefix, other.iface)
 			}
-			claims = append(claims, claim{prefix: r.Prefix, iface: in.Name, peer: r.Peer, mapped: r.Mapped})
+			ifaceClaims = append(ifaceClaims, claim{prefix: r.Prefix, iface: in.Name, peer: r.Peer, mapped: r.Mapped})
 		}
+		claims = append(claims, ifaceClaims...)
 	}
 	// A shown prefix, either side's, takes numbers nothing here uses and
 	// no other shown prefix does.
@@ -2408,15 +2438,19 @@ func (v *validator) wireguard(c *Config, path string, in Interface) {
 	}
 	// Everything routed into the tunnel, its own networks included. An
 	// endpoint in there would send the tunnel's own packets into it.
-	routed := in.tunnelPrefixes()
-	for _, r := range in.TunnelRoutes() {
-		routed = append(routed, r.Prefix)
+	var routed []netip.Prefix
+	if slices.ContainsFunc(w.Peers, func(p WireGuardPeer) bool { return p.Enabled && p.Endpoint != "" }) {
+		routed = in.tunnelPrefixes()
+		for _, r := range in.TunnelRoutes() {
+			routed = append(routed, r.Prefix)
+		}
 	}
 	names := map[string]bool{}
 	keys := map[string]bool{}
 	// WireGuard gives an address to one peer only, and the other loses it
 	// without an error.
 	allowed := map[netip.Prefix]string{}
+	var tunnelDefaultV4, tunnelDefaultV6 bool
 	for i, p := range w.Peers {
 		ppath := fmt.Sprintf("%s.peers[%d]", path, i)
 		if !nameRe.MatchString(p.Name) {
@@ -2437,11 +2471,16 @@ func (v *validator) wireguard(c *Config, path string, in Interface) {
 		if len(p.AllowedIPs) == 0 {
 			v.add(ppath+".allowedIps", "at least one address or network is required")
 		}
+		var peerDefaultV4, peerDefaultV6 bool
 		for j, a := range p.AllowedIPs {
 			pre, err := ParseAddress(a)
 			if err != nil {
 				v.add(fmt.Sprintf("%s.allowedIps[%d]", ppath, j), "%v", err)
 				continue
+			}
+			if pre.Bits() == 0 {
+				peerDefaultV4 = peerDefaultV4 || pre.Addr().Is4()
+				peerDefaultV6 = peerDefaultV6 || !pre.Addr().Is4()
 			}
 			if !p.Enabled {
 				continue
@@ -2450,6 +2489,22 @@ func (v *validator) wireguard(c *Config, path string, in Interface) {
 				v.add(fmt.Sprintf("%s.allowedIps[%d]", ppath, j), "%s is also listed by peer %q; an address belongs to one peer", pre, other)
 			} else if !taken {
 				allowed[pre] = p.Name
+			}
+		}
+		if p.Enabled {
+			tunnelDefaultV4 = tunnelDefaultV4 || peerDefaultV4
+			tunnelDefaultV6 = tunnelDefaultV6 || peerDefaultV6
+		}
+		if v.peers == nil {
+			v.peers = make(map[peerKey]peerFacts, len(w.Peers))
+		}
+		key := peerKey{tunnel: in.Name, name: p.Name}
+		if _, exists := v.peers[key]; !exists {
+			v.peers[key] = peerFacts{
+				iface:             in.Name,
+				zone:              in.Zone,
+				takesDefaultRoute: peerDefaultV4 || peerDefaultV6,
+				hasTheirs:         len(p.Theirs) > 0,
 			}
 		}
 		if p.Endpoint != "" {
@@ -2467,6 +2522,12 @@ func (v *validator) wireguard(c *Config, path string, in Interface) {
 			v.translate(ppath+".masquerade", in, p)
 		}
 		v.netMaps(c, ppath, in, p)
+	}
+	if v.wgTunnels == nil {
+		v.wgTunnels = map[string]wgTunnelFacts{}
+	}
+	if _, exists := v.wgTunnels[in.Name]; !exists {
+		v.wgTunnels[in.Name] = wgTunnelFacts{defaultV4: tunnelDefaultV4, defaultV6: tunnelDefaultV6}
 	}
 }
 
@@ -2489,10 +2550,16 @@ func (v *validator) checkTunnelPeerAddr(path, raw string, addr netip.Addr, iface
 // have to be the peer's own, ours this router's, and a prefix has to be as
 // long as the network it stands for, so each host keeps its number.
 func (v *validator) netMaps(c *Config, path string, in Interface, p WireGuardPeer) {
-	own := map[netip.Prefix]bool{}
-	for _, a := range p.AllowedIPs {
-		if pre, err := ParseAddress(a); err == nil {
-			own[pre.Masked()] = true
+	if len(p.Theirs) == 0 && len(p.Ours) == 0 {
+		return
+	}
+	var own map[netip.Prefix]bool
+	if len(p.Theirs) > 0 {
+		own = make(map[netip.Prefix]bool, len(p.AllowedIPs))
+		for _, a := range p.AllowedIPs {
+			if pre, err := ParseAddress(a); err == nil {
+				own[pre.Masked()] = true
+			}
 		}
 	}
 	check := func(mpath string, m NetMap) (netip.Prefix, bool) {
@@ -2640,10 +2707,16 @@ func (v *validator) tunnelGateway(c *Config, path string, g Gateway) {
 	}
 	// An OpenVPN server addresses its tunnel, so any of them can be a way
 	// out.
-	takes := in.OpenVPN != nil || slices.ContainsFunc(in.WireGuard.Peers, func(p WireGuardPeer) bool {
-		return p.Enabled && p.TakesDefaultRoute()
-	})
-	if v4, v6 := c.TunnelFamilies(g); !takes {
+	var takes, v4, v6 bool
+	if in.OpenVPN != nil {
+		takes, v4 = true, true
+	} else {
+		f := v.wgTunnels[in.Name]
+		takes = f.defaultV4 || f.defaultV6
+		v4 = f.defaultV4 && in.IPv4.Mode == AddrStatic && in.IPv4.Address != ""
+		v6 = f.defaultV6 && in.IPv6.Mode == AddrStatic && in.IPv6.Address != ""
+	}
+	if !takes {
 		v.add(path+".interface", "no peer on %s takes a default route, so nothing would go through it", in.Name)
 	} else if !v4 && !v6 {
 		v.add(path+".interface", "%s has no address in the family its peer's default route is in", in.Name)
@@ -3646,19 +3719,19 @@ func (v *validator) prefix(path, s string, want4 bool) {
 	}
 }
 
-func (v *validator) endpoint(c *Config, path string, e Endpoint, aliases map[string]AliasType, portsAllowed, isDest bool) {
+func (v *validator) endpoint(path string, e Endpoint, aliases map[string]AliasType, portsAllowed, isDest bool) {
 	if len(e.Addresses) > 0 && e.Alias != "" {
 		v.add(path, "addresses and alias are mutually exclusive")
 	}
 	if e.Peer != "" {
-		switch _, p, ok := c.Peer(e.Peer); {
+		switch p, ok := v.peer(e.Peer); {
 		case len(e.Addresses) > 0 || e.Alias != "":
 			v.add(path, "a peer cannot be combined with addresses or an alias")
 		case !ok:
 			v.add(path+".peer", "unknown WireGuard peer %q: want tunnel/peer, e.g. wg0/laptop", e.Peer)
-		case p.TakesDefaultRoute():
+		case p.takesDefaultRoute:
 			v.add(path+".peer", "peer %q takes a default route, so it stands for the whole internet: name addresses instead", e.Peer)
-		case e.NotAddresses && len(p.Theirs) > 0:
+		case e.NotAddresses && p.hasTheirs:
 			v.add(path+".peer", "peer %q shows networks under other prefixes, so it cannot be inverted", e.Peer)
 		}
 	}
@@ -3712,9 +3785,9 @@ func (v *validator) endpoint(c *Config, path string, e Endpoint, aliases map[str
 
 // peerZone checks that a peer named as a source arrives where the rule
 // looks: its tunnel has to be in the rule's zone, or nothing could match.
-func (v *validator) peerZone(c *Config, path, ref, zone string) {
-	if in, _, ok := c.Peer(ref); ok && in.Zone != zone {
-		v.add(path, "%s is in zone %q, so a rule for zone %q never sees its peers", in.Name, in.Zone, zone)
+func (v *validator) peerZone(path, ref, zone string) {
+	if p, ok := v.peer(ref); ok && p.zone != zone {
+		v.add(path, "%s is in zone %q, so a rule for zone %q never sees its peers", p.iface, p.zone, zone)
 	}
 }
 
