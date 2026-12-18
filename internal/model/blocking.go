@@ -257,17 +257,29 @@ func (c *Config) DelegatedDomains() []string {
 // what makes blocking a parent of this router's own name dangerous: blocking is
 // by subtree.
 func CoversName(parent, name string) bool {
-	parent = strings.ToLower(strings.Trim(strings.TrimSpace(parent), "."))
-	name = strings.ToLower(strings.Trim(strings.TrimSpace(name), "."))
+	parent = NormalizeDomain(parent)
+	name = NormalizeDomain(name)
 	return parent != "" && (parent == name || strings.HasSuffix(name, "."+parent))
 }
 
-// firstCovered finds the first of names that blocking parent would block.
-func firstCovered(parent string, names []string) (string, bool) {
-	for _, n := range names {
-		if CoversName(parent, n) {
-			return n, true
+// coverIndex maps every normalized name and every dot-separated parent suffix
+// in names to the first entry in names that blocking it would cover.
+func coverIndex(names []string) map[string]string {
+	if len(names) == 0 {
+		return nil
+	}
+	idx := make(map[string]string, len(names)*2)
+	for _, raw := range names {
+		for s := NormalizeDomain(raw); s != ""; {
+			if _, exists := idx[s]; !exists {
+				idx[s] = raw
+			}
+			_, rest, ok := strings.Cut(s, ".")
+			if !ok {
+				break
+			}
+			s = strings.TrimLeft(rest, ".")
 		}
 	}
-	return "", false
+	return idx
 }

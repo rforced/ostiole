@@ -691,8 +691,8 @@ func (v *validator) blocking(c *Config, zones map[string]bool, aliases map[strin
 		}
 	}
 
-	never := c.NeverBlocked()
-	delegated := c.DelegatedDomains()
+	never := coverIndex(c.NeverBlocked())
+	delegated := coverIndex(c.DelegatedDomains())
 	for i, l := range b.Lists {
 		if len(l.AIServices) > 0 {
 			v.aiList(fmt.Sprintf("blocking.lists[%d]", i), l, never, delegated)
@@ -703,17 +703,12 @@ func (v *validator) blocking(c *Config, zones map[string]bool, aliases map[strin
 		v.blockName(path, d)
 		// Blocking is by subtree, so denying a parent of one of this router's
 		// own names takes it away just as surely as denying it outright.
-		for _, n := range never {
-			if CoversName(d, n) {
-				v.add(path, "%q covers %q, a name this router answers for; blocking it would take the UI away from anyone reaching it by name", d, n)
-				break
-			}
+		norm := NormalizeDomain(d)
+		if n, ok := never[norm]; ok {
+			v.add(path, "%q covers %q, a name this router answers for; blocking it would take the UI away from anyone reaching it by name", d, n)
 		}
-		for _, n := range delegated {
-			if CoversName(d, n) {
-				v.add(path, "%q covers %q, a domain override; blocking it would undo the delegation", d, n)
-				break
-			}
+		if n, ok := delegated[norm]; ok {
+			v.add(path, "%q covers %q, a domain override; blocking it would undo the delegation", d, n)
 		}
 	}
 	for i, d := range b.Allow {
@@ -755,7 +750,7 @@ func (v *validator) blocking(c *Config, zones map[string]bool, aliases map[strin
 
 // aiList checks a list of AI services: no source of its own, services the
 // table has, each once, and none over a name this router keeps for itself.
-func (v *validator) aiList(path string, l BlockList, never, delegated []string) {
+func (v *validator) aiList(path string, l BlockList, never, delegated map[string]string) {
 	if l.URL != "" || l.Format != "" || l.RefreshHours != 0 {
 		v.add(path, "a list of AI services comes with the release; it takes no URL, format or refresh")
 	}
@@ -773,10 +768,11 @@ func (v *validator) aiList(path string, l BlockList, never, delegated []string) 
 		}
 		seen[id] = true
 		for _, d := range s.Domains {
-			if n, hit := firstCovered(d, never); hit {
+			norm := NormalizeDomain(d)
+			if n, hit := never[norm]; hit {
 				v.add(at, "%s covers %q, a name this router answers for; blocking it would take the UI away from anyone reaching it by name", s.Name, n)
 			}
-			if n, hit := firstCovered(d, delegated); hit {
+			if n, hit := delegated[norm]; hit {
 				v.add(at, "%s covers %q, a domain override; blocking it would undo the delegation", s.Name, n)
 			}
 		}
