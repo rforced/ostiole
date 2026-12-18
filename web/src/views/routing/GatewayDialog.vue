@@ -238,7 +238,7 @@ function save() {
         ? 'With the exit node down, its traffic is dropped.'
         : tunnelGateway
           ? 'With the tunnel down, its traffic is dropped.'
-          : 'The lowest priority that answers its monitor carries the default route. The others wait.'
+          : 'Within an address family, the lowest priority that answers carries the default route. The others wait.'
     "
   >
     <form id="gateway-form" class="space-y-4" @submit.prevent="save">

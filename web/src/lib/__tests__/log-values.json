@@ -477,6 +477,17 @@
         "limit": 200
       },
       "values": ["lte", "IPv4", "slow"]
+    },
+    {
+      "why": "a family's default route set aside",
+      "entry": {
+        "seq": 6,
+        "time": "2026-10-08T14:05:00Z",
+        "gateway": "gw_eth0",
+        "family": "IPv6",
+        "kind": "demoted"
+      },
+      "values": ["gw_eth0", "IPv6", "default route set aside"]
     }
   ],
   "audit": [

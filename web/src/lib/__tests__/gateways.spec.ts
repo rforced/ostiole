@@ -2,9 +2,12 @@ import { describe, expect, it } from 'vitest'
 
 import {
   addProbe,
+  canFailover,
   eventFor as eventForOf,
   eventText as eventTextOf,
   eventValues,
+  gatewayClaimsRoute,
+  gatewayDefaultRouteFamilies,
   type GatewayEvent,
   historyRows,
   historySeries,
@@ -13,6 +16,7 @@ import {
   probeFigures,
   stateOf,
 } from '@/lib/gateways'
+import type { AddrMode, Config, Gateway, Interface } from '@/lib/types.gen'
 import { fixture, type DeepPartial } from '@/test/fixtures'
 
 const report = {
@@ -132,6 +136,12 @@ describe('gateways', () => {
   it('says a default route was set aside or put back, and searches by the same words', () => {
     expect(eventText({ kind: 'demoted', gateway: 'wan' })).toBe('Default route set aside')
     expect(eventText({ kind: 'restored', gateway: 'wan' })).toBe('Default route put back')
+    expect(eventText({ kind: 'demoted', gateway: 'wan', family: 'IPv6' })).toBe(
+      'IPv6 default route set aside',
+    )
+    expect(eventText({ kind: 'restored', gateway: 'wan', family: 'IPv4' })).toBe(
+      'IPv4 default route put back',
+    )
     expect(eventValues(fixture<GatewayEvent>({ kind: 'demoted', gateway: 'wan' }))).toContain(
       'default route set aside',
     )
@@ -154,5 +164,101 @@ describe('gateways', () => {
     )
     expect(eventText(slow)).toBe('IPv4 slow, 312 ms on average, above 200 ms')
     expect(eventText(lossy)).toBe('IPv6 losing packets, 17% lost, above 10%')
+  })
+})
+
+describe('failover by family', () => {
+  const link = (name: string, v4: AddrMode, v6: AddrMode, over: Partial<Interface> = {}) =>
+    fixture<Interface>({ name, enabled: true, ipv4: { mode: v4 }, ipv6: { mode: v6 }, ...over })
+  const gw = (name: string, iface: string, address = '', enabled = true) =>
+    fixture<Gateway>({ name, interface: iface, address, enabled })
+  const cfg = (interfaces: Interface[], gateways: Gateway[]) =>
+    fixture<Config>({ interfaces, gateways })
+
+  it('is not two ways out for an IPv4 and an IPv6 gateway on one link', () => {
+    const one = cfg(
+      [link('eth0', 'static', 'static')],
+      [gw('v4', 'eth0', '192.0.2.1'), gw('v6', 'eth0', '2001:db8::1')],
+    )
+    expect(canFailover(one)).toBe(false)
+    const two = cfg(
+      [link('eth0', 'static', 'none'), link('eth1', 'static', 'none')],
+      [gw('a', 'eth0', '192.0.2.1'), gw('b', 'eth1', ' 198.51.100.1 ')],
+    )
+    expect(canFailover(two)).toBe(true)
+    const off = cfg(two.interfaces ?? [], [
+      gw('a', 'eth0', '192.0.2.1'),
+      gw('b', 'eth1', '198.51.100.1', false),
+    ])
+    expect(canFailover(off)).toBe(false)
+    expect(canFailover(null)).toBe(false)
+    expect(canFailover(undefined)).toBe(false)
+  })
+
+  it('reads the families a gateway carries the default route in', () => {
+    const c = cfg(
+      [
+        link('eth0', 'static', 'slaac'),
+        link('wg0', 'static', 'none', { wireguard: fixture({}) }),
+        link('ts0', 'none', 'none', { tailscale: fixture({}) }),
+      ],
+      [],
+    )
+    expect(gatewayDefaultRouteFamilies(c, gw('learned', 'eth0'))).toEqual({ v4: false, v6: true })
+    expect(gatewayDefaultRouteFamilies(c, gw('blank', 'eth0', '   '))).toEqual({
+      v4: false,
+      v6: true,
+    })
+    expect(gatewayDefaultRouteFamilies(c, gw('vpn', 'wg0'))).toEqual({ v4: false, v6: false })
+    expect(gatewayDefaultRouteFamilies(c, gw('exit', 'ts0'))).toEqual({ v4: false, v6: false })
+    expect(gatewayDefaultRouteFamilies(c, gw('gone', 'eth9'))).toEqual({ v4: true, v6: true })
+    for (const bad of ['192.0.2', 'example.com', 'fe80::1%eth0', '192.0.2.1/24', '192.0.2.01']) {
+      expect(gatewayDefaultRouteFamilies(c, gw('bad', 'eth0', bad))).toEqual({
+        v4: false,
+        v6: false,
+      })
+    }
+    expect(gatewayDefaultRouteFamilies(null, gw('learned', 'eth0'))).toEqual({
+      v4: false,
+      v6: false,
+    })
+  })
+
+  it('lets a learning gateway claim only routes of a family it learns', () => {
+    const c = cfg(
+      [link('eth0', 'static', 'slaac'), link('wg0', 'static', 'none', { wireguard: fixture({}) })],
+      [],
+    )
+    const learned = gw('learned', 'eth0')
+    expect(
+      gatewayClaimsRoute(c, learned, { interface: 'eth0', address: 'fe80::1', family: 'IPv6' }),
+    ).toBe(true)
+    expect(
+      gatewayClaimsRoute(c, learned, { interface: 'eth0', address: 'fe80::1', family: '' }),
+    ).toBe(true)
+    expect(
+      gatewayClaimsRoute(c, learned, { interface: 'eth0', address: '203.0.113.1', family: 'IPv4' }),
+    ).toBe(false)
+    expect(
+      gatewayClaimsRoute(c, gw('vpn', 'wg0'), {
+        interface: 'wg0',
+        address: '10.9.0.2',
+        family: '',
+      }),
+    ).toBe(false)
+    expect(
+      gatewayClaimsRoute(c, gw('v4', 'eth0', '203.0.113.1'), {
+        interface: 'eth0',
+        address: '203.0.113.1',
+        family: 'IPv4',
+      }),
+    ).toBe(true)
+    expect(
+      gatewayClaimsRoute(c, gw('v6', 'eth0', ' 2001:0DB8::1 '), {
+        interface: 'eth0',
+        address: '2001:db8::1',
+        family: 'IPv6',
+      }),
+    ).toBe(true)
   })
 })

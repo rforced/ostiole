@@ -10,7 +10,7 @@ import SectionCard from '@/components/SectionCard.vue'
 import { api } from '@/lib/api'
 import { type AsyncLoad, emptyText, useAsync } from '@/lib/async'
 import { tone } from '@/lib/badge'
-import { neverHint, stateOf } from '@/lib/gateways'
+import { canFailover, gatewayClaimsRoute, neverHint, stateOf } from '@/lib/gateways'
 import { isTunnel } from '@/lib/interfaces'
 import type {
   DetectedGatewayReply,
@@ -90,7 +90,7 @@ function disabledFor(d: DetectedGatewayReply) {
 }
 
 function claims(g: Gateway, d: DetectedGatewayReply) {
-  return g.interface === d.interface && (!g.address || g.address === d.address)
+  return gatewayClaimsRoute(config.draft, g, d)
 }
 
 /** Adds a detected route as a gateway, ready to apply. */
@@ -159,7 +159,11 @@ function tierSummary(group: GatewayGroup) {
     <SectionCard
       title="Gateways"
       :count="gatewayRows.length"
-      intro="Each one is probed, and the default route moves off a gateway that stops answering."
+      :intro="
+        canFailover(config.draft)
+          ? 'Each one is probed, and the default route moves off a gateway that stops answering.'
+          : 'Each one is probed to report latency, loss, and outages.'
+      "
       flush
     >
       <template v-if="!auth.readOnly" #actions>

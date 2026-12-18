@@ -1,7 +1,9 @@
 import type { ChartSeries } from '@/components/chartTypes'
 import { SPANS } from '@/lib/chart'
 import { formatDuration, formatMs } from '@/lib/format'
-import type { GatewayEvent } from '@/lib/types.gen'
+import { isTunnel } from '@/lib/interfaces'
+import type { Config, DetectedGatewayReply, Gateway, GatewayEvent } from '@/lib/types.gen'
+import { formatAddress, parseAddress } from '@/lib/wgconf'
 
 export type { GatewayEvent }
 
@@ -80,9 +82,9 @@ export function eventText(e: GatewayEvent): string {
     case 'lossy-end':
       return `${e.family} no longer losing packets`
     case 'demoted':
-      return 'Default route set aside'
+      return e.family ? `${e.family} default route set aside` : 'Default route set aside'
     case 'restored':
-      return 'Default route put back'
+      return e.family ? `${e.family} default route put back` : 'Default route put back'
   }
   return e.kind
 }
@@ -250,4 +252,62 @@ export function probeFigures(
     worst,
     loss: sent ? (lost / sent) * 100 : 0,
   }
+}
+
+/** The address modes whose other end says where to send traffic (model.LearnsRoute). */
+const LEARNS_ROUTE = new Set(['dhcp', 'slaac', 'ppp'])
+
+/**
+ * The families a gateway carries the main table's default route in, as
+ * the server's Config.DefaultRouteFamilies reads them: its address's, or
+ * each its interface learns a route in. A tunnel carries none.
+ */
+export function gatewayDefaultRouteFamilies(
+  cfg: Config | null | undefined,
+  g: Gateway,
+): { v4: boolean; v6: boolean } {
+  if (!cfg) return { v4: false, v6: false }
+  const address = (g.address ?? '').trim()
+  if (address) {
+    const bits = parseAddress(address)?.bits
+    return { v4: bits === 32, v6: bits === 128 }
+  }
+  const iface = (cfg.interfaces ?? []).find((i) => i.name === g.interface)
+  if (!iface) return { v4: true, v6: true }
+  if (isTunnel(iface) || iface.tailscale) return { v4: false, v6: false }
+  const learns = (mode?: string) => !mode || LEARNS_ROUTE.has(mode)
+  return { v4: learns(iface.ipv4?.mode), v6: learns(iface.ipv6?.mode) }
+}
+
+/** Whether some family has two enabled gateways, so a default route has somewhere to move. */
+export function canFailover(cfg: Config | null | undefined): boolean {
+  let n4 = 0
+  let n6 = 0
+  for (const g of cfg?.gateways ?? []) {
+    if (!g.enabled) continue
+    const { v4, v6 } = gatewayDefaultRouteFamilies(cfg, g)
+    if (v4) n4++
+    if (v6) n6++
+  }
+  return n4 > 1 || n6 > 1
+}
+
+/**
+ * Whether a gateway owns a default route the router found: one on its
+ * interface through its address, or, with none, in a family it learns.
+ */
+export function gatewayClaimsRoute(
+  cfg: Config | null | undefined,
+  g: Gateway,
+  d: Pick<DetectedGatewayReply, 'interface' | 'address' | 'family'>,
+): boolean {
+  if (g.interface !== d.interface) return false
+  const address = (g.address ?? '').trim()
+  if (address) {
+    const parsed = parseAddress(address)
+    return (parsed ? formatAddress(parsed) : address) === d.address
+  }
+  const family = d.family || (parseAddress(d.address)?.bits === 128 ? 'IPv6' : 'IPv4')
+  const { v4, v6 } = gatewayDefaultRouteFamilies(cfg, g)
+  return (family === 'IPv4' && v4) || (family === 'IPv6' && v6)
 }
