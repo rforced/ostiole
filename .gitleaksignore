@@ -8,3 +8,7 @@ bbea1d94b1760b0f032a9a0b79c2ab0e4bc19749:internal/nft/testdata/acme-http01.json:
 # certificate in the proxy fixture, which now leaves the pair empty and
 # generates one at test time like the others.
 52459bda3e7bf77405e7e4648fe41a091a59eb87:internal/services/testdata/proxy.json:private-key:31
+# The removed pseudonymiser's test used invented WireGuard keys as
+# fixture values; they were never keys for anything.
+6e063af83e643feee60f695a518cfafdfabd0767:internal/ai/pseudo/private_test.go:generic-api-key:25
+6e063af83e643feee60f695a518cfafdfabd0767:internal/ai/pseudo/private_test.go:generic-api-key:27
