@@ -25,6 +25,15 @@ type Link struct {
 	MasterIndex int
 	OperState   OperState
 	VLANID      int
+	// VLANProtocol is a VLAN's ethertype, 0x8100 or 0x88a8, 0 when unsaid.
+	VLANProtocol uint16
+	// BondMode is a bond's BOND_MODE_* when BondModeSet; 0 is balance-rr.
+	BondMode    uint8
+	BondModeSet bool
+	// BondMIIMonitorMS is a bond's MII monitor interval in milliseconds.
+	BondMIIMonitorMS int
+	// BridgeVLANFiltering is set on a bridge that filters by VLAN.
+	BridgeVLANFiltering bool
 	// Statistics are counted since the kernel made the device; nil when
 	// it sent none.
 	Statistics *LinkStatistics
@@ -198,8 +207,9 @@ func (s *LinkStatistics) fields() []*uint64 {
 	}
 }
 
-// parseInfo reads IFLA_LINKINFO: the kind, and a VLAN's id. What the data
-// holds depends on the kind, so the kind is read first.
+// parseInfo reads IFLA_LINKINFO: the kind, and what the kind's data says
+// of a VLAN, a bond or a bridge. What the data holds depends on the kind,
+// so the kind is read first.
 func (l *Link) parseInfo(b []byte) error {
 	as, err := attrs(b)
 	if err != nil {
@@ -214,7 +224,12 @@ func (l *Link) parseInfo(b []byte) error {
 			data = a.data
 		}
 	}
-	if l.Kind != "vlan" || data == nil {
+	if data == nil {
+		return nil
+	}
+	switch l.Kind {
+	case "vlan", "bond", "bridge":
+	default:
 		return nil
 	}
 	as, err = attrs(data)
@@ -222,11 +237,35 @@ func (l *Link) parseInfo(b []byte) error {
 		return err
 	}
 	for _, a := range as {
-		if a.typ == unix.IFLA_VLAN_ID && len(a.data) >= 2 {
+		switch {
+		case l.Kind == "vlan" && a.typ == unix.IFLA_VLAN_ID && len(a.data) >= 2:
 			l.VLANID = int(native.Uint16(a.data))
+		case l.Kind == "vlan" && a.typ == unix.IFLA_VLAN_PROTOCOL && len(a.data) >= 2:
+			l.VLANProtocol = be16(a.data)
+		case l.Kind == "bond" && a.typ == unix.IFLA_BOND_MODE && len(a.data) >= 1:
+			l.BondMode, l.BondModeSet = a.data[0], true
+		case l.Kind == "bond" && a.typ == unix.IFLA_BOND_MIIMON && len(a.data) >= 4:
+			l.BondMIIMonitorMS = int(native.Uint32(a.data))
+		case l.Kind == "bridge" && a.typ == unix.IFLA_BR_VLAN_FILTERING && len(a.data) >= 1:
+			l.BridgeVLANFiltering = a.data[0] != 0
 		}
 	}
 	return nil
+}
+
+// bondModes are the kernel's BOND_MODE_* in linux/if_bonding.h, by number.
+var bondModes = []string{
+	"balance-rr", "active-backup", "balance-xor", "broadcast",
+	"802.3ad", "balance-tlb", "balance-alb",
+}
+
+// BondModeName names a kernel bonding mode the way networkd's Mode= does.
+// It reports false for a number it does not know.
+func BondModeName(mode uint8) (string, bool) {
+	if int(mode) >= len(bondModes) {
+		return "", false
+	}
+	return bondModes[mode], true
 }
 
 // linkFlagBits pair the kernel's IFF_* bits with the standard library's.

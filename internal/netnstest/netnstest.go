@@ -4,6 +4,7 @@
 package netnstest
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -129,6 +130,74 @@ func Link(t *testing.T, name string) netlink.Link {
 		t.Fatal(err)
 	}
 	return link
+}
+
+// VLAN makes a VLAN of 802.1Q (0x8100) or 802.1ad (0x88a8) on parent.
+func VLAN(t *testing.T, name, parent string, id, proto uint16) netlink.Link {
+	t.Helper()
+	made(t, "vlan", name, netlink.AddVLAN(name, Link(t, parent).Index, id, proto))
+	return up(t, name)
+}
+
+// Veth makes a veth pair.
+func Veth(t *testing.T, name, peer string) netlink.Link {
+	t.Helper()
+	made(t, "veth", name, netlink.AddVeth(name, peer))
+	return Link(t, name)
+}
+
+// Bridge makes a bridge with the ports named.
+func Bridge(t *testing.T, name string, ports ...string) netlink.Link {
+	t.Helper()
+	made(t, "bridge", name, netlink.AddLink(name, "bridge"))
+	for _, p := range ports {
+		Enslave(t, p, name)
+	}
+	return up(t, name)
+}
+
+// Bond makes a bond in a BOND_MODE_* with the ports named.
+func Bond(t *testing.T, name string, mode uint8, miimon uint32, ports ...string) netlink.Link {
+	t.Helper()
+	made(t, "bond", name, netlink.AddBond(name, mode, miimon))
+	for _, p := range ports {
+		Enslave(t, p, name)
+	}
+	return up(t, name)
+}
+
+// Enslave makes port a port of master and brings it up. A bond takes only
+// a port that is down, so the port is taken down first.
+func Enslave(t *testing.T, port, master string) {
+	t.Helper()
+	p := Link(t, port)
+	if err := netlink.SetLinkDown(p.Index); err != nil {
+		t.Fatalf("take %s down: %v", port, err)
+	}
+	if err := netlink.SetMaster(p.Index, Link(t, master).Index); err != nil {
+		t.Fatalf("enslave %s to %s: %v", port, master, err)
+	}
+	up(t, port)
+}
+
+func up(t *testing.T, name string) netlink.Link {
+	t.Helper()
+	if err := netlink.SetLinkUp(Link(t, name).Index); err != nil {
+		t.Fatalf("bring %s up: %v", name, err)
+	}
+	return Link(t, name)
+}
+
+// made reports a link that could not be made, skipping where the kernel
+// lacks the kind's module.
+func made(t *testing.T, kind, name string, err error) {
+	t.Helper()
+	if errors.Is(err, unix.EOPNOTSUPP) {
+		testenv.Unavailable(t, "no %s module here: %v", kind, err)
+	}
+	if err != nil {
+		t.Fatalf("add %s: %v", name, err)
+	}
 }
 
 // NewNS makes a network namespace beside the one the test runs in, the

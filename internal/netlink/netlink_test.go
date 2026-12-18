@@ -300,6 +300,75 @@ func TestALinkReadsItsKindAndCounters(t *testing.T) {
 	}
 }
 
+func TestAVirtualLinkReadsItsShape(t *testing.T) {
+	t.Parallel()
+	link := func(kind string, data func(e *encoder)) Link {
+		t.Helper()
+		var e encoder
+		e.ifinfomsg(4, 0, 0)
+		e.ifname("x0")
+		e.nest(unix.IFLA_LINKINFO, func() {
+			e.attr(unix.IFLA_INFO_KIND, []byte(kind))
+			e.nest(unix.IFLA_INFO_DATA, func() { data(&e) })
+		})
+		l, err := parseLink(e.b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	vlan := func(proto uint16) func(e *encoder) {
+		return func(e *encoder) {
+			e.attr(unix.IFLA_VLAN_ID, native.AppendUint16(nil, 20))
+			e.attr(unix.IFLA_VLAN_PROTOCOL, binary.BigEndian.AppendUint16(nil, proto))
+		}
+	}
+	bond := func(mode uint8, miimon uint32) func(e *encoder) {
+		return func(e *encoder) {
+			e.attr(unix.IFLA_BOND_MODE, []byte{mode})
+			e.u32(unix.IFLA_BOND_MIIMON, miimon)
+		}
+	}
+	bridge := func(filtering byte) func(e *encoder) {
+		return func(e *encoder) { e.attr(unix.IFLA_BR_VLAN_FILTERING, []byte{filtering}) }
+	}
+
+	if l := link("vlan", vlan(0x8100)); l.VLANID != 20 || l.VLANProtocol != 0x8100 {
+		t.Errorf("802.1Q vlan = %+v", l)
+	}
+	if l := link("vlan", vlan(0x88a8)); l.VLANProtocol != 0x88a8 {
+		t.Errorf("802.1ad vlan = %+v", l)
+	}
+	if l := link("bond", bond(0, 0)); !l.BondModeSet || l.BondMode != 0 {
+		t.Errorf("balance-rr bond = %+v, want its mode read as set", l)
+	}
+	if l := link("bond", bond(4, 100)); !l.BondModeSet || l.BondMode != 4 || l.BondMIIMonitorMS != 100 {
+		t.Errorf("802.3ad bond = %+v", l)
+	}
+	if l := link("bond", func(*encoder) {}); l.BondModeSet {
+		t.Errorf("bond with no mode = %+v, want its mode unset", l)
+	}
+	if l := link("bridge", bridge(1)); !l.BridgeVLANFiltering {
+		t.Errorf("filtering bridge = %+v", l)
+	}
+	if l := link("bridge", bridge(0)); l.BridgeVLANFiltering {
+		t.Errorf("plain bridge = %+v", l)
+	}
+	// IFLA_VLAN_ID and IFLA_BOND_MODE share a number.
+	if l := link("vlan", func(e *encoder) { e.attr(unix.IFLA_VLAN_ID, native.AppendUint16(nil, 3)) }); l.BondModeSet {
+		t.Errorf("vlan = %+v, read as a bond", l)
+	}
+
+	for mode, want := range map[uint8]string{0: "balance-rr", 1: "active-backup", 4: "802.3ad", 6: "balance-alb"} {
+		if got, ok := BondModeName(mode); !ok || got != want {
+			t.Errorf("BondModeName(%d) = %q, %v, want %q", mode, got, ok, want)
+		}
+	}
+	if got, ok := BondModeName(99); ok {
+		t.Errorf("BondModeName(99) = %q, want unknown", got)
+	}
+}
+
 // Conntrack's numbers are big-endian, under two levels of nesting.
 func TestAFlowReadsItsNestedBigEndianAttributes(t *testing.T) {
 	t.Parallel()

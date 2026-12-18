@@ -27,6 +27,14 @@ type Link struct {
 	// Master is the bridge or bond this link is enslaved to, if any.
 	Master string `json:"master,omitempty"`
 	VLANID int    `json:"vlanId,omitempty"`
+	// VLANProtocol is a VLAN's "802.1q" or "802.1ad".
+	VLANProtocol string `json:"vlanProtocol,omitempty"`
+	// BondMode is a bond's mode as networkd names it, or "unknown(<n>)"
+	// for a number the kernel reports that has no name here.
+	BondMode         string `json:"bondMode,omitempty"`
+	BondMIIMonitorMS int    `json:"bondMiiMonitorMs,omitempty"`
+	// BridgeVLANFiltering is set on a bridge that filters by VLAN.
+	BridgeVLANFiltering bool `json:"bridgeVlanFiltering,omitempty"`
 	// Wireless marks a link on a wifi device, and Phy names the device.
 	Wireless  bool     `json:"wireless,omitempty"`
 	Phy       string   `json:"phy,omitempty"`
@@ -135,6 +143,21 @@ func Discover() ([]Link, error) {
 		if len(l.HardwareAddr) > 0 {
 			li.MAC = l.HardwareAddr.String()
 		}
+		switch l.VLANProtocol {
+		case 0x8100:
+			li.VLANProtocol = "802.1q"
+		case 0x88a8:
+			li.VLANProtocol = "802.1ad"
+		}
+		if l.BondModeSet {
+			name, ok := netlink.BondModeName(l.BondMode)
+			if !ok {
+				name = fmt.Sprintf("unknown(%d)", l.BondMode)
+			}
+			li.BondMode = name
+		}
+		li.BondMIIMonitorMS = l.BondMIIMonitorMS
+		li.BridgeVLANFiltering = l.BridgeVLANFiltering
 		if l.ParentIndex != 0 {
 			li.Parent = byIndex[l.ParentIndex]
 		}

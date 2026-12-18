@@ -197,3 +197,38 @@ func TestDefaultRoutesFindsARouteWithNoGateway(t *testing.T) {
 		t.Error("dr1 has no IPv6 default route and is listed with one")
 	}
 }
+
+func TestDiscoverNamesAVirtualLinksShape(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	for _, n := range []string{"s0", "s1", "s2"} {
+		netnstest.Dummy(t, n)
+	}
+	netnstest.VLAN(t, "s0.30", "s0", 30, 0x88a8)
+	netnstest.Bond(t, "bond5", 4, 100, "s1")
+	br := netnstest.Bridge(t, "br5", "s2")
+	if err := netlink.SetBridgeVLANFiltering(br.Index, true); err != nil {
+		t.Fatal(err)
+	}
+	links, err := Discover()
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := map[string]Link{}
+	for _, l := range links {
+		by[l.Name] = l
+	}
+	if v := by["s0.30"]; v.VLANProtocol != "802.1ad" || v.VLANID != 30 || v.Parent != "s0" {
+		t.Errorf("s0.30 = %+v", v)
+	}
+	if b := by["bond5"]; b.BondMode != "802.3ad" || b.BondMIIMonitorMS != 100 {
+		t.Errorf("bond5 = %+v", b)
+	}
+	if b := by["br5"]; !b.BridgeVLANFiltering {
+		t.Errorf("br5 = %+v", b)
+	}
+	if s := by["s1"]; s.Master != "bond5" {
+		t.Errorf("s1 = %+v, want a port of bond5", s)
+	}
+}

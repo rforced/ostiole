@@ -258,3 +258,57 @@ func sockaddrOf(ap netip.AddrPort) []byte {
 	b = append(b, a.AsSlice()...)
 	return append(b, 0, 0, 0, 0)
 }
+
+// AddVLAN creates an 802.1Q (0x8100) or 802.1ad (0x88a8) VLAN on a parent.
+func AddVLAN(name string, parentIndex int, id, proto uint16) error {
+	var e encoder
+	e.ifinfomsg(0, 0, 0)
+	e.ifname(name)
+	e.u32(unix.IFLA_LINK, e.n32(parentIndex, "parent index"))
+	e.nest(unix.IFLA_LINKINFO, func() {
+		e.attr(unix.IFLA_INFO_KIND, []byte("vlan"))
+		e.nest(unix.IFLA_INFO_DATA, func() {
+			e.attr(unix.IFLA_VLAN_ID, native.AppendUint16(nil, id))
+			e.attr(unix.IFLA_VLAN_PROTOCOL, binary.BigEndian.AppendUint16(nil, proto))
+		})
+	})
+	return request(unix.RTM_NEWLINK, unix.NLM_F_CREATE|unix.NLM_F_EXCL, &e, nil)
+}
+
+// AddBond creates a bond in a BOND_MODE_* with an MII monitor interval.
+func AddBond(name string, mode uint8, miimon uint32) error {
+	var e encoder
+	e.ifinfomsg(0, 0, 0)
+	e.ifname(name)
+	e.nest(unix.IFLA_LINKINFO, func() {
+		e.attr(unix.IFLA_INFO_KIND, []byte("bond"))
+		e.nest(unix.IFLA_INFO_DATA, func() {
+			e.attr(unix.IFLA_BOND_MODE, []byte{mode})
+			e.u32(unix.IFLA_BOND_MIIMON, miimon)
+		})
+	})
+	return request(unix.RTM_NEWLINK, unix.NLM_F_CREATE|unix.NLM_F_EXCL, &e, nil)
+}
+
+// SetMaster enslaves a device to a bridge or bond.
+func SetMaster(index, masterIndex int) error {
+	var e encoder
+	e.ifinfomsg(index, 0, 0)
+	e.u32(unix.IFLA_MASTER, e.n32(masterIndex, "master index"))
+	return request(unix.RTM_NEWLINK, 0, &e, nil)
+}
+
+// SetBridgeVLANFiltering turns a bridge's VLAN filtering on or off.
+func SetBridgeVLANFiltering(index int, on bool) error {
+	var v byte
+	if on {
+		v = 1
+	}
+	var e encoder
+	e.ifinfomsg(index, 0, 0)
+	e.nest(unix.IFLA_LINKINFO, func() {
+		e.attr(unix.IFLA_INFO_KIND, []byte("bridge"))
+		e.nest(unix.IFLA_INFO_DATA, func() { e.attr(unix.IFLA_BR_VLAN_FILTERING, []byte{v}) })
+	})
+	return request(unix.RTM_NEWLINK, 0, &e, nil)
+}

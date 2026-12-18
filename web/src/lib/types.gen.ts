@@ -1090,6 +1090,10 @@ export interface LiveLink {
   parent?: string
   master?: string
   vlanId?: number
+  vlanProtocol?: string
+  bondMode?: string
+  bondMiiMonitorMs?: number
+  bridgeVlanFiltering?: boolean
   wireless?: boolean
   phy?: string
   addresses: string[] | null

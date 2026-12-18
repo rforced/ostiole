@@ -1114,3 +1114,50 @@ func TestEventsAtOneReachAConnectionOpenedBeforeTheListener(t *testing.T) {
 		t.Errorf("end = %+v", end.Forward)
 	}
 }
+
+func TestVirtualLinksReadTheirShapeInKernel(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	for _, n := range []string{"p0", "p1", "p2", "p3", "p4"} {
+		netnstest.Dummy(t, n)
+	}
+	q := netnstest.VLAN(t, "p0.10", "p0", 10, 0x8100)
+	ad := netnstest.VLAN(t, "p0.20", "p0", 20, 0x88a8)
+	if q.VLANID != 10 || q.VLANProtocol != 0x8100 || ad.VLANID != 20 || ad.VLANProtocol != 0x88a8 {
+		t.Errorf("vlans = %+v, %+v", q, ad)
+	}
+
+	br := netnstest.Bridge(t, "br0", "p1")
+	if br.Kind != "bridge" || br.BridgeVLANFiltering {
+		t.Errorf("br0 = %+v", br)
+	}
+	if p := netnstest.Link(t, "p1"); p.MasterIndex != br.Index {
+		t.Errorf("p1 master = %d, want br0 (%d)", p.MasterIndex, br.Index)
+	}
+	if err := netlink.SetBridgeVLANFiltering(br.Index, true); err != nil {
+		t.Fatal(err)
+	}
+	if !netnstest.Link(t, "br0").BridgeVLANFiltering {
+		t.Error("br0 does not read as filtering by VLAN")
+	}
+
+	for _, c := range []struct {
+		name   string
+		mode   uint8
+		miimon uint32
+		ports  []string
+	}{
+		{"bond0", 4, 100, []string{"p2"}},
+		{"bond1", 1, 250, []string{"p3"}},
+		{"bond2", 0, 0, []string{"p4"}},
+	} {
+		b := netnstest.Bond(t, c.name, c.mode, c.miimon, c.ports...)
+		if b.Kind != "bond" || !b.BondModeSet || b.BondMode != c.mode || b.BondMIIMonitorMS != int(c.miimon) {
+			t.Errorf("%s = %+v, want mode %d miimon %d", c.name, b, c.mode, c.miimon)
+		}
+		if p := netnstest.Link(t, c.ports[0]); p.MasterIndex != b.Index {
+			t.Errorf("%s master = %d, want %s (%d)", c.ports[0], p.MasterIndex, c.name, b.Index)
+		}
+	}
+}
