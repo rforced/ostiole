@@ -1422,13 +1422,15 @@ func TestIfupdownInterfacesParser(t *testing.T) {
 
 	t.Run("source glob source-dir prefix wildcard dirs and run-parts filtering", func(t *testing.T) {
 		p := tempIfupInterfaces(t, map[string]string{
-			"interfaces":          "source interfaces.d/*\nsource empty.d/*\nsource-dir dirs.d\nsource-directory conf.d/*\n",
-			"interfaces.d/10-lan": "auto dum0\n",
-			"dirs.d/20-wan":       "allow-hotplug vc\n",
-			"dirs.d/skip.bak":     "auto bad0\n",
-			"dirs.d/.hidden":      "auto bad1\n",
-			"conf.d/sub1/30-dmz":  "auto dum1\n",
-			"conf.d/readme":       "auto bad2\n",
+			"interfaces":             "source interfaces.d/*\nsource empty.d/*\nsource-dir dirs.d\nsource-directory conf.d/*\n",
+			"interfaces.d/10-lan":    "auto dum0\n",
+			"interfaces.d/.lan.swp":  "auto swp0\n",
+			"dirs.d/20-wan":          "allow-hotplug vc\n",
+			"dirs.d/skip.bak":        "auto bad0\n",
+			"dirs.d/.hidden":         "auto bad1\n",
+			"conf.d/sub1/30-dmz":     "auto dum1\n",
+			"conf.d/.hidden/40-skip": "auto bad3\n",
+			"conf.d/readme":          "auto bad2\n",
 		})
 		cfg := readIfupInterfaces(p)
 		if cfg.uncertain {
@@ -1439,6 +1441,59 @@ func TestIfupdownInterfacesParser(t *testing.T) {
 		}
 		if want := []string{"vc"}; !slices.Equal(cfg.hotplug, want) {
 			t.Errorf("hotplug = %v, want %v", cfg.hotplug, want)
+		}
+	})
+
+	t.Run("source globs skip dotfiles unless pattern segment starts with dot", func(t *testing.T) {
+		p := tempIfupInterfaces(t, map[string]string{
+			"interfaces":             "source wild.d/*/*\nsource interfaces.d/[.]*\nsource q.d/?*\nsource explicit.d/.*\nsource named.d/.keep\nsource-directory dirs.d/.*\n",
+			"wild.d/.dotdir/10-skip": "auto bad0\n",
+			"wild.d/sub/.hidden":     "auto bad1\n",
+			"wild.d/sub/10-lan":      "auto dum0\n",
+			"interfaces.d/.bracket":  "auto bad2\n",
+			"q.d/.a":                 "auto bad3\n",
+			"q.d/a":                  "auto dum3\n",
+			"explicit.d/.20-wan":     "auto dum1\n",
+			"named.d/.keep":          "allow-hotplug dum2\n",
+			"dirs.d/.dotconf/30-dmz": "auto dum4\n",
+		})
+		cfg := readIfupInterfaces(p)
+		if cfg.uncertain {
+			t.Errorf("unexpected uncertain: %+v", cfg)
+		}
+		if want := []string{"dum0", "dum3", "dum1", "dum2", "dum4"}; !slices.Equal(cfg.up, want) {
+			t.Errorf("up = %v, want %v", cfg.up, want)
+		}
+		if want := []string{"dum2"}; !slices.Equal(cfg.hotplug, want) {
+			t.Errorf("hotplug = %v, want %v", cfg.hotplug, want)
+		}
+
+		// A hidden parent directory in the root path must not cause non-hidden
+		// glob matches underneath it to be skipped.
+		hiddenRoot := filepath.Join(t.TempDir(), ".hidden-parent")
+		if err := os.MkdirAll(filepath.Join(hiddenRoot, "interfaces.d"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for rel, body := range map[string]string{
+			"interfaces":            "source interfaces.d/*\n",
+			"interfaces.d/10-lan":   "auto dum0\n",
+			"interfaces.d/.lan.swp": "auto bad0\n",
+		} {
+			if err := os.WriteFile(filepath.Join(hiddenRoot, rel), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfgParent := readIfupInterfaces(filepath.Join(hiddenRoot, "interfaces"))
+		if cfgParent.uncertain || !slices.Equal(cfgParent.up, []string{"dum0"}) {
+			t.Errorf("hidden parent cfg = %+v, want up=[dum0] uncertain=false", cfgParent)
+		}
+
+		// Malformed glob syntax propagates ErrBadPattern as uncertain.
+		badPat := tempIfupInterfaces(t, map[string]string{
+			"interfaces": "source interfaces.d/[\n",
+		})
+		if cfgBad := readIfupInterfaces(badPat); !cfgBad.uncertain || !cfgBad.hasLinks() {
+			t.Errorf("malformed glob cfg = %+v, want uncertain=true", cfgBad)
 		}
 	})
 

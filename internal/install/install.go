@@ -1247,7 +1247,7 @@ func parseIfupFile(path string, depth int, visited map[string]bool, cfg *ifupCon
 				if !filepath.IsAbs(pat) {
 					pat = filepath.Join(dir, pat)
 				}
-				matches, err := filepath.Glob(pat)
+				matches, err := ifupGlob(pat)
 				if err != nil {
 					cfg.uncertain = true
 					continue
@@ -1275,7 +1275,7 @@ func parseIfupFile(path string, depth int, visited map[string]bool, cfg *ifupCon
 				if !filepath.IsAbs(pat) {
 					pat = filepath.Join(dir, pat)
 				}
-				dirs, err := filepath.Glob(pat)
+				dirs, err := ifupGlob(pat)
 				if err != nil {
 					cfg.uncertain = true
 					continue
@@ -1319,6 +1319,35 @@ func parseIfupFile(path string, depth int, visited map[string]bool, cfg *ifupCon
 			}
 		}
 	}
+}
+
+func ifupGlob(pat string) ([]string, error) {
+	matches, err := filepath.Glob(pat)
+	if err != nil || len(matches) == 0 {
+		return matches, err
+	}
+	patParts := strings.Split(filepath.Clean(pat), string(filepath.Separator))
+	var out []string
+	for _, m := range matches {
+		if globMatchesHidden(patParts, m) {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+func globMatchesHidden(patParts []string, match string) bool {
+	parts := strings.Split(filepath.Clean(match), string(filepath.Separator))
+	if len(parts) != len(patParts) {
+		return strings.HasPrefix(filepath.Base(match), ".") && !strings.HasPrefix(patParts[len(patParts)-1], ".")
+	}
+	for i, seg := range parts {
+		if strings.HasPrefix(seg, ".") && !strings.HasPrefix(patParts[i], ".") {
+			return true
+		}
+	}
+	return false
 }
 
 // IsIfupdown2 reports whether the ifupdown2 package is installed on this host.
