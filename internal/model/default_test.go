@@ -170,6 +170,9 @@ func TestStarterKeepsAStaticWAN(t *testing.T) {
 			if !slices.Equal(addrs, tc.gateways) {
 				t.Errorf("gateway addresses = %q, want %q", addrs, tc.gateways)
 			}
+			if cfg.CanFailover() {
+				t.Error("one WAN with a gateway in each family fails over")
+			}
 			if len(cfg.System.DNSServers) != 0 {
 				t.Errorf("router's own DNS servers = %v, want the ones it has", cfg.System.DNSServers)
 			}

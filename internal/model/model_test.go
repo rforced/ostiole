@@ -3301,3 +3301,106 @@ func TestFormatIP(t *testing.T) {
 		}
 	}
 }
+
+// Failover moves a default route to another gateway in its family, so an
+// IPv4 and an IPv6 gateway on one link are not two ways out, and a backup
+// in one family covers only that family.
+func TestFailoverIsJudgedPerFamily(t *testing.T) {
+	t.Parallel()
+	iface := func(name string, v4 AddrMode, v6 AddrMode) Interface {
+		return Interface{Name: name, Zone: "wan", Enabled: true, IPv4: IPv4{Mode: v4}, IPv6: IPv6{Mode: v6}}
+	}
+	gw := func(name, link, addr string) Gateway {
+		return Gateway{Name: name, Enabled: true, Interface: link, Address: addr}
+	}
+	type fams struct{ v4, v6 bool }
+	for _, c := range []struct {
+		name     string
+		ifaces   []Interface
+		gateways []Gateway
+		failover fams
+		each     map[string]fams
+	}{
+		{"one dual-stack static link",
+			[]Interface{iface("eth0", AddrStatic, AddrStatic)},
+			[]Gateway{gw("v4", "eth0", "192.0.2.1"), gw("v6", "eth0", "2001:db8::1")},
+			fams{}, map[string]fams{"v4": {}, "v6": {}}},
+		{"two IPv4 gateways",
+			[]Interface{iface("eth0", AddrStatic, AddrNone), iface("eth1", AddrStatic, AddrNone)},
+			[]Gateway{gw("a", "eth0", "192.0.2.1"), gw("b", "eth1", "198.51.100.1")},
+			fams{v4: true}, map[string]fams{"a": {v4: true}, "b": {v4: true}}},
+		{"two link-local IPv6 gateways",
+			[]Interface{iface("eth0", AddrNone, AddrStatic), iface("eth1", AddrNone, AddrStatic)},
+			[]Gateway{gw("a", "eth0", "fe80::1"), gw("b", "eth1", "fe80::2")},
+			fams{v6: true}, map[string]fams{"a": {v6: true}}},
+		{"one link that learns both", []Interface{iface("eth0", AddrDHCP, AddrSLAAC)}, []Gateway{gw("a", "eth0", "")}, fams{}, nil},
+		{"one DHCPv6 link", []Interface{iface("eth0", AddrDHCP, AddrDHCP)}, []Gateway{gw("a", "eth0", "")}, fams{}, nil},
+		{"one dialled link", []Interface{iface("ppp0", AddrPPP, AddrPPP)}, []Gateway{gw("a", "ppp0", "")}, fams{}, nil},
+		{"a static IPv4 address beside SLAAC",
+			[]Interface{iface("eth0", AddrStatic, AddrSLAAC)},
+			[]Gateway{gw("v4", "eth0", "192.0.2.1"), gw("learned", "eth0", "")},
+			fams{}, map[string]fams{"learned": {}}},
+		{"a dual-stack primary and an IPv4 backup",
+			[]Interface{iface("eth0", AddrDHCP, AddrSLAAC), iface("eth1", AddrDHCP, AddrNone)},
+			[]Gateway{gw("primary", "eth0", ""), gw("backup", "eth1", "")},
+			fams{v4: true}, map[string]fams{"primary": {v4: true}, "backup": {v4: true}}},
+		{"a disabled second gateway",
+			[]Interface{iface("eth0", AddrStatic, AddrNone), iface("eth1", AddrStatic, AddrNone)},
+			[]Gateway{gw("a", "eth0", "192.0.2.1"), {Name: "b", Interface: "eth1", Address: "198.51.100.1"}},
+			fams{}, map[string]fams{"a": {}}},
+		{"addresses written loosely",
+			[]Interface{iface("eth0", AddrDHCP, AddrNone), iface("eth1", AddrStatic, AddrNone), iface("eth2", AddrStatic, AddrNone)},
+			[]Gateway{gw("blank", "eth0", "   "), gw("padded", "eth1", " 192.0.2.1\n"), gw("bad", "eth2", "not-an-ip")},
+			fams{v4: true}, map[string]fams{"blank": {v4: true}, "padded": {v4: true}, "bad": {}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &Config{Interfaces: c.ifaces, Gateways: c.gateways}
+			if v4, v6 := cfg.FailoverFamilies(); (fams{v4, v6}) != c.failover {
+				t.Errorf("FailoverFamilies = %v, %v, want %+v", v4, v6, c.failover)
+			}
+			if got := cfg.CanFailover(); got != (c.failover.v4 || c.failover.v6) {
+				t.Errorf("CanFailover = %v", got)
+			}
+			for _, g := range cfg.Gateways {
+				want, ok := c.each[g.Name]
+				if !ok {
+					continue
+				}
+				if v4, v6 := cfg.GatewayCanFailover(g); (fams{v4, v6}) != want {
+					t.Errorf("GatewayCanFailover(%s) = %v, %v, want %+v", g.Name, v4, v6, want)
+				}
+			}
+		})
+	}
+	learned := Gateway{Name: "learned", Interface: "eth0"}
+	hybrid := &Config{Interfaces: []Interface{iface("eth0", AddrStatic, AddrSLAAC)}}
+	if v4, v6 := hybrid.DefaultRouteFamilies(learned); v4 || !v6 {
+		t.Errorf("an address-less gateway beside a static IPv4 address serves %v, %v, want IPv6 alone", v4, v6)
+	}
+	var none *Config
+	if v4, v6 := none.DefaultRouteFamilies(learned); v4 || v6 || none.CanFailover() {
+		t.Error("a nil configuration claims a route")
+	}
+	if v4, v6 := none.GatewayCanFailover(learned); v4 || v6 {
+		t.Error("a nil configuration fails over")
+	}
+}
+
+// A tunnel never carries the main table's default route, so it is no backup.
+func TestATunnelGatewayIsNoBackup(t *testing.T) {
+	t.Parallel()
+	cfg := &Config{
+		Interfaces: []Interface{
+			{Name: "eth0", Enabled: true, IPv4: IPv4{Mode: AddrDHCP}, IPv6: IPv6{Mode: AddrSLAAC}},
+			{Name: "ts0", Enabled: true, Tailscale: &Tailscale{}, IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone}},
+		},
+		Gateways: []Gateway{
+			{Name: "wan", Enabled: true, Interface: "eth0"},
+			{Name: "exit", Enabled: true, Interface: "ts0", ExitNode: "node"},
+		},
+	}
+	if v4, v6 := cfg.DefaultRouteFamilies(cfg.Gateways[1]); v4 || v6 || cfg.CanFailover() {
+		t.Errorf("the exit node serves %v, %v and CanFailover = %v", v4, v6, cfg.CanFailover())
+	}
+}

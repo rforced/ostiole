@@ -343,7 +343,7 @@ func StarterSingle(o SingleOptions) (*Config, error) {
 // An address in a family with no route is one the router's own lookups
 // cannot go out by.
 func routedFamilies(in Interface, gateways []Gateway) (v4, v6 bool) {
-	v4, v6 = learnsRoute(in.IPv4.Mode), learnsRoute(in.IPv6.Mode)
+	v4, v6 = LearnsRoute(in.IPv4.Mode), LearnsRoute(in.IPv6.Mode)
 	for _, g := range gateways {
 		if g.Interface != in.Name {
 			continue

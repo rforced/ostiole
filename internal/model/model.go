@@ -1970,21 +1970,77 @@ func (c *Config) ExitNode() (Gateway, bool) {
 	return Gateway{}, false
 }
 
-// CanFailover reports whether there is more than one enabled gateway, which
-// is what failover needs: a router with one gateway has nowhere to move the
-// default route to, so the monitor probes it but never touches its route.
-// A tunnel gateway never carries the default route, so it does not count.
-func (c *Config) CanFailover() bool {
-	n := 0
+// DefaultRouteFamilies reports the families g carries the main table's
+// default route in: its address's family, or every family its interface
+// learns a route in when it has none. A tunnel gateway carries none.
+func (c *Config) DefaultRouteFamilies(g Gateway) (v4, v6 bool) {
+	if c == nil {
+		return false, false
+	}
+	g.Address = FormatIP(g.Address)
+	if c.TunnelGateway(g) {
+		return false, false
+	}
+	if g.Address != "" {
+		a, err := ParseIP(g.Address)
+		if err != nil {
+			return false, false
+		}
+		return a.Is4(), a.Is6()
+	}
+	in, ok := c.Interface(g.Interface)
+	if !ok {
+		return true, true
+	}
+	if in.Tailscale != nil {
+		return false, false
+	}
+	// An unset mode is no validated configuration's, only a test's, and the
+	// monitor probes it as learning.
+	learns := func(m AddrMode) bool { return m == "" || LearnsRoute(m) }
+	return learns(in.IPv4.Mode), learns(in.IPv6.Mode)
+}
+
+// FailoverFamilies reports the families that have more than one enabled
+// gateway carrying the default route: only there can it move to another.
+func (c *Config) FailoverFamilies() (v4, v6 bool) {
+	if c == nil {
+		return false, false
+	}
+	n4, n6 := 0, 0
 	for _, g := range c.Gateways {
-		if !g.Enabled || c.TunnelGateway(g) {
+		if !g.Enabled {
 			continue
 		}
-		if n++; n > 1 {
-			return true
+		g4, g6 := c.DefaultRouteFamilies(g)
+		if g4 {
+			n4++
+		}
+		if g6 {
+			n6++
 		}
 	}
-	return false
+	return n4 > 1, n6 > 1
+}
+
+// GatewayCanFailover reports the families in which g has another enabled
+// gateway to fail over to.
+func (c *Config) GatewayCanFailover(g Gateway) (v4, v6 bool) {
+	if c == nil || !g.Enabled {
+		return false, false
+	}
+	g4, g6 := c.DefaultRouteFamilies(g)
+	f4, f6 := c.FailoverFamilies()
+	return g4 && f4, g6 && f6
+}
+
+// CanFailover reports whether some family has more than one enabled gateway
+// carrying the default route. A router with one gateway in each family has
+// nowhere to move a route to, so the monitor probes it but never touches it:
+// an IPv4 and an IPv6 gateway on one link are not two ways out.
+func (c *Config) CanFailover() bool {
+	v4, v6 := c.FailoverFamilies()
+	return v4 || v6
 }
 
 // GatewayGroup returns the group with the given name.
