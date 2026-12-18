@@ -478,11 +478,40 @@ func TestCheckPurgeManualRevertRefusesMaskedIfupdown(t *testing.T) {
 			active:  map[string]string{"networking.service": "inactive"},
 		}
 		err := checkPurgeManualRevert(t.Context(), sc, cfgDir, &out)
-		if err == nil || !strings.Contains(err.Error(), "refusing to purge") {
-			t.Fatalf("err = %v, want purge refusal", err)
+		if err == nil || !strings.Contains(err.Error(), "refusing to purge") || !strings.Contains(err.Error(), "run the command above first") {
+			t.Fatalf("err = %v, want purge refusal referencing command above", err)
 		}
 		if !strings.Contains(out.String(), "systemd-run --unit=ifupdown-restore") || !strings.Contains(out.String(), "dev dum0") {
 			t.Errorf("output = %q, want detached command with dum0", out.String())
+		}
+	})
+
+	t.Run("refusal references console steps when no single command was printed", func(t *testing.T) {
+		noStanzaFile := filepath.Join(t.TempDir(), "interfaces")
+		if err := os.WriteFile(noStanzaFile, []byte("auto lo\niface opt0 inet manual\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		prevIfaces := install.IfupInterfacesFile
+		install.IfupInterfacesFile = noStanzaFile
+		t.Cleanup(func() { install.IfupInterfacesFile = prevIfaces })
+
+		var out bytes.Buffer
+		sc := ifupSystemctl{
+			enabled: map[string]string{"networking.service": "masked"},
+			active:  map[string]string{"networking.service": "inactive"},
+		}
+		err := checkPurgeManualRevert(t.Context(), sc, cfgDir, &out)
+		if err == nil || !strings.Contains(err.Error(), "refusing to purge") {
+			t.Fatalf("err = %v, want purge refusal", err)
+		}
+		if !strings.Contains(err.Error(), "run the steps above from the local console first") {
+			t.Errorf("err = %v, want reference to console steps", err)
+		}
+		if strings.Contains(err.Error(), "run the command above") {
+			t.Errorf("err = %v, should not reference a single command", err)
+		}
+		if !strings.Contains(out.String(), "no auto or allow-hotplug interfaces found") {
+			t.Errorf("output = %q, want no auto or allow-hotplug lead-in", out.String())
 		}
 	})
 

@@ -866,7 +866,8 @@ func networkTakeover(cmd *cobra.Command, g *globals, o networkTakeoverOptions) e
 			if !restoresAddressing(auto) && len(manual) > 0 {
 				install.CancelNetworkRevert(ctx, run)
 				fmt.Fprintln(out, "cannot revert networking.service automatically; systemd-networkd stays in charge")
-				fmt.Fprint(out, install.IfupdownManualRevertNotice(manual))
+				notice, _ := install.IfupdownManualRevertNotice(manual)
+				fmt.Fprint(out, notice)
 				printMaskedNonManagers(ctx, out, rec.Managers)
 				return nil
 			}
@@ -895,7 +896,8 @@ func networkTakeover(cmd *cobra.Command, g *globals, o networkTakeoverOptions) e
 				fmt.Fprintln(out, "networking was already restored")
 			}
 			if len(manual) > 0 {
-				fmt.Fprint(out, install.IfupdownManualRevertNotice(manual))
+				notice, _ := install.IfupdownManualRevertNotice(manual)
+				fmt.Fprint(out, notice)
 			}
 			return nil
 		}
@@ -1451,8 +1453,12 @@ func checkPurgeManualRevert(ctx context.Context, sc install.Systemctl, configDir
 	if len(manual) == 0 {
 		return nil
 	}
-	fmt.Fprint(out, install.IfupdownManualRevertNotice(manual))
-	return errors.New("refusing to purge while networking.service cannot be reverted automatically; run the command above first (or revert in the same boot), then re-run `ostiole uninstall --purge`")
+	notice, hasCmd := install.IfupdownManualRevertNotice(manual)
+	fmt.Fprint(out, notice)
+	if hasCmd {
+		return errors.New("refusing to purge while networking.service cannot be reverted automatically; run the command above first (or revert in the same boot), then re-run `ostiole uninstall --purge`")
+	}
+	return errors.New("refusing to purge while networking.service cannot be reverted automatically; run the steps above from the local console first (or revert in the same boot), then re-run `ostiole uninstall --purge`")
 }
 
 // purgeRouter undoes a network takeover and removes Ostiole, refusing before

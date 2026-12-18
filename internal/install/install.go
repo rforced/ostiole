@@ -1109,6 +1109,7 @@ type ifupConfig struct {
 	up        []string
 	hotplug   []string
 	uncertain bool
+	missing   bool
 }
 
 func (c ifupConfig) hasLinks() bool {
@@ -1210,6 +1211,7 @@ func parseIfupFile(path string, depth int, visited map[string]bool, cfg *ifupCon
 	raw, err := os.ReadFile(clean)
 	if err != nil {
 		if depth == 0 && errors.Is(err, os.ErrNotExist) {
+			cfg.missing = true
 			return
 		}
 		cfg.uncertain = true
@@ -1487,7 +1489,7 @@ func ifupUnit(iface string) string {
 	return "ifup@" + b.String() + ".service"
 }
 
-func ifupdownManualRevertSteps(manual []string) string {
+func ifupdownManualRevertSteps(cfg ifupConfig, manual []string) string {
 	hasWaitOnline := slices.Contains(manual, ifupWaitOnline)
 	ifup2 := IsIfupdown2()
 	unmask := "systemctl unmask " + UnitName(IfupManager) + " " + ifupTemplate
@@ -1495,7 +1497,11 @@ func ifupdownManualRevertSteps(manual []string) string {
 		unmask += " " + UnitName(ifupWaitOnline)
 	}
 	var b strings.Builder
-	b.WriteString("could not read interface names from " + IfupInterfacesFile + "; inspect it and run these steps from the local console:\n")
+	if cfg.uncertain || cfg.missing {
+		b.WriteString("could not read interface names from " + IfupInterfacesFile + "; inspect it and run these steps from the local console:\n")
+	} else {
+		b.WriteString("no auto or allow-hotplug interfaces found in " + IfupInterfacesFile + "; inspect it and run these steps from the local console:\n")
+	}
 	b.WriteString("warning: running these over SSH drops your session at the flush and the remaining steps will not run\n")
 	b.WriteString("  systemctl disable --now " + NetworkdSocket + " " + NetworkdUnit + "\n")
 	b.WriteString("  # for each auto or allow-hotplug interface (never lo):\n")
@@ -1518,19 +1524,20 @@ func ifupdownManualRevertSteps(manual []string) string {
 
 // IfupdownManualRevertCommand returns one detached systemd-run command that
 // stops systemd-networkd, flushes ifupdown's links, and restores
-// networking.service, or "" when no interface names could be parsed.
+// networking.service, or "" when no auto or allow-hotplug interfaces are known.
 func IfupdownManualRevertCommand(manual []string) string {
 	return ifupdownManualRevertCommand(readIfupInterfaces(IfupInterfacesFile), manual)
 }
 
 // IfupdownManualRevertNotice formats the warning and detached command for
-// restoring ifupdown by hand, or plain console steps when no interface names
-// could be parsed.
-func IfupdownManualRevertNotice(manual []string) string {
+// restoring ifupdown by hand, or plain console steps when no auto or
+// allow-hotplug interfaces are known. The boolean reports whether the notice
+// contains a single runnable command.
+func IfupdownManualRevertNotice(manual []string) (string, bool) {
 	cfg := readIfupInterfaces(IfupInterfacesFile)
 	cmd := ifupdownManualRevertCommand(cfg, manual)
 	if cmd == "" {
-		return ifupdownManualRevertSteps(manual)
+		return ifupdownManualRevertSteps(cfg, manual), false
 	}
 	var b strings.Builder
 	if cfg.uncertain {
@@ -1538,7 +1545,7 @@ func IfupdownManualRevertNotice(manual []string) string {
 	}
 	b.WriteString("warning: this command drops your SSH session briefly while interfaces are flushed and reconfigured; systemd-run keeps it running to completion\n")
 	b.WriteString("  " + cmd + "\n")
-	return b.String()
+	return b.String(), true
 }
 
 // NetworkManagers are the units the network takeover disables.

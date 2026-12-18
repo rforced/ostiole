@@ -1833,7 +1833,10 @@ func TestIfupdownAutoRevertibleAndManualCommand(t *testing.T) {
 				t.Errorf("cmd unexpectedly contained %q: %q", forbidden, cmd)
 			}
 		}
-		notice := IfupdownManualRevertNotice([]string{IfupManager})
+		notice, hasCmd := IfupdownManualRevertNotice([]string{IfupManager})
+		if !hasCmd {
+			t.Errorf("hasCmd = false, want true when interface names are known")
+		}
 		if !strings.Contains(notice, "drops your SSH session") || !strings.Contains(notice, "could not be parsed") {
 			t.Errorf("notice = %q, want SSH drop warning and partial-parse note", notice)
 		}
@@ -1865,7 +1868,10 @@ func TestIfupdownAutoRevertibleAndManualCommand(t *testing.T) {
 		if cmd := IfupdownManualRevertCommand([]string{IfupManager}); cmd != "" {
 			t.Errorf("cmd = %q, want empty when no interface names are known", cmd)
 		}
-		notice := IfupdownManualRevertNotice([]string{IfupManager})
+		notice, hasCmd := IfupdownManualRevertNotice([]string{IfupManager})
+		if hasCmd {
+			t.Errorf("hasCmd = true, want false when no interface names are known")
+		}
 		if strings.Contains(notice, "systemd-run") {
 			t.Errorf("notice printed runnable systemd-run without interface names: %q", notice)
 		}
@@ -1883,9 +1889,32 @@ func TestIfupdownAutoRevertibleAndManualCommand(t *testing.T) {
 		}
 
 		tempIfupdown2Dir(t, true)
-		notice2 := IfupdownManualRevertNotice([]string{IfupManager})
-		if strings.Contains(notice2, "systemd-run") || strings.Contains(notice2, "restart-hotplug") || strings.Contains(notice2, "ifup@IFACE") {
-			t.Errorf("ifupdown2 plain notice = %q", notice2)
+		notice2, hasCmd2 := IfupdownManualRevertNotice([]string{IfupManager})
+		if hasCmd2 || strings.Contains(notice2, "systemd-run") || strings.Contains(notice2, "restart-hotplug") || strings.Contains(notice2, "ifup@IFACE") {
+			t.Errorf("ifupdown2 plain notice = (%q, %v)", notice2, hasCmd2)
+		}
+
+		// Clean file with no auto or allow-hotplug stanza says so instead of claiming a parse error.
+		tempIfupdown2Dir(t, false)
+		tempIfupInterfaces(t, map[string]string{
+			"interfaces": "auto lo\niface lo inet loopback\niface opt0 inet manual\n",
+		})
+		notice3, hasCmd3 := IfupdownManualRevertNotice([]string{IfupManager})
+		if hasCmd3 {
+			t.Errorf("hasCmd3 = true, want false when no auto/hotplug stanzas exist")
+		}
+		if !strings.Contains(notice3, "no auto or allow-hotplug interfaces found") {
+			t.Errorf("notice3 = %q, want no auto/hotplug lead-in", notice3)
+		}
+		if strings.Contains(notice3, "could not read interface names") {
+			t.Errorf("notice3 = %q, should not say could not read interface names", notice3)
+		}
+
+		// Missing interfaces file still reports that interface names could not be read.
+		tempIfupInterfaces(t, nil)
+		notice4, hasCmd4 := IfupdownManualRevertNotice([]string{IfupManager})
+		if hasCmd4 || !strings.Contains(notice4, "could not read interface names") {
+			t.Errorf("missing interfaces notice = (%q, %v), want could not read interface names", notice4, hasCmd4)
 		}
 	})
 }
