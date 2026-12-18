@@ -592,7 +592,8 @@ func Competitors(ctx context.Context, sc Systemctl) ([]Service, error) {
 }
 
 // CompetitorsIn lists the competing services in states ReadUnits was asked
-// for along with other units.
+// for along with other units. Debian's networking service is omitted when
+// IfupInterfacesFile configures no non-lo links, matching NetworkTakeoverTargets.
 func CompetitorsIn(u UnitStates) []Service {
 	var out []Service
 	for _, group := range []struct {
@@ -602,6 +603,9 @@ func CompetitorsIn(u UnitStates) []Service {
 		for _, name := range group.names {
 			unit := UnitName(name)
 			if enabled, ok := u.File(unit); ok {
+				if name == IfupManager && !readIfupInterfaces(IfupInterfacesFile).hasLinks() {
+					continue
+				}
 				out = append(out, Service{Name: name, Kind: group.kind, Active: u.Active(unit), Enabled: enabled})
 			}
 		}

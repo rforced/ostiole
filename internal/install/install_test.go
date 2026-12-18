@@ -1564,21 +1564,45 @@ func TestNetworkTakeoverTargetsIfupdown(t *testing.T) {
 			},
 			active: map[string]string{"networking.service": "active"},
 		}
+		for _, tc := range []struct {
+			name  string
+			files map[string]string
+		}{
+			{"lo-only", map[string]string{"interfaces": "auto lo\niface lo inet loopback\n"}},
+			{"iface-only", map[string]string{"interfaces": "allow-ovs br0\niface opt0 inet manual\n"}},
+			{"missing-file", nil},
+		} {
+			tempIfupInterfaces(t, tc.files)
+			if got := NetworkTakeoverTargets(t.Context(), sc); len(got) != 0 {
+				t.Errorf("%s targets = %v, want empty", tc.name, got)
+			}
+			comp, err := Competitors(t.Context(), sc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(comp) != 0 {
+				t.Errorf("%s Competitors = %+v, want empty", tc.name, comp)
+			}
+		}
 		tempIfupInterfaces(t, map[string]string{
 			"interfaces": "auto lo\niface lo inet loopback\n",
 		})
-		if got := NetworkTakeoverTargets(t.Context(), sc); len(got) != 0 {
-			t.Errorf("lo-only targets = %v, want empty", got)
+		both := &fakeSystemctl{
+			enabled: map[string]string{
+				"networking.service":     "enabled",
+				"NetworkManager.service": "enabled",
+			},
+			active: map[string]string{
+				"networking.service":     "active",
+				"NetworkManager.service": "active",
+			},
 		}
-		tempIfupInterfaces(t, map[string]string{
-			"interfaces": "allow-ovs br0\niface opt0 inet manual\n",
-		})
-		if got := NetworkTakeoverTargets(t.Context(), sc); len(got) != 0 {
-			t.Errorf("iface-only targets = %v, want empty", got)
+		comp, err := Competitors(t.Context(), both)
+		if err != nil {
+			t.Fatal(err)
 		}
-		tempIfupInterfaces(t, nil)
-		if got := NetworkTakeoverTargets(t.Context(), sc); len(got) != 0 {
-			t.Errorf("missing-file targets = %v, want empty", got)
+		if len(comp) != 1 || comp[0].Name != "NetworkManager" {
+			t.Errorf("lo-only with NetworkManager Competitors = %+v, want [NetworkManager]", comp)
 		}
 	})
 
@@ -1592,6 +1616,13 @@ func TestNetworkTakeoverTargetsIfupdown(t *testing.T) {
 		}
 		if got := NetworkTakeoverTargets(t.Context(), sc); !slices.Equal(got, []string{IfupManager}) {
 			t.Errorf("NetworkTakeoverTargets = %v, want [networking]", got)
+		}
+		comp, err := Competitors(t.Context(), sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(comp) != 1 || comp[0].Name != IfupManager {
+			t.Errorf("Competitors = %+v, want [networking]", comp)
 		}
 	})
 }
