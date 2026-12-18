@@ -509,6 +509,45 @@ func TestBondSettingsUseKernelNames(t *testing.T) {
 	}
 }
 
+// networkd gives a bridge or bond a hardware address of its own choosing
+// when it makes one, so a pinned address goes in the .netdev that makes
+// it, and a bridge's in the .network for a link that already exists. A
+// bond's is not changed while it is up.
+func TestRenderPinsABridgeOrBondsHardwareAddress(t *testing.T) {
+	t.Parallel()
+	cfg := loadConfig(t, "testdata/aggregated.json")
+	files, err := (&Networkd{}).Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, unit := range files {
+		if strings.Contains(unit, "MACAddress=") {
+			t.Errorf("%s pins an address none was set for:\n%s", name, unit)
+		}
+	}
+	macs := map[string]string{"br0": "02:00:5e:00:53:01", "bond0": "02:00:5e:00:53:02", "bond1": "02:00:5e:00:53:03"}
+	for i, in := range cfg.Interfaces {
+		cfg.Interfaces[i].MACAddress = macs[in.Name]
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if files, err = (&Networkd{}).Render(cfg); err != nil {
+		t.Fatal(err)
+	}
+	for name, mac := range macs {
+		if unit := files["00-ostiole-"+name+".netdev"]; !strings.Contains(unit, "[NetDev]\nName="+name+"\n") || !strings.Contains(unit, "\nMACAddress="+mac+"\n") {
+			t.Errorf("%s.netdev does not pin %s:\n%s", name, mac, unit)
+		}
+	}
+	if unit := files["00-ostiole-br0.network"]; !strings.Contains(unit, "[Link]") || !strings.Contains(unit, "\nMACAddress="+macs["br0"]+"\n") {
+		t.Errorf("br0.network does not pin %s:\n%s", macs["br0"], unit)
+	}
+	if unit := files["00-ostiole-bond0.network"]; strings.Contains(unit, "MACAddress=") {
+		t.Errorf("bond0.network changes the address of a bond that is up:\n%s", unit)
+	}
+}
+
 // A bridge or bond member must end up attached to its master, and never
 // carry addressing of its own.
 func TestRenderEnslavesMembers(t *testing.T) {
@@ -952,3 +991,4 @@ func TestRenderWritesParsedIPs(t *testing.T) {
 		t.Errorf("[Network] should omit own Gateway= when gateways are configured:\n%s", wanUnit)
 	}
 }
+

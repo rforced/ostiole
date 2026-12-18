@@ -1999,6 +1999,36 @@ func TestValidateAcceptsBridgesAndBonds(t *testing.T) {
 	}
 }
 
+// A seeded bridge or bond keeps the hardware address it had, so its lease
+// and its SLAAC address survive a reboot.
+func TestValidateTakesAHardwareAddressOnABridgeOrBond(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		iface, mac string
+		bad        bool
+	}{
+		{"br0", "02:00:5e:00:53:01", false},
+		{"bond0", "02:00:5e:00:53:02", false},
+		{"br0", "01:00:5e:00:53:01", true},
+		{"bond0", "00:00:00:00:00:00", true},
+		{"bond0", "not a mac", true},
+		{"lan0.10", "02:00:5e:00:53:03", true},
+	} {
+		cfg := aggregateConfig()
+		cfg.Interfaces = append(cfg.Interfaces, Interface{Name: "lan0.10", Enabled: true,
+			IPv4: IPv4{Mode: AddrNone}, IPv6: IPv6{Mode: AddrNone}, VLAN: &VLAN{Parent: "eth4", ID: 10}})
+		for i := range cfg.Interfaces {
+			if cfg.Interfaces[i].Name == c.iface {
+				cfg.Interfaces[i].MACAddress = c.mac
+			}
+		}
+		err := cfg.Validate()
+		if c.bad && (err == nil || !strings.Contains(err.Error(), "macAddress")) || !c.bad && err != nil {
+			t.Errorf("%s with %q: %v", c.iface, c.mac, err)
+		}
+	}
+}
+
 func TestIPv6Out(t *testing.T) {
 	t.Parallel()
 	zones := []Zone{{Name: "wan", External: true}, {Name: "lan"}}

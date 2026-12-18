@@ -87,6 +87,15 @@ const physical = computed(() => {
   )
 })
 
+/** A bridge or bond can pin the address networkd would otherwise choose for it. */
+const hasMac = computed(() => physical.value || Boolean(form.value.bridge || form.value.bond))
+const macHint = computed(() => {
+  if (physical.value) return "Empty keeps the card's own."
+  if (form.value.bond)
+    return 'Empty lets the system choose one. A change takes effect after a reboot.'
+  return 'Empty lets the system choose one.'
+})
+
 /** Plain Ethernet, and what a WireGuard device leaves for its own header. */
 const ETHERNET_MTU = 1500
 const WIREGUARD_MTU = 1420
@@ -223,7 +232,7 @@ function save() {
   out.mtu = Number(out.mtu) || 0
   if (!out.mtu || (out.mtu === defaultMtu.value && !props.iface?.mtu)) delete out.mtu
   out.macAddress = (out.macAddress || '').trim()
-  if (!out.macAddress || !physical.value) delete out.macAddress
+  if (!out.macAddress || !hasMac.value) delete out.macAddress
   if (out.ipv4.mode !== 'dhcp') delete out.ipv4.sendHostname
   else if (!out.ipv4.sendHostname) delete out.ipv4.sendHostname
   out.ipv4.vendorClass = (out.ipv4.vendorClass || '').trim()
@@ -414,7 +423,7 @@ function save() {
         Saving this keeps it after a reboot.
       </p>
 
-      <FormField v-if="physical" id="if-mac" label="MAC address" hint="Empty keeps the card's own.">
+      <FormField v-if="hasMac" id="if-mac" label="MAC address" :hint="macHint">
         <input
           id="if-mac"
           v-model="form.macAddress"

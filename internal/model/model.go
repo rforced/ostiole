@@ -804,7 +804,8 @@ type Interface struct {
 	Wireless *WirelessNetwork `json:"wireless,omitempty"`
 	MTU      int              `json:"mtu,omitempty"`
 	// MACAddress replaces the hardware address a physical interface answers
-	// to. Empty keeps the card's own.
+	// to, or pins a bridge's or bond's. Empty keeps the card's own, or lets
+	// the system choose one.
 	MACAddress string `json:"macAddress,omitempty"`
 
 	// LogDrops overrides system.management.logDefaultDrops for traffic

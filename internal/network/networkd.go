@@ -200,6 +200,9 @@ func renderBridgeNetdev(in model.Interface) string {
 	if in.MTU != 0 {
 		fmt.Fprintf(&b, "MTUBytes=%d\n", in.MTU)
 	}
+	if in.MACAddress != "" {
+		fmt.Fprintf(&b, "MACAddress=%s\n", in.MACAddress)
+	}
 	b.WriteString("\n[Bridge]\n")
 	fmt.Fprintf(&b, "STP=%s\n", yesNo(in.Bridge.STP))
 	fmt.Fprintf(&b, "VLANFiltering=%s\n", yesNo(in.Bridge.VLANFiltering))
@@ -216,6 +219,9 @@ func renderBondNetdev(in model.Interface) string {
 	}
 	if in.MTU != 0 {
 		fmt.Fprintf(&b, "MTUBytes=%d\n", in.MTU)
+	}
+	if in.MACAddress != "" {
+		fmt.Fprintf(&b, "MACAddress=%s\n", in.MACAddress)
 	}
 	fmt.Fprintf(&b, "\n[Bond]\nMode=%s\n", bond.Mode)
 	if bond.TransmitHashPolicy != "" {
@@ -348,9 +354,12 @@ func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRout
 	if in.MTU != 0 {
 		link = append(link, fmt.Sprintf("MTUBytes=%d", in.MTU))
 	}
-	// Only a physical interface reaches this with an address set, which
-	// validation is what enforces.
-	if in.MACAddress != "" {
+	// Only a physical, bridge or bond interface reaches this with an
+	// address set, which validation is what enforces. A bond's is left to
+	// its .netdev: changing it on a bond that is up changes every port's,
+	// which a driver that cannot do that while running refuses, and the
+	// bond fails with its addresses.
+	if in.MACAddress != "" && in.Bond == nil {
 		link = append(link, "MACAddress="+in.MACAddress)
 	}
 	if len(link) > 0 {

@@ -812,8 +812,8 @@ func (v *validator) macAddress(path string, in Interface) {
 	if in.MACAddress == "" {
 		return
 	}
-	if in.Kind() != KindPhysical {
-		v.add(path+".macAddress", "only a physical interface has a hardware address to set")
+	if k := in.Kind(); k != KindPhysical && k != KindBridge && k != KindBond {
+		v.add(path+".macAddress", "only a physical, bridge or bond interface has a hardware address to set")
 		return
 	}
 	hw, err := net.ParseMAC(in.MACAddress)

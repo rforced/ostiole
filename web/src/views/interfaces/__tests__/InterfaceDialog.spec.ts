@@ -338,3 +338,61 @@ describe('InterfaceDialog IPv6 token', () => {
     expect(ipv6).not.toHaveProperty('token')
   })
 })
+
+describe('InterfaceDialog MAC address', () => {
+  beforeEach(() => setActivePinia(createPinia()))
+
+  function edit(over: Partial<Interface>) {
+    const config = useConfigStore()
+    const cfg = {
+      ...emptyConfig(),
+      version: 3,
+      zones: [{ name: 'lan' }],
+      interfaces: [iface({ zone: 'lan', ...over })],
+    }
+    config.saved = JSON.parse(JSON.stringify(cfg)) as typeof cfg
+    config.replaceDraft(cfg)
+    const wrapper = mount(InterfaceDialog, {
+      props: { open: true, iface: must(config.findInterface('eth1')) },
+      global: { stubs },
+    })
+    return { wrapper, config }
+  }
+
+  const shapes = {
+    bridge: { bridge: { members: ['eth2'] } },
+    bond: { bond: { members: ['eth2'], mode: 'active-backup' } },
+  } satisfies Record<string, Partial<Interface>>
+
+  it.each(Object.entries(shapes))(
+    'keeps a %s pinned one on an untouched save',
+    async (_, shape) => {
+      const { wrapper, config } = edit({ ...shape, macAddress: '02:00:5e:00:53:01' })
+      await wrapper.get('form').trigger('submit')
+      expect(must(config.findInterface('eth1')).macAddress).toBe('02:00:5e:00:53:01')
+      expect(config.dirty).toBe(false)
+    },
+  )
+
+  it.each(Object.entries(shapes))('changes and clears a %s one', async (_, shape) => {
+    const { wrapper, config } = edit({ ...shape, macAddress: '02:00:5e:00:53:01' })
+    await wrapper.get('#if-mac').setValue('02:00:5e:00:53:02')
+    await wrapper.get('form').trigger('submit')
+    expect(must(config.findInterface('eth1')).macAddress).toBe('02:00:5e:00:53:02')
+
+    const again = edit({ ...shape, macAddress: '02:00:5e:00:53:01' })
+    await again.wrapper.get('#if-mac').setValue('')
+    await again.wrapper.get('form').trigger('submit')
+    expect(must(again.config.findInterface('eth1'))).not.toHaveProperty('macAddress')
+  })
+
+  it('is not offered on a VLAN, and one there is dropped', async () => {
+    const { wrapper, config } = edit({
+      vlan: { parent: 'eth0', id: 10 },
+      macAddress: '02:00:5e:00:53:01',
+    })
+    expect(wrapper.find('#if-mac').exists()).toBe(false)
+    await wrapper.get('form').trigger('submit')
+    expect(must(config.findInterface('eth1'))).not.toHaveProperty('macAddress')
+  })
+})
