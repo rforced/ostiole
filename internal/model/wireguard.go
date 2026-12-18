@@ -36,6 +36,14 @@ func (i Interface) TunnelRoutes() []TunnelRoute {
 		if !p.Enabled {
 			continue
 		}
+		var shown map[netip.Prefix]bool
+		if len(p.Theirs) > 0 {
+			maps := ParseNetMaps(p.Theirs)
+			shown = make(map[netip.Prefix]bool, len(maps))
+			for _, m := range maps {
+				shown[m.Real] = true
+			}
+		}
 		for _, a := range p.AllowedIPs {
 			pre, err := ParseAddress(a)
 			if err != nil || pre.Bits() == 0 || seen[pre] {
@@ -45,7 +53,7 @@ func (i Interface) TunnelRoutes() []TunnelRoute {
 				continue
 			}
 			seen[pre] = true
-			out = append(out, TunnelRoute{Prefix: pre, Peer: p.Name, Mapped: p.shows(pre)})
+			out = append(out, TunnelRoute{Prefix: pre, Peer: p.Name, Mapped: shown[pre.Masked()]})
 		}
 	}
 	slices.SortFunc(out, func(a, b TunnelRoute) int { return strings.Compare(a.Prefix.String(), b.Prefix.String()) })
@@ -213,12 +221,6 @@ func (i Interface) ShownRoutes() []netip.Prefix {
 		}
 	}
 	return out
-}
-
-// shows reports whether the peer shows a network of its own under another
-// prefix.
-func (p WireGuardPeer) shows(pre netip.Prefix) bool {
-	return slices.ContainsFunc(ParseNetMaps(p.Theirs), func(m PrefixMap) bool { return m.Real == pre.Masked() })
 }
 
 // TranslateTarget is a tunnel whose peers show networks under other
