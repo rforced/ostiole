@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -718,7 +719,12 @@ func lockInstall(dir string) (func(), error) {
 		}
 		return nil, fmt.Errorf("lock %s: %w", f.Name(), err)
 	}
-	return func() { _ = f.Close() }, nil
+	// Unlock explicitly before Close so an inherited copy in a concurrently
+	// forked child pre-exec cannot keep the flock held.
+	return sync.OnceFunc(func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}), nil
 }
 
 // shq quotes s as one word for sh, whatever the path or URL holds.

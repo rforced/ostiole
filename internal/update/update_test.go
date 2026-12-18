@@ -21,10 +21,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type fakeRun struct {
@@ -410,6 +413,55 @@ func TestInstallWaitsForNoOtherInstall(t *testing.T) {
 	if _, err := os.Stat(bin + ".previous"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a previous copy was made: %v", err)
 	}
+}
+
+func TestLockInstallReleasesWithInheritedFD(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	unlock, err := lockInstall(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		t.Fatalf("abs %s: %v", dir, err)
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", abs, err)
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("read /proc/self/fd: %v", err)
+	}
+	dupFD := -1
+	for _, e := range entries {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", e.Name()))
+		if err != nil || target != resolved {
+			continue
+		}
+		fd, err := strconv.Atoi(e.Name())
+		if err != nil || fd < 0 {
+			continue
+		}
+		dupFD, err = unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
+		if err != nil {
+			t.Fatalf("F_DUPFD_CLOEXEC(%d): %v", fd, err)
+		}
+		break
+	}
+	if dupFD < 0 {
+		t.Fatalf("could not find open descriptor for %s", resolved)
+	}
+	defer func() { _ = unix.Close(dupFD) }()
+
+	unlock()
+	again, err := lockInstall(dir)
+	if err != nil {
+		t.Fatalf("re-locking install dir while duplicated fd is open failed: %v", err)
+	}
+	defer again()
 }
 
 // restarting answers as systemd does while an update's restart unit runs.
