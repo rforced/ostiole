@@ -78,3 +78,4 @@ UseDelegatedPrefix=yes
 
 [IPv6AcceptRA]
 Token=prefixstable
+RouteMetric=10

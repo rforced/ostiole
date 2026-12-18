@@ -603,7 +603,9 @@ func delegationSections(in model.Interface, gateways []model.Gateway) string {
 		if in.IPv6.Mode == model.AddrDHCP {
 			dhcp6 = append(dhcp6, metric)
 		}
-		if in.IPv6.Mode == model.AddrSLAAC {
+		// A DHCPv6 link takes its default route from router advertisements
+		// all the same: DHCPv6 hands out no routes.
+		if in.IPv6.Mode == model.AddrSLAAC || in.IPv6.Mode == model.AddrDHCP {
 			ra = append(ra, metric)
 		}
 	}

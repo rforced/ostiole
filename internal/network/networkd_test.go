@@ -1056,3 +1056,41 @@ func TestExistingLinksLeavesOutWhatIsNotThere(t *testing.T) {
 		t.Errorf("ExistingLinks = %v, want eth0 and eth1", got)
 	}
 }
+
+// A DHCPv6 link takes its default route from router advertisements, so the
+// gateway's metric goes there too, or failover cannot find the route by it.
+func TestADHCPv6LinkPutsItsGatewayMetricOnTheAdvertisedRoute(t *testing.T) {
+	t.Parallel()
+	wan := func(name string) model.Interface {
+		return model.Interface{Name: name, Zone: "wan", Enabled: true,
+			IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrDHCP}}
+	}
+	cfg := &model.Config{
+		Version:    model.SchemaVersion,
+		Zones:      []model.Zone{{Name: "wan", External: true}},
+		Interfaces: []model.Interface{wan("wan0"), wan("wan1"), wan("wan2")},
+		Gateways: []model.Gateway{
+			{Name: "gw0", Enabled: true, Interface: "wan0"},
+			{Name: "gw1", Enabled: true, Interface: "wan1", Priority: 1},
+			{Name: "gw2", Enabled: true, Interface: "wan2", Address: "2001:db8::1"},
+		},
+		NAT: model.NAT{Outbound: model.OutboundNAT{Mode: model.OutboundAutomatic}},
+	}
+	files, err := (&Networkd{}).Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ra := func(unit string) string {
+		_, after, _ := strings.Cut(unit, "[IPv6AcceptRA]\n")
+		section, _, _ := strings.Cut(after, "\n[")
+		return section
+	}
+	for name, want := range map[string]string{"wan0": "RouteMetric=10\n", "wan1": "RouteMetric=20\n"} {
+		if got := ra(files["00-ostiole-"+name+".network"]); !strings.Contains(got, want) {
+			t.Errorf("%s [IPv6AcceptRA] = %q, want %q", name, got, want)
+		}
+	}
+	if got := ra(files["00-ostiole-wan2.network"]); strings.Contains(got, "RouteMetric=") {
+		t.Errorf("wan2 [IPv6AcceptRA] = %q, want no metric for a gateway with an address", got)
+	}
+}
