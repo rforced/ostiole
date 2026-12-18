@@ -1832,19 +1832,280 @@ func isPrivatePrefix(addr string) bool {
 	return false
 }
 
+type sharedClaim struct {
+	prefix netip.Prefix
+	iface  string
+	peer   string
+	mapped bool
+}
+
+// prefixNode is one bit-level node in a single-family binary prefix trie
+// (node 0 is root).
+type prefixNode struct {
+	child      [2]int // 0 = absent
+	head       int    // index+1 in claimIndex.next of newest claim at this prefix
+	firstExact int    // index+1 of smallest-ID claim at this exact prefix
+	minID      int    // smallest claim ID anywhere in this subtree
+}
+
+// prefixTrie indexes prefixes of one IP family (either all IPv4 or all IPv6);
+// callers must keep IPv4 and IPv6 in separate tries.
+type prefixTrie struct {
+	nodes []prefixNode
+}
+
+type claimIndex struct {
+	claims []sharedClaim
+	next   []int
+	v4     prefixTrie
+	v6     prefixTrie
+}
+
+func prefixBytes(p netip.Prefix) ([16]byte, int) {
+	var raw [16]byte
+	if p.Addr().Is4() {
+		a4 := p.Addr().As4()
+		copy(raw[:4], a4[:])
+	} else {
+		raw = p.Addr().As16()
+	}
+	return raw, p.Bits()
+}
+
+func (idx *claimIndex) add(c sharedClaim) {
+	if !c.prefix.IsValid() {
+		return
+	}
+	c.prefix = c.prefix.Masked()
+	id := len(idx.claims)
+	idx.claims = append(idx.claims, c)
+	idx.next = append(idx.next, 0)
+	t := &idx.v4
+	if !c.prefix.Addr().Is4() {
+		t = &idx.v6
+	}
+	if len(t.nodes) == 0 {
+		t.nodes = append(t.nodes, prefixNode{minID: id})
+	}
+	cur := 0
+	raw, bits := prefixBytes(c.prefix)
+	for b := 0; b < bits; b++ {
+		bit := (raw[b>>3] >> (7 - (b & 7))) & 1
+		nxt := t.nodes[cur].child[bit]
+		if nxt == 0 {
+			nxt = len(t.nodes)
+			t.nodes = append(t.nodes, prefixNode{minID: id})
+			t.nodes[cur].child[bit] = nxt
+		}
+		cur = nxt
+	}
+	idx.next[id] = t.nodes[cur].head
+	t.nodes[cur].head = id + 1
+	if t.nodes[cur].firstExact == 0 {
+		t.nodes[cur].firstExact = id + 1
+	}
+}
+
+func (idx *claimIndex) overlaps(p netip.Prefix, out []int) []int {
+	out = out[:0]
+	if !p.IsValid() {
+		return out
+	}
+	p = p.Masked()
+	t := &idx.v4
+	if !p.Addr().Is4() {
+		t = &idx.v6
+	}
+	if len(t.nodes) == 0 {
+		return out
+	}
+	collect := func(node int) {
+		for h := t.nodes[node].head; h != 0; h = idx.next[h-1] {
+			out = append(out, h-1)
+		}
+	}
+	cur := 0
+	raw, bits := prefixBytes(p)
+	for b := 0; b < bits; b++ {
+		collect(cur)
+		bit := (raw[b>>3] >> (7 - (b & 7))) & 1
+		nxt := t.nodes[cur].child[bit]
+		if nxt == 0 {
+			slices.Sort(out)
+			return out
+		}
+		cur = nxt
+	}
+	var stack [130]int
+	stack[0] = cur
+	top := 1
+	for top > 0 {
+		top--
+		n := stack[top]
+		collect(n)
+		if c0 := t.nodes[n].child[0]; c0 != 0 {
+			stack[top] = c0
+			top++
+		}
+		if c1 := t.nodes[n].child[1]; c1 != 0 {
+			stack[top] = c1
+			top++
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (idx *claimIndex) firstOverlap(p netip.Prefix) (sharedClaim, bool) {
+	if !p.IsValid() {
+		return sharedClaim{}, false
+	}
+	p = p.Masked()
+	t := &idx.v4
+	if !p.Addr().Is4() {
+		t = &idx.v6
+	}
+	if len(t.nodes) == 0 {
+		return sharedClaim{}, false
+	}
+	best := -1
+	consider := func(id int) {
+		if best < 0 || id < best {
+			best = id
+		}
+	}
+	cur := 0
+	raw, bits := prefixBytes(p)
+	for b := 0; b < bits; b++ {
+		if fe := t.nodes[cur].firstExact; fe != 0 {
+			consider(fe - 1)
+		}
+		bit := (raw[b>>3] >> (7 - (b & 7))) & 1
+		nxt := t.nodes[cur].child[bit]
+		if nxt == 0 {
+			if best < 0 {
+				return sharedClaim{}, false
+			}
+			return idx.claims[best], true
+		}
+		cur = nxt
+	}
+	consider(t.nodes[cur].minID)
+	return idx.claims[best], true
+}
+
+func (t *prefixTrie) insert(p netip.Prefix) {
+	if !p.IsValid() {
+		return
+	}
+	p = p.Masked()
+	if len(t.nodes) == 0 {
+		t.nodes = append(t.nodes, prefixNode{})
+	}
+	cur := 0
+	raw, bits := prefixBytes(p)
+	for b := 0; b < bits; b++ {
+		bit := (raw[b>>3] >> (7 - (b & 7))) & 1
+		nxt := t.nodes[cur].child[bit]
+		if nxt == 0 {
+			nxt = len(t.nodes)
+			t.nodes = append(t.nodes, prefixNode{})
+			t.nodes[cur].child[bit] = nxt
+		}
+		cur = nxt
+	}
+	t.nodes[cur].firstExact = 1
+}
+
+// hasAncestor reports whether t holds any prefix of the same family that
+// covers p. Callers must ensure p shares the single IP family stored in t.
+func (t *prefixTrie) hasAncestor(p netip.Prefix) bool {
+	if !p.IsValid() || len(t.nodes) == 0 {
+		return false
+	}
+	p = p.Masked()
+	cur := 0
+	raw, bits := prefixBytes(p)
+	for b := 0; b < bits; b++ {
+		if t.nodes[cur].firstExact != 0 {
+			return true
+		}
+		bit := (raw[b>>3] >> (7 - (b & 7))) & 1
+		nxt := t.nodes[cur].child[bit]
+		if nxt == 0 {
+			return false
+		}
+		cur = nxt
+	}
+	return t.nodes[cur].firstExact != 0
+}
+
+type tunnelRouteKey struct {
+	peer   string
+	prefix netip.Prefix
+}
+
+type peerHide struct {
+	masquerade bool
+	ours       prefixTrie
+}
+
+func buildAllowedPaths(i int, in Interface) map[tunnelRouteKey]string {
+	if in.OpenVPN != nil {
+		out := make(map[tunnelRouteKey]string, len(in.OpenVPN.Routes))
+		for k, a := range in.OpenVPN.Routes {
+			if pre, err := ParseAddress(a); err == nil {
+				key := tunnelRouteKey{prefix: pre}
+				if _, exists := out[key]; !exists {
+					out[key] = fmt.Sprintf("interfaces[%d].openvpn.routes[%d]", i, k)
+				}
+			}
+		}
+		return out
+	}
+	out := map[tunnelRouteKey]string{}
+	for j, p := range in.WireGuard.Peers {
+		for k, a := range p.AllowedIPs {
+			if pre, err := ParseAddress(a); err == nil {
+				key := tunnelRouteKey{peer: p.Name, prefix: pre}
+				if _, exists := out[key]; !exists {
+					out[key] = fmt.Sprintf("interfaces[%d].wireguard.peers[%d].allowedIps[%d]", i, j, k)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func buildPeerHides(in Interface) map[string]*peerHide {
+	if in.WireGuard == nil {
+		return nil
+	}
+	out := make(map[string]*peerHide, len(in.WireGuard.Peers))
+	for _, p := range in.WireGuard.Peers {
+		h := out[p.Name]
+		if h == nil {
+			h = &peerHide{}
+			out[p.Name] = h
+		}
+		if p.Masquerade {
+			h.masquerade = true
+		}
+		for _, m := range ParseNetMaps(p.Ours) {
+			h.ours.insert(m.Real)
+		}
+	}
+	return out
+}
+
 // sharedNetworks refuses two interfaces on one network. Clients on one of
 // them are handed the other's address as their gateway; the shape people
 // want is a bridge. The networks behind a tunnel's peers are routed there,
 // so they may not overlap another interface or another tunnel's peers
 // either: two homes on 192.168.1.0/24 cannot reach each other.
 func (v *validator) sharedNetworks(c *Config) {
-	type claim struct {
-		prefix netip.Prefix
-		iface  string
-		peer   string
-		mapped bool
-	}
-	var claims []claim
+	var idx claimIndex
+	var hits []int
 	for i, in := range c.Interfaces {
 		if !in.Enabled {
 			continue
@@ -1861,14 +2122,14 @@ func (v *validator) sharedNetworks(c *Config) {
 			if err != nil {
 				continue
 			}
-			for _, other := range claims {
-				if other.prefix.Overlaps(p) {
-					v.add(fmt.Sprintf("interfaces[%d].%s.address", i, f.field),
-						"%s is on the same network as %q; give each interface a network of its own, or bridge them",
-						f.addr, other.iface)
-				}
+			hits = idx.overlaps(p, hits)
+			for _, id := range hits {
+				other := idx.claims[id]
+				v.add(fmt.Sprintf("interfaces[%d].%s.address", i, f.field),
+					"%s is on the same network as %q; give each interface a network of its own, or bridge them",
+					f.addr, other.iface)
 			}
-			claims = append(claims, claim{prefix: p, iface: in.Name})
+			idx.add(sharedClaim{prefix: p, iface: in.Name})
 		}
 	}
 	for i, in := range c.Interfaces {
@@ -1876,25 +2137,61 @@ func (v *validator) sharedNetworks(c *Config) {
 			continue
 		}
 		routes := in.TunnelRoutes()
-		ifaceClaims := make([]claim, 0, len(routes))
+		var paths map[tunnelRouteKey]string
+		var hides map[string]*peerHide
+		routePath := func(r TunnelRoute) string {
+			if paths == nil {
+				paths = buildAllowedPaths(i, in)
+			}
+			if p, ok := paths[tunnelRouteKey{peer: r.Peer, prefix: r.Prefix}]; ok {
+				return p
+			}
+			if in.OpenVPN != nil {
+				return fmt.Sprintf("interfaces[%d].openvpn.routes", i)
+			}
+			return fmt.Sprintf("interfaces[%d].wireguard.peers", i)
+		}
+		hidden := func(peer string, here, there netip.Prefix) bool {
+			if hides == nil {
+				hides = buildPeerHides(in)
+			}
+			h := hides[peer]
+			if h == nil {
+				return false
+			}
+			if h.masquerade {
+				return true
+			}
+			inside := here
+			if there.Bits() > here.Bits() {
+				inside = there
+			}
+			if !inside.Addr().Is4() {
+				return false
+			}
+			return h.ours.hasAncestor(inside)
+		}
+		ifaceClaims := make([]sharedClaim, 0, len(routes))
 		for _, r := range routes {
-			for _, other := range claims {
+			hits = idx.overlaps(r.Prefix, hits)
+			for _, id := range hits {
+				other := idx.claims[id]
 				// A tunnel's peers may nest inside each other and its own
 				// network: WireGuard picks the most specific.
-				if other.iface == in.Name || !other.prefix.Overlaps(r.Prefix) {
+				if other.iface == in.Name {
 					continue
 				}
-				path := allowedPath(i, in, r)
 				// A network shown under another prefix goes into its tunnel by
 				// a mark, so it may share numbers with one here, as long as
 				// this side's hosts are shown to the peer too.
 				if r.Mapped || other.mapped {
-					if r.Mapped && other.peer == "" && !hidesOverlap(in, r.Peer, other.prefix, r.Prefix) {
-						v.add(path, "%s is also on %s; show that network to %s under another prefix too, or translate to the tunnel address",
+					if r.Mapped && other.peer == "" && !hidden(r.Peer, other.prefix, r.Prefix) {
+						v.add(routePath(r), "%s is also on %s; show that network to %s under another prefix too, or translate to the tunnel address",
 							r.Prefix, other.iface, r.Peer)
 					}
 					continue
 				}
+				path := routePath(r)
 				if other.peer != "" {
 					v.add(path, "%s is also behind %s/%s; renumber one side", r.Prefix, other.iface, other.peer)
 					continue
@@ -1908,9 +2205,11 @@ func (v *validator) sharedNetworks(c *Config) {
 				v.add(path, "%s is on %s; list only the peer's tunnel address and the networks behind it, "+
 					"or renumber one side if the far end uses these numbers too", r.Prefix, other.iface)
 			}
-			ifaceClaims = append(ifaceClaims, claim{prefix: r.Prefix, iface: in.Name, peer: r.Peer, mapped: r.Mapped})
+			ifaceClaims = append(ifaceClaims, sharedClaim{prefix: r.Prefix, iface: in.Name, peer: r.Peer, mapped: r.Mapped})
 		}
-		claims = append(claims, ifaceClaims...)
+		for _, cl := range ifaceClaims {
+			idx.add(cl)
+		}
 	}
 	// A shown prefix, either side's, takes numbers nothing here uses and
 	// no other shown prefix does.
@@ -1934,46 +2233,18 @@ func (v *validator) sharedNetworks(c *Config) {
 					}
 					as := read[0].Shown
 					path := fmt.Sprintf("interfaces[%d].wireguard.peers[%d].%s[%d].as", i, j, side.field, k)
-					for _, other := range claims {
-						if !other.prefix.Overlaps(as) {
-							continue
-						}
+					if other, ok := idx.firstOverlap(as); ok {
 						if other.peer != "" {
 							v.add(path, "%s is also behind %s/%s; a shown prefix has to be free", m.As, other.iface, other.peer)
 						} else {
 							v.add(path, "%s is also on %s; a shown prefix has to be free", m.As, other.iface)
 						}
-						break
 					}
-					claims = append(claims, claim{prefix: as, iface: in.Name, peer: p.Name, mapped: true})
+					idx.add(sharedClaim{prefix: as, iface: in.Name, peer: p.Name, mapped: true})
 				}
 			}
 		}
 	}
-}
-
-// allowedPath is where a tunnel route was written: the first allowed
-// address of its peer that names it.
-func allowedPath(i int, in Interface, r TunnelRoute) string {
-	if in.OpenVPN != nil {
-		for k, a := range in.OpenVPN.Routes {
-			if pre, err := ParseAddress(a); err == nil && pre == r.Prefix {
-				return fmt.Sprintf("interfaces[%d].openvpn.routes[%d]", i, k)
-			}
-		}
-		return fmt.Sprintf("interfaces[%d].openvpn.routes", i)
-	}
-	for j, p := range in.WireGuard.Peers {
-		if p.Name != r.Peer {
-			continue
-		}
-		for k, a := range p.AllowedIPs {
-			if pre, err := ParseAddress(a); err == nil && pre == r.Prefix {
-				return fmt.Sprintf("interfaces[%d].wireguard.peers[%d].allowedIps[%d]", i, j, k)
-			}
-		}
-	}
-	return fmt.Sprintf("interfaces[%d].wireguard.peers", i)
 }
 
 // builtFrom names every kind an interface claims to be. More than one is
@@ -2622,31 +2893,6 @@ func (c *Config) hasNetwork(pre netip.Prefix, skip string) bool {
 		}
 		if p, err := netip.ParsePrefix(in.IPv4.Address); err == nil && p.Masked().Overlaps(pre) {
 			return true
-		}
-	}
-	return false
-}
-
-// hidesOverlap reports whether a peer that shows its network under another
-// prefix shows this side's hosts in the overlap to it as well, or puts
-// them behind the tunnel's address: otherwise the far end would answer
-// them on its own network.
-func hidesOverlap(in Interface, peer string, here, there netip.Prefix) bool {
-	inside := here
-	if there.Bits() > here.Bits() {
-		inside = there
-	}
-	for _, p := range in.WireGuard.Peers {
-		if p.Name != peer {
-			continue
-		}
-		if p.Masquerade {
-			return true
-		}
-		for _, m := range ParseNetMaps(p.Ours) {
-			if m.Real.Bits() <= inside.Bits() && m.Real.Contains(inside.Addr()) {
-				return true
-			}
 		}
 	}
 	return false
