@@ -78,6 +78,12 @@ func scheduledAt(t *testing.T, day time.Time) time.Time {
 	return time.Date(day.Year(), day.Month(), day.Day(), at.Hour(), at.Minute(), 0, 0, time.UTC)
 }
 
+// recentDay is midnight UTC the given number of days ago. The report list
+// prunes by the real clock, so a fixed date would age out of it.
+func recentDay(days int) time.Time {
+	return time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -days)
+}
+
 // The scheduled run builds the report, keeps it and queues it as a notice; a
 // second run on the same local date within 20 hours is skipped and leaves the
 // first one's line on the Crons page, a clock set back does not make it send
@@ -85,7 +91,7 @@ func scheduledAt(t *testing.T, day time.Time) time.Time {
 func TestScheduledReportOncePerDate(t *testing.T) {
 	t.Parallel()
 	h := newReportHarness(t)
-	clock := time.Date(2026, 12, 11, 7, 30, 5, 0, time.UTC)
+	clock := recentDay(2).Add(7*time.Hour + 30*time.Minute + 5*time.Second)
 	h.holder.clock = func() time.Time { return clock }
 	tick := func() runResult {
 		h.runner.Tick(t.Context(), scheduledAt(t, clock))
@@ -165,7 +171,8 @@ func TestScheduledReportAfterAClockInTheFuture(t *testing.T) {
 func TestReportRunNow(t *testing.T) {
 	t.Parallel()
 	h := newReportHarness(t)
-	h.holder.clock = func() time.Time { return time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC) }
+	day := recentDay(1)
+	h.holder.clock = func() time.Time { return day.Add(8 * time.Hour) }
 	operator := mintToken(t, h.srv, "hand", string(auth.RoleOperator))
 	path := "/api/v1/crons/" + model.CronIDStatusReport + "/run"
 	if resp, raw := withToken(t, h.srv, http.MethodPost, path, operator); resp.StatusCode != http.StatusForbidden {
@@ -192,7 +199,7 @@ func TestReportRunNow(t *testing.T) {
 		t.Errorf("who pressed it = %q", rep.By)
 	}
 	// It did not count: the scheduled run the same date still goes.
-	h.runner.Tick(t.Context(), scheduledAt(t, time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)))
+	h.runner.Tick(t.Context(), scheduledAt(t, day))
 	if r := h.waitRun(t); r.err != nil || !strings.HasPrefix(r.line, "queued") {
 		t.Errorf("the scheduled run after Run now: %+v", r)
 	}

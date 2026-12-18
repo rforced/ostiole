@@ -572,7 +572,7 @@ func (h *reportHarness) charged(t *testing.T) map[string]int {
 func TestDailyReportWithASummary(t *testing.T) {
 	t.Parallel()
 	h := newSummaryHarness(t)
-	clock := time.Date(2026, 12, 11, 7, 30, 5, 0, time.UTC)
+	clock := recentDay(1).Add(7*time.Hour + 30*time.Minute + 5*time.Second)
 	h.holder.clock = func() time.Time { return clock }
 	h.runner.Tick(t.Context(), scheduledAt(t, clock))
 	r := h.waitRun(t)

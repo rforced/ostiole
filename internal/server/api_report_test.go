@@ -327,7 +327,8 @@ func TestReportDevices(t *testing.T) {
 	})
 	cfg.Services.DHCP = model.DHCPService{Enabled: true, Servers: []model.DHCPServer{{Interface: "eth1", Enabled: true}, {Interface: "eth2", Enabled: true}}}
 
-	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	start := seenDay
+	now := start
 	seen := newSeen(&now)
 	at := func(ip, mac string) services.Lease { return services.Lease{MAC: mac, IP: ip, Family: 4} }
 	home := []services.Lease{at("192.0.2.9", "00:00:5e:00:53:09")}
@@ -342,7 +343,7 @@ func TestReportDevices(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := in.Devices
-	if !d.Present || len(d.List) != 3 || !d.Since.Equal(time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)) {
+	if !d.Present || len(d.List) != 3 || !d.Since.Equal(start) {
 		t.Fatalf("devices = %+v", d)
 	}
 	byName := map[string]report.Device{}
