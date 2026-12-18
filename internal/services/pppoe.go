@@ -158,18 +158,19 @@ func renderPeer(in model.Interface, metric int) string {
 		failures = pppoeDefaultLCPFailures
 	}
 	fmt.Fprintf(&b, "lcp-echo-interval %d\nlcp-echo-failure %d\n", interval, failures)
-	if in.IPv4.Mode == model.AddrPPP {
+	switch {
+	case in.IPv4.Mode == model.AddrPPP:
 		if metric > 0 {
 			fmt.Fprintf(&b, "defaultroute\ndefaultroute-metric %d\n", metric)
 		} else {
 			b.WriteString("defaultroute\n")
 		}
 		b.WriteString("replacedefaultroute\n")
-	} else if p.IPv6 {
+	case p.IPv6:
 		// Disable IPCP on an IPv6-only session. Leaving both IPCP and IPv6CP
 		// off makes pppd exit with "No network protocols running" in a loop.
 		b.WriteString("noip\n")
-	} else {
+	default:
 		b.WriteString("noipdefault\n")
 	}
 	if p.IPv6 {
