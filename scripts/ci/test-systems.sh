@@ -9,7 +9,9 @@
 # the way a release is served, and puts each image through the same two
 # tests CI does: the install script, and a real install under systemd.
 #
-# PORT overrides the port; CONTAINER=docker uses docker.
+# PORT overrides the port; CONTAINER=docker uses docker; NETWORK
+# overrides the container network (run-systemd-test.sh defaults to
+# bridge on rootless podman so eth0 is a veth instead of pasta's tap).
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -56,12 +58,18 @@ if ! curl -fsS "http://127.0.0.1:$PORT/install.sh" >/dev/null 2>&1; then
 fi
 echo "serving $VERSION on :$PORT"
 
+script_net_args=()
+if [ -n "${NETWORK:-}" ]; then
+  script_net_args=(--network "$NETWORK")
+fi
+
 failed=()
 for image in "${images[@]}"; do
   echo
   echo "################ $image"
   ok=yes
-  "$CONTAINER" run --rm --add-host=host.test:host-gateway --cap-add=NET_ADMIN \
+  "$CONTAINER" run --rm ${script_net_args[@]+"${script_net_args[@]}"} \
+    --add-host=host.test:host-gateway --cap-add=NET_ADMIN \
     -e UBUNTU_MIRROR \
     -v "$REPO/scripts/ci:/ci:ro" \
     -v "$REPO/internal/nft/testdata:/testdata:ro" \

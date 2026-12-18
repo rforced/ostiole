@@ -7,7 +7,9 @@
 #   run-systemd-test.sh <image> <base-url> <version>
 #
 # CONTAINER=podman runs it against podman instead of docker, which is
-# how this is tried on a workstation before CI ever sees it.
+# how this is tried on a workstation before CI ever sees it. NETWORK
+# overrides the container network (defaults to bridge on rootless podman
+# so eth0 is a veth instead of pasta's tap).
 set -euo pipefail
 
 IMAGE=${1:?image}
@@ -16,6 +18,18 @@ VERSION=${3:?version}
 CONTAINER=${CONTAINER:-docker}
 CI_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NAME=ostiole-router
+
+# Rootless podman defaults to pasta, which gives the container a tap
+# (kind "tun") that the network seed skips. A netavark bridge gives a
+# veth, matching docker in CI.
+if [ -z "${NETWORK+x}" ] &&
+  [ "$("$CONTAINER" info --format '{{.Host.Security.Rootless}}' 2>/dev/null || true)" = true ]; then
+  NETWORK=bridge
+fi
+net_args=()
+if [ -n "${NETWORK:-}" ]; then
+  net_args=(--network "$NETWORK")
+fi
 
 cleanup() { "$CONTAINER" rm -f "$NAME" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
@@ -32,6 +46,7 @@ cleanup
 # run is a workstation run that proves nothing.
 "$CONTAINER" run -d --name "$NAME" \
   --privileged --cgroupns=host \
+  ${net_args[@]+"${net_args[@]}"} \
   -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
   --tmpfs /run --tmpfs /run/lock --tmpfs /tmp:rw,nosuid,nodev,noexec \
   --add-host=host.test:host-gateway \
