@@ -15,6 +15,7 @@ import {
   gatewayClaimsRoute,
   neverHint,
   stateOf,
+  suggestGateway,
   unfollowableReason,
 } from '@/lib/gateways'
 import { isTunnel } from '@/lib/interfaces'
@@ -102,9 +103,11 @@ function claims(g: Gateway, d: DetectedGatewayReply) {
   return gatewayClaimsRoute(config.draft, g, d)
 }
 
-/** Whether the gateway offered for a route would claim it in the draft. */
-function canAdopt(d: DetectedGatewayReply) {
-  return !!d.suggested && !unfollowable(d) && claims(d.suggested, d)
+/** The gateway adopting d would add to the current draft, or null when d cannot be followed. */
+function adoptionFor(d: DetectedGatewayReply): Gateway | null {
+  if (!config.draft || coveredBy(d) || disabledFor(d) || unfollowable(d)) return null
+  const suggested = suggestGateway(config.draft, d)
+  return claims(suggested, d) ? suggested : null
 }
 
 function unfollowable(d: DetectedGatewayReply) {
@@ -113,7 +116,9 @@ function unfollowable(d: DetectedGatewayReply) {
 
 /** Adds a detected route as a gateway, ready to apply. */
 function adopt(d: DetectedGatewayReply) {
-  if (d.suggested) config.upsertGateway(d.suggested)
+  if (auth.readOnly) return
+  const g = adoptionFor(d)
+  if (g) config.upsertGateway(g)
 }
 
 function addGateway() {
@@ -353,12 +358,12 @@ function tierSummary(group: GatewayGroup) {
             </td>
             <td class="actions" data-label="">
               <button
-                v-if="!coveredBy(d) && !disabledFor(d) && canAdopt(d) && !auth.readOnly"
+                v-if="!auth.readOnly && adoptionFor(d)"
                 type="button"
                 class="link-action"
                 @click="adopt(d)"
               >
-                Add as {{ d.suggested?.name }}
+                Add as {{ adoptionFor(d)?.name }}
               </button>
             </td>
           </tr>

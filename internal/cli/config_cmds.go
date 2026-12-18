@@ -1268,14 +1268,15 @@ func printDetected(cmd *cobra.Command, cfg *model.Config) {
 	fmt.Fprintln(out, "\ndefault routes this router already has:")
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "GATEWAY\tINTERFACE\tFAMILY\tMETRIC\tFROM\tCONFIGURED AS")
-	for _, d := range found {
+	suggested := gateway.SuggestAll(cfg, found)
+	for i, d := range found {
 		as := d.Configured
 		switch {
 		case as != "":
 		case d.Disabled != "":
 			as = d.Disabled + ", disabled"
-		case gateway.Followable(cfg, d):
-			as = "not configured (" + gateway.Suggest(cfg, d).Name + " would cover it)"
+		case gateway.Followable(cfg, d) && suggested[i] != nil:
+			as = "not configured (" + suggested[i].Name + " would cover it)"
 		default:
 			as = "not configured (no gateway on " + d.Interface + " can follow it)"
 		}

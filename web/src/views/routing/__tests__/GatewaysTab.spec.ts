@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 
 import { useAsync } from '@/lib/async'
 import type { DetectedGatewayReply } from '@/lib/types.gen'
+import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import { configOf, fixture } from '@/test/fixtures'
 import GatewaysTab from '@/views/routing/GatewaysTab.vue'
@@ -159,5 +160,189 @@ describe('GatewaysTab', () => {
     expect(detectedRow?.text()).toContain('not watched')
     expect(detectedRow?.text()).toContain('eth3 is part of br0')
     expect(detectedRow?.find('button').exists()).toBe(false)
+  })
+
+  it('adopts two static routes on one interface as distinct gateways without overwriting', async () => {
+    const config = useConfigStore()
+    config.replaceDraft(
+      configOf({
+        version: 19,
+        zones: [{ name: 'wan', external: true }],
+        interfaces: [
+          {
+            name: 'eth0',
+            zone: 'wan',
+            enabled: true,
+            ipv4: { mode: 'static', address: '192.0.2.2/24' },
+            ipv6: { mode: 'static', address: '2001:db8::2/64' },
+          },
+        ],
+        gateways: [],
+        gatewayGroups: [{ name: 'gw_eth02', enabled: true, members: [] }],
+      }),
+    )
+
+    // Deliberately pass identical server-side suggested names as the bug did.
+    const detected = [
+      fixture<DetectedGatewayReply>({
+        interface: 'eth0',
+        address: '192.0.2.1',
+        family: 'IPv4',
+        metric: 10,
+        protocol: 'static',
+        suggested: { name: 'gw_eth0', enabled: true, interface: 'eth0', address: '192.0.2.1' },
+      }),
+      fixture<DetectedGatewayReply>({
+        interface: 'eth0',
+        address: '2001:db8::1',
+        family: 'IPv6',
+        metric: 10,
+        protocol: 'static',
+        suggested: { name: 'gw_eth0', enabled: true, interface: 'eth0', address: '2001:db8::1' },
+      }),
+    ]
+
+    const wrapper = mount(GatewaysTab, {
+      props: {
+        live: [],
+        policy: [],
+        detected,
+        refresh: useAsync(async () => {}),
+      },
+      global: { stubs },
+    })
+
+    const detectedRows = () => wrapper.findAll('table')[1]?.findAll('tbody tr') ?? []
+    expect(detectedRows()[0]?.find('button').text()).toBe('Add as gw_eth0')
+    await detectedRows()[0]?.find('button').trigger('click')
+
+    // Second row updates immediately against the draft and skips gateway group gw_eth02.
+    expect(detectedRows()[0]?.text()).toContain('gw_eth0')
+    expect(detectedRows()[0]?.find('button').exists()).toBe(false)
+    expect(detectedRows()[1]?.find('button').text()).toBe('Add as gw_eth03')
+    await detectedRows()[1]?.find('button').trigger('click')
+
+    expect(config.gateways).toEqual([
+      { name: 'gw_eth0', enabled: true, interface: 'eth0', address: '192.0.2.1' },
+      { name: 'gw_eth03', enabled: true, interface: 'eth0', address: '2001:db8::1', priority: 1 },
+    ])
+    expect(detectedRows()[0]?.text()).toContain('gw_eth0')
+    expect(detectedRows()[1]?.text()).toContain('gw_eth03')
+    expect(detectedRows()[1]?.find('button').exists()).toBe(false)
+  })
+
+  it('covers a dynamic dual-stack pair with one adopted gateway and works after draft mode edits', async () => {
+    const config = useConfigStore()
+    config.replaceDraft(
+      configOf({
+        version: 19,
+        zones: [{ name: 'wan', external: true }],
+        interfaces: [
+          {
+            name: 'eth0',
+            zone: 'wan',
+            enabled: true,
+            ipv4: { mode: 'dhcp' },
+            ipv6: { mode: 'slaac' },
+          },
+        ],
+        gateways: [],
+      }),
+    )
+
+    // No server suggested payload (as when eth0 was switched static -> dhcp in draft).
+    const detected = [
+      fixture<DetectedGatewayReply>({
+        interface: 'eth0',
+        address: '198.51.100.1',
+        family: 'IPv4',
+        metric: 10,
+        protocol: 'dhcp',
+      }),
+      fixture<DetectedGatewayReply>({
+        interface: 'eth0',
+        address: 'fe80::1',
+        family: 'IPv6',
+        metric: 10,
+        protocol: 'ra',
+      }),
+    ]
+
+    const wrapper = mount(GatewaysTab, {
+      props: {
+        live: [],
+        policy: [],
+        detected,
+        refresh: useAsync(async () => {}),
+      },
+      global: { stubs },
+    })
+
+    const detectedRows = () => wrapper.findAll('table')[1]?.findAll('tbody tr') ?? []
+    expect(detectedRows()[0]?.find('button').text()).toBe('Add as gw_eth0')
+    await detectedRows()[0]?.find('button').trigger('click')
+
+    expect(config.gateways).toEqual([{ name: 'gw_eth0', enabled: true, interface: 'eth0' }])
+    expect(detectedRows()[0]?.find('button').exists()).toBe(false)
+    expect(detectedRows()[1]?.find('button').exists()).toBe(false)
+    expect(detectedRows()[1]?.text()).toContain('gw_eth0')
+  })
+
+  it('hides adopt buttons for read-only viewers and skips a disabled gateway name on the same link', async () => {
+    const auth = useAuthStore()
+    auth.user = fixture<NonNullable<typeof auth.user>>({ username: 'viewer', role: 'viewer' })
+    const config = useConfigStore()
+    config.replaceDraft(
+      configOf({
+        version: 19,
+        zones: [{ name: 'wan', external: true }],
+        interfaces: [
+          {
+            name: 'eth0',
+            zone: 'wan',
+            enabled: true,
+            ipv4: { mode: 'static', address: '192.0.2.2/24' },
+            ipv6: { mode: 'static', address: '2001:db8::2/64' },
+          },
+        ],
+        gateways: [{ name: 'gw_eth0', enabled: false, interface: 'eth0', address: '192.0.2.1' }],
+      }),
+    )
+
+    const detected = [
+      fixture<DetectedGatewayReply>({
+        interface: 'eth0',
+        address: '192.0.2.1',
+        family: 'IPv4',
+        metric: 10,
+        protocol: 'static',
+      }),
+      fixture<DetectedGatewayReply>({
+        interface: 'eth0',
+        address: '2001:db8::1',
+        family: 'IPv6',
+        metric: 10,
+        protocol: 'static',
+      }),
+    ]
+
+    const wrapper = mount(GatewaysTab, {
+      props: { live: [], policy: [], detected, refresh: useAsync(async () => {}) },
+      global: { stubs },
+    })
+    const detectedRows = () => wrapper.findAll('table')[1]?.findAll('tbody tr') ?? []
+    expect(detectedRows()[0]?.find('button').exists()).toBe(false)
+    expect(detectedRows()[1]?.find('button').exists()).toBe(false)
+
+    // Switch to admin: first row stays disabled (no adopt), second adopts as gw_eth02.
+    auth.user = fixture<NonNullable<typeof auth.user>>({ username: 'admin', role: 'admin' })
+    await wrapper.vm.$nextTick()
+    expect(detectedRows()[0]?.find('button').exists()).toBe(false)
+    expect(detectedRows()[1]?.find('button').text()).toBe('Add as gw_eth02')
+    await detectedRows()[1]?.find('button').trigger('click')
+    expect(config.gateways).toEqual([
+      { name: 'gw_eth0', enabled: false, interface: 'eth0', address: '192.0.2.1' },
+      { name: 'gw_eth02', enabled: true, interface: 'eth0', address: '2001:db8::1', priority: 1 },
+    ])
   })
 })

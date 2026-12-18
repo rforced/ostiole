@@ -546,14 +546,10 @@ func (a *api) detectedGateways(w http.ResponseWriter, _ *http.Request) error {
 	if err != nil {
 		return err
 	}
+	suggested := gateway.SuggestAll(cfg, found)
 	out := make([]detectedGatewayReply, 0, len(found))
-	for _, d := range found {
-		row := detectedGatewayReply{Detected: d}
-		if d.Configured == "" && d.Disabled == "" && gateway.Adoptable(cfg, d) {
-			g := gateway.Suggest(cfg, d)
-			row.Suggested = &g
-		}
-		out = append(out, row)
+	for i, d := range found {
+		out = append(out, detectedGatewayReply{Detected: d, Suggested: suggested[i]})
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil

@@ -345,3 +345,48 @@ export function unfollowableReason(
   if ((family === 'IPv4' && v4) || (family === 'IPv6' && v6)) return ''
   return `${d.interface} learns no ${family} routes, so no gateway can follow this route.`
 }
+
+/** The default gateway name for an interface, mirroring model.GatewayNameFor. */
+export function gatewayNameFor(iface: string): string {
+  const out = [...iface]
+    .map((ch) => {
+      const c = ch.codePointAt(0) ?? 0
+      if ((c >= 97 && c <= 122) || (c >= 48 && c <= 57)) return ch
+      if (c >= 65 && c <= 90) return ch.toLowerCase()
+      return '_'
+    })
+    .join('')
+  if (!out || out[0]! < 'a' || out[0]! > 'z') return 'gw_gw'
+  return `gw_${out}`
+}
+
+/**
+ * The gateway a detected route would become in cfg, picking a free name
+ * across gateways and gateway groups and the next priority. Mirrors
+ * gateway.Suggest.
+ */
+export function suggestGateway(
+  cfg: Config | null | undefined,
+  d: Pick<DetectedGatewayReply, 'interface' | 'address' | 'protocol'>,
+): Gateway {
+  const taken = new Set<string>([
+    ...(cfg?.gateways ?? []).map((g) => g.name),
+    ...(cfg?.gatewayGroups ?? []).map((g) => g.name),
+  ])
+  const base = gatewayNameFor(d.interface)
+  let name = base
+  for (let i = 2; taken.has(name); i++) {
+    name = `${base}${i}`
+  }
+  const gw: Gateway = {
+    name,
+    enabled: true,
+    interface: d.interface,
+  }
+  const priority = Math.min((cfg?.gateways ?? []).length, 255)
+  if (priority > 0) gw.priority = priority
+  if (d.protocol !== 'dhcp' && d.protocol !== 'ra' && d.address) {
+    gw.address = d.address
+  }
+  return gw
+}

@@ -8,6 +8,7 @@ import {
   eventValues,
   gatewayClaimsRoute,
   gatewayDefaultRouteFamilies,
+  gatewayNameFor,
   type GatewayEvent,
   historyRows,
   historySeries,
@@ -15,6 +16,7 @@ import {
   neverHint,
   probeFigures,
   stateOf,
+  suggestGateway,
   unfollowableReason,
 } from '@/lib/gateways'
 import type { AddrMode, Bond, Config, Gateway, Interface, PPPoE } from '@/lib/types.gen'
@@ -395,5 +397,59 @@ describe('failover by family', () => {
         family: 'IPv4',
       }),
     ).toBe(true)
+  })
+
+  it('suggests a free gateway name and next priority against the draft', () => {
+    expect(gatewayNameFor('eth0')).toBe('gw_eth0')
+    expect(gatewayNameFor('enp8s0.101')).toBe('gw_enp8s0_101')
+    expect(gatewayNameFor('ETH-1')).toBe('gw_eth_1')
+    expect(gatewayNameFor('0bad')).toBe('gw_gw')
+    expect(gatewayNameFor('')).toBe('gw_gw')
+
+    const empty = cfg([link('eth0', 'static', 'static')], [])
+    expect(
+      suggestGateway(empty, { interface: 'eth0', address: '192.0.2.1', protocol: 'static' }),
+    ).toEqual({
+      name: 'gw_eth0',
+      enabled: true,
+      interface: 'eth0',
+      address: '192.0.2.1',
+    })
+
+    const taken = fixture<Config>({
+      interfaces: [link('eth0', 'static', 'static')],
+      gateways: [gw('gw_eth0', 'eth0', '192.0.2.1')],
+      gatewayGroups: [fixture({ name: 'gw_eth02' })],
+    })
+    expect(
+      suggestGateway(taken, { interface: 'eth0', address: '2001:db8::1', protocol: 'static' }),
+    ).toEqual({
+      name: 'gw_eth03',
+      enabled: true,
+      interface: 'eth0',
+      address: '2001:db8::1',
+      priority: 1,
+    })
+    expect(
+      suggestGateway(taken, { interface: 'eth0', address: 'fe80::1', protocol: 'ra' }),
+    ).toEqual({
+      name: 'gw_eth03',
+      enabled: true,
+      interface: 'eth0',
+      priority: 1,
+    })
+    expect(suggestGateway(null, { interface: 'eth0', address: '', protocol: 'static' })).toEqual({
+      name: 'gw_eth0',
+      enabled: true,
+      interface: 'eth0',
+    })
+    const many = Array.from({ length: 256 }, (_, i) => gw(`g${i}`, 'eth0', '192.0.2.1'))
+    expect(
+      suggestGateway(cfg([link('eth0', 'dhcp', 'none')], many), {
+        interface: 'eth0',
+        address: '192.0.2.1',
+        protocol: 'dhcp',
+      }).priority,
+    ).toBe(255)
   })
 })

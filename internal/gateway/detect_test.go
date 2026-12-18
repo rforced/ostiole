@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -207,9 +208,23 @@ func TestFollowable(t *testing.T) {
 func TestSuggestFindsAFreeName(t *testing.T) {
 	t.Parallel()
 	cfg := detectConfig(model.Gateway{Name: "gw_eth0", Interface: "eth0"})
+	cfg.GatewayGroups = []model.GatewayGroup{{Name: "gw_eth02"}}
 	got := Suggest(cfg, Detected{Interface: "eth0", Protocol: "dhcp"})
-	if got.Name != "gw_eth02" {
-		t.Errorf("name = %q, want one that is free", got.Name)
+	if got.Name != "gw_eth03" {
+		t.Errorf("name = %q, want one free across gateways and groups", got.Name)
+	}
+	if nilGot := Suggest(nil, Detected{Interface: "eth0", Protocol: "dhcp"}); nilGot.Name != "gw_eth0" || nilGot.Priority != 0 {
+		t.Errorf("Suggest(nil) = %+v", nilGot)
+	}
+	// Naming continues past 99 and priority clamps at 255.
+	many := make([]model.Gateway, 256)
+	many[0] = model.Gateway{Name: "gw_eth0", Interface: "eth0"}
+	for i := 1; i < len(many); i++ {
+		many[i] = model.Gateway{Name: "gw_eth0" + strconv.Itoa(i+1), Interface: "eth0"}
+	}
+	crowded := Suggest(detectConfig(many...), Detected{Interface: "eth0", Protocol: "dhcp"})
+	if crowded.Name != "gw_eth0257" || crowded.Priority != 255 {
+		t.Errorf("crowded = %+v, want gw_eth0257 at priority 255", crowded)
 	}
 	// Interface names with dots and dashes still make a valid name.
 	vlan := Suggest(detectConfig(), Detected{Interface: "enp8s0.101", Protocol: "dhcp"})
@@ -297,5 +312,92 @@ func TestDetectReadsTheKernel(t *testing.T) {
 	}
 	if len(demoted) != 1 || !demoted[0].Demoted || demoted[0].Metric != DemoteMetric+100 {
 		t.Errorf("after demoting = %+v, want the one route, demoted", demoted)
+	}
+}
+
+func TestSuggestAllNumbersDistinctRoutesOnOneInterface(t *testing.T) {
+	t.Parallel()
+	cfg := detectConfig()
+	cfg.Interfaces = []model.Interface{
+		{
+			Name: "eth0", Zone: "wan", Enabled: true,
+			IPv4: model.IPv4{Mode: model.AddrStatic, Address: "192.0.2.2/24"},
+			IPv6: model.IPv6{Mode: model.AddrStatic, Address: "2001:db8::2/64"},
+		},
+		{
+			Name: "eth1", Zone: "wan", Enabled: true,
+			IPv4: model.IPv4{Mode: model.AddrDHCP},
+			IPv6: model.IPv6{Mode: model.AddrSLAAC},
+		},
+		{
+			Name: "eth2", Zone: "wan", Enabled: true,
+			IPv4: model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.2/24"},
+			IPv6: model.IPv6{Mode: model.AddrSLAAC},
+		},
+	}
+
+	// Two static routes on eth0 cannot share a gateway: distinct names and priorities.
+	staticPair := []Detected{
+		{Interface: "eth0", Address: "192.0.2.1", Family: FamilyIPv4, Protocol: "static"},
+		{Interface: "eth0", Address: "2001:db8::1", Family: FamilyIPv6, Protocol: "static"},
+	}
+	got := SuggestAll(cfg, staticPair)
+	if len(got) != 2 || got[0] == nil || got[1] == nil {
+		t.Fatalf("staticPair = %+v", got)
+	}
+	if got[0].Name != "gw_eth0" || got[0].Priority != 0 || got[0].Address != "192.0.2.1" {
+		t.Errorf("first = %+v", *got[0])
+	}
+	if got[1].Name != "gw_eth02" || got[1].Priority != 1 || got[1].Address != "2001:db8::1" {
+		t.Errorf("second = %+v", *got[1])
+	}
+
+	// Dynamic dual-stack on eth1 shares one address-less gateway.
+	dynPair := []Detected{
+		{Interface: "eth1", Address: "198.51.100.1", Family: FamilyIPv4, Protocol: "dhcp"},
+		{Interface: "eth1", Address: "fe80::1", Family: FamilyIPv6, Protocol: "ra"},
+	}
+	got = SuggestAll(cfg, dynPair)
+	if got[0] == nil || got[1] == nil || got[0].Name != "gw_eth1" || got[1].Name != "gw_eth1" || got[1].Priority != 0 {
+		t.Errorf("dynPair = %+v, want both sharing gw_eth1 at priority 0", got)
+	}
+
+	// Unfollowable DHCP on static eth2 does not consume gw_eth2 ahead of a static + RA pair.
+	hybrid := []Detected{
+		{Interface: "eth2", Address: "198.51.100.9", Family: FamilyIPv4, Protocol: "dhcp"},
+		{Interface: "eth2", Address: "198.51.100.1", Family: FamilyIPv4, Protocol: "static"},
+		{Interface: "eth2", Address: "fe80::2", Family: FamilyIPv6, Protocol: "ra"},
+	}
+	got = SuggestAll(cfg, hybrid)
+	if got[1] == nil || got[1].Name != "gw_eth2" || got[1].Priority != 0 {
+		t.Errorf("hybrid static = %+v, want gw_eth2 priority 0", got[1])
+	}
+	if got[2] == nil || got[2].Name != "gw_eth22" || got[2].Priority != 1 || got[2].Address != "" {
+		t.Errorf("hybrid ra = %+v, want gw_eth22 priority 1 with empty address", got[2])
+	}
+
+	// Nil config returns nil entries; covered/disabled/unadoptable routes get nil without mutating cfg.
+	if nilOut := SuggestAll(nil, staticPair); len(nilOut) != 2 || nilOut[0] != nil || nilOut[1] != nil {
+		t.Errorf("SuggestAll(nil) = %+v, want [nil nil]", nilOut)
+	}
+	cfg.Gateways = []model.Gateway{
+		{Name: "existing", Enabled: true, Interface: "eth0", Address: "192.0.2.1"},
+		{Name: "off", Enabled: false, Interface: "eth0", Address: "2001:db8::1"},
+	}
+	beforeLen := len(cfg.Gateways)
+	skipped := SuggestAll(cfg, []Detected{
+		{Interface: "eth0", Address: "192.0.2.1", Family: FamilyIPv4, Protocol: "static"},
+		{Interface: "eth0", Address: "2001:db8::1", Family: FamilyIPv6, Protocol: "static"},
+		{Interface: "eth9", Address: "198.51.100.9", Family: FamilyIPv4, Protocol: "static"},
+		{Interface: "eth1", Address: "198.51.100.1", Family: FamilyIPv4, Protocol: "dhcp"},
+	})
+	if skipped[0] != nil || skipped[1] != nil || skipped[2] != nil {
+		t.Errorf("covered/disabled/unadoptable routes = %+v, want nil", skipped[:3])
+	}
+	if skipped[3] == nil || skipped[3].Name != "gw_eth1" || skipped[3].Priority != 2 {
+		t.Errorf("uncovered eth1 = %+v, want gw_eth1 priority 2", skipped[3])
+	}
+	if len(cfg.Gateways) != beforeLen {
+		t.Errorf("SuggestAll mutated cfg.Gateways: len = %d, want %d", len(cfg.Gateways), beforeLen)
 	}
 }

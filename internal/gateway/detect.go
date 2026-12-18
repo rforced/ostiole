@@ -3,6 +3,7 @@ package gateway
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"sort"
 
 	"golang.org/x/sys/unix"
@@ -141,11 +142,15 @@ func routeProtocol(p netlink.Protocol) string {
 // UI can offer to adopt it with one click. Priorities follow the metric
 // order of what is already configured.
 func Suggest(cfg *model.Config, d Detected) model.Gateway {
+	priority := 0
+	if cfg != nil {
+		priority = min(len(cfg.Gateways), 255)
+	}
 	g := model.Gateway{
 		Name:      suggestName(cfg, d.Interface),
 		Enabled:   true,
 		Interface: d.Interface,
-		Priority:  len(cfg.Gateways),
+		Priority:  priority,
 	}
 	// A route from DHCP or a router advertisement will change; pinning the
 	// address it happens to have today would break on the next lease.
@@ -153,6 +158,40 @@ func Suggest(cfg *model.Config, d Detected) model.Gateway {
 		g.Address = d.Address
 	}
 	return g
+}
+
+// SuggestAll builds the suggested gateway for each uncovered, adoptable
+// detected route (nil where none is offered). Multiple followable routes on
+// the same interface that cannot share one gateway get distinct names and
+// priorities in order; a dynamic pair that one gateway covers shares it.
+func SuggestAll(cfg *model.Config, detected []Detected) []*model.Gateway {
+	out := make([]*model.Gateway, len(detected))
+	if cfg == nil {
+		return out
+	}
+	planned := *cfg
+	planned.Gateways = slices.Clone(cfg.Gateways)
+	for i, d := range detected {
+		if d.Configured != "" || d.Disabled != "" || !Adoptable(cfg, d) {
+			continue
+		}
+		if enabled, disabled := coveredBy(cfg, d); enabled != "" || disabled != "" {
+			continue
+		}
+		if name, _ := coveredBy(&planned, d); name != "" {
+			if existing, ok := planned.Gateway(name); ok {
+				g := *existing
+				out[i] = &g
+				continue
+			}
+		}
+		g := Suggest(&planned, d)
+		out[i] = &g
+		if Followable(cfg, d) {
+			planned.Gateways = append(planned.Gateways, g)
+		}
+	}
+	return out
 }
 
 // Followable reports whether the gateway Suggest makes of d would carry d:
@@ -193,17 +232,28 @@ func dynamic(d Detected) bool {
 	return d.Protocol == "dhcp" || d.Protocol == "ra"
 }
 
-// suggestName picks a name that is free, based on the interface.
+// suggestName picks a name that is free among gateways and gateway groups,
+// based on the interface.
 func suggestName(cfg *model.Config, iface string) string {
 	base := model.GatewayNameFor(iface)
-	if _, taken := cfg.Gateway(base); !taken {
+	if !gatewayNameTaken(cfg, base) {
 		return base
 	}
-	for i := 2; i < 100; i++ {
+	for i := 2; ; i++ {
 		name := fmt.Sprintf("%s%d", base, i)
-		if _, taken := cfg.Gateway(name); !taken {
+		if !gatewayNameTaken(cfg, name) {
 			return name
 		}
 	}
-	return base
+}
+
+func gatewayNameTaken(cfg *model.Config, name string) bool {
+	if cfg == nil {
+		return false
+	}
+	if _, taken := cfg.Gateway(name); taken {
+		return true
+	}
+	_, taken := cfg.GatewayGroup(name)
+	return taken
 }
