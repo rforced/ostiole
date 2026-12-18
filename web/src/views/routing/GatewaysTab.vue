@@ -59,6 +59,7 @@ const gatewayRows = computed(() =>
     return {
       ...g,
       interfaceOff: Boolean(iface && !iface.enabled),
+      pppoe: Boolean(iface?.pppoe),
       live: props.live.find((l) => l.name === g.name) ?? null,
       // OpenVPN is always a tunnel gateway; WireGuard and Tailscale exit nodes
       // carry rule traffic without an address and never take the default route.
@@ -246,10 +247,13 @@ function tierSummary(group: GatewayGroup) {
             <td class="font-mono text-code" data-label="Address">
               <template v-if="g.exitNode">{{ g.exitNode }}</template>
               <span v-else-if="g.tunnel" class="font-sans">through the tunnel</span>
-              <template v-else>{{ g.live?.address || g.address || 'from DHCP' }}</template>
+              <template v-else>{{
+                g.live?.address || g.address || (g.pppoe ? 'from PPP' : 'from DHCP')
+              }}</template>
               <div v-if="detectedFor(g)" class="text-xs text-ink-muted">
-                kernel: {{ detectedFor(g)?.address }} · metric {{ detectedFor(g)?.metric }} ·
-                {{ detectedFor(g)?.protocol
+                kernel:
+                {{ detectedFor(g)?.address || (g.interface ? `dev ${g.interface}` : '—') }} · metric
+                {{ detectedFor(g)?.metric }} · {{ detectedFor(g)?.protocol
                 }}<template v-if="detectedFor(g)?.demoted"> · demoted</template>
               </div>
             </td>
@@ -330,8 +334,13 @@ function tierSummary(group: GatewayGroup) {
               {{ emptyText(refresh, 'No default routes.') }}
             </td>
           </tr>
-          <tr v-for="d in detected" :key="`${d.interface}-${d.address}-${d.family}-${d.metric}`">
-            <td class="font-mono text-code" data-label="">{{ d.address }}</td>
+          <tr
+            v-for="d in detected"
+            :key="`${d.interface}-${d.address}-${d.family}-${d.metric}-${d.protocol}`"
+          >
+            <td class="font-mono text-code" data-label="">
+              {{ d.address || (d.interface ? `dev ${d.interface}` : '—') }}
+            </td>
             <td class="font-mono text-code" data-label="Interface">{{ d.interface }}</td>
             <td data-label="Family">{{ d.family }}</td>
             <td class="num font-mono text-code" data-label="Metric">

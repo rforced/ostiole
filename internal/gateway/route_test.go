@@ -692,3 +692,177 @@ func TestAGatewayOnADisabledInterfaceNeverDemotesTheOnlyActiveWAN(t *testing.T) 
 		t.Errorf("wan0 metrics after wan1 off = %v, want restored to [10]", got)
 	}
 }
+
+// pppd installs a device-only default route (`default dev ppp0 proto boot
+// scope link`, Gw == nil) and puts the provider's far address on ppp0 as
+// its peer. Resolve reads that peer address, Carriers marks the gateway
+// active, Monitor fails over off ppp0 and restores it preserving proto boot
+// and scope link, and Forget counts ppp0's device route as another default.
+func TestPPPoEDeviceRouteResolvesCarriesFailsOverAndForgets(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	ppp0 := netnstest.Dummy(t, "ppp0")
+	if err := netlink.AddPeerAddr(ppp0.Index, netip.MustParseAddr("198.51.100.10"), netip.MustParsePrefix("198.51.100.1/32")); err != nil {
+		t.Fatalf("peer addr: %v", err)
+	}
+	if err := netlink.AddRoute(netlink.Route{
+		Family:    unix.AF_INET,
+		LinkIndex: ppp0.Index,
+		Priority:  10,
+		Protocol:  unix.RTPROT_BOOT,
+		Scope:     unix.RT_SCOPE_LINK,
+	}); err != nil {
+		t.Fatalf("pppoe default route: %v", err)
+	}
+	wan1 := netnstest.Dummy(t, "wan1", "203.0.113.2/24")
+	addDefault(t, wan1, "203.0.113.1", 20, unix.RTPROT_STATIC)
+
+	r := NewNetlinkRouter()
+	if v4, v6 := r.Resolve(Status{Name: "dsl", Interface: "ppp0", Metric: 10, learned: true, skipV6: true}); v4 != "198.51.100.1" || v6 != "" {
+		t.Fatalf("Resolve(ppp0) = %q, %q, want peer 198.51.100.1", v4, v6)
+	}
+
+	prober := &fakeProber{fail: map[string]bool{}}
+	m := New(prober, r, slog.New(slog.DiscardHandler))
+	m.Configure(&model.Config{
+		Interfaces: []model.Interface{
+			{Name: "ppp0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrPPP}, IPv6: model.IPv6{Mode: model.AddrNone}, PPPoE: &model.PPPoE{Parent: "eth0", Username: "u", Password: "p"}},
+			{Name: "wan1", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "203.0.113.2/24"}, IPv6: model.IPv6{Mode: model.AddrNone}},
+		},
+		Gateways: []model.Gateway{
+			{Name: "dsl", Enabled: true, Interface: "ppp0", Priority: 0},
+			{Name: "backup", Enabled: true, Interface: "wan1", Address: "203.0.113.1", Priority: 1},
+		},
+	})
+	tick(m, RiseAfter)
+	statuses := m.Statuses()
+	if len(statuses) != 2 || statuses[0].Name != "dsl" || !statuses[0].Online || !statuses[0].Active || statuses[0].Address != "198.51.100.1" {
+		t.Fatalf("statuses with dsl up = %+v, want dsl online, active, address 198.51.100.1", statuses)
+	}
+
+	// Failover demotes ppp0's device route and moves traffic to backup.
+	prober.setFail("198.51.100.1", true)
+	tick(m, FailAfter)
+	if got := nextHop(t, "1.1.1.1"); got != "203.0.113.1" {
+		t.Fatalf("with dsl down traffic leaves via %s, want backup 203.0.113.1", got)
+	}
+	statuses = m.Statuses()
+	if statuses[0].Active || !statuses[1].Active {
+		t.Fatalf("active flags while dsl down = %v, %v, want false, true", statuses[0].Active, statuses[1].Active)
+	}
+
+	// Recovery puts ppp0's device route back with proto boot and scope link.
+	prober.setFail("198.51.100.1", false)
+	tick(m, RiseAfter)
+	outRoutes, err := netlink.RouteGet(netlink.RouteQuery{Dst: net.ParseIP("1.1.1.1")})
+	if err != nil || len(outRoutes) != 1 || outRoutes[0].LinkIndex != ppp0.Index {
+		t.Fatalf("after recovery route to 1.1.1.1 = %+v, %v, want out ppp0 (%d)", outRoutes, err, ppp0.Index)
+	}
+	pppRoutes, err := netlink.Routes(unix.AF_INET, netlink.RouteFilter{LinkIndex: ppp0.Index})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pppDef *netlink.Route
+	for i := range pppRoutes {
+		if isUnicastDefault(pppRoutes[i]) {
+			pppDef = &pppRoutes[i]
+		}
+	}
+	if pppDef == nil || pppDef.Gw != nil || pppDef.Priority != 10 || pppDef.Protocol != unix.RTPROT_BOOT || pppDef.Scope != unix.RT_SCOPE_LINK {
+		t.Fatalf("restored ppp0 route = %+v, want device-only metric 10 proto boot scope link", pppDef)
+	}
+	if statuses = m.Statuses(); !statuses[0].Active {
+		t.Fatalf("dsl not active after recovery: %+v", statuses)
+	}
+
+	// A blackhole default at a lower metric prevents Carriers from naming dsl.
+	bh := netlink.Route{Family: unix.AF_INET, Priority: 5, Type: unix.RTN_BLACKHOLE}
+	if err := netlink.AddRoute(bh); err != nil {
+		t.Fatalf("add blackhole: %v", err)
+	}
+	if got, err := r.Carriers(statuses); err != nil || len(got) != 0 {
+		t.Errorf("Carriers under blackhole = %v, %v, want empty", got, err)
+	}
+	if err := netlink.DeleteRoute(bh); err != nil {
+		t.Fatalf("delete blackhole: %v", err)
+	}
+
+	// Forgetting a demoted backup removes it because ppp0's device route counts as another default.
+	backupStatus := Status{Name: "backup", Interface: "wan1", Address: "203.0.113.1"}
+	if _, err := r.Demote(backupStatus, FamilyIPv4); err != nil {
+		t.Fatalf("demote backup: %v", err)
+	}
+	if err := r.Forget(backupStatus); err != nil {
+		t.Fatalf("forget backup: %v", err)
+	}
+	if got := metricsOn(t, wan1, unix.AF_INET); len(got) != 0 {
+		t.Errorf("wan1 metrics after Forget with ppp0 still present = %v, want empty", got)
+	}
+
+	// A metric-0 device route (pppd without defaultroute-metric) also demotes and restores cleanly.
+	if err := netlink.DeleteRoute(*pppDef); err != nil {
+		t.Fatalf("delete metric-10 route: %v", err)
+	}
+	if err := netlink.AddRoute(netlink.Route{
+		Family:    unix.AF_INET,
+		LinkIndex: ppp0.Index,
+		Priority:  0,
+		Protocol:  unix.RTPROT_BOOT,
+		Scope:     unix.RT_SCOPE_LINK,
+	}); err != nil {
+		t.Fatalf("add metric-0 ppp0 route: %v", err)
+	}
+	dsl0 := Status{
+		Name: "dsl", Interface: "ppp0", Address: "198.51.100.1", Metric: 10, learned: true, skipV6: true,
+		Families: []FamilyStatus{{Family: FamilyIPv4, Address: "198.51.100.1"}},
+	}
+	if moved, err := r.Demote(dsl0, FamilyIPv4); err != nil || !moved {
+		t.Fatalf("demote metric-0 ppp0 = %v, %v", moved, err)
+	}
+	if got, err := r.defaultRoutes(dsl0, FamilyIPv4); err != nil || len(got) != 1 || got[0].Priority != DemoteMetric {
+		t.Fatalf("after demoting metric-0 ppp0 = %+v, %v, want single route at metric %d", got, err, DemoteMetric)
+	}
+	if moved, err := r.Restore(dsl0, FamilyIPv4); err != nil || !moved {
+		t.Fatalf("restore metric-0 ppp0 = %v, %v", moved, err)
+	}
+	if got, err := r.defaultRoutes(dsl0, FamilyIPv4); err != nil || len(got) != 1 || got[0].Priority != 0 {
+		t.Fatalf("after restoring metric-0 ppp0 = %+v, %v, want single route at metric 0", got, err)
+	}
+
+	// Multipath routes are never treated as single-link unicast defaults.
+	if isUnicastDefault(netlink.Route{
+		Type:      unix.RTN_UNICAST,
+		LinkIndex: ppp0.Index,
+		MultiPath: []netlink.Nexthop{{LinkIndex: ppp0.Index}},
+	}) {
+		t.Error("isUnicastDefault accepted a multipath route")
+	}
+
+	// When a link carries two peer addresses, Resolve prefers the peer matching route.Src.
+	if err := netlink.AddPeerAddr(ppp0.Index, netip.MustParseAddr("198.51.100.20"), netip.MustParsePrefix("198.51.100.2/32")); err != nil {
+		t.Fatalf("second peer addr: %v", err)
+	}
+	if err := netlink.DeleteRoute(netlink.Route{
+		Family:    unix.AF_INET,
+		LinkIndex: ppp0.Index,
+		Priority:  0,
+		Protocol:  unix.RTPROT_BOOT,
+		Scope:     unix.RT_SCOPE_LINK,
+	}); err != nil {
+		t.Fatalf("delete metric-0 route: %v", err)
+	}
+	if err := netlink.AddRoute(netlink.Route{
+		Family:    unix.AF_INET,
+		LinkIndex: ppp0.Index,
+		Src:       net.ParseIP("198.51.100.20"),
+		Priority:  10,
+		Protocol:  unix.RTPROT_BOOT,
+		Scope:     unix.RT_SCOPE_LINK,
+	}); err != nil {
+		t.Fatalf("add sourced ppp0 route: %v", err)
+	}
+	if v4, _ := r.Resolve(Status{Name: "dsl", Interface: "ppp0", Metric: 10, learned: true, skipV6: true}); v4 != "198.51.100.2" {
+		t.Errorf("Resolve with route.Src = %q, want peer 198.51.100.2", v4)
+	}
+}

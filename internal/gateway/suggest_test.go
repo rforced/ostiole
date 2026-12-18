@@ -352,3 +352,79 @@ func TestSuggestMonitorInNamespace(t *testing.T) {
 		}
 	}
 }
+
+// pppd installs a device-only default route (Gw == nil). hasGatewayRoute must
+// accept it while still refusing links with only connected peer/subnet routes
+// or non-unicast routes.
+func TestHasGatewayRouteAcceptsPPPoEDeviceDefault(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	ppp := netnstest.Dummy(t, "ppp0")
+	if err := netlink.AddPeerAddr(ppp.Index, netip.MustParseAddr("198.51.100.10"), netip.MustParsePrefix("198.51.100.1/32")); err != nil {
+		t.Fatalf("peer addr: %v", err)
+	}
+	netnstest.Dummy(t, "eth0", "192.0.2.2/24")
+
+	// Connected peer host route and connected /24 subnet route must not count.
+	for _, tc := range []struct {
+		iface  string
+		target string
+	}{
+		{"ppp0", "203.0.113.9"},
+		{"ppp0", "198.51.100.1"},
+		{"eth0", "192.0.2.5"},
+	} {
+		if ok, err := hasGatewayRoute(tc.iface, FamilyIPv4, netip.MustParseAddr(tc.target)); err != nil || ok {
+			t.Fatalf("before default route: hasGatewayRoute(%s, %s) = %v, %v, want false", tc.iface, tc.target, ok, err)
+		}
+	}
+
+	// Non-unicast default route does not satisfy the check.
+	bh := netlink.Route{Family: unix.AF_INET, Priority: 5, Type: unix.RTN_BLACKHOLE}
+	if err := netlink.AddRoute(bh); err != nil {
+		t.Fatalf("add blackhole: %v", err)
+	}
+	target := netip.MustParseAddr("203.0.113.9")
+	if ok, err := hasGatewayRoute("ppp0", FamilyIPv4, target); err != nil || ok {
+		t.Fatalf("with only blackhole default: hasGatewayRoute = %v, %v, want false", ok, err)
+	}
+	if err := netlink.DeleteRoute(bh); err != nil {
+		t.Fatalf("delete blackhole: %v", err)
+	}
+
+	if err := netlink.AddRoute(netlink.Route{
+		Family:    unix.AF_INET,
+		LinkIndex: ppp.Index,
+		Priority:  10,
+		Protocol:  unix.RTPROT_BOOT,
+		Scope:     unix.RT_SCOPE_LINK,
+	}); err != nil {
+		t.Fatalf("add ppp0 default: %v", err)
+	}
+	if ok, err := hasGatewayRoute("ppp0", FamilyIPv4, target); err != nil || !ok {
+		t.Fatalf("with device-only default route: hasGatewayRoute = %v, %v, want true", ok, err)
+	}
+}
+
+func TestMatchesGatewayRouteP2P(t *testing.T) {
+	t.Parallel()
+	_, net203, _ := net.ParseCIDR("203.0.113.0/24")
+	target := netip.MustParseAddr("203.0.113.9")
+	kernelRoute := []netlink.Route{{Type: unix.RTN_UNICAST, Protocol: unix.RTPROT_KERNEL, Dst: net203}}
+	routedPrefix := []netlink.Route{{Type: unix.RTN_UNICAST, Protocol: unix.RTPROT_STATIC, Dst: net203}}
+	blackhole := []netlink.Route{{Type: unix.RTN_BLACKHOLE}}
+
+	if matchesGatewayRoute(kernelRoute, true, target) {
+		t.Error("matched kernel connected prefix on P2P link, want false")
+	}
+	if !matchesGatewayRoute(routedPrefix, true, target) {
+		t.Error("did not match routed prefix on P2P link, want true")
+	}
+	if matchesGatewayRoute(routedPrefix, false, target) {
+		t.Error("matched device-only non-default prefix on non-P2P link, want false")
+	}
+	if matchesGatewayRoute(blackhole, true, target) {
+		t.Error("matched blackhole default route, want false")
+	}
+}

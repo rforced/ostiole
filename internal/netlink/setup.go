@@ -65,6 +65,24 @@ func AddAddr(index int, p netip.Prefix) error {
 	return changeAddr(unix.RTM_NEWADDR, unix.NLM_F_CREATE|unix.NLM_F_EXCL, index, p, nil)
 }
 
+// AddPeerAddr puts a point-to-point local address and its far peer on a
+// device, as pppd does on a PPPoE link (`ip addr add local peer peer`).
+func AddPeerAddr(index int, local netip.Addr, peer netip.Prefix) error {
+	if !local.IsValid() || !peer.IsValid() || local.Is4In6() || peer.Addr().Is4In6() || local.Is4() != peer.Addr().Is4() {
+		return errors.New("netlink: local and peer addresses must be valid and share a family")
+	}
+	l, p := local, peer.Addr()
+	fam := unix.AF_INET6
+	if l.Is4() {
+		fam = unix.AF_INET
+	}
+	var e encoder
+	e.ifaddrmsg(fam, peer.Bits(), index)
+	e.attr(unix.IFA_LOCAL, l.AsSlice())
+	e.attr(unix.IFA_ADDRESS, p.AsSlice())
+	return request(unix.RTM_NEWADDR, unix.NLM_F_CREATE|unix.NLM_F_EXCL, &e, nil)
+}
+
 // AddDynamicAddr puts an address on a device that the kernel expires, as
 // a lease or a delegated prefix gives one. Lifetimes are whole seconds.
 func AddDynamicAddr(index int, p netip.Prefix, valid, preferred time.Duration) error {

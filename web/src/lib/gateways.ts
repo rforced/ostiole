@@ -321,11 +321,23 @@ function routeFamily(d: Pick<DetectedGatewayReply, 'address' | 'family'>) {
   return d.family || (parseAddress(d.address)?.bits === 128 ? 'IPv6' : 'IPv4')
 }
 
+function isDynamicRoute(
+  cfg: Config | null | undefined,
+  d: Pick<DetectedGatewayReply, 'interface' | 'address' | 'protocol'>,
+): boolean {
+  if (d.protocol === 'dhcp' || d.protocol === 'ra' || !d.address) return true
+  if (d.protocol === 'boot') {
+    const iface = (cfg?.interfaces ?? []).find((i) => i.name === d.interface)
+    if (iface?.pppoe) return true
+  }
+  return false
+}
+
 /**
  * Why no gateway can follow a detected route, or '' when one can, as
- * gateway.Followable decides. A route from DHCP or an advertisement is
- * adopted without its address, and such a gateway carries only the families
- * its interface learns.
+ * gateway.Followable decides. A dynamic or device-only route is adopted
+ * without its address, and such a gateway carries only the families its
+ * interface learns.
  */
 export function unfollowableReason(
   cfg: Config | null | undefined,
@@ -339,7 +351,7 @@ export function unfollowableReason(
   if (isTunnel(iface)) return `${d.interface} is a tunnel, so no gateway can follow this route.`
   if (iface.tailscale) return `${d.interface} is Tailscale, so no gateway can follow this route.`
   if (!iface.enabled) return `${d.interface} is off, so no gateway can follow this route.`
-  if (d.protocol !== 'dhcp' && d.protocol !== 'ra') return ''
+  if (!isDynamicRoute(cfg, d)) return ''
   const family = routeFamily(d)
   const { v4, v6 } = gatewayDefaultRouteFamilies(cfg, { interface: d.interface })
   if ((family === 'IPv4' && v4) || (family === 'IPv6' && v6)) return ''
@@ -385,7 +397,7 @@ export function suggestGateway(
   }
   const priority = Math.min((cfg?.gateways ?? []).length, 255)
   if (priority > 0) gw.priority = priority
-  if (d.protocol !== 'dhcp' && d.protocol !== 'ra' && d.address) {
+  if (!isDynamicRoute(cfg, d) && d.address) {
     gw.address = d.address
   }
   return gw

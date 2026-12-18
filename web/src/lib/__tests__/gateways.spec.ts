@@ -306,8 +306,14 @@ describe('failover by family', () => {
     expect(why(route('eth9', '198.51.100.1', 'IPv4', 'static'))).toContain('eth9')
 
     expect(why(route('eth0', '192.0.2.1', 'IPv4', 'static'))).toBe('')
+    expect(why(route('eth0', '192.0.2.1', 'IPv4', 'boot'))).toBe('')
+    expect(why(route('eth0', '', 'IPv4', 'boot'))).toMatch(/eth0.*IPv4/)
     expect(why(route('eth0', 'fe80::1', 'IPv6', 'ra'))).toBe('')
     expect(why(route('eth1', '198.51.100.1', 'IPv4', 'dhcp'))).toBe('')
+    expect(why(route('ppp0', '', 'IPv4', 'boot'))).toBe('')
+    expect(why(route('ppp0', '198.51.100.1', 'IPv4', 'boot'))).toBe('')
+    expect(why(route('ppp0', '', 'IPv6', 'boot'))).toMatch(/ppp0.*IPv6/)
+    expect(why(route('wg0', '', 'IPv4', 'boot'))).toMatch(/wg0.*tunnel/)
     expect(unfollowableReason(null, route('eth0', '192.0.2.1', 'IPv4', 'dhcp'))).toBe('')
   })
 
@@ -442,6 +448,27 @@ describe('failover by family', () => {
       name: 'gw_eth0',
       enabled: true,
       interface: 'eth0',
+    })
+    const ppp = cfg([link('ppp0', 'ppp', 'ppp', { pppoe: fixture<PPPoE>({ parent: 'eth5' }) })], [])
+    expect(suggestGateway(ppp, { interface: 'ppp0', address: '', protocol: 'boot' })).toEqual({
+      name: 'gw_ppp0',
+      enabled: true,
+      interface: 'ppp0',
+    })
+    expect(
+      suggestGateway(ppp, { interface: 'ppp0', address: '198.51.100.1', protocol: 'boot' }),
+    ).toEqual({
+      name: 'gw_ppp0',
+      enabled: true,
+      interface: 'ppp0',
+    })
+    expect(
+      suggestGateway(empty, { interface: 'eth0', address: '192.0.2.1', protocol: 'boot' }),
+    ).toEqual({
+      name: 'gw_eth0',
+      enabled: true,
+      interface: 'eth0',
+      address: '192.0.2.1',
     })
     const many = Array.from({ length: 256 }, (_, i) => gw(`g${i}`, 'eth0', '192.0.2.1'))
     expect(

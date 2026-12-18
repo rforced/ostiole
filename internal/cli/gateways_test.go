@@ -250,3 +250,37 @@ func TestPolicyHopsSkipsDisabledInterface(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteDetectedFormatsDeviceOnlyRoutes(t *testing.T) {
+	t.Parallel()
+	cfg := &model.Config{
+		Interfaces: []model.Interface{
+			{
+				Name: "ppp0", Zone: "wan", Enabled: true,
+				IPv4:  model.IPv4{Mode: model.AddrPPP},
+				IPv6:  model.IPv6{Mode: model.AddrNone},
+				PPPoE: &model.PPPoE{Parent: "eth0", Username: "u", Password: "p"},
+			},
+		},
+	}
+	var out bytes.Buffer
+	writeDetected(&out, cfg, []gateway.Detected{
+		{Interface: "ppp0", Family: gateway.FamilyIPv4, Metric: 10, Protocol: "boot"},
+		{Interface: "", Family: gateway.FamilyIPv4, Metric: 20, Protocol: "boot"},
+		{Address: "203.0.113.1", Interface: "eth0", Family: gateway.FamilyIPv4, Metric: 30, Protocol: "dhcp", Configured: "wan"},
+	})
+	text := out.String()
+	for _, want := range []string{
+		"dev ppp0",
+		"gw_ppp0 would cover it",
+		"\n-  ",
+		"203.0.113.1",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("writeDetected output missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "dev  ") || strings.Contains(text, "on  can") {
+		t.Errorf("writeDetected emitted empty-interface text:\n%s", text)
+	}
+}

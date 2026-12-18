@@ -345,4 +345,59 @@ describe('GatewaysTab', () => {
       { name: 'gw_eth02', enabled: true, interface: 'eth0', address: '2001:db8::1', priority: 1 },
     ])
   })
+
+  it('displays and adopts a device-only PPPoE route without pinning an address', async () => {
+    const config = useConfigStore()
+    config.replaceDraft(
+      configOf({
+        version: 19,
+        zones: [{ name: 'wan', external: true }],
+        interfaces: [
+          {
+            name: 'ppp0',
+            zone: 'wan',
+            enabled: true,
+            ipv4: { mode: 'ppp' },
+            ipv6: { mode: 'ppp' },
+            pppoe: { parent: 'eth0', username: 'u', password: 'p', ipv6: true },
+          },
+        ],
+        gateways: [],
+      }),
+    )
+
+    const detected = [
+      fixture<DetectedGatewayReply>({
+        interface: 'ppp0',
+        address: '',
+        family: 'IPv4',
+        metric: 10,
+        protocol: 'boot',
+      }),
+      fixture<DetectedGatewayReply>({
+        interface: 'ppp0',
+        address: 'fe80::1',
+        family: 'IPv6',
+        metric: 10,
+        protocol: 'ra',
+      }),
+    ]
+
+    const wrapper = mount(GatewaysTab, {
+      props: { live: [], policy: [], detected, refresh: useAsync(async () => {}) },
+      global: { stubs },
+    })
+
+    const detectedRows = () => wrapper.findAll('table')[1]?.findAll('tbody tr') ?? []
+    expect(detectedRows()[0]?.text()).toContain('dev ppp0')
+    expect(detectedRows()[0]?.find('button').text()).toBe('Add as gw_ppp0')
+
+    await detectedRows()[0]?.find('button').trigger('click')
+    expect(config.gateways).toEqual([{ name: 'gw_ppp0', enabled: true, interface: 'ppp0' }])
+    expect(detectedRows()[0]?.find('button').exists()).toBe(false)
+    expect(detectedRows()[1]?.find('button').exists()).toBe(false)
+    const gwRow = wrapper.findAll('table')[0]?.find('tbody tr')?.text()
+    expect(gwRow).toContain('from PPP')
+    expect(gwRow).toContain('kernel: dev ppp0 · metric 10 · boot')
+  })
 })

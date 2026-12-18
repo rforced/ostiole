@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"testing"
@@ -131,6 +132,22 @@ func TestSuggestLeavesDynamicAddressesAlone(t *testing.T) {
 	if ra.Address != "" {
 		t.Errorf("a route from an advertisement should not be pinned, got %q", ra.Address)
 	}
+	bootEth := Suggest(cfg, Detected{Address: "203.0.113.1", Interface: "eth0", Protocol: "boot"})
+	if bootEth.Address != "203.0.113.1" {
+		t.Errorf("a boot route with a next hop on ethernet should keep its address, got %q", bootEth.Address)
+	}
+	pppCfg := detectConfig()
+	pppCfg.Interfaces = []model.Interface{
+		{Name: "ppp0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrPPP}, IPv6: model.IPv6{Mode: model.AddrPPP}, PPPoE: &model.PPPoE{Parent: "eth0", Username: "u", Password: "p"}},
+	}
+	for _, d := range []Detected{
+		{Address: "", Interface: "ppp0", Family: FamilyIPv4, Protocol: "boot"},
+		{Address: "198.51.100.1", Interface: "ppp0", Family: FamilyIPv4, Protocol: "boot"},
+	} {
+		if got := Suggest(pppCfg, d); got.Address != "" {
+			t.Errorf("PPPoE boot route %+v pinned address %q, want empty", d, got.Address)
+		}
+	}
 }
 
 // A gateway is offered for a route only where it would carry it: on a
@@ -148,7 +165,9 @@ func TestFollowable(t *testing.T) {
 		{Name: "eth1", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrNone}},
 		{Name: "eth2", Zone: "wan", IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrSLAAC}},
 		{Name: "ppp0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrPPP}, IPv6: model.IPv6{Mode: model.AddrPPP}, PPPoE: &model.PPPoE{Parent: "eth5", Username: "u", Password: "p"}},
+		{Name: "ppp1", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrPPP}, PPPoE: &model.PPPoE{Parent: "eth6", Username: "u", Password: "p"}},
 		{Name: "eth5", Enabled: true, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone}},
+		{Name: "eth6", Enabled: true, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone}},
 		{Name: "br0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrNone}, Bridge: &model.Bridge{Members: []string{"eth3"}}},
 		{Name: "eth3", Enabled: true, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone}},
 		{Name: "bond0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrNone}, Bond: &model.Bond{Mode: model.BondLACP, Members: []string{"eth4"}}},
@@ -171,6 +190,12 @@ func TestFollowable(t *testing.T) {
 		{"RA on IPv6 off", Detected{Address: "fe80::1", Interface: "eth1", Protocol: "ra", Family: FamilyIPv6}, false},
 		{"on a disabled interface", Detected{Address: "198.51.100.1", Interface: "eth2", Protocol: "dhcp", Family: FamilyIPv4}, false},
 		{"PPP in both families", Detected{Address: "fe80::1", Interface: "ppp0", Protocol: "ra", Family: FamilyIPv6}, true},
+		{"PPP device-only IPv4 boot route", Detected{Address: "", Interface: "ppp0", Protocol: "boot", Family: FamilyIPv4}, true},
+		{"PPP addressed IPv4 boot route", Detected{Address: "198.51.100.1", Interface: "ppp0", Protocol: "boot", Family: FamilyIPv4}, true},
+		{"PPP device-only IPv4 on IPv6-only session", Detected{Address: "", Interface: "ppp1", Protocol: "boot", Family: FamilyIPv4}, false},
+		{"device-only route on static IPv4", Detected{Address: "", Interface: "eth0", Protocol: "boot", Family: FamilyIPv4}, false},
+		{"device-only route on WireGuard tunnel", Detected{Address: "", Interface: "wg0", Protocol: "boot", Family: FamilyIPv4}, false},
+		{"boot route with next hop on static IPv4", Detected{Address: "192.0.2.1", Interface: "eth0", Protocol: "boot", Family: FamilyIPv4}, true},
 		{"DHCP through a WireGuard tunnel", Detected{Address: "198.51.100.9", Interface: "wg0", Protocol: "dhcp", Family: FamilyIPv4}, false},
 		{"RA through a WireGuard tunnel", Detected{Address: "fe80::9", Interface: "wg0", Protocol: "ra", Family: FamilyIPv6}, false},
 		{"static through a WireGuard tunnel", Detected{Address: "10.66.1.1", Interface: "wg0", Protocol: "static", Family: FamilyIPv4}, false},
@@ -320,6 +345,84 @@ func TestDetectReadsTheKernel(t *testing.T) {
 	}
 	if len(demoted) != 1 || !demoted[0].Demoted || demoted[0].Metric != DemoteMetric+100 {
 		t.Errorf("after demoting = %+v, want the one route, demoted", demoted)
+	}
+}
+
+// A PPPoE session installs a device-only proto boot default route (Gw == nil).
+// Detect reports it without skipping it, ignores special routes like blackhole,
+// and SuggestAll shares one unpinned gateway across it and an IPv6 RA route.
+func TestDetectReadsDeviceOnlyPPPoERoute(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	noDAD(t)
+	ppp := netnstest.Dummy(t, "ppp0")
+	if err := netlink.AddPeerAddr(ppp.Index, netip.MustParseAddr("198.51.100.10"), netip.MustParsePrefix("198.51.100.1/32")); err != nil {
+		t.Fatalf("peer addr: %v", err)
+	}
+	netnstest.AddAddr(t, ppp.Index, netip.MustParsePrefix("fe80::10/64"))
+	if err := netlink.AddRoute(netlink.Route{
+		Family:    unix.AF_INET,
+		LinkIndex: ppp.Index,
+		Priority:  10,
+		Protocol:  unix.RTPROT_BOOT,
+		Scope:     unix.RT_SCOPE_LINK,
+	}); err != nil {
+		t.Fatalf("pppoe default route: %v", err)
+	}
+	if err := netlink.AddRoute(netlink.Route{
+		Family:   unix.AF_INET,
+		Priority: 5,
+		Type:     unix.RTN_BLACKHOLE,
+	}); err != nil {
+		t.Fatalf("blackhole default route: %v", err)
+	}
+	addDefault(t, ppp, "fe80::1", 10, unix.RTPROT_RA)
+
+	cfg := detectConfig()
+	cfg.Interfaces = []model.Interface{
+		{
+			Name: "ppp0", Zone: "wan", Enabled: true,
+			IPv4:  model.IPv4{Mode: model.AddrPPP},
+			IPv6:  model.IPv6{Mode: model.AddrPPP},
+			PPPoE: &model.PPPoE{Parent: "eth0", Username: "u", Password: "p", IPv6: true},
+		},
+	}
+
+	got, err := Detect(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("detected = %+v, want IPv4 device route and IPv6 RA (no blackhole)", got)
+	}
+	var v4 *Detected
+	for i := range got {
+		if got[i].Family == FamilyIPv4 {
+			v4 = &got[i]
+		}
+	}
+	if v4 == nil || v4.Address != "" || v4.Interface != "ppp0" || v4.Protocol != "boot" || v4.Metric != 10 {
+		t.Fatalf("detected IPv4 route = %+v, want empty address on ppp0 proto boot metric 10", v4)
+	}
+
+	suggested := SuggestAll(cfg, got)
+	if len(suggested) != 2 || suggested[0] == nil || suggested[1] == nil {
+		t.Fatalf("SuggestAll = %+v, want both offered", suggested)
+	}
+	if suggested[0].Name != "gw_ppp0" || suggested[0].Address != "" || suggested[1].Name != "gw_ppp0" {
+		t.Errorf("SuggestAll = %+v, %+v, want one shared unpinned gw_ppp0", suggested[0], suggested[1])
+	}
+
+	cfg.Gateways = []model.Gateway{*suggested[0]}
+	covered, err := Detect(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range covered {
+		if d.Configured != "gw_ppp0" {
+			t.Errorf("detected %+v not covered by gw_ppp0", d)
+		}
 	}
 }
 

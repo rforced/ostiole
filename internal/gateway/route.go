@@ -43,11 +43,29 @@ func (r *NetlinkRouter) Resolve(g Status) (v4, v6 string) {
 		return "", ""
 	}
 	for _, route := range routes {
-		switch {
-		case route.Family == unix.AF_INET && v4 == "":
-			v4 = route.Gw.String()
-		case route.Family == unix.AF_INET6 && v6 == "":
-			v6 = route.Gw.String()
+		switch route.Family {
+		case unix.AF_INET:
+			if v4 != "" {
+				continue
+			}
+			gw := route.Gw
+			if gw == nil {
+				gw = linkPeerIP(route.LinkIndex, route.Family, route.Src)
+			}
+			if gw != nil {
+				v4 = gw.String()
+			}
+		case unix.AF_INET6:
+			if v6 != "" {
+				continue
+			}
+			gw := route.Gw
+			if gw == nil {
+				gw = linkPeerIP(route.LinkIndex, route.Family, route.Src)
+			}
+			if gw != nil {
+				v6 = gw.String()
+			}
 		}
 	}
 	return v4, v6
@@ -161,7 +179,7 @@ func otherDefaults(route netlink.Route) (int, error) {
 	}
 	n := 0
 	for _, r := range all {
-		if (r.Dst != nil && !isDefault(r.Dst)) || (r.Gw == nil && len(r.MultiPath) == 0) {
+		if !isUnicastDefault(r) && !((r.Type == unix.RTN_UNICAST || r.Type == 0) && (r.Dst == nil || isDefault(r.Dst)) && len(r.MultiPath) > 0) {
 			continue
 		}
 		if r.LinkIndex == route.LinkIndex && r.Priority == route.Priority && r.Gw.Equal(route.Gw) {
@@ -203,7 +221,7 @@ func (r *NetlinkRouter) defaultRoutes(g Status, family string) ([]netlink.Route,
 			return nil, err
 		}
 		for _, route := range routes {
-			if route.Gw == nil || (route.Dst != nil && !isDefault(route.Dst)) {
+			if !isUnicastDefault(route) {
 				continue
 			}
 			switch {
@@ -211,7 +229,7 @@ func (r *NetlinkRouter) defaultRoutes(g Status, family string) ([]netlink.Route,
 				if route.Priority%DemoteMetric != g.Metric {
 					continue
 				}
-			case want != nil:
+			case want != nil && !(g.learned && route.Gw == nil):
 				if !route.Gw.Equal(want) {
 					continue
 				}
@@ -244,7 +262,7 @@ func (r *NetlinkRouter) Carriers(gs []Status) ([]string, error) {
 				best = &routes[i]
 			}
 		}
-		if best == nil || best.Gw == nil {
+		if best == nil || !isUnicastDefault(*best) {
 			continue
 		}
 		for _, g := range gs {
@@ -263,6 +281,51 @@ func (r *NetlinkRouter) Carriers(gs []Status) ([]string, error) {
 func isDefault(n *net.IPNet) bool {
 	ones, _ := n.Mask.Size()
 	return ones == 0 && n.IP.IsUnspecified()
+}
+
+// isUnicastDefault reports whether r is a unicast default route, either
+// with a next hop or directly out of a device (as pppd installs on a
+// point-to-point link). Special routes (blackhole, unreachable, prohibit)
+// and multipath routes without a single link are excluded.
+func isUnicastDefault(r netlink.Route) bool {
+	if (r.Type != unix.RTN_UNICAST && r.Type != 0) || len(r.MultiPath) > 0 {
+		return false
+	}
+	if r.Dst != nil && !isDefault(r.Dst) {
+		return false
+	}
+	return r.Gw != nil || r.LinkIndex > 0
+}
+
+// linkPeerIP returns the point-to-point peer address configured on linkIndex
+// in family, or nil when none is set. pppd installs a device-only default
+// route (Gw == nil) and puts the provider's far address on the interface
+// as its peer. When prefSrc is set, a peer belonging to that local address
+// is preferred.
+func linkPeerIP(linkIndex, family int, prefSrc net.IP) net.IP {
+	addrs, err := netlink.Addrs(family)
+	if err != nil {
+		return nil
+	}
+	var fallback net.IP
+	for _, a := range addrs {
+		if a.LinkIndex != linkIndex || a.Peer == nil || a.Peer.IP == nil || a.Peer.IP.IsUnspecified() {
+			continue
+		}
+		if a.Flags&(unix.IFA_F_TENTATIVE|unix.IFA_F_DADFAILED) != 0 {
+			continue
+		}
+		if (family == unix.AF_INET) != (a.Peer.IP.To4() != nil) {
+			continue
+		}
+		if prefSrc != nil && a.IPNet != nil && a.IPNet.IP.Equal(prefSrc) {
+			return a.Peer.IP
+		}
+		if fallback == nil {
+			fallback = a.Peer.IP
+		}
+	}
+	return fallback
 }
 
 // ReadOnlyRouter resolves gateways but never touches the routing table.

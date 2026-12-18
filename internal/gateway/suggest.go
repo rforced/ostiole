@@ -571,16 +571,32 @@ func hasGatewayRoute(iface, family string, target netip.Addr) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	return matchesGatewayRoute(routes, link.Flags&net.FlagPointToPoint != 0, target), nil
+}
+
+func matchesGatewayRoute(routes []netlink.Route, p2p bool, target netip.Addr) bool {
 	dstIP := net.IP(target.AsSlice())
 	for _, r := range routes {
+		if r.Type != unix.RTN_UNICAST && r.Type != 0 {
+			continue
+		}
 		if r.Gw == nil {
+			// Accept a device-only default route (such as pppd's on ppp0) or
+			// a routed prefix on a point-to-point link, while still skipping
+			// connected kernel subnet routes.
+			if r.Dst == nil || isDefault(r.Dst) {
+				return true
+			}
+			if p2p && r.Protocol != unix.RTPROT_KERNEL && r.Dst.Contains(dstIP) {
+				return true
+			}
 			continue
 		}
 		if r.Dst == nil || isDefault(r.Dst) || r.Dst.Contains(dstIP) {
-			return true, nil
+			return true
 		}
 	}
-	return false, nil
+	return false
 }
 
 func liveHostPrefixes() []netip.Prefix {

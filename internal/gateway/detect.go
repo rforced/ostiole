@@ -3,6 +3,7 @@ package gateway
 import (
 	"cmp"
 	"fmt"
+	"net"
 	"slices"
 	"sort"
 
@@ -56,12 +57,25 @@ func Detect(cfg *model.Config) ([]Detected, error) {
 		}
 		for i := range routes {
 			route := routes[i]
-			if route.Gw == nil || (route.Dst != nil && !isDefault(route.Dst)) {
+			if !isUnicastDefault(route) {
 				continue
 			}
+			iface := names[route.LinkIndex]
+			if iface == "" && route.LinkIndex > 0 {
+				if l, err := net.InterfaceByIndex(route.LinkIndex); err == nil {
+					iface = l.Name
+				}
+			}
+			if iface == "" && route.Gw == nil {
+				continue
+			}
+			addr := ""
+			if route.Gw != nil {
+				addr = route.Gw.String()
+			}
 			d := Detected{
-				Address:   route.Gw.String(),
-				Interface: names[route.LinkIndex],
+				Address:   addr,
+				Interface: iface,
 				Family:    "IPv4",
 				Metric:    route.Priority,
 				Protocol:  routeProtocol(route.Protocol),
@@ -131,9 +145,9 @@ func Suggest(cfg *model.Config, d Detected) model.Gateway {
 		Interface: d.Interface,
 		Priority:  priority,
 	}
-	// A route from DHCP or a router advertisement will change; pinning the
-	// address it happens to have today would break on the next lease.
-	if !dynamic(d) {
+	// A route from DHCP, a router advertisement, or a PPPoE session will
+	// change, and a device-only route has no next hop to pin.
+	if !dynamic(cfg, d) {
 		g.Address = d.Address
 	}
 	return g
@@ -187,7 +201,7 @@ func Followable(cfg *model.Config, d Detected) bool {
 	if _, enslaved := cfg.PortMaster(d.Interface); enslaved {
 		return false
 	}
-	if !dynamic(d) {
+	if !dynamic(cfg, d) {
 		return true
 	}
 	v4, v6 := cfg.DefaultRouteFamilies(model.Gateway{Interface: d.Interface})
@@ -207,8 +221,16 @@ func Adoptable(cfg *model.Config, d Detected) bool {
 	return ok && !in.Tunnel() && in.Tailscale == nil
 }
 
-func dynamic(d Detected) bool {
-	return d.Protocol == "dhcp" || d.Protocol == "ra"
+func dynamic(cfg *model.Config, d Detected) bool {
+	if d.Protocol == "dhcp" || d.Protocol == "ra" || d.Address == "" {
+		return true
+	}
+	if d.Protocol == "boot" && cfg != nil {
+		if in, ok := cfg.Interface(d.Interface); ok && in.PPPoE != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // suggestName picks a name that is free among gateways and gateway groups,

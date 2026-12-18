@@ -1264,7 +1264,10 @@ func printDetected(cmd *cobra.Command, cfg *model.Config) {
 	if err != nil || len(found) == 0 {
 		return
 	}
-	out := cmd.OutOrStdout()
+	writeDetected(cmd.OutOrStdout(), cfg, found)
+}
+
+func writeDetected(out io.Writer, cfg *model.Config, found []gateway.Detected) {
 	fmt.Fprintln(out, "\ndefault routes this router already has:")
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "GATEWAY\tINTERFACE\tFAMILY\tMETRIC\tFROM\tCONFIGURED AS")
@@ -1277,10 +1280,20 @@ func printDetected(cmd *cobra.Command, cfg *model.Config) {
 			as = d.Disabled + ", disabled"
 		case gateway.Followable(cfg, d) && suggested[i] != nil:
 			as = "not configured (" + suggested[i].Name + " would cover it)"
-		default:
+		case d.Interface != "":
 			as = "not configured (no gateway on " + d.Interface + " can follow it)"
+		default:
+			as = "not configured"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\n", d.Address, d.Interface, d.Family, d.Metric, d.Protocol, as)
+		addr := d.Address
+		if addr == "" {
+			if d.Interface != "" {
+				addr = "dev " + d.Interface
+			} else {
+				addr = "-"
+			}
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\n", addr, d.Interface, d.Family, d.Metric, d.Protocol, as)
 	}
 	_ = w.Flush()
 }

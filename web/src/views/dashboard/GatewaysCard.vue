@@ -106,13 +106,15 @@ const stripOf = (g: GatewayStatus) => props.strips?.find((s) => s.name === g.nam
         </template>
         <tr
           v-for="d in unwatched"
-          :key="`${d.interface}-${d.address}-${d.family}`"
+          :key="`${d.interface}-${d.address}-${d.family}-${d.metric}-${d.protocol}`"
           data-unwatched
           class="text-ink-muted"
         >
           <td>
             <div class="font-mono font-medium">{{ d.interface }}</div>
-            <div class="font-mono text-code">{{ d.address }} · {{ d.protocol }}</div>
+            <div class="font-mono text-code">
+              {{ d.address ? `${d.address} · ${d.protocol}` : `${d.family} · ${d.protocol}` }}
+            </div>
           </td>
           <td><span class="badge">not watched</span></td>
           <td class="num">—</td>
