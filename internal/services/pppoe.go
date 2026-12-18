@@ -165,6 +165,10 @@ func renderPeer(in model.Interface, metric int) string {
 			b.WriteString("defaultroute\n")
 		}
 		b.WriteString("replacedefaultroute\n")
+	} else if p.IPv6 {
+		// Disable IPCP on an IPv6-only session. Leaving both IPCP and IPv6CP
+		// off makes pppd exit with "No network protocols running" in a loop.
+		b.WriteString("noip\n")
 	} else {
 		b.WriteString("noipdefault\n")
 	}
@@ -173,9 +177,11 @@ func renderPeer(in model.Interface, metric int) string {
 	} else {
 		b.WriteString("noipv6\n")
 	}
-	// Ostiole decides what this router resolves with, so the provider's
-	// servers are not written over /etc/resolv.conf.
-	b.WriteString("usepeerdns\n")
+	if in.IPv4.Mode == model.AddrPPP {
+		// Ostiole decides what this router resolves with, so the provider's
+		// servers are not written over /etc/resolv.conf.
+		b.WriteString("usepeerdns\n")
+	}
 	return b.String()
 }
 

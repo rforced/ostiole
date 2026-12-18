@@ -887,7 +887,7 @@ func TestPPPoEGatewayMetricUsesIPv4Gateway(t *testing.T) {
 		t.Errorf("addressed gateways dropped defaultroute:\n%s", peer)
 	}
 
-	// Without IPv4 on ppp0, gatewayMetric is zero and renderPeer emits noipdefault without defaultroute.
+	// Without IPv4 on ppp0, gatewayMetric is zero and renderPeer emits noip without defaultroute.
 	cfg.Gateways = []model.Gateway{
 		{Name: "dsl_v6_learned", Enabled: true, Interface: "ppp0", Priority: 1},
 	}
@@ -904,11 +904,37 @@ func TestPPPoEGatewayMetricUsesIPv4Gateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	peer = files[PeerFile("ppp0")]
-	if !strings.Contains(peer, "\nnoipdefault\n") {
-		t.Errorf("IPv6-only ppp0 did not emit noipdefault:\n%s", peer)
+	if !strings.Contains(peer, "\nnoip\n") {
+		t.Errorf("IPv6-only ppp0 did not emit noip:\n%s", peer)
+	}
+	if strings.Contains(peer, "noipdefault") {
+		t.Errorf("IPv6-only ppp0 emitted noipdefault instead of noip:\n%s", peer)
+	}
+	if strings.Contains(peer, "usepeerdns") {
+		t.Errorf("IPv6-only ppp0 emitted IPCP usepeerdns alongside noip:\n%s", peer)
 	}
 	if strings.Contains(peer, "defaultroute") {
 		t.Errorf("IPv6-only ppp0 emitted defaultroute:\n%s", peer)
+	}
+
+	// If neither IPv4 nor IPv6 is enabled on ppp0, renderPeer avoids emitting
+	// noip alongside noipv6 (which would make pppd tear down every session).
+	for i := range cfg.Interfaces {
+		if cfg.Interfaces[i].Name == "ppp0" {
+			cfg.Interfaces[i].IPv6.Mode = model.AddrNone
+			cfg.Interfaces[i].PPPoE.IPv6 = false
+		}
+	}
+	files, err = (&PPPoE{Dir: PPPoEDir}).Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer = files[PeerFile("ppp0")]
+	if strings.Contains(peer, "\nnoip\n") {
+		t.Errorf("unaddressed ppp0 emitted both noip and noipv6:\n%s", peer)
+	}
+	if !strings.Contains(peer, "\nnoipdefault\n") || !strings.Contains(peer, "\nnoipv6\n") {
+		t.Errorf("unaddressed ppp0 = \n%s\nwant noipdefault and noipv6", peer)
 	}
 }
 
