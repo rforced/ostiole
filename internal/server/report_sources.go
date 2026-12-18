@@ -146,9 +146,10 @@ func (a *api) reportUplinks(in *report.Input) {
 		return
 	}
 	events := a.gatewayHistory.Events
-	// The monitor notes each family of a gateway that crosses a limit in the
-	// same pass, a moment apart and each with its own stamp. One crossing is
-	// the events of different families within a few seconds of the newest.
+	// The monitor notes each family of a gateway that crosses a limit, or
+	// whose default route moves, in the same pass, a moment apart and each
+	// with its own stamp. One crossing is the events of different families
+	// within a few seconds of the newest.
 	type crossing struct {
 		at       time.Time
 		families map[string]bool
@@ -160,7 +161,8 @@ func (a *api) reportUplinks(in *report.Input) {
 			continue
 		}
 		switch {
-		case e.Kind == gateway.EventSlow || e.Kind == gateway.EventLossy:
+		case e.Kind == gateway.EventSlow || e.Kind == gateway.EventLossy ||
+			e.Kind == gateway.EventDemoted || e.Kind == gateway.EventRestored:
 			key := e.Gateway + "\x00" + kind
 			if c := crossed[key]; c != nil && c.at.Sub(e.Time).Abs() < reportCrossingSpan && !c.families[e.Family] {
 				c.families[e.Family] = true

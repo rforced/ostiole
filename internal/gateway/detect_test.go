@@ -32,9 +32,9 @@ func TestCoveredBy(t *testing.T) {
 		want, disabled string
 	}{
 		"a dynamic gateway covers whatever it learns": {
-			Detected{Address: "203.0.113.1", Interface: "eth0"}, "wan1", ""},
+			Detected{Address: "203.0.113.1", Interface: "eth0", Family: FamilyIPv4}, "wan1", ""},
 		"an address that matches": {
-			Detected{Address: "198.51.100.1", Interface: "eth1"}, "backup", ""},
+			Detected{Address: "198.51.100.1", Interface: "eth1", Family: FamilyIPv4}, "backup", ""},
 		"the same address on another interface is another gateway": {
 			Detected{Address: "198.51.100.1", Interface: "eth9"}, "", ""},
 		"an address the configured one does not claim": {
@@ -49,6 +49,38 @@ func TestCoveredBy(t *testing.T) {
 			t.Parallel()
 			if got, disabled := coveredBy(cfg, tc.in); got != tc.want || disabled != tc.disabled {
 				t.Errorf("coveredBy = %q, %q, want %q, %q", got, disabled, tc.want, tc.disabled)
+			}
+		})
+	}
+}
+
+// A gateway that learns its next hop claims a route only in a family its
+// interface learns one in: beside a static IPv4 address the IPv4 route is
+// the static gateway's, or none's. A tunnel claims none.
+func TestCoveredByTheFamiliesAGatewayLearns(t *testing.T) {
+	t.Parallel()
+	cfg := detectConfig(
+		model.Gateway{Name: "learned", Enabled: true, Interface: "eth0"},
+		model.Gateway{Name: "vpn", Enabled: true, Interface: "wg0"},
+	)
+	cfg.Interfaces = []model.Interface{
+		{Name: "eth0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "203.0.113.2/24"}, IPv6: model.IPv6{Mode: model.AddrSLAAC}},
+		{Name: "wg0", Enabled: true, WireGuard: &model.WireGuard{}, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "10.9.0.1/24"}, IPv6: model.IPv6{Mode: model.AddrNone}},
+	}
+	cases := map[string]struct {
+		in   Detected
+		want string
+	}{
+		"an advertised IPv6 route":           {Detected{Address: "fe80::1", Interface: "eth0", Family: FamilyIPv6}, "learned"},
+		"an IPv6 route with no family given": {Detected{Address: "fe80::1", Interface: "eth0"}, "learned"},
+		"a static IPv4 route":                {Detected{Address: "203.0.113.1", Interface: "eth0", Family: FamilyIPv4}, ""},
+		"a route on a tunnel":                {Detected{Address: "10.9.0.2", Interface: "wg0"}, ""},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if got, _ := coveredBy(cfg, tc.in); got != tc.want {
+				t.Errorf("coveredBy = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -161,7 +193,7 @@ func TestDetectReadsTheKernel(t *testing.T) {
 	}
 
 	// A route the monitor moved off a dead gateway says so.
-	if _, err := NewNetlinkRouter().Demote(Status{Name: "wan1", Interface: "wan0", Address: "203.0.113.1"}); err != nil {
+	if _, err := NewNetlinkRouter().Demote(Status{Name: "wan1", Interface: "wan0", Address: "203.0.113.1"}, FamilyIPv4); err != nil {
 		t.Fatal(err)
 	}
 	demoted, err := Detect(detectConfig())

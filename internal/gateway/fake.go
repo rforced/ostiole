@@ -77,14 +77,20 @@ func (f *FakeProbes) Resolve(g Status) (v4, v6 string) {
 		return g.Address, ""
 	}
 	h := f.read().Hops[g.Interface]
+	if g.skipV4 {
+		h.IPv4 = ""
+	}
+	if g.skipV6 {
+		h.IPv6 = ""
+	}
 	return h.IPv4, h.IPv6
 }
 
 // Demote implements Router and moves nothing.
-func (*FakeProbes) Demote(Status) (bool, error) { return false, nil }
+func (*FakeProbes) Demote(Status, string) (bool, error) { return false, nil }
 
 // Restore implements Router and moves nothing.
-func (*FakeProbes) Restore(Status) (bool, error) { return false, nil }
+func (*FakeProbes) Restore(Status, string) (bool, error) { return false, nil }
 
 // Forget implements Router.
 func (*FakeProbes) Forget(Status) error { return nil }

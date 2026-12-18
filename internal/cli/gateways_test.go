@@ -40,9 +40,9 @@ func (r cliFakeRouter) Resolve(g gateway.Status) (string, string) {
 	}
 	return r.v4[g.Name], r.v6[g.Name]
 }
-func (cliFakeRouter) Demote(gateway.Status) (bool, error)  { return false, nil }
-func (cliFakeRouter) Restore(gateway.Status) (bool, error) { return false, nil }
-func (cliFakeRouter) Forget(gateway.Status) error          { return nil }
+func (cliFakeRouter) Demote(gateway.Status, string) (bool, error)  { return false, nil }
+func (cliFakeRouter) Restore(gateway.Status, string) (bool, error) { return false, nil }
+func (cliFakeRouter) Forget(gateway.Status) error                  { return nil }
 func (cliFakeRouter) Carriers([]gateway.Status) ([]string, error) {
 	return nil, nil
 }

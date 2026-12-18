@@ -38,7 +38,7 @@ func (r *NetlinkRouter) Resolve(g Status) (v4, v6 string) {
 		}
 		return g.Address, ""
 	}
-	routes, err := r.defaultRoutes(g)
+	routes, err := r.defaultRoutes(g, "")
 	if err != nil {
 		return "", ""
 	}
@@ -53,25 +53,33 @@ func (r *NetlinkRouter) Resolve(g Status) (v4, v6 string) {
 	return v4, v6
 }
 
-// Demote moves every default route through a dead gateway below the rest.
-// It reports whether anything moved, so a route that came back at its own
-// metric since, networkd renewing a lease for one, is moved again.
-func (r *NetlinkRouter) Demote(g Status) (bool, error) {
-	// A gateway that learns its next hops and has none yet was never
-	// probed.
-	if g.learned && g.Address == "" && !slices.ContainsFunc(g.Families, func(f FamilyStatus) bool { return f.Address != "" }) {
+// Demote moves a dead gateway's default routes in one family below the
+// rest. It reports whether anything moved, so a route that came back at its
+// own metric since, networkd renewing a lease for one, is moved again.
+func (r *NetlinkRouter) Demote(g Status, family string) (bool, error) {
+	if neverProbedIn(g, family) {
 		return false, nil
 	}
-	routes, err := r.defaultRoutes(g)
+	routes, err := r.defaultRoutes(g, family)
 	if err != nil {
 		return false, err
 	}
 	return shift(routes, func(m int) bool { return m < DemoteMetric }, DemoteMetric, g.Name)
 }
 
-// Restore puts a gateway's demoted default routes back at their own metric.
-func (r *NetlinkRouter) Restore(g Status) (bool, error) {
-	routes, err := r.defaultRoutes(g)
+// neverProbedIn reports whether a gateway that learns its next hops has
+// never had one in family, so was never probed there and has no verdict to
+// move a route on. One that had keeps its leg after the hop goes, so a
+// renewed route is moved again.
+func neverProbedIn(g Status, family string) bool {
+	return g.learned && !g.explicitMonitor && (family == FamilyIPv6 || g.Address == "") &&
+		!slices.ContainsFunc(g.Families, func(f FamilyStatus) bool { return f.Family == family })
+}
+
+// Restore puts a gateway's demoted default routes in one family back at
+// their own metric.
+func (r *NetlinkRouter) Restore(g Status, family string) (bool, error) {
+	routes, err := r.defaultRoutes(g, family)
 	if err != nil {
 		return false, err
 	}
@@ -82,7 +90,7 @@ func (r *NetlinkRouter) Restore(g Status) (bool, error) {
 // except where one is the last default route its family has, which is put
 // back instead.
 func (r *NetlinkRouter) Forget(g Status) error {
-	routes, err := r.defaultRoutes(g)
+	routes, err := r.defaultRoutes(g, "")
 	if err != nil {
 		return err
 	}
@@ -164,23 +172,29 @@ func otherDefaults(route netlink.Route) (int, error) {
 	return n, nil
 }
 
-// defaultRoutes finds a gateway's default routes, demoted or not: those
-// through its address when it has one of its own. A gateway that learns
-// its next hop from the network has every IPv4 default route on its
-// interface, and the IPv6 ones carrying its metric, which is how networkd
-// marks the routes it learned for that gateway.
-func (r *NetlinkRouter) defaultRoutes(g Status) ([]netlink.Route, error) {
+// defaultRoutes finds a gateway's default routes in a family, or in both
+// when family is empty, demoted or not: those through its address when it
+// has one of its own. A gateway that learns its next hop from the network
+// has every IPv4 default route on its interface, and the IPv6 ones carrying
+// its metric, which is how networkd marks the routes it learned for that
+// gateway. A family the gateway is skipped in has none of its routes: on a
+// link with a static IPv4 gateway beside a learning one, the IPv4 routes
+// are the static gateway's.
+func (r *NetlinkRouter) defaultRoutes(g Status, family string) ([]netlink.Route, error) {
+	want := net.ParseIP(g.Address)
+	var families []int
+	if (family == "" || family == FamilyIPv4) && !g.skipV4 && (g.learned || want == nil || want.To4() != nil) {
+		families = append(families, unix.AF_INET)
+	}
+	if (family == "" || family == FamilyIPv6) && !g.skipV6 && (g.learned || (want != nil && want.To4() == nil)) {
+		families = append(families, unix.AF_INET6)
+	}
+	if len(families) == 0 {
+		return nil, nil
+	}
 	link, err := netlink.LinkByName(g.Interface)
 	if err != nil {
 		return nil, fmt.Errorf("interface %s: %w", g.Interface, err)
-	}
-	want := net.ParseIP(g.Address)
-	families := []int{unix.AF_INET}
-	switch {
-	case g.learned:
-		families = append(families, unix.AF_INET6)
-	case want != nil && want.To4() == nil:
-		families = []int{unix.AF_INET6}
 	}
 	var out []netlink.Route
 	for _, family := range families {
@@ -216,6 +230,10 @@ func (r *NetlinkRouter) defaultRoutes(g Status) ([]netlink.Route, error) {
 func (r *NetlinkRouter) Carriers(gs []Status) ([]string, error) {
 	var out []string
 	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+		name := FamilyIPv4
+		if family == unix.AF_INET6 {
+			name = FamilyIPv6
+		}
 		routes, err := netlink.Routes(family, netlink.RouteFilter{})
 		if err != nil {
 			return nil, err
@@ -230,7 +248,7 @@ func (r *NetlinkRouter) Carriers(gs []Status) ([]string, error) {
 			continue
 		}
 		for _, g := range gs {
-			if own, err := r.defaultRoutes(g); err == nil && holds(own, *best) {
+			if own, err := r.defaultRoutes(g, name); err == nil && holds(own, *best) {
 				if !slices.Contains(out, g.Name) {
 					out = append(out, g.Name)
 				}
@@ -255,10 +273,10 @@ type ReadOnlyRouter struct{ Router *NetlinkRouter }
 func (r ReadOnlyRouter) Resolve(g Status) (v4, v6 string) { return r.Router.Resolve(g) }
 
 // Demote implements Router and does nothing.
-func (ReadOnlyRouter) Demote(Status) (bool, error) { return false, nil }
+func (ReadOnlyRouter) Demote(Status, string) (bool, error) { return false, nil }
 
 // Restore implements Router and does nothing.
-func (ReadOnlyRouter) Restore(Status) (bool, error) { return false, nil }
+func (ReadOnlyRouter) Restore(Status, string) (bool, error) { return false, nil }
 
 // Forget implements Router and does nothing.
 func (ReadOnlyRouter) Forget(Status) error { return nil }

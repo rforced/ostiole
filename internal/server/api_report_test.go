@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/netip"
 	"os"
@@ -495,6 +496,29 @@ func TestReportUplinks(t *testing.T) {
 	}
 	if !in.Uplinks.Since.Equal(began) && !in.Uplinks.Since.After(began) {
 		t.Errorf("since %v, want the start of the daemon's memory %v", in.Uplinks.Since, began)
+	}
+}
+
+// A default route moved in both families in one pass is one move, and an
+// event stored before routes moved per family still counts.
+func TestReportUplinksCountsADualStackMoveOnce(t *testing.T) {
+	t.Parallel()
+	hist := gateway.NewHistory()
+	at := time.Now().Add(-time.Minute)
+	hist.Note(gateway.Event{Gateway: "old", Kind: gateway.EventDemoted})
+	hist.Note(gateway.Event{Stamp: logring.Stamp{Time: at}, Gateway: "wan", Kind: gateway.EventDemoted, Family: gateway.FamilyIPv4})
+	hist.Note(gateway.Event{Stamp: logring.Stamp{Time: at.Add(time.Millisecond)}, Gateway: "wan", Kind: gateway.EventDemoted, Family: gateway.FamilyIPv6})
+	hist.Note(gateway.Event{Stamp: logring.Stamp{Time: at.Add(time.Second)}, Gateway: "wan", Kind: gateway.EventRestored, Family: gateway.FamilyIPv6})
+	a := &api{gatewayHistory: hist, began: at.Add(-time.Hour), gateways: fixedGateways{{Name: "wan", Online: true}}}
+	var in report.Input
+	a.reportUplinks(&in)
+	kinds := map[string]int{}
+	for _, e := range in.Uplinks.Events {
+		kinds[e.Gateway+" "+e.Kind]++
+	}
+	want := map[string]int{"old " + report.EvDemoted: 1, "wan " + report.EvDemoted: 1, "wan " + report.EvRestored: 1}
+	if !maps.Equal(kinds, want) {
+		t.Errorf("events = %v, want %v", kinds, want)
 	}
 }
 

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"fmt"
 	"sort"
 
@@ -83,15 +84,23 @@ func Detect(cfg *model.Config) ([]Detected, error) {
 
 // coveredBy finds the enabled gateway that owns a detected route: one on
 // the same interface, with either the same address or none of its own
-// (which means "whatever the network gives us"); failing that, a disabled
-// one that would.
+// (which means "whatever the network gives us" in each family it learns a
+// route in); failing that, a disabled one that would.
 func coveredBy(cfg *model.Config, d Detected) (enabled, disabled string) {
 	if cfg == nil {
 		return "", ""
 	}
+	family := cmp.Or(d.Family, familyOf(d.Address))
 	for _, g := range cfg.Gateways {
+		g.Address = model.FormatIP(g.Address)
 		if g.Interface != d.Interface || (g.Address != "" && g.Address != d.Address) {
 			continue
+		}
+		if g.Address == "" {
+			v4, v6 := cfg.DefaultRouteFamilies(g)
+			if learns := family == FamilyIPv4 && v4 || family == FamilyIPv6 && v6; !learns {
+				continue
+			}
 		}
 		if g.Enabled {
 			return g.Name, ""

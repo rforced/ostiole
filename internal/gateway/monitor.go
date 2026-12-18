@@ -55,10 +55,11 @@ type Prober interface {
 // are asked every tick and report whether anything moved, so a route put
 // back by something else, or a move that failed, is dealt with next time.
 type Router interface {
-	// Demote moves the default routes through a gateway below the rest.
-	Demote(g Status) (bool, error)
-	// Restore puts them back at their configured metric.
-	Restore(g Status) (bool, error)
+	// Demote moves a gateway's default routes in family below the rest.
+	Demote(g Status, family string) (bool, error)
+	// Restore puts its demoted default routes in family back at their
+	// configured metric.
+	Restore(g Status, family string) (bool, error)
 	// Forget clears up after a gateway nothing watches any more.
 	Forget(g Status) error
 	// Resolve finds a gateway's next hop in each family, empty where it
@@ -121,6 +122,12 @@ type Status struct {
 	// learned is set when the gateway takes its next hop from the network,
 	// so the router looks for its routes by metric as well as by address.
 	learned bool
+	// explicitMonitor is set when the gateway is probed at a monitor of its
+	// own, which judges it in every family it serves, a next hop or not.
+	explicitMonitor bool
+	// skipV4 and skipV6 are the families the router leaves alone: ones the
+	// gateway carries no default route in.
+	skipV4, skipV6 bool
 }
 
 // FamilyStatus is a gateway as the probes of one family find it.
@@ -224,15 +231,34 @@ type state struct {
 	// off are the families a learning gateway's interface has switched
 	// off, which it is not probed in.
 	off []string
+	// v4 and v6 are the families the gateway carries the default route in.
+	v4, v6 bool
+	// hop is the next hop the router found in each family at the last probe.
+	hop [2]string
 	// demoted is the monitor's decision to keep the gateway's default route
-	// below the others. seeded says the first judged tick has set it: an
-	// unknown gateway has no decision yet.
-	demoted, seeded bool
+	// in a family below the others. seeded says the first judged tick has
+	// set it: an unknown gateway has no decision yet.
+	demoted, seeded [2]bool
 }
 
-// offFamilies are the families a learning gateway's interface has switched
-// off. A family whose next hop went is probed on, so a lost lease reads as
-// an outage; one switched off is not lost.
+// families are the address families in the order state's arrays keep them.
+var families = [2]string{FamilyIPv4, FamilyIPv6}
+
+// serves reports whether the gateway carries the default route in family.
+func (st *state) serves(family string) bool {
+	switch family {
+	case FamilyIPv4:
+		return st.v4
+	case FamilyIPv6:
+		return st.v6
+	}
+	return false
+}
+
+// offFamilies are the families a learning gateway does not learn a default
+// route in, which it is not probed in. A family whose next hop went is
+// probed on, so a lost lease reads as an outage; one switched off is not
+// lost, and one with a static address is another gateway's.
 func offFamilies(cfg *model.Config, g model.Gateway, tunnel bool) []string {
 	if tunnel || g.Address != "" || g.Monitor != "" {
 		return nil
@@ -241,11 +267,12 @@ func offFamilies(cfg *model.Config, g model.Gateway, tunnel bool) []string {
 	if !ok || in.Tailscale != nil {
 		return nil
 	}
+	v4, v6 := cfg.DefaultRouteFamilies(g)
 	var off []string
-	if in.IPv4.Mode == model.AddrNone {
+	if !v4 {
 		off = append(off, FamilyIPv4)
 	}
-	if in.IPv6.Mode == model.AddrNone {
+	if !v6 {
 		off = append(off, FamilyIPv6)
 	}
 	return off
@@ -374,15 +401,37 @@ func (m *Monitor) isNeighbourAlive(iface, addr string) bool {
 	return neighbourAlive(iface, addr)
 }
 
-// nonTunnelCountLocked counts watched non-tunnel gateways. The caller holds m.mu.
-func (m *Monitor) nonTunnelCountLocked() int {
+// familyCountLocked counts the watched gateways that carry the default
+// route in family. The caller holds m.mu.
+func (m *Monitor) familyCountLocked(family string) int {
 	n := 0
 	for _, s := range m.states {
-		if !s.tunnel {
+		if !s.tunnel && s.serves(family) {
 			n++
 		}
 	}
 	return n
+}
+
+// isSoleInFamilyLocked reports whether st is the only gateway carrying the
+// default route in family, or in each family it carries one in when family
+// is empty. The caller holds m.mu.
+func (m *Monitor) isSoleInFamilyLocked(st *state, family string) bool {
+	if st.tunnel {
+		return false
+	}
+	if family != "" {
+		return st.serves(family) && m.familyCountLocked(family) == 1
+	}
+	return (st.v4 || st.v6) &&
+		(!st.v4 || m.familyCountLocked(FamilyIPv4) == 1) &&
+		(!st.v6 || m.familyCountLocked(FamilyIPv6) == 1)
+}
+
+// isSoleUnmonitoredLocked reports whether st is probed at its own next hops
+// and nothing could take over from it in any family. The caller holds m.mu.
+func (m *Monitor) isSoleUnmonitoredLocked(st *state) bool {
+	return !st.tunnel && st.gw.Monitor == "" && m.isSoleInFamilyLocked(st, "")
 }
 
 func isProbeTimeout(err error) bool {
@@ -442,18 +491,41 @@ func (m *Monitor) Configure(cfg *model.Config) {
 		g.Address = model.FormatIP(g.Address)
 		g.Monitor = model.FormatIP(g.Monitor)
 		tunnel := cfg.TunnelGateway(g)
+		v4, v6 := cfg.DefaultRouteFamilies(g)
 		st, ok := m.states[g.Name]
 		if ok && st.gw.Monitor != g.Monitor {
 			changed = append(changed, Event{Gateway: g.Name, Kind: EventMonitor, Monitor: g.Monitor, Was: st.gw.Monitor})
+		}
+		// A family the gateway stops carrying the default route in may keep
+		// a demoted route that nothing watches from now on. The loop below
+		// clears up after a gateway that moved, so this is for one that
+		// stayed: its routes are found as they were, at its old metric.
+		if ok && !st.tunnel && st.gw.Interface == g.Interface && st.gw.Address == g.Address {
+			drop4, drop6 := st.v4 && (tunnel || !v4), st.v6 && (tunnel || !v6)
+			if drop4 || drop6 {
+				drop := m.status(st, true)
+				drop.skipV4, drop.skipV6 = !drop4, !drop6
+				m.dropped = append(m.dropped, drop)
+			}
 		}
 		if !ok || st.gw.Interface != g.Interface || st.gw.Address != g.Address || st.gw.ExitNode != g.ExitNode ||
 			st.gw.Monitor != g.Monitor || st.tunnel != tunnel {
 			st = &state{gw: g, tunnel: tunnel, unknown: true, since: m.now()}
 		} else {
-			if st.gw.ProbeEverySeconds != g.ProbeEverySeconds {
+			if st.gw.ProbeEverySeconds != g.ProbeEverySeconds || st.v4 != v4 || st.v6 != v6 {
 				st.next = time.Time{}
 			}
 			st.gw = g
+		}
+		st.v4, st.v6 = v4, v6
+		for i, serves := range [2]bool{v4, v6} {
+			if serves || st.tunnel {
+				continue
+			}
+			st.demoted[i], st.seeded[i], st.hop[i] = false, false, ""
+			if i == 0 && g.Address == "" {
+				st.address = ""
+			}
 		}
 		st.switchOff(offFamilies(cfg, g, tunnel))
 		next[g.Name] = st
@@ -544,9 +616,14 @@ func (m *Monitor) tick(ctx context.Context, all bool) {
 	m.mu.Lock()
 	states := make([]*state, 0, len(m.order))
 	var due []*state
+	var exitGW *model.Gateway
 	for _, name := range m.order {
 		st := m.states[name]
 		states = append(states, st)
+		if exitGW == nil && st.gw.ExitNode != "" {
+			gw := st.gw
+			exitGW = &gw
+		}
 		if all || st.next.IsZero() || !now.Before(st.next) {
 			due = append(due, st)
 			st.next = nextProbe(st.next, now, m.interval(st.gw))
@@ -565,14 +642,6 @@ func (m *Monitor) tick(ctx context.Context, all bool) {
 		timeout = DefaultTimeout
 	}
 
-	var exitGW *model.Gateway
-	for _, st := range states {
-		if st.gw.ExitNode != "" {
-			gw := st.gw
-			exitGW = &gw
-			break
-		}
-	}
 	var exitIP string
 	if resync {
 		exitIP = m.syncExitNode(ctx, exitGW)
@@ -711,13 +780,13 @@ func (m *Monitor) addressless(states []*state) []model.Gateway {
 	var gws []model.Gateway
 	m.mu.Lock()
 	for _, st := range states {
-		if !st.tunnel && st.gw.Address == "" {
+		if !st.tunnel && st.gw.Address == "" && st.v4 {
 			gws = append(gws, st.gw)
 		}
 	}
 	m.mu.Unlock()
 	return slices.DeleteFunc(gws, func(gw model.Gateway) bool {
-		v4, _ := m.Router.Resolve(Status{Name: gw.Name, Interface: gw.Interface, Metric: gw.GatewayMetric(), learned: true})
+		v4, _ := m.Router.Resolve(Status{Name: gw.Name, Interface: gw.Interface, Metric: gw.GatewayMetric(), learned: true, skipV6: true})
 		return v4 != ""
 	})
 }
@@ -747,14 +816,15 @@ func familyOf(address string) string {
 	return FamilyIPv4
 }
 
-// targets are what a gateway is probed at this tick, and the next hop
-// policy routing takes. A tunnel's probe goes to the monitor beyond it; a
-// gateway with an address or a monitor is probed there alone; one that
-// learns its next hops is probed at each, and keeps probing a family
-// whose next hop went unless its interface switched the family off.
-func (m *Monitor) targets(st *state, exitIP string) (model.Gateway, []target, string) {
+// targets are what a gateway is probed at this tick, the next hop policy
+// routing takes, and the next hop in each family the gateway serves. A
+// tunnel's probe goes to the monitor beyond it; a gateway with an address
+// or a monitor is probed there alone; one that learns its next hops is
+// probed at each, and keeps probing a family whose next hop went unless
+// its interface switched the family off.
+func (m *Monitor) targets(st *state, exitIP string) (model.Gateway, []target, string, [2]string) {
 	m.mu.Lock()
-	gw, tunnel, off := st.gw, st.tunnel, st.off
+	gw, tunnel, off, serves4, serves6 := st.gw, st.tunnel, st.off, st.v4, st.v6
 	var have []string
 	for _, l := range st.legs {
 		have = append(have, l.family)
@@ -762,22 +832,30 @@ func (m *Monitor) targets(st *state, exitIP string) (model.Gateway, []target, st
 	m.mu.Unlock()
 	if tunnel {
 		if gw.ExitNode != "" {
-			return gw, []target{{family: FamilyIPv4, hop: exitIP, addr: cmp.Or(gw.Monitor, exitIP)}}, exitIP
+			return gw, []target{{family: FamilyIPv4, hop: exitIP, addr: cmp.Or(gw.Monitor, exitIP)}}, exitIP, [2]string{}
 		}
-		return gw, []target{{family: familyOf(gw.Monitor), addr: gw.Monitor}}, ""
+		return gw, []target{{family: familyOf(gw.Monitor), addr: gw.Monitor}}, "", [2]string{}
 	}
 	v4, v6 := m.Router.Resolve(Status{
 		Name: gw.Name, Interface: gw.Interface, Address: gw.Address, Metric: gw.GatewayMetric(), learned: gw.Address == "",
+		skipV4: !serves4, skipV6: !serves6,
 	})
+	if !serves4 {
+		v4 = ""
+	}
+	if !serves6 {
+		v6 = ""
+	}
+	hops := [2]string{v4, v6}
 	switch {
 	case gw.Address != "":
-		return gw, []target{{family: familyOf(gw.Address), hop: gw.Address, addr: cmp.Or(gw.Monitor, gw.Address)}}, gw.Address
+		return gw, []target{{family: familyOf(gw.Address), hop: gw.Address, addr: cmp.Or(gw.Monitor, gw.Address)}}, gw.Address, hops
 	case gw.Monitor != "":
 		family, hop := familyOf(gw.Monitor), v4
 		if family == FamilyIPv6 {
 			hop = v6
 		}
-		return gw, []target{{family: family, hop: hop, addr: gw.Monitor}}, v4
+		return gw, []target{{family: family, hop: hop, addr: gw.Monitor}}, v4, hops
 	}
 	var out []target
 	if (v4 != "" || slices.Contains(have, FamilyIPv4)) && !slices.Contains(off, FamilyIPv4) {
@@ -789,7 +867,7 @@ func (m *Monitor) targets(st *state, exitIP string) (model.Gateway, []target, st
 	if len(out) == 0 {
 		out = []target{{}}
 	}
-	return gw, out, v4
+	return gw, out, v4, hops
 }
 
 type result struct {
@@ -817,7 +895,7 @@ func (m *Monitor) missing(st *state, family string) error {
 }
 
 func (m *Monitor) probe(ctx context.Context, st *state, timeout time.Duration, exitIP string) {
-	gw, targets, hop := m.targets(st, exitIP)
+	gw, targets, hop, hops := m.targets(st, exitIP)
 	results := make([]result, 0, len(targets))
 	for _, t := range targets {
 		var rtt time.Duration
@@ -839,12 +917,27 @@ func (m *Monitor) probe(ctx context.Context, st *state, timeout time.Duration, e
 
 	now := m.now()
 	m.mu.Lock()
-	st.address = hop
+	// Configure may have dropped a family while the probes were out.
+	if !st.tunnel {
+		if !st.v4 {
+			hops[0] = ""
+			if st.gw.Address == "" {
+				hop = ""
+			}
+		}
+		if !st.v6 {
+			hops[1] = ""
+		}
+	}
+	st.address, st.hop = hop, hops
 	if targets[0].family != "" {
 		st.legs = slices.DeleteFunc(st.legs, func(l *leg) bool { return l.family == "" })
 	}
 	var changes []legChange
 	for _, r := range results {
+		if r.family != "" && slices.Contains(st.off, r.family) {
+			continue
+		}
 		l := st.leg(r.family)
 		if l == nil {
 			l = &leg{family: r.family, unknown: true, since: now}
@@ -877,22 +970,29 @@ func (m *Monitor) probe(ctx context.Context, st *state, timeout time.Duration, e
 			break
 		}
 	}
-	soleUnmonitored := !st.tunnel && gw.Monitor == "" && m.nonTunnelCountLocked() == 1
+	// A gateway that nothing could take over from is quiet about a next hop
+	// that never answered its probes while its neighbour entry is live: the
+	// hop drops ICMP. One sole in a family is quiet about that family.
+	unmonitored := !st.tunnel && gw.Monitor == ""
+	soleGateway := unmonitored && m.isSoleUnmonitoredLocked(st)
+	gatewayNever := soleGateway && verdict == StateNever
 	type neverLeg struct {
 		family   string
 		hop      string
 		timedOut bool
 	}
-	needCheck := soleUnmonitored && (verdict == StateNever || slices.ContainsFunc(changes, func(c legChange) bool { return c.now == StateNever }))
 	var neverLegs []neverLeg
-	if needCheck {
-		for _, l := range st.legs {
-			if l.state() == StateNever {
-				neverLegs = append(neverLegs, neverLeg{family: l.family, hop: l.hop, timedOut: l.timedOut})
-			}
+	for _, l := range st.legs {
+		if l.state() != StateNever {
+			continue
+		}
+		turned := unmonitored && m.isSoleInFamilyLocked(st, l.family) &&
+			slices.ContainsFunc(changes, func(c legChange) bool { return c.family == l.family && c.now == StateNever })
+		if gatewayNever || turned {
+			neverLegs = append(neverLegs, neverLeg{family: l.family, hop: l.hop, timedOut: l.timedOut})
 		}
 	}
-	if !soleUnmonitored || verdict != StateNever {
+	if !gatewayNever {
 		st.quiet = false
 	}
 	legs := len(st.legs)
@@ -901,7 +1001,7 @@ func (m *Monitor) probe(ctx context.Context, st *state, timeout time.Duration, e
 
 	quiet := false
 	var quietFamily map[string]bool
-	if needCheck && len(neverLegs) > 0 {
+	if len(neverLegs) > 0 {
 		aliveCache := make(map[string]bool, len(neverLegs))
 		quietFamily = make(map[string]bool, len(neverLegs))
 		for _, nl := range neverLegs {
@@ -917,7 +1017,7 @@ func (m *Monitor) probe(ctx context.Context, st *state, timeout time.Duration, e
 				quietFamily[nl.family] = true
 			}
 		}
-		if verdict == StateNever {
+		if gatewayNever {
 			quiet = len(quietFamily) == len(neverLegs)
 			m.mu.Lock()
 			st.quiet = quiet
@@ -931,7 +1031,7 @@ func (m *Monitor) probe(ctx context.Context, st *state, timeout time.Duration, e
 	case verdict == prev:
 		if verdict == StateNever && prevQuiet && !quiet {
 			msg := "gateway next hop stopped answering"
-			if !soleUnmonitored {
+			if !soleGateway {
 				msg = "gateway has not answered"
 			}
 			m.Log.Warn(msg, "gateway", gw.Name, "monitor", monitor, "err", lastError)
@@ -1100,77 +1200,111 @@ func (st *state) cross(out []judged, overs *map[string]Over, mn Minute, family s
 	return out
 }
 
-// applyRoutes demotes dead gateways and restores the rest. A demoted route
-// stays in the table below every other, so a router is never left with no
-// default route at all, but moving the only one achieves nothing either.
+// applyRoutes demotes dead gateways and restores the rest, a family at a
+// time: a default route only moves to another gateway of its family. A
+// demoted route stays in the table below every other, so a router is never
+// left with no default route at all, but moving the only one achieves
+// nothing either.
 //
-// That guard is also what keeps failover off a router with one gateway:
-// demoting needs some other gateway to be online or unknown, and the one
-// being demoted is neither, so two have to be watched before anything
-// moves. Restoring is not held back the same way, so a gateway demoted
-// while it had a partner gets its route back when that partner is disabled
-// or removed. Both ends are held by tests, which is the only thing keeping
-// the single-gateway rule true if this guard is ever reworked.
+// That guard is also what keeps failover off a router with one gateway in a
+// family: demoting needs some other gateway of the family to be online or
+// unknown, and the one being demoted is neither, so two have to be watched
+// before anything moves. Restoring is not held back the same way, so a
+// gateway demoted while it had a partner gets its route back when that
+// partner is disabled or removed. Both ends are held by tests, which is the
+// only thing keeping the single-gateway rule true if this guard is ever
+// reworked.
 func (m *Monitor) applyRoutes(states []*state) {
 	if m.Router == nil {
 		return
 	}
-	// A tunnel gateway has no default route to move, and counting it as a
-	// line that works would demote the only WAN of a router with one.
-	states = slices.DeleteFunc(slices.Clone(states), func(st *state) bool { return st.tunnel })
-	anyOnline := false
-	for _, st := range states {
-		if st.online || st.unknown {
-			anyOnline = true
-		}
+	type judged struct {
+		st              *state
+		g               Status
+		serves          [2]bool
+		demoted, seeded [2]bool
+		// partner is a gateway another could hand the family to: online or
+		// not judged yet there. dead and recovered are its own verdict there.
+		partner, dead, recovered [2]bool
 	}
+	m.mu.Lock()
+	all := make([]judged, 0, len(states))
+	var anyUp [2]bool
 	for _, st := range states {
-		m.mu.Lock()
-		st2 := *st
-		g := m.status(st, true)
-		m.mu.Unlock()
-		want := !st2.online && !st2.unknown && anyOnline
-		switch {
-		case want:
-			moved, err := m.Router.Demote(g)
-			if err != nil {
-				m.Log.Warn("could not move the default route off a dead gateway", "gateway", g.Name, "err", err)
-				break
+		// A tunnel gateway has no default route to move, and counting it as
+		// a line that works would demote the only WAN of a router with one.
+		if st.tunnel {
+			continue
+		}
+		j := judged{st: st, g: m.status(st, true), demoted: st.demoted, seeded: st.seeded}
+		for i, family := range families {
+			if !st.serves(family) {
+				continue
 			}
-			if moved {
-				m.Log.Info("default route moved off a dead gateway", "gateway", g.Name)
+			j.serves[i] = true
+			switch l := st.leg(family); {
+			case l != nil:
+				j.partner[i], j.dead[i], j.recovered[i] = l.online || l.unknown, !l.online && !l.unknown, l.online
+			case st.gw.Monitor != "":
+				// A monitor of its own judges the gateway in a family it is
+				// not probed in, but only where the gateway has a route: one
+				// with no IPv6 route is no IPv6 partner, and has none to move.
+				j.partner[i] = (st.online || st.unknown) && st.hop[i] != ""
+				j.dead[i] = !st.online && !st.unknown && (st.hop[i] != "" || st.demoted[i])
+				j.recovered[i] = st.online
+			}
+			anyUp[i] = anyUp[i] || j.partner[i]
+		}
+		all = append(all, j)
+	}
+	m.mu.Unlock()
+	for _, j := range all {
+		for i, family := range families {
+			if !j.serves[i] {
+				continue
 			}
 			switch {
-			case !st2.seeded:
-				// The kernel keeps its routes across a restart: a route
-				// that was already set aside is not news, one that moves
-				// now is.
-				m.setDemoted(st, true)
-				if moved {
-					m.note(Event{Gateway: g.Name, Kind: EventDemoted})
+			case j.dead[i] && anyUp[i]:
+				moved, err := m.Router.Demote(j.g, family)
+				if err != nil {
+					m.Log.Warn("could not move the default route off a dead gateway", "gateway", j.g.Name, "family", family, "err", err)
+					break
 				}
-			case !st2.demoted:
-				m.setDemoted(st, true)
-				m.note(Event{Gateway: g.Name, Kind: EventDemoted})
-			}
-		case st2.online || !anyOnline:
-			moved, err := m.Router.Restore(g)
-			if err != nil {
-				m.Log.Warn("could not restore a gateway route", "gateway", g.Name, "err", err)
-				break
-			}
-			if moved {
-				m.Log.Info("gateway route restored", "gateway", g.Name)
-			}
-			switch {
-			case !st2.seeded:
-				m.setDemoted(st, false)
-			case st2.demoted:
-				m.setDemoted(st, false)
-				// With no gateway online a dead line gets its routes back
-				// and nothing has recovered.
-				if st2.online {
-					m.note(Event{Gateway: g.Name, Kind: EventRestored})
+				if moved {
+					m.Log.Info("default route moved off a dead gateway", "gateway", j.g.Name, "family", family)
+				}
+				switch {
+				case !j.seeded[i]:
+					// The kernel keeps its routes across a restart: a route
+					// that was already set aside is not news, one that moves
+					// now is.
+					m.setDemoted(j.st, family, true)
+					if moved {
+						m.note(Event{Gateway: j.g.Name, Family: family, Kind: EventDemoted})
+					}
+				case !j.demoted[i]:
+					m.setDemoted(j.st, family, true)
+					m.note(Event{Gateway: j.g.Name, Family: family, Kind: EventDemoted})
+				}
+			case j.recovered[i] || !anyUp[i]:
+				moved, err := m.Router.Restore(j.g, family)
+				if err != nil {
+					m.Log.Warn("could not restore a gateway route", "gateway", j.g.Name, "family", family, "err", err)
+					break
+				}
+				if moved {
+					m.Log.Info("gateway route restored", "gateway", j.g.Name, "family", family)
+				}
+				switch {
+				case !j.seeded[i]:
+					m.setDemoted(j.st, family, false)
+				case j.demoted[i]:
+					m.setDemoted(j.st, family, false)
+					// With no gateway online a dead line gets its routes back
+					// and nothing has recovered.
+					if j.recovered[i] {
+						m.note(Event{Gateway: j.g.Name, Family: family, Kind: EventRestored})
+					}
 				}
 			}
 		}
@@ -1178,14 +1312,19 @@ func (m *Monitor) applyRoutes(states []*state) {
 }
 
 // setDemoted records what the monitor decided about a gateway's default
-// route, kept below the others or not, and that the first judgment has set
-// it. It is written only once Demote or Restore has returned without an
-// error, and follows the decision, not the kernel: routing still follows the
-// kernel on every tick.
-func (m *Monitor) setDemoted(st *state, on bool) {
+// route in a family, kept below the others or not, and that the first
+// judgment has set it. It is written only once Demote or Restore has
+// returned without an error, and follows the decision, not the kernel:
+// routing still follows the kernel on every tick. A family Configure
+// dropped meanwhile is left as it cleared it.
+func (m *Monitor) setDemoted(st *state, family string, on bool) {
 	m.mu.Lock()
-	st.demoted, st.seeded = on, true
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if !st.serves(family) {
+		return
+	}
+	i := familyIndex(family)
+	st.demoted[i], st.seeded[i] = on, true
 }
 
 // findCarriers asks the kernel which gateways carry the default routes,
@@ -1247,22 +1386,25 @@ func (m *Monitor) Statuses() []Status {
 // is true.
 func (m *Monitor) status(st *state, _ bool) Status {
 	s := Status{
-		Name:          st.gw.Name,
-		Interface:     st.gw.Interface,
-		Address:       st.address,
-		ExitNode:      st.gw.ExitNode,
-		Monitor:       st.gw.Monitor,
-		Priority:      st.gw.Priority,
-		Metric:        st.gw.GatewayMetric(),
-		Online:        st.online,
-		Unknown:       st.unknown,
-		NeverAnswered: st.never,
-		QuietNever:    st.never && st.quiet && m.nonTunnelCountLocked() == 1,
-		Since:         st.since,
-		LastError:     st.lastError,
-		Tunnel:        st.tunnel,
-		Span:          int64(judgedMinutes(m.interval(st.gw))) * 60,
-		learned:       st.gw.Address == "",
+		Name:            st.gw.Name,
+		Interface:       st.gw.Interface,
+		Address:         st.address,
+		ExitNode:        st.gw.ExitNode,
+		Monitor:         st.gw.Monitor,
+		Priority:        st.gw.Priority,
+		Metric:          st.gw.GatewayMetric(),
+		Online:          st.online,
+		Unknown:         st.unknown,
+		NeverAnswered:   st.never,
+		QuietNever:      st.never && st.quiet && m.isSoleUnmonitoredLocked(st),
+		Since:           st.since,
+		LastError:       st.lastError,
+		Tunnel:          st.tunnel,
+		Span:            int64(judgedMinutes(m.interval(st.gw))) * 60,
+		learned:         st.gw.Address == "",
+		explicitMonitor: st.gw.Monitor != "",
+		skipV4:          !st.v4,
+		skipV6:          !st.v6,
 	}
 	if s.Address == "" {
 		s.Address = st.gw.Address

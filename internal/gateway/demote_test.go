@@ -30,7 +30,8 @@ func twoGateways(t *testing.T, router *fakeRouter, primary model.Gateway) (*Moni
 func (m *Monitor) isDemoted(name string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.states[name].demoted
+	d := m.states[name].demoted
+	return d[0] || d[1]
 }
 
 // The event follows the monitor's decision: once when a gateway goes down
@@ -47,7 +48,7 @@ func TestAFailoverIsNotedOnceEachWay(t *testing.T) {
 
 	p.setFail(primaryAddr, true)
 	tick(m, FailAfter+5)
-	if got, want := kinds(m.History), []string{EventDown, EventDemoted}; !slices.Equal(got, want) {
+	if got, want := kinds(m.History), []string{EventDown, EventDemoted + " " + FamilyIPv4}; !slices.Equal(got, want) {
 		t.Fatalf("events = %v, want %v", got, want)
 	}
 	if e := m.History.Events.Recent(1)[0]; e.Gateway != "primary" {
@@ -56,7 +57,7 @@ func TestAFailoverIsNotedOnceEachWay(t *testing.T) {
 
 	p.setFail(primaryAddr, false)
 	tick(m, RiseAfter+5)
-	if got, want := kinds(m.History), []string{EventDown, EventDemoted, EventUp, EventRestored}; !slices.Equal(got, want) {
+	if got, want := kinds(m.History), []string{EventDown, EventDemoted + " " + FamilyIPv4, EventUp, EventRestored + " " + FamilyIPv4}; !slices.Equal(got, want) {
 		t.Errorf("events = %v, want %v", got, want)
 	}
 }
@@ -104,7 +105,7 @@ func TestARestoreWithNoGatewayOnlineIsNotARecovery(t *testing.T) {
 	if m.isDemoted("primary") || m.isDemoted("backup") {
 		t.Error("a flag outlived the last online gateway")
 	}
-	if got, want := kinds(m.History), []string{EventDown, EventDemoted, EventDown}; !slices.Equal(got, want) {
+	if got, want := kinds(m.History), []string{EventDown, EventDemoted + " " + FamilyIPv4, EventDown}; !slices.Equal(got, want) {
 		t.Errorf("events = %v, want %v and no restored", got, want)
 	}
 
@@ -112,7 +113,7 @@ func TestARestoreWithNoGatewayOnlineIsNotARecovery(t *testing.T) {
 	// route is set aside once more, and that is news.
 	p.setFail(backupAddr, false)
 	tick(m, RiseAfter+1)
-	want := []string{EventDown, EventDemoted, EventDown, EventUp, EventDemoted}
+	want := []string{EventDown, EventDemoted + " " + FamilyIPv4, EventDown, EventUp, EventDemoted + " " + FamilyIPv4}
 	if got := kinds(m.History); !slices.Equal(got, want) {
 		t.Errorf("events = %v, want %v", got, want)
 	}
@@ -124,17 +125,18 @@ type failingRouter struct {
 	failDemote atomic.Bool
 }
 
-func (f *failingRouter) Demote(g Status) (bool, error) {
+func (f *failingRouter) Demote(g Status, family string) (bool, error) {
 	if f.failDemote.Load() {
 		return false, errors.New("the kernel refused")
 	}
-	return f.fakeRouter.Demote(g)
+	return f.fakeRouter.Demote(g, family)
 }
 
 func (m *Monitor) primarySeeded() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.states["primary"].seeded
+	s := m.states["primary"].seeded
+	return s[0] || s[1]
 }
 
 func twoGatewaysOn(t *testing.T, router Router) (*Monitor, *fakeProber) {
@@ -155,7 +157,7 @@ func twoGatewaysOn(t *testing.T, router Router) (*Monitor, *fakeProber) {
 // gateway is judged dead, and notes the way back when it answers.
 func TestARestartWithTheRouteAlreadySetAsideNotesNothing(t *testing.T) {
 	t.Parallel()
-	r := &fakeRouter{resolveTo: map[string]string{}, down: map[string]bool{"primary": true}}
+	r := &fakeRouter{resolveTo: map[string]string{}, down: map[string]bool{"primary " + FamilyIPv4: true}}
 	m, p := twoGatewaysOn(t, r)
 	p.setFail(primaryAddr, true)
 	tick(m, FailAfter-1)
@@ -176,7 +178,7 @@ func TestARestartWithTheRouteAlreadySetAsideNotesNothing(t *testing.T) {
 
 	p.setFail(primaryAddr, false)
 	tick(m, RiseAfter)
-	if got, want := kinds(m.History), []string{EventNever, EventAnswered, EventRestored}; !slices.Equal(got, want) {
+	if got, want := kinds(m.History), []string{EventNever, EventAnswered, EventRestored + " " + FamilyIPv4}; !slices.Equal(got, want) {
 		t.Errorf("events = %v, want %v", got, want)
 	}
 }
@@ -189,12 +191,12 @@ func TestARestartWithTheRouteNotYetMovedNotesTheMove(t *testing.T) {
 	m, p := twoGatewaysOn(t, r)
 	p.setFail(primaryAddr, true)
 	tick(m, FailAfter+3)
-	if got, want := kinds(m.History), []string{EventNever, EventDemoted}; !slices.Equal(got, want) {
+	if got, want := kinds(m.History), []string{EventNever, EventDemoted + " " + FamilyIPv4}; !slices.Equal(got, want) {
 		t.Errorf("events = %v, want %v", got, want)
 	}
 	p.setFail(primaryAddr, false)
 	tick(m, RiseAfter)
-	if got, want := kinds(m.History), []string{EventNever, EventDemoted, EventAnswered, EventRestored}; !slices.Equal(got, want) {
+	if got, want := kinds(m.History), []string{EventNever, EventDemoted + " " + FamilyIPv4, EventAnswered, EventRestored + " " + FamilyIPv4}; !slices.Equal(got, want) {
 		t.Errorf("events = %v, want %v", got, want)
 	}
 }
@@ -204,7 +206,7 @@ func TestARestartWithTheRouteNotYetMovedNotesTheMove(t *testing.T) {
 // word: the decision, not the kernel, is what the events follow.
 func TestARestartWithAnAnsweringGatewayNotesNothing(t *testing.T) {
 	t.Parallel()
-	r := &fakeRouter{resolveTo: map[string]string{}, down: map[string]bool{"primary": true}}
+	r := &fakeRouter{resolveTo: map[string]string{}, down: map[string]bool{"primary " + FamilyIPv4: true}}
 	m, _ := twoGatewaysOn(t, r)
 	tick(m, RiseAfter+2)
 	if _, restored := r.calls(); !slices.Contains(restored, "primary") {
@@ -235,18 +237,14 @@ func TestARefusedDemoteLeavesNoFlagAndNoRestoredEvent(t *testing.T) {
 		if wait == 0 && m.primarySeeded() {
 			t.Errorf("%s: the state was seeded by a refused Demote", name)
 		}
-		for _, k := range kinds(m.History) {
-			if k == EventDemoted {
-				t.Errorf("%s: a refused move was noted: %v", name, kinds(m.History))
-			}
+		if hasKind(m, EventDemoted) {
+			t.Errorf("%s: a refused move was noted: %v", name, kinds(m.History))
 		}
 
 		p.setFail(primaryAddr, false)
 		tick(m, RiseAfter+2)
-		for _, k := range kinds(m.History) {
-			if k == EventDemoted || k == EventRestored {
-				t.Errorf("%s: a recovery after a refused move noted %v", name, kinds(m.History))
-			}
+		if hasKind(m, EventDemoted) || hasKind(m, EventRestored) {
+			t.Errorf("%s: a recovery after a refused move noted %v", name, kinds(m.History))
 		}
 	}
 }
@@ -265,12 +263,12 @@ func TestADemoteThatSucceedsLaterIsNotedThen(t *testing.T) {
 	}
 	r.failDemote.Store(false)
 	tick(m, 3)
-	if got, want := kinds(m.History), []string{EventDown, EventDemoted}; !slices.Equal(got, want) {
+	if got, want := kinds(m.History), []string{EventDown, EventDemoted + " " + FamilyIPv4}; !slices.Equal(got, want) {
 		t.Errorf("events = %v, want %v", got, want)
 	}
 	p.setFail(primaryAddr, false)
 	tick(m, RiseAfter)
-	if got, want := kinds(m.History), []string{EventDown, EventDemoted, EventUp, EventRestored}; !slices.Equal(got, want) {
+	if got, want := kinds(m.History), []string{EventDown, EventDemoted + " " + FamilyIPv4, EventUp, EventRestored + " " + FamilyIPv4}; !slices.Equal(got, want) {
 		t.Errorf("events = %v, want %v", got, want)
 	}
 }

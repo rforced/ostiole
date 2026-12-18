@@ -49,59 +49,90 @@ func (f *fakeProber) setFail(address string, down bool) {
 	f.fail[address] = down
 }
 
-// fakeRouter keeps which gateways are demoted, as the kernel does in the
-// metric, and records the calls that moved something.
+// fakeRouter keeps which gateways are demoted in which family, as the
+// kernel does in the metric, and records the calls that moved something.
 type fakeRouter struct {
-	mu        sync.Mutex
-	down      map[string]bool
+	mu   sync.Mutex
+	down map[string]bool
+	// demoted and restored name the gateway of each call that moved
+	// something; moves say which family too.
 	demoted   []string
 	restored  []string
+	moves     []string
 	forgotten []string
+	// forgets are the gateways Forget was asked about, as it was asked.
+	forgets   []Status
 	resolveTo map[string]string
 	resolve6  map[string]string
 	// foreign is the metric of a default route no gateway owns, 0 for none.
 	foreign int
 }
 
-func (f *fakeRouter) Demote(g Status) (bool, error) {
+func (f *fakeRouter) Demote(g Status, family string) (bool, error) {
+	if neverProbedIn(g, family) {
+		return false, nil
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.down[g.Name] {
+	key := g.Name + " " + family
+	if f.down[key] {
 		return false, nil
 	}
 	if f.down == nil {
 		f.down = map[string]bool{}
 	}
-	f.down[g.Name] = true
+	f.down[key] = true
 	f.demoted = append(f.demoted, g.Name)
+	f.moves = append(f.moves, "demote "+key)
 	return true, nil
 }
 
-func (f *fakeRouter) Restore(g Status) (bool, error) {
+func (f *fakeRouter) Restore(g Status, family string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !f.down[g.Name] {
+	key := g.Name + " " + family
+	if !f.down[key] {
 		return false, nil
 	}
-	delete(f.down, g.Name)
+	delete(f.down, key)
 	f.restored = append(f.restored, g.Name)
+	f.moves = append(f.moves, "restore "+key)
 	return true, nil
 }
 
 func (f *fakeRouter) Forget(g Status) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.down, g.Name)
+	if !g.skipV4 {
+		delete(f.down, g.Name+" "+FamilyIPv4)
+	}
+	if !g.skipV6 {
+		delete(f.down, g.Name+" "+FamilyIPv6)
+	}
 	f.forgotten = append(f.forgotten, g.Name)
+	f.forgets = append(f.forgets, g)
 	return nil
 }
 
-// putBack does what networkd does on a lease renewal: the route comes back
-// at its own metric, whatever the monitor made of it.
+// putBack does what networkd does on a lease renewal: the routes come back
+// at their own metric, whatever the monitor made of them.
 func (f *fakeRouter) putBack(name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.down, name)
+	delete(f.down, name+" "+FamilyIPv4)
+	delete(f.down, name+" "+FamilyIPv6)
+}
+
+func (f *fakeRouter) isDown(name, family string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.down[name+" "+family]
+}
+
+func (f *fakeRouter) moved() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.moves)
 }
 
 func (f *fakeRouter) Resolve(g Status) (string, string) {
@@ -113,31 +144,53 @@ func (f *fakeRouter) Resolve(g Status) (string, string) {
 		}
 		return g.Address, ""
 	}
-	return f.resolveTo[g.Name], f.resolve6[g.Name]
+	v4, v6 := f.resolveTo[g.Name], f.resolve6[g.Name]
+	if g.skipV4 {
+		v4 = ""
+	}
+	if g.skipV6 {
+		v6 = ""
+	}
+	return v4, v6
 }
 
-// Carriers picks by metric as the kernel does. A demoted gateway's is its
-// own plus DemoteMetric.
+// Carriers picks by metric as the kernel does, a family at a time. A
+// demoted gateway's is its own plus DemoteMetric.
 func (f *fakeRouter) Carriers(gs []Status) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	name, best := "", f.foreign
-	if best == 0 {
-		best = math.MaxInt
-	}
-	for _, g := range gs {
-		metric := g.Metric
-		if f.down[g.Name] {
-			metric += DemoteMetric
+	var out []string
+	for _, family := range families {
+		name, best := "", f.foreign
+		if best == 0 {
+			best = math.MaxInt
 		}
-		if metric < best {
-			name, best = g.Name, metric
+		for _, g := range gs {
+			if !fakeServes(g, family) {
+				continue
+			}
+			metric := g.Metric
+			if f.down[g.Name+" "+family] {
+				metric += DemoteMetric
+			}
+			if metric < best {
+				name, best = g.Name, metric
+			}
+		}
+		if name != "" && !slices.Contains(out, name) {
+			out = append(out, name)
 		}
 	}
-	if name == "" {
-		return nil, nil
+	return out, nil
+}
+
+// fakeServes is which families NetlinkRouter.defaultRoutes finds a
+// gateway's routes in.
+func fakeServes(g Status, family string) bool {
+	if family == FamilyIPv4 {
+		return !g.skipV4 && (g.learned || g.Address == "" || familyOf(g.Address) == FamilyIPv4)
 	}
-	return []string{name}, nil
+	return !g.skipV6 && (g.learned || (g.Address != "" && familyOf(g.Address) == FamilyIPv6))
 }
 
 func (f *fakeRouter) setForeign(metric int) {

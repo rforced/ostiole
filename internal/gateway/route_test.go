@@ -160,20 +160,34 @@ func TestADynamicGatewayKeepsItsLeaseRoutesWhileDemoted(t *testing.T) {
 		t.Fatalf("resolved %q and %q, want the lease's next hop and the advertised one at the gateway's metric", addr, v6)
 	}
 	// The monitor hands the router the address it resolved and the metric
-	// networkd was told to give the gateway's routes.
-	g := Status{Name: "wan", Interface: "wan0", Address: addr, Metric: 10, learned: true}
-	if moved, err := r.Demote(g); err != nil || !moved {
-		t.Fatalf("demote = %v, %v", moved, err)
+	// networkd was told to give the gateway's routes. Each family moves on
+	// its own.
+	g := Status{Name: "wan", Interface: "wan0", Address: addr, Metric: 10, learned: true,
+		Families: []FamilyStatus{{Family: FamilyIPv4, Address: addr}, {Family: FamilyIPv6, Address: v6}}}
+	if moved, err := r.Demote(g, FamilyIPv4); err != nil || !moved {
+		t.Fatalf("demote IPv4 = %v, %v", moved, err)
 	}
 	if route := defaultOn(t, wan0, unix.AF_INET); route == nil || route.Priority != DemoteMetric+10 ||
 		route.Protocol != unix.RTPROT_DHCP || !route.Src.Equal(net.ParseIP("203.0.113.2")) {
 		t.Fatalf("demoted lease route = %+v, want it kept at metric %d", route, DemoteMetric+10)
 	}
+	if got := metricsOn(t, wan0, unix.AF_INET6); !slices.Equal(got, []int{10, 30}) {
+		t.Errorf("IPv6 metrics with IPv4 demoted = %v, want them untouched", got)
+	}
+	if moved, err := r.Demote(g, FamilyIPv6); err != nil || !moved {
+		t.Fatalf("demote IPv6 = %v, %v", moved, err)
+	}
 	if got := metricsOn(t, wan0, unix.AF_INET6); !slices.Equal(got, []int{30, DemoteMetric + 10}) {
 		t.Errorf("IPv6 metrics while demoted = %v, want the other gateway's 30 kept", got)
 	}
-	if moved, err := r.Restore(g); err != nil || !moved {
-		t.Fatalf("restore = %v, %v", moved, err)
+	if moved, err := r.Restore(g, FamilyIPv6); err != nil || !moved {
+		t.Fatalf("restore IPv6 = %v, %v", moved, err)
+	}
+	if got := metricsOn(t, wan0, unix.AF_INET); !slices.Equal(got, []int{DemoteMetric + 10}) {
+		t.Errorf("IPv4 metrics with IPv6 restored = %v, want it still demoted", got)
+	}
+	if moved, err := r.Restore(g, FamilyIPv4); err != nil || !moved {
+		t.Fatalf("restore IPv4 = %v, %v", moved, err)
 	}
 	route := defaultOn(t, wan0, unix.AF_INET)
 	if route == nil || !route.Gw.Equal(net.ParseIP("203.0.113.1")) || route.Priority != 10 ||
@@ -316,15 +330,15 @@ func TestARouteThatComesBackWhileDemotedIsMovedAgain(t *testing.T) {
 	addDefault(t, wan0, "203.0.113.1", 10, unix.RTPROT_STATIC)
 	r := NewNetlinkRouter()
 	g := Status{Name: "primary", Interface: "wan0", Address: "203.0.113.1", Metric: 10}
-	if moved, err := r.Demote(g); err != nil || !moved {
+	if moved, err := r.Demote(g, FamilyIPv4); err != nil || !moved {
 		t.Fatalf("demote = %v, %v", moved, err)
 	}
-	if moved, err := r.Demote(g); err != nil || moved {
+	if moved, err := r.Demote(g, FamilyIPv4); err != nil || moved {
 		t.Errorf("demoting again = %v, %v, want nothing to move", moved, err)
 	}
 
 	addDefault(t, wan0, "203.0.113.1", 10, unix.RTPROT_STATIC)
-	if moved, err := r.Demote(g); err != nil || !moved {
+	if moved, err := r.Demote(g, FamilyIPv4); err != nil || !moved {
 		t.Fatalf("demote after the route came back = %v, %v", moved, err)
 	}
 	if got := metricsOn(t, wan0, unix.AF_INET); !slices.Equal(got, []int{DemoteMetric + 10}) {
@@ -332,10 +346,10 @@ func TestARouteThatComesBackWhileDemotedIsMovedAgain(t *testing.T) {
 	}
 
 	addDefault(t, wan0, "203.0.113.1", 10, unix.RTPROT_STATIC)
-	if moved, err := r.Restore(g); err != nil || !moved {
+	if moved, err := r.Restore(g, FamilyIPv4); err != nil || !moved {
 		t.Fatalf("restore = %v, %v", moved, err)
 	}
-	if moved, err := r.Restore(g); err != nil || moved {
+	if moved, err := r.Restore(g, FamilyIPv4); err != nil || moved {
 		t.Errorf("restoring again = %v, %v, want nothing to move", moved, err)
 	}
 	if got := metricsOn(t, wan0, unix.AF_INET); !slices.Equal(got, []int{10}) {
@@ -371,7 +385,7 @@ func TestCarriersAreWhatTheKernelPrefers(t *testing.T) {
 	if got := carriers(); !slices.Equal(got, []string{"primary"}) {
 		t.Errorf("carriers = %v, want primary", got)
 	}
-	if _, err := r.Demote(gs[0]); err != nil {
+	if _, err := r.Demote(gs[0], FamilyIPv4); err != nil {
 		t.Fatal(err)
 	}
 	if got := carriers(); !slices.Equal(got, []string{"backup"}) {
@@ -397,7 +411,7 @@ func TestForgettingAGatewayClearsItsDemotedRoute(t *testing.T) {
 	primary := Status{Name: "primary", Interface: "wan0", Address: "203.0.113.1", Metric: 10}
 	backup := Status{Name: "backup", Interface: "wan1", Address: "198.51.100.1", Metric: 20}
 
-	if _, err := r.Demote(primary); err != nil {
+	if _, err := r.Demote(primary, FamilyIPv4); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.Forget(primary); err != nil {
@@ -407,7 +421,7 @@ func TestForgettingAGatewayClearsItsDemotedRoute(t *testing.T) {
 		t.Errorf("metrics on wan0 = %v, want the demoted route gone: the backup carries on", got)
 	}
 
-	if _, err := r.Demote(backup); err != nil {
+	if _, err := r.Demote(backup, FamilyIPv4); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.Forget(backup); err != nil {
@@ -433,7 +447,7 @@ func TestDemotingAnIPv6GatewayMovesOnlyIPv6(t *testing.T) {
 
 	r := NewNetlinkRouter()
 	g := Status{Name: "primary6", Interface: "wan0", Address: "fe80::1"}
-	if _, err := r.Demote(g); err != nil {
+	if _, err := r.Demote(g, FamilyIPv6); err != nil {
 		t.Fatalf("demote: %v", err)
 	}
 	if got := nextHop(t, "2606:4700::1111"); got != "fe80::2" {
@@ -442,7 +456,7 @@ func TestDemotingAnIPv6GatewayMovesOnlyIPv6(t *testing.T) {
 	if got := nextHop(t, "1.1.1.1"); got != "203.0.113.1" {
 		t.Errorf("demoting the IPv6 gateway moved IPv4 to %s", got)
 	}
-	if _, err := r.Restore(g); err != nil {
+	if _, err := r.Restore(g, FamilyIPv6); err != nil {
 		t.Fatalf("restore: %v", err)
 	}
 	if got := nextHop(t, "2606:4700::1111"); got != "fe80::1" {
@@ -460,8 +474,10 @@ func TestAGatewayWithNoLeaseLeavesItsIPv6RouteAlone(t *testing.T) {
 	wan0 := netnstest.Dummy(t, "wan0", "2001:db8:1::2/64")
 	addDefault(t, wan0, "fe80::1", 10, unix.RTPROT_RA)
 	r := NewNetlinkRouter()
-	if moved, err := r.Demote(Status{Name: "wan", Interface: "wan0", Metric: 10, learned: true}); err != nil || moved {
-		t.Errorf("demote = %v, %v, want nothing moved", moved, err)
+	for _, family := range families {
+		if moved, err := r.Demote(Status{Name: "wan", Interface: "wan0", Metric: 10, learned: true}, family); err != nil || moved {
+			t.Errorf("demote %s = %v, %v, want nothing moved", family, moved, err)
+		}
 	}
 	if got := metricsOn(t, wan0, unix.AF_INET6); !slices.Equal(got, []int{10}) {
 		t.Errorf("IPv6 metrics = %v, want the route left at 10", got)
@@ -535,5 +551,89 @@ func noDAD(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{"all", "default"} {
 		writeProcSys(t, "/proc/sys/net/ipv6/conf/"+key+"/accept_dad", "0")
+	}
+}
+
+// On a link with a static IPv4 gateway beside one that learns IPv6, the
+// learning one is skipped in IPv4: it never reads, claims or clears the
+// static gateway's IPv4 route, and forgetting its IPv6 leaves IPv4 alone.
+func TestALearningGatewayBesideAStaticOneLeavesItsFamilyAlone(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	wan0 := netnstest.Dummy(t, "wan0", "203.0.113.2/24", "2001:db8:1::2/64")
+	wan1 := netnstest.Dummy(t, "wan1", "198.51.100.2/24", "2001:db8:2::2/64")
+	addDefault(t, wan0, "203.0.113.1", 10, unix.RTPROT_STATIC)
+	addDefault(t, wan0, "fe80::1", 10, unix.RTPROT_RA)
+	addDefault(t, wan1, "198.51.100.1", 20, unix.RTPROT_STATIC)
+	addDefault(t, wan1, "fe80::2", 20, unix.RTPROT_RA)
+	r := NewNetlinkRouter()
+	static := Status{Name: "v4", Interface: "wan0", Address: "203.0.113.1", Metric: 10, skipV6: true}
+	learned := Status{Name: "v6", Interface: "wan0", Metric: 10, learned: true, skipV4: true,
+		Families: []FamilyStatus{{Family: FamilyIPv6, Address: "fe80::1"}}}
+
+	if v4, v6 := r.Resolve(learned); v4 != "" || v6 != "fe80::1" {
+		t.Errorf("resolved %q and %q, want the advertised IPv6 next hop alone", v4, v6)
+	}
+	if got, err := r.Carriers([]Status{learned, static}); err != nil || !slices.Equal(got, []string{"v4", "v6"}) {
+		t.Errorf("carriers = %v, %v, want the static gateway for IPv4", got, err)
+	}
+
+	if _, err := r.Demote(static, FamilyIPv4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Demote(learned, FamilyIPv6); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Forget(learned); err != nil {
+		t.Fatal(err)
+	}
+	if got := metricsOn(t, wan0, unix.AF_INET); !slices.Equal(got, []int{DemoteMetric + 10}) {
+		t.Errorf("IPv4 metrics on wan0 = %v, want the static gateway's demoted route kept", got)
+	}
+	if got := metricsOn(t, wan0, unix.AF_INET6); len(got) != 0 {
+		t.Errorf("IPv6 metrics on wan0 = %v, want the forgotten demoted route gone", got)
+	}
+}
+
+// One dual-stack static link has a gateway per family. With an IPv4 backup
+// on another link, IPv6 going silent leaves the only IPv6 default route
+// where it is, and IPv4 going silent moves IPv4 alone.
+func TestADualStackLinkKeepsItsOnlyIPv6RouteWhenIPv6Dies(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	noDAD(t)
+	wan0 := netnstest.Dummy(t, "wan0", "203.0.113.2/24", "2001:db8:1::2/64")
+	wan1 := netnstest.Dummy(t, "wan1", "198.51.100.2/24")
+	addDefault(t, wan0, "203.0.113.1", 10, unix.RTPROT_STATIC)
+	addDefault(t, wan0, "2001:db8:1::1", 10, unix.RTPROT_STATIC)
+	addDefault(t, wan1, "198.51.100.1", 20, unix.RTPROT_STATIC)
+
+	prober := &fakeProber{fail: map[string]bool{}}
+	m := New(prober, NewNetlinkRouter(), slog.New(slog.DiscardHandler))
+	m.NeighbourAlive = noNeighbour
+	m.Configure(&model.Config{Gateways: []model.Gateway{
+		{Name: "v4", Enabled: true, Interface: "wan0", Address: "203.0.113.1"},
+		{Name: "v6", Enabled: true, Interface: "wan0", Address: "2001:db8:1::1"},
+		{Name: "backup", Enabled: true, Interface: "wan1", Address: "198.51.100.1", Priority: 1},
+	}})
+	tick(m, RiseAfter)
+	prober.setFail("2001:db8:1::1", true)
+	tick(m, FailAfter+1)
+	if got := metricsOn(t, wan0, unix.AF_INET6); !slices.Equal(got, []int{10}) {
+		t.Errorf("IPv6 metrics on wan0 = %v, want the only route left at 10", got)
+	}
+	if got := metricsOn(t, wan0, unix.AF_INET); !slices.Equal(got, []int{10}) {
+		t.Errorf("IPv4 metrics on wan0 = %v, want IPv4 untouched", got)
+	}
+
+	prober.setFail("203.0.113.1", true)
+	tick(m, FailAfter+1)
+	if got := nextHop(t, "1.1.1.1"); got != "198.51.100.1" {
+		t.Errorf("with IPv4 down traffic leaves via %s, want the backup", got)
+	}
+	if got := metricsOn(t, wan0, unix.AF_INET6); !slices.Equal(got, []int{10}) {
+		t.Errorf("IPv6 metrics on wan0 = %v, want IPv6 left at 10", got)
 	}
 }
