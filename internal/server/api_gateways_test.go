@@ -349,3 +349,43 @@ func TestGatewaySuggestMonitorEndpoint(t *testing.T) {
 		t.Errorf("7th call: %d %s, want 429", resp.StatusCode, raw)
 	}
 }
+
+// A down gateway's warning says its traffic moves only where another
+// gateway of its family could take it.
+func TestADownGatewaySaysWhereItsTrafficGoes(t *testing.T) {
+	t.Parallel()
+	link := func(name string, v4, v6 model.AddrMode) model.Interface {
+		return model.Interface{Name: name, Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: v4}, IPv6: model.IPv6{Mode: v6}}
+	}
+	gw := func(name, iface, addr string) model.Gateway {
+		return model.Gateway{Name: name, Enabled: true, Interface: iface, Address: addr}
+	}
+	for _, c := range []struct {
+		name   string
+		cfg    *model.Config
+		status gateway.Status
+		want   string
+	}{
+		{"one dual-stack link", &model.Config{
+			Interfaces: []model.Interface{link("eth0", model.AddrStatic, model.AddrStatic)},
+			Gateways:   []model.Gateway{gw("v4", "eth0", "192.0.2.1"), gw("v6", "eth0", "2001:db8::1")},
+		}, gateway.Status{Name: "v6"}, "."},
+		{"two IPv4 gateways", &model.Config{
+			Interfaces: []model.Interface{link("eth0", model.AddrStatic, model.AddrNone), link("eth1", model.AddrStatic, model.AddrNone)},
+			Gateways:   []model.Gateway{gw("wan", "eth0", "192.0.2.1"), gw("lte", "eth1", "198.51.100.1")},
+		}, gateway.Status{Name: "wan"}, ". Traffic uses the next gateway that answers."},
+		{"a dual-stack WAN and an IPv4 backup", &model.Config{
+			Interfaces: []model.Interface{link("eth0", model.AddrDHCP, model.AddrSLAAC), link("eth1", model.AddrDHCP, model.AddrNone)},
+			Gateways:   []model.Gateway{gw("wan", "eth0", ""), gw("lte", "eth1", "")},
+		}, gateway.Status{Name: "wan"}, ". IPv4 traffic uses the next gateway that answers."},
+		{"a tunnel", &model.Config{
+			Interfaces: []model.Interface{link("eth0", model.AddrStatic, model.AddrNone), link("eth1", model.AddrStatic, model.AddrNone)},
+			Gateways:   []model.Gateway{gw("wan", "eth0", "192.0.2.1"), gw("lte", "eth1", "198.51.100.1")},
+		}, gateway.Status{Name: "wan", Tunnel: true}, "."},
+		{"no configuration", nil, gateway.Status{Name: "wan"}, "."},
+	} {
+		if got := failsOverTo(c.cfg, c.status); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+}

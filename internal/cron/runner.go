@@ -169,15 +169,16 @@ func NewRunner(source func() *model.Config, exec Executor, log *slog.Logger, dir
 	return r
 }
 
-// What the gateway probe loop does, with and without a second gateway to
-// move traffic to.
+// What the gateway probe loop does, with and without a second gateway of a
+// family to move traffic to.
 const (
 	gatewayFailover  = "Probe each gateway and move traffic off one that stops answering"
-	gatewayProbeOnly = "Probe the gateway and report whether it answers"
+	gatewayProbeOnly = "Probe each gateway and report whether it answers"
 )
 
-// describeGateways says what the probe loop is actually doing. One gateway
-// has nowhere to fail over to, so the page promises only the probing.
+// describeGateways says what the probe loop is actually doing. A gateway
+// alone in its family has nowhere to fail over to, so the page promises
+// only the probing.
 func describeGateways(cfg *model.Config) string {
 	if cfg.CanFailover() {
 		return gatewayFailover

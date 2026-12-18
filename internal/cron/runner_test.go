@@ -250,6 +250,15 @@ func TestTheGatewayRowOnlyPromisesFailoverWhenItCanHappen(t *testing.T) {
 	if got := gateways().Description; !strings.Contains(got, "move traffic") {
 		t.Errorf("description with two gateways = %q, want the failover promise", got)
 	}
+
+	// An IPv4 and an IPv6 gateway on one link are two gateways and one way out.
+	cfg.Gateways = []model.Gateway{
+		{Name: "v4", Enabled: true, Interface: "eth0", Address: "192.0.2.1"},
+		{Name: "v6", Enabled: true, Interface: "eth0", Address: "2001:db8::1"},
+	}
+	if got := gateways().Description; strings.Contains(got, "move traffic") {
+		t.Errorf("description with one dual-stack link = %q, want no promise of failover", got)
+	}
 }
 
 // A schedule that no longer parses is reported against the cron rather

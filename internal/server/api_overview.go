@@ -1070,7 +1070,7 @@ func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status,
 		out = append(out, Warning{
 			Kind: "gateway-down", Level: "warn",
 			Title:  "Gateway " + g.Name + " is down",
-			Detail: detail + ". Traffic uses the next gateway that answers.",
+			Detail: detail + failsOverTo(cfg, g),
 		})
 	}
 	for _, g := range a.gatewayStatuses() {
@@ -1527,4 +1527,27 @@ func forwardingOn() bool {
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
 	return err != nil || n != 0
+}
+
+// failsOverTo ends a down gateway's warning with where its traffic goes: to
+// the next gateway that answers, in each family that has another one.
+func failsOverTo(cfg *model.Config, g gateway.Status) string {
+	if cfg == nil || g.Tunnel {
+		return "."
+	}
+	gw, ok := cfg.Gateway(g.Name)
+	if !ok {
+		return "."
+	}
+	f4, f6 := cfg.GatewayCanFailover(*gw)
+	g4, g6 := cfg.DefaultRouteFamilies(*gw)
+	switch {
+	case !f4 && !f6:
+		return "."
+	case (!g4 || f4) && (!g6 || f6):
+		return ". Traffic uses the next gateway that answers."
+	case f4:
+		return ". IPv4 traffic uses the next gateway that answers."
+	}
+	return ". IPv6 traffic uses the next gateway that answers."
 }
