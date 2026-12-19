@@ -22,7 +22,9 @@
 # Optional: OSTIOLE_AI_LIVE_KEY (a server on the LAN may need none),
 # OSTIOLE_AI_LIVE_LOOPBACK=1 (lets the daemon reach a model server on this
 # machine, which it refuses otherwise), OSTIOLE_BIN (default bin/ostiole, built
-# when missing) and OSTIOLE_SMOKE_PORT (default 18197).
+# when missing), OSTIOLE_SMOKE_PORT (default 18197) and OSTIOLE_AI_LIVE_EFFORT
+# (default, low, medium or high; default low), the reasoning effort saved with
+# the endpoint, where "default" sends none and leaves it to the endpoint.
 set -euo pipefail
 # The last command of a pipeline runs here, so call can set what its caller reads.
 shopt -s lastpipe
@@ -36,6 +38,11 @@ if [ "$(id -u)" -eq 0 ]; then
   echo "Run this as a normal user: the scratch daemon must not manage this machine." >&2
   exit 2
 fi
+EFFORT="${OSTIOLE_AI_LIVE_EFFORT:-low}"
+case "$EFFORT" in
+  default | low | medium | high) ;;
+  *) echo "OSTIOLE_AI_LIVE_EFFORT must be default, low, medium or high." >&2; exit 2 ;;
+esac
 for tool in curl jq; do
   command -v "$tool" >/dev/null || { echo "$tool is needed." >&2; exit 2; }
 done
@@ -210,11 +217,12 @@ HOST="$(printf '%s' "$OSTIOLE_AI_LIVE_URL" |
   sed -nE 's|^[A-Za-z][A-Za-z0-9+.-]*://([^/?#@]*@)?([^/?#]+).*|\2|p' | tr '[:upper:]' '[:lower:]')"
 echo "endpoint host: ${HOST:-not a URL}"
 echo "model: $MODEL"
+echo "reasoning effort: $EFFORT"
 
 # A save that changes the endpoint leaves the assistant off and asks it nothing,
-# so the address, the model and the key go first. The second save turns it on,
-# which probes the endpoint in up to four request formats and stores the first
-# it accepts.
+# so the address, the model, the key and the effort go first. The second save
+# turns it on, which probes the endpoint in up to five request formats (four
+# with effort "default") and stores the first it accepts.
 save_refused() {
   local code
   code="$(jq -r '.code // ""' "$OUT")"
@@ -225,8 +233,9 @@ save_refused() {
 }
 
 jq -n --arg endpoint "$OSTIOLE_AI_LIVE_URL" --arg model "$MODEL" --arg based "$BASED_ON" \
+  --arg effort "$EFFORT" \
   '(env.OSTIOLE_AI_LIVE_KEY // "") as $key
-   | {enabled: false, endpoint: $endpoint, model: $model, basedOn: $based}
+   | {enabled: false, endpoint: $endpoint, model: $model, effort: $effort, basedOn: $based}
      + (if $key != "" then {key: $key} else {} end)' |
   call PUT /ai/settings
 ok || save_refused "the endpoint, the model or the key was refused"
@@ -235,9 +244,15 @@ jq -n --arg model "$MODEL" --slurpfile saved "$OUT" \
   call PUT /ai/settings
 ok || save_refused "the endpoint did not accept the model or the key"
 MODE="$(jq -r '.mode // "none"' "$OUT")"
+if [ "$EFFORT" = default ]; then
+  EFFORT_WORDS="the endpoint's own reasoning effort"
+else
+  EFFORT_WORDS="$EFFORT reasoning effort"
+fi
 case "$MODE" in
-  schema-effort) WORDS="JSON schema, low reasoning effort" ;;
-  schema) WORDS="JSON schema" ;;
+  schema-effort) WORDS="JSON schema, max_tokens, $EFFORT_WORDS" ;;
+  schema-completion-effort) WORDS="JSON schema, max_completion_tokens, $EFFORT_WORDS" ;;
+  schema) WORDS="JSON schema, no reasoning effort" ;;
   object) WORDS="JSON object" ;;
   prompt) WORDS="none, the model follows the instructions in the text" ;;
   *) WORDS="$MODE" ;;
