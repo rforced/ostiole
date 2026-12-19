@@ -12,7 +12,6 @@ import (
 	"ostiole/internal/audit"
 	"ostiole/internal/auth"
 	"ostiole/internal/diag"
-	"ostiole/internal/modem"
 )
 
 // Diagnostics are root-only: they need raw sockets and the journal.
@@ -23,28 +22,6 @@ func (a *api) registerDiag(mux *router) {
 	mux.HandleFunc("GET /api/v1/diagnostics/journal", a.readNoEngine(a.diagJournal))
 	mux.HandleFunc("GET /api/v1/diagnostics/states", a.readNoEngine(a.diagStates))
 	mux.HandleFunc("GET /api/v1/diagnostics/neighbours", a.readNoEngine(a.diagNeighbours))
-	mux.HandleFunc("GET /api/v1/diagnostics/modem", a.requires(auth.RoleOperator, a.diagModem))
-}
-
-// diagModem reads the cable modem's status pages: provisioning, the
-// channels and their levels. The address defaults to where a DOCSIS modem
-// answers; a status is kept for a minute unless refresh is asked for.
-func (a *api) diagModem(w http.ResponseWriter, r *http.Request) error {
-	q := r.URL.Query()
-	address := strings.TrimSpace(q.Get("address"))
-	if address == "" {
-		address = modem.DefaultAddress
-	}
-	refresh := q.Get("refresh") == "1" || q.Get("refresh") == "true"
-	st, err := a.modems.Get(r.Context(), address, refresh)
-	switch {
-	case errors.Is(err, modem.ErrBadAddress):
-		return &badRequest{err}
-	case err != nil:
-		return &upstream{err}
-	}
-	writeJSON(w, http.StatusOK, st)
-	return nil
 }
 
 // diagStates reports the connections the kernel is tracking: what the

@@ -380,11 +380,6 @@ export const NAV: NavItem[] = [
         view: () => import('@/views/diagnostics/CapturePage.vue'),
       },
       {
-        path: 'modem',
-        label: 'Modem',
-        view: () => import('@/views/diagnostics/ModemPage.vue'),
-      },
-      {
         path: 'drives',
         ownHeader: true,
         label: 'Drives',

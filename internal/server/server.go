@@ -34,7 +34,6 @@ import (
 	"ostiole/internal/install"
 	"ostiole/internal/logfile"
 	"ostiole/internal/model"
-	"ostiole/internal/modem"
 	"ostiole/internal/notify"
 	"ostiole/internal/panics"
 	"ostiole/internal/peerlog"
@@ -184,8 +183,6 @@ type Deps struct {
 	Traffic *traffic.Counter
 	// Countries says which country a destination is in; nil shows none.
 	Countries Countries
-	// Modems reads a cable modem's status pages; nil reads them for real.
-	Modems *modem.Cache
 	// Dial is how the DNS over TLS upstreams are probed; nil dials for real.
 	Dial services.Dialer
 	// Gateways reports multi-WAN health; nil means nothing is watching.
@@ -271,7 +268,6 @@ func build(d Deps) (http.Handler, *api) {
 		crons:           d.Crons,
 		bucket:          d.Bucket,
 		certHosts:       d.CertHosts,
-		modems:          modemsOf(d.Modems),
 		dial:            d.Dial,
 		fwlog:           d.Log,
 		keepalive:       d.Keepalive,
@@ -540,11 +536,4 @@ func blockRefresherOf(r *dnsblock.Refresher) BlocklistRefresher {
 		return nil
 	}
 	return r
-}
-
-func modemsOf(c *modem.Cache) *modem.Cache {
-	if c != nil {
-		return c
-	}
-	return modem.NewCache(time.Minute)
 }

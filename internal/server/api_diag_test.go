@@ -18,65 +18,15 @@ import (
 	"sync"
 	"syscall"
 	"testing"
-	"time"
 
 	"ostiole/internal/auth"
 	"ostiole/internal/diag"
 	"ostiole/internal/engine"
 	"ostiole/internal/model"
-	"ostiole/internal/modem"
 	"ostiole/internal/nft/nfttest"
 	"ostiole/internal/services"
 	"ostiole/internal/store"
 )
-
-// The modem page reads through the cache: a bad address is the caller's
-// mistake, a modem that does not answer is reported as beyond the router,
-// and a status comes back as the modem gave it.
-func TestDiagModem(t *testing.T) {
-	t.Parallel()
-	var reads []string
-	fake := modem.NewCacheWith(time.Minute, func(_ context.Context, address string) (*modem.Status, error) {
-		reads = append(reads, address)
-		if address == "192.168.100.2" {
-			return nil, modem.ErrNoModem
-		}
-		return &modem.Status{Address: address, Vendor: "Hitron", Model: "CODA", FetchedAt: time.Now()}, nil
-	})
-	srv := newTestServerWith(t, func(d *Deps) { d.Modems = fake })
-
-	resp, raw := do(t, srv, http.MethodGet, "/api/v1/diagnostics/modem?address=8.8.8.8", nil)
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "192.168.100.0/24") {
-		t.Errorf("public address: %d %s", resp.StatusCode, raw)
-	}
-	resp, raw = do(t, srv, http.MethodGet, "/api/v1/diagnostics/modem?address=192.168.1.1", nil)
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("address outside the modem subnet: %d %s", resp.StatusCode, raw)
-	}
-	resp, raw = do(t, srv, http.MethodGet, "/api/v1/diagnostics/modem?address=192.168.100.2", nil)
-	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(raw), "no modem") {
-		t.Errorf("silent modem: %d %s", resp.StatusCode, raw)
-	}
-	resp, raw = do(t, srv, http.MethodGet, "/api/v1/diagnostics/modem", nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("default address: %d %s", resp.StatusCode, raw)
-	}
-	var st modem.Status
-	if err := json.Unmarshal(raw, &st); err != nil {
-		t.Fatal(err)
-	}
-	if st.Address != modem.DefaultAddress || st.Model != "CODA" {
-		t.Errorf("status = %+v", st)
-	}
-	// Read again within the minute: the cache answers, the modem is not asked.
-	do(t, srv, http.MethodGet, "/api/v1/diagnostics/modem", nil)
-	if resp, _ := do(t, srv, http.MethodGet, "/api/v1/diagnostics/modem?refresh=1", nil); resp.StatusCode != http.StatusOK {
-		t.Errorf("refresh: %d", resp.StatusCode)
-	}
-	if want := []string{"192.168.100.2", modem.DefaultAddress, modem.DefaultAddress}; strings.Join(reads, ",") != strings.Join(want, ",") {
-		t.Errorf("modem reads = %v, want %v", reads, want)
-	}
-}
 
 // A viewer reads the journal of the units Ostiole runs, not the whole host:
 // the rest has sshd's record of who tried to get in. An operator reads it

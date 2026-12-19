@@ -12,14 +12,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"ostiole/internal/auth"
 	"ostiole/internal/cron"
 	"ostiole/internal/diag"
 	"ostiole/internal/engine"
 	"ostiole/internal/model"
-	"ostiole/internal/modem"
 	"ostiole/internal/nft/nfttest"
 	"ostiole/internal/store"
 )
@@ -37,16 +35,11 @@ func roleServer(t *testing.T) (*httptest.Server, *auth.Service, *auth.Tokens) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A real modem read dials the WAN link and waits out both schemes, so
-	// the tests that walk every route answer from here instead.
-	modems := modem.NewCacheWith(time.Minute, func(_ context.Context, address string) (*modem.Status, error) {
-		return &modem.Status{Address: address, FetchedAt: time.Now()}, nil
-	})
-	// Nor is this machine's journal read.
+	// This machine's journal is not read.
 	journal := func(context.Context, diag.JournalOptions) ([]diag.JournalEntry, error) {
 		return []diag.JournalEntry{}, nil
 	}
-	srv := httptest.NewServer(Handler(Deps{Engine: eng, Auth: as, Tokens: tokens, Modems: modems, Journal: journal}))
+	srv := httptest.NewServer(Handler(Deps{Engine: eng, Auth: as, Tokens: tokens, Journal: journal}))
 	jar, _ := cookiejar.New(nil)
 	srv.Client().Jar = jar
 	t.Cleanup(srv.Close)

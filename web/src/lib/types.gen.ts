@@ -2970,58 +2970,6 @@ export interface Neighbour {
   seen?: string
 }
 
-export interface ModemStatus {
-  address: string
-  vendor: string
-  model: string
-  hardware?: string
-  firmware?: string
-  serial?: string
-  mac?: string
-  uptime?: string
-  clock?: string
-  link: Link
-  provisioning: Step[] | null
-  downstream: Downstream[] | null
-  upstream: ModemUpstream[] | null
-  fetchedAt: string
-}
-
-export interface Link {
-  up: boolean
-  speed?: string
-  duplex?: string
-}
-
-export interface Step {
-  name: string
-  status: string
-  ok: boolean
-}
-
-export interface Downstream {
-  channel: number
-  kind: string
-  frequency: number
-  modulation?: string
-  locked: boolean
-  power: number
-  snr: number
-  octets: number
-  corrected: number
-  uncorrectable: number
-}
-
-export interface ModemUpstream {
-  channel: number
-  kind: string
-  frequency: number
-  bandwidth?: number
-  modulation?: string
-  mode?: string
-  power: number
-}
-
 export interface CertificatesResponse {
   builtIn: CertificateResponse | null
   certificates: AcmeStatus[] | null
@@ -3107,7 +3055,7 @@ export interface ProxyStatus {
   running: boolean
   release?: string
   ports: ProxyPorts
-  upstreams: ServicesUpstream[] | null
+  upstreams: Upstream[] | null
   keyExchange: ProxyKeyExchange
 }
 
@@ -3117,7 +3065,7 @@ export interface ProxyPorts {
   http3: boolean
 }
 
-export interface ServicesUpstream {
+export interface Upstream {
   address: string
   healthy: boolean
   requests: number

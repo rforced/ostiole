@@ -53,7 +53,7 @@ configuration: systemd-networkd, dnsmasq, unbound, chrony, miniupnpd, pppd and h
   else a release renders differently waits for an apply, which the UI offers. The distribution's
   packages update on a schedule you set, all of them or only security fixes.
 - **Diagnostics:** ping and traceroute, the connection table, ARP and NDP, the rendered ruleset,
-  packet capture, the journal, drive health from SMART, and a Hitron cable modem's status.
+  packet capture, the journal, and drive health from SMART.
 - **Web UI:** a setup wizard, a dashboard, light and dark themes, and a layout for phones.
 
 <table>

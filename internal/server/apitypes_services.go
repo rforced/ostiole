@@ -10,7 +10,6 @@ import (
 	"ostiole/internal/dnsprovider"
 	"ostiole/internal/feeds"
 	"ostiole/internal/model"
-	"ostiole/internal/modem"
 	"ostiole/internal/requestlog"
 	"ostiole/internal/wg"
 )
@@ -36,7 +35,6 @@ var servicesAPITypes = []reflect.Type{
 	reflect.TypeFor[diag.JournalEntry](),
 	reflect.TypeFor[diag.StatesResult](),
 	reflect.TypeFor[diag.Neighbour](),
-	reflect.TypeFor[modem.Status](),
 	reflect.TypeFor[certificatesResponse](),
 	reflect.TypeFor[certificateResponse](),
 	reflect.TypeFor[certificateBundleReply](),

@@ -38,7 +38,6 @@ import (
 	"ostiole/internal/install"
 	"ostiole/internal/logfile"
 	"ostiole/internal/model"
-	"ostiole/internal/modem"
 	"ostiole/internal/network"
 	"ostiole/internal/nft"
 	"ostiole/internal/notify"
@@ -135,8 +134,6 @@ type api struct {
 	// seedLAN reads the shape of the LAN a starter is built on; nil reads
 	// this router's.
 	seedLAN func(name string) (*model.LANSeed, error)
-	// modems keeps the last status read from a cable modem for a minute.
-	modems *modem.Cache
 	// dial probes the DNS over TLS upstreams; dot remembers the answer
 	// for a minute so the status strip is not a port scan.
 	dial services.Dialer
@@ -774,8 +771,8 @@ func (a *api) updateVersion(ch update.Channel) string {
 	return ""
 }
 
-// upstream marks failures talking to something beyond this router: GitHub
-// for a release, or the modem for its status.
+// upstream marks failures talking to something beyond this router, such as
+// GitHub for a release.
 type upstream struct{ err error }
 
 func (u *upstream) Error() string { return u.err.Error() }

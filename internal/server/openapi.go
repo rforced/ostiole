@@ -234,7 +234,6 @@ var routeDocs = map[string]routeDoc{
 	"GET /api/v1/wireguard/log/stream":          {summary: "The tunnels' peers connecting, going quiet and roaming, as it happens (server-sent events).", role: auth.RoleViewer},
 	"DELETE /api/v1/wireguard/log":              {summary: "Empty the WireGuard log and delete its files.", role: auth.RoleAdmin},
 	"POST /api/v1/certificates/keys":            {summary: "Generate a private key for an ACME account.", role: auth.RoleOperator},
-	"GET /api/v1/diagnostics/modem":             {summary: "What the cable modem in 192.168.100.0/24 reports: provisioning, channels and levels.", role: auth.RoleOperator},
 	"POST /api/v1/diagnostics/ping":             {summary: "Ping an address from this router.", role: auth.RoleOperator},
 	"POST /api/v1/diagnostics/traceroute":       {summary: "Trace the route to an address.", role: auth.RoleOperator},
 	"POST /api/v1/diagnostics/capture":          {summary: "Capture packets and return a pcap file.", role: auth.RoleOperator},

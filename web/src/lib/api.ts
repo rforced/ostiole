@@ -102,7 +102,6 @@ import type {
   LoginTOTPRequest,
   Mapping,
   MfaResponse,
-  ModemStatus,
   MonitorSuggestion,
   Neighbour,
   Notifications,
@@ -642,12 +641,6 @@ export const api = {
     journal: (params: Query = {}) => get<JournalEntry[]>(withQuery('/diagnostics/journal', params)),
     states: (params: Query = {}) => get<StatesResult>(withQuery('/diagnostics/states', params)),
     neighbours: () => get<Neighbour[]>('/diagnostics/neighbours'),
-    /** What the cable modem reports; refresh reads it again instead of the minute-old copy. */
-    modem: (address: string, refresh = false) => {
-      const q = new URLSearchParams({ address })
-      if (refresh) q.set('refresh', '1')
-      return get<ModemStatus>(`/diagnostics/modem?${q}`)
-    },
     /** Every drive in this router, with the tool's version and whether we are root. */
     drives: () => get<DrivesResponse>('/diagnostics/drives'),
     /** A page of what the hourly check read on each drive, as a log page is. */
