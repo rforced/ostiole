@@ -17,14 +17,9 @@ import (
 )
 
 const (
-	// A low effort and 16000 tokens: reasoning tokens count against the cap,
-	// and anything above none needs room for them.
-	chatEffort    = "low"
-	chatMaxTokens = 16000
-
 	defaultUserAgent = "endpoint-client"
 	defaultWait      = 2 * time.Second
-	// A 16000-token answer with its reasoning stays far under a megabyte.
+	// A 48000-token answer with its reasoning stays under a megabyte.
 	maxChatReply   = 1 << 20
 	maxModelsReply = 4 << 20
 	maxErrorBody   = 4 << 10
@@ -76,6 +71,9 @@ type ChatRequest struct {
 	Schema json.RawMessage
 	// Mode picks the request shape; Probe finds it.
 	Mode Mode
+	// Effort is the reasoning effort; it sets the token cap too. Only the
+	// modes that send an effort use it.
+	Effort Effort
 }
 
 // Usage is what the endpoint counted for a call; zero when it sent none.
@@ -126,7 +124,10 @@ func buildChat(r ChatRequest) ([]byte, error) {
 	if !r.Mode.Valid() {
 		return nil, &Error{Reason: ReasonConfig, Cause: errors.New("unknown reply mode")}
 	}
-	req := chatBody{Model: r.Model, MaxTokens: chatMaxTokens}
+	if r.Effort != "" && !r.Effort.Valid() {
+		return nil, &Error{Reason: ReasonConfig, Cause: errors.New("unknown reasoning effort")}
+	}
+	req := chatBody{Model: r.Model, MaxTokens: EffortDefault.MaxTokens()}
 	switch r.Mode {
 	case ModeSchemaEffort, ModeSchema:
 		var top map[string]json.RawMessage
@@ -135,9 +136,9 @@ func buildChat(r ChatRequest) ([]byte, error) {
 		}
 		req.ResponseFormat = &responseForm{Type: "json_schema", JSONSchema: &jsonSchema{Name: "output", Strict: true, Schema: r.Schema}}
 		if r.Mode == ModeSchemaEffort {
-			req.ReasoningEffort = chatEffort
+			req.MaxTokens, req.ReasoningEffort = r.Effort.MaxTokens(), r.Effort.Wire()
 		} else {
-			req.MaxTokens, req.MaxCompletionTokens = 0, chatMaxTokens
+			req.MaxTokens, req.MaxCompletionTokens = 0, EffortDefault.MaxTokens()
 		}
 	case ModeObject:
 		req.ResponseFormat = &responseForm{Type: "json_object"}

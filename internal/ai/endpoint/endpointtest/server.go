@@ -211,7 +211,7 @@ func ModeOf(body []byte) string {
 		return "object"
 	case b.ResponseFormat.Type != "json_schema":
 		return ""
-	case b.ReasoningEffort != "" && b.MaxTokens > 0 && b.MaxCompletionTokens == 0:
+	case b.MaxTokens > 0 && b.MaxCompletionTokens == 0:
 		return "schema-effort"
 	case b.ReasoningEffort == "" && b.MaxTokens == 0 && b.MaxCompletionTokens > 0:
 		return "schema"

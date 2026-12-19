@@ -10,7 +10,7 @@ func TestModeOf(t *testing.T) {
 		`{"max_tokens":1,"response_format":{"type":"json_object"}}`:                          "object",
 		`{"max_tokens":1}`:                                                                              "prompt",
 		`{"max_tokens":1,"max_completion_tokens":1}`:                                                    "",
-		`{"max_tokens":1,"response_format":{"type":"json_schema"}}`:                                     "",
+		`{"max_tokens":1,"response_format":{"type":"json_schema"}}`:                                     "schema-effort",
 		`{"max_tokens":1,"response_format":{"type":"text"}}`:                                            "",
 		`{"max_completion_tokens":1,"response_format":{"type":"json_schema"},"reasoning_effort":"low"}`: "",
 		`{}`: "",

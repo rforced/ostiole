@@ -99,6 +99,42 @@ func TestChatRequestShape(t *testing.T) {
 	}
 }
 
+func TestChatEffortSetsTheCap(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		mode   Mode
+		effort Effort
+		cap    string
+		tokens string
+		wire   string
+	}{
+		{ModeSchemaEffort, "", "max_tokens", "16000", `"low"`},
+		{ModeSchemaEffort, EffortLow, "max_tokens", "16000", `"low"`},
+		{ModeSchemaEffort, EffortDefault, "max_tokens", "16000", ""},
+		{ModeSchemaEffort, EffortMedium, "max_tokens", "32000", `"medium"`},
+		{ModeSchemaEffort, EffortHigh, "max_tokens", "48000", `"high"`},
+		{ModeSchema, EffortHigh, "max_completion_tokens", "16000", ""},
+		{ModeObject, EffortHigh, "max_tokens", "16000", ""},
+		{ModePrompt, EffortMedium, "max_tokens", "16000", ""},
+		{ModePrompt, EffortDefault, "max_tokens", "16000", ""},
+	} {
+		c, fake := newFake(t, endpointtest.Config{})
+		r := testReq(tc.mode)
+		r.Effort = tc.effort
+		if _, err := c.Chat(t.Context(), testKey, r); err != nil {
+			t.Fatalf("%s/%q: %v", tc.mode, tc.effort, err)
+		}
+		body := fake.Requests()[0].Body
+		if got := endpointtest.ModeOf(body); got != string(tc.mode) {
+			t.Errorf("%s/%q: the body reads as mode %q: %s", tc.mode, tc.effort, got, body)
+		}
+		m := decodeBody(t, fake.Requests()[0])
+		if string(m[tc.cap]) != tc.tokens || string(m["reasoning_effort"]) != tc.wire {
+			t.Errorf("%s/%q: body = %s", tc.mode, tc.effort, body)
+		}
+	}
+}
+
 func TestChatKeepsThePropertyOrderOfTheSchema(t *testing.T) {
 	t.Parallel()
 	c, fake := newFake(t, endpointtest.Config{})
@@ -181,17 +217,21 @@ func TestChatRefusesBeforeSending(t *testing.T) {
 	for name, tc := range map[string]struct {
 		mode   Mode
 		schema string
+		effort Effort
 	}{
-		"array schema":  {ModeSchema, `[1]`},
-		"null schema":   {ModeSchemaEffort, `null`},
-		"missing":       {ModeSchema, ``},
-		"invalid json":  {ModeSchema, `{"a":`},
-		"string schema": {ModeSchemaEffort, `"x"`},
-		"no mode":       {"", testSchema},
-		"unknown mode":  {"json", testSchema},
+		"array schema":                     {ModeSchema, `[1]`, ""},
+		"null schema":                      {ModeSchemaEffort, `null`, ""},
+		"missing":                          {ModeSchema, ``, ""},
+		"invalid json":                     {ModeSchema, `{"a":`, ""},
+		"string schema":                    {ModeSchemaEffort, `"x"`, ""},
+		"no mode":                          {"", testSchema, ""},
+		"unknown mode":                     {"json", testSchema, ""},
+		"unknown effort":                   {ModeSchemaEffort, testSchema, "none"},
+		"effort on a mode that sends none": {ModePrompt, testSchema, "max"},
 	} {
 		r := testReq(tc.mode)
 		r.Schema = json.RawMessage(tc.schema)
+		r.Effort = tc.effort
 		_, err := c.Chat(t.Context(), testKey, r)
 		if e, ok := errors.AsType[*Error](err); !ok || e.Reason != ReasonConfig {
 			t.Errorf("%s: err = %v", name, err)
