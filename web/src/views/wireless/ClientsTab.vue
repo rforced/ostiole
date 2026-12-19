@@ -113,14 +113,15 @@ const rows = sort.sorted
               <span class="text-xs text-ink-muted">{{ c.radio }}</span>
             </td>
             <td class="num font-mono text-code" data-label="Signal">{{ c.signalDbm }} dBm</td>
+            <!-- iw station dump counts from the AP's side: tx is what the client receives (↓), rx is what it sends (↑). -->
             <td class="text-code" data-label="Rates">
-              <div>↓ {{ c.rxBitrate || '—' }}</div>
-              <div>↑ {{ c.txBitrate || '—' }}</div>
+              <div>↓ {{ c.txBitrate || '—' }}</div>
+              <div>↑ {{ c.rxBitrate || '—' }}</div>
             </td>
             <td class="num" data-label="Connected">{{ formatDuration(c.connectedSeconds) }}</td>
             <td class="num text-code" data-label="Traffic">
-              <div>↓ {{ formatBytes(c.rxBytes) }}</div>
-              <div>↑ {{ formatBytes(c.txBytes) }}</div>
+              <div>↓ {{ formatBytes(c.txBytes) }}</div>
+              <div>↑ {{ formatBytes(c.rxBytes) }}</div>
             </td>
           </tr>
         </tbody>

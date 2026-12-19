@@ -48,6 +48,35 @@ describe('ClientsTab', () => {
     expect(macs()).toEqual(['00:11:22:00:00:03', '00:11:22:00:00:01', '00:11:22:00:00:02'])
   })
 
+  // iw reports from the AP's side: AP tx is the client's download (↓)
+  // and AP rx is the client's upload (↑).
+  it('shows AP tx as client download and AP rx as client upload', async () => {
+    vi.mocked(api.wireless.clients).mockResolvedValue([
+      fixture<WirelessClient>({
+        mac: '00:11:22:00:00:01',
+        signalDbm: -45,
+        connectedSeconds: 60,
+        rxBitrate: '144.4 MBit/s',
+        txBitrate: '866.7 MBit/s',
+        rxBytes: 1_500,
+        txBytes: 9_000_000,
+      }),
+    ])
+    const wrapper = mount(ClientsTab)
+    await flushPromises()
+    const row = wrapper.get('tbody tr')
+    const rates = row
+      .get('[data-label="Rates"]')
+      .findAll('div')
+      .map((d) => d.text())
+    const traffic = row
+      .get('[data-label="Traffic"]')
+      .findAll('div')
+      .map((d) => d.text())
+    expect(rates).toEqual(['↓ 866.7 MBit/s', '↑ 144.4 MBit/s'])
+    expect(traffic).toEqual(['↓ 9.0 MB', '↑ 1.5 kB'])
+  })
+
   // Clients join and leave on their own; off, the table holds still.
   it('reads again while Live is on, from the start', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
