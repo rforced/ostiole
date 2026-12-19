@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -48,12 +49,15 @@ func TestProbeStopsAtTheFirstRungTheEndpointAccepts(t *testing.T) {
 
 func TestProbeOrder(t *testing.T) {
 	t.Parallel()
-	if got := Modes(); !slices.Equal(got, []Mode{"schema-effort", "schema", "object", "prompt"}) {
+	if got := Modes(); !slices.Equal(got, []Mode{"schema-effort", "schema-completion-effort", "schema", "object", "prompt"}) {
 		t.Errorf("Modes() = %v", got)
 	}
 	for _, m := range Modes() {
 		if !m.Valid() || m.SchemaInText() != (m == ModeObject || m == ModePrompt) {
 			t.Errorf("mode %q: valid %v, schema in text %v", m, m.Valid(), m.SchemaInText())
+		}
+		if m.SendsEffort() != (m == ModeSchemaEffort || m == ModeSchemaCompletionEffort) {
+			t.Errorf("mode %q: sends effort %v", m, m.SendsEffort())
 		}
 	}
 	for _, m := range []Mode{"", "json", "Schema", "schema-effort "} {
@@ -78,19 +82,19 @@ func TestProbeSendsTheRealRequestWithTheAsksCap(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	reqs := fake.Requests()
-	if len(reqs) != 4 {
-		t.Fatalf("%d requests, want 4", len(reqs))
+	if len(reqs) != 5 {
+		t.Fatalf("%d requests, want 5", len(reqs))
 	}
 	for i, req := range reqs {
 		m := decodeBody(t, req)
 		capField := "max_tokens"
-		if Modes()[i] == ModeSchema {
+		if Modes()[i] == ModeSchemaCompletionEffort || Modes()[i] == ModeSchema {
 			capField = "max_completion_tokens"
 		}
 		if string(m[capField]) != "16000" {
 			t.Errorf("rung %d: %s = %s", i, capField, m[capField])
 		}
-		if hasSchema := strings.Contains(string(req.Body), testSchema); hasSchema != (i < 2) {
+		if hasSchema := strings.Contains(string(req.Body), testSchema); hasSchema != (i < 3) {
 			t.Errorf("rung %d: schema sent = %v", i, hasSchema)
 		}
 		if !strings.Contains(string(req.Body), "be brief") || !strings.Contains(string(req.Body), "example-model") {
@@ -150,8 +154,8 @@ func TestProbeStepsOnARefusal(t *testing.T) {
 		if !ok || e.Reason != tc.reason || e.Status != tc.status {
 			t.Errorf("%d %s: err = %v", tc.status, tc.code, err)
 		}
-		if seen := modeNames(fake.Requests()); len(seen) != 4 {
-			t.Errorf("%d %s: %d requests, want 4", tc.status, tc.code, len(seen))
+		if seen := modeNames(fake.Requests()); len(seen) != 5 {
+			t.Errorf("%d %s: %d requests, want 5", tc.status, tc.code, len(seen))
 		}
 	}
 }
@@ -178,7 +182,7 @@ func TestProbeUnknownModelStopsOnTheRungThatDrewIt(t *testing.T) {
 			t.Errorf("%d %s: %d requests, want 1", tc.status, tc.code, n)
 		}
 	}
-	for stopAt := 2; stopAt <= 4; stopAt++ {
+	for stopAt := 2; stopAt <= 5; stopAt++ {
 		var calls atomic.Int32
 		c, _ := newHandler(t, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
@@ -203,7 +207,7 @@ func TestProbeContextLengthStopsTheLadderOnAnyRung(t *testing.T) {
 	if n := len(fake.Requests()); n != 1 {
 		t.Errorf("%d requests, want 1", n)
 	}
-	for stopAt := 2; stopAt <= 4; stopAt++ {
+	for stopAt := 2; stopAt <= 5; stopAt++ {
 		var calls atomic.Int32
 		c, _ := newHandler(t, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
@@ -218,7 +222,7 @@ func TestProbeContextLengthStopsTheLadderOnAnyRung(t *testing.T) {
 	}
 }
 
-// A refusal that names only max_tokens is what rung 2 answers, so it steps.
+// A refusal that names only max_tokens is what rungs 2 and 3 answer, so it steps.
 // A model whose output limit is under the cap is refused on every rung.
 func TestProbeOutputLimitIsRefusedOnEveryRung(t *testing.T) {
 	t.Parallel()
@@ -227,8 +231,8 @@ func TestProbeOutputLimitIsRefusedOnEveryRung(t *testing.T) {
 	if e, ok := errors.AsType[*Error](err); !ok || e.Reason != ReasonRequest || e.Status != 400 {
 		t.Errorf("err = %v", err)
 	}
-	if n := len(fake.Requests()); n != 4 {
-		t.Errorf("%d requests, want 4", n)
+	if n := len(fake.Requests()); n != 5 {
+		t.Errorf("%d requests, want 5", n)
 	}
 }
 
@@ -236,25 +240,74 @@ func TestProbeTheLastRungKeepsItsOwnClass(t *testing.T) {
 	t.Parallel()
 	var calls atomic.Int32
 	c, _ := newHandler(t, func(w http.ResponseWriter, _ *http.Request) {
-		if calls.Add(1) < 4 {
+		if calls.Add(1) < 5 {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
 	})
 	_, err := c.Probe(t.Context(), "", testReq(""))
-	if e, ok := errors.AsType[*Error](err); !ok || e.Reason != ReasonModel || e.Status != 404 || calls.Load() != 4 {
+	if e, ok := errors.AsType[*Error](err); !ok || e.Reason != ReasonModel || e.Status != 404 || calls.Load() != 5 {
 		t.Errorf("err = %v after %d calls", err, calls.Load())
 	}
 }
 
-func TestProbeAtMostFourCalls(t *testing.T) {
+func TestProbeAtMostFiveCalls(t *testing.T) {
 	t.Parallel()
 	for _, status := range []int{400, 422, 501} {
 		c, fake := newFake(t, endpointtest.Config{ChatStatus: status})
 		_, _ = c.Probe(t.Context(), "", testReq(""))
-		if n := len(fake.Requests()); n != 4 {
+		if n := len(fake.Requests()); n != 5 {
 			t.Errorf("%d: %d requests", status, n)
+		}
+	}
+}
+
+// Without an effort the second rung's body is the third's, so EffortDefault
+// skips it rather than send the same request twice.
+func TestProbeEndpointDefaultSkipsTheCompletionEffortRung(t *testing.T) {
+	t.Parallel()
+	c, fake := newFake(t, endpointtest.Config{ChatStatus: 400})
+	r := testReq("")
+	r.Effort = EffortDefault
+	_, _ = c.Probe(t.Context(), "", r)
+	if seen := modeNames(fake.Requests()); !slices.Equal(seen, strs(ModeSchemaEffort, ModeSchema, ModeObject, ModePrompt)) {
+		t.Errorf("tried %v", seen)
+	}
+	for i, req := range fake.Requests() {
+		if m := decodeBody(t, req); m["reasoning_effort"] != nil || max(string(m["max_tokens"]), string(m["max_completion_tokens"])) != "16000" {
+			t.Errorf("rung %d: body = %s", i, req.Body)
+		}
+	}
+	c, fake = newFake(t, endpointtest.Config{Modes: strs(ModeSchema)})
+	if got, err := c.Probe(t.Context(), "", r); err != nil || got != ModeSchema || len(fake.Requests()) != 2 {
+		t.Errorf("%q, %v after %d requests", got, err, len(fake.Requests()))
+	}
+}
+
+func TestProbeCapsFollowTheEffort(t *testing.T) {
+	t.Parallel()
+	for _, e := range []Effort{"", EffortLow, EffortMedium, EffortHigh} {
+		c, fake := newFake(t, endpointtest.Config{ChatStatus: 400})
+		r := testReq("")
+		r.Effort = e
+		_, _ = c.Probe(t.Context(), "", r)
+		reqs := fake.Requests()
+		if seen := modeNames(reqs); !slices.Equal(seen, strs(Modes()...)) {
+			t.Fatalf("%q: tried %v", e, seen)
+		}
+		want := []struct{ field, tokens, effort string }{
+			{"max_tokens", strconv.Itoa(e.MaxTokens()), `"` + e.Wire() + `"`},
+			{"max_completion_tokens", strconv.Itoa(e.MaxTokens()), `"` + e.Wire() + `"`},
+			{"max_completion_tokens", "16000", ""},
+			{"max_tokens", "16000", ""},
+			{"max_tokens", "16000", ""},
+		}
+		for i, w := range want {
+			m := decodeBody(t, reqs[i])
+			if string(m[w.field]) != w.tokens || string(m["reasoning_effort"]) != w.effort {
+				t.Errorf("%q rung %d: body = %s", e, i, reqs[i].Body)
+			}
 		}
 	}
 }
@@ -292,7 +345,7 @@ func TestProbeJudgesTheReply(t *testing.T) {
 		{"two objects", okReply(`{} {}`), ReasonBadReply},
 		{"an object and prose", okReply(`{"a":1} thanks`), ReasonBadReply},
 	} {
-		for _, rung := range []int{1, 3} {
+		for _, rung := range []int{1, 2, 4} {
 			var calls atomic.Int32
 			c, _ := newHandler(t, func(w http.ResponseWriter, _ *http.Request) {
 				if int(calls.Add(1)) < rung {
@@ -305,7 +358,7 @@ func TestProbeJudgesTheReply(t *testing.T) {
 			r := testReq("")
 			r.Schema = json.RawMessage(`{"type":"object","properties":{"a":{}}}`)
 			got, err := c.Probe(t.Context(), "", r)
-			stopsAt := max(rung, 3)
+			stopsAt := max(rung, 4)
 			if tc.want == ReasonUpstream {
 				stopsAt = rung
 			}
@@ -337,14 +390,14 @@ func TestProbeSchemaRungsNeedTheRequiredKeys(t *testing.T) {
 	}{
 		{"a server that honours the schema", endpointtest.Config{}, ModeSchemaEffort, []Mode{ModeSchemaEffort}, ""},
 		{"extra keys are fine", endpointtest.Config{Reply: `{"zeta":"z","alpha":"a","extra":[1]}`}, ModeSchemaEffort, []Mode{ModeSchemaEffort}, ""},
-		{"a server that drops response_format", endpointtest.Config{IgnoreFormat: true}, ModeObject, []Mode{ModeSchemaEffort, ModeSchema, ModeObject}, ""},
-		{"an empty object", endpointtest.Config{Reply: `{}`}, ModeObject, []Mode{ModeSchemaEffort, ModeSchema, ModeObject}, ""},
-		{"one key of two", endpointtest.Config{Reply: `{"zeta":"z"}`}, ModeObject, []Mode{ModeSchemaEffort, ModeSchema, ModeObject}, ""},
-		{"keys with another case", endpointtest.Config{Reply: `{"Zeta":"z","Alpha":"a"}`}, ModeObject, []Mode{ModeSchemaEffort, ModeSchema, ModeObject}, ""},
-		{"prose on every rung", endpointtest.Config{Reply: `Sure, here you go`}, "", []Mode{ModeSchemaEffort, ModeSchema, ModeObject}, ReasonBadReply},
+		{"a server that drops response_format", endpointtest.Config{IgnoreFormat: true}, ModeObject, []Mode{ModeSchemaEffort, ModeSchemaCompletionEffort, ModeSchema, ModeObject}, ""},
+		{"an empty object", endpointtest.Config{Reply: `{}`}, ModeObject, []Mode{ModeSchemaEffort, ModeSchemaCompletionEffort, ModeSchema, ModeObject}, ""},
+		{"one key of two", endpointtest.Config{Reply: `{"zeta":"z"}`}, ModeObject, []Mode{ModeSchemaEffort, ModeSchemaCompletionEffort, ModeSchema, ModeObject}, ""},
+		{"keys with another case", endpointtest.Config{Reply: `{"Zeta":"z","Alpha":"a"}`}, ModeObject, []Mode{ModeSchemaEffort, ModeSchemaCompletionEffort, ModeSchema, ModeObject}, ""},
+		{"prose on every rung", endpointtest.Config{Reply: `Sure, here you go`}, "", []Mode{ModeSchemaEffort, ModeSchemaCompletionEffort, ModeSchema, ModeObject}, ReasonBadReply},
 		{"the schema rungs refused, the loose reply passes at prompt",
 			endpointtest.Config{Modes: []string{"prompt"}, Reply: `{"explanation":"ok"}`}, ModePrompt, Modes(), ""},
-		{"a schema rung refused with a 400 and the other loose", endpointtest.Config{Modes: []string{"schema", "object", "prompt"}, IgnoreFormat: true}, ModeObject, []Mode{ModeSchemaEffort, ModeSchema, ModeObject}, ""},
+		{"a schema rung refused with a 400 and the other loose", endpointtest.Config{Modes: []string{"schema", "object", "prompt"}, IgnoreFormat: true}, ModeObject, []Mode{ModeSchemaEffort, ModeSchemaCompletionEffort, ModeSchema, ModeObject}, ""},
 	} {
 		c, fake := newFake(t, endpointtest.Config{
 			Modes: tc.cfg.Modes, Reply: tc.cfg.Reply, IgnoreFormat: tc.cfg.IgnoreFormat, Key: testKey,
@@ -388,7 +441,7 @@ func TestProbeObjectAndPromptRungsTakeAnyObject(t *testing.T) {
 			t.Errorf("%s: %q, %v", mode, got, err)
 		}
 	}
-	if ModeObject.SendsSchema() || ModePrompt.SendsSchema() || !ModeSchema.SendsSchema() || !ModeSchemaEffort.SendsSchema() {
+	if ModeObject.SendsSchema() || ModePrompt.SendsSchema() || !ModeSchema.SendsSchema() || !ModeSchemaEffort.SendsSchema() || !ModeSchemaCompletionEffort.SendsSchema() {
 		t.Error("SendsSchema is wrong")
 	}
 }

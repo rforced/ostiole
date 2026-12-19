@@ -12,7 +12,7 @@ func TestModeOf(t *testing.T) {
 		`{"max_tokens":1,"max_completion_tokens":1}`:                                                    "",
 		`{"max_tokens":1,"response_format":{"type":"json_schema"}}`:                                     "schema-effort",
 		`{"max_tokens":1,"response_format":{"type":"text"}}`:                                            "",
-		`{"max_completion_tokens":1,"response_format":{"type":"json_schema"},"reasoning_effort":"low"}`: "",
+		`{"max_completion_tokens":1,"response_format":{"type":"json_schema"},"reasoning_effort":"low"}`: "schema-completion-effort",
 		`{}`: "",
 		`[`:  "",
 		`{"max_tokens":1,"reasoning_effort":"low"}`: "",

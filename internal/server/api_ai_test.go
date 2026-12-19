@@ -540,7 +540,7 @@ func TestAIProbeStepsDownForAnEndpointThatIgnoresTheFormat(t *testing.T) {
 	h := newAIHarness(t)
 	h.saveOff(t)
 	h.fake.Set(func(c *endpointtest.Config) { c.IgnoreFormat = true })
-	h.expectCalls(t, "a proxy that drops response_format", 3, 0, func() {
+	h.expectCalls(t, "a proxy that drops response_format", 4, 0, func() {
 		status, raw := h.put(t, map[string]any{"enabled": true, "model": aiModelA})
 		wantStatus(t, "save", status, http.StatusOK, raw)
 		if got := fields(t, raw); got["mode"] != "object" || got["enabled"] != true {
@@ -562,9 +562,10 @@ func TestAIProbeStoresTheModeTheEndpointAccepts(t *testing.T) {
 		chat    int
 	}{
 		{nil, "schema-effort", 1},
-		{[]string{"schema", "object", "prompt"}, "schema", 2},
-		{[]string{"object", "prompt"}, "object", 3},
-		{[]string{"prompt"}, "prompt", 4},
+		{[]string{"schema-completion-effort", "schema", "object", "prompt"}, "schema-completion-effort", 2},
+		{[]string{"schema", "object", "prompt"}, "schema", 3},
+		{[]string{"object", "prompt"}, "object", 4},
+		{[]string{"prompt"}, "prompt", 5},
 	} {
 		h := newAIHarness(t)
 		h.saveOff(t)
@@ -633,7 +634,7 @@ func TestAISaveRefusals(t *testing.T) {
 		{"a model the endpoint does not know", endpointtest.Config{ChatStatus: 404}, on, 422, "model_refused", 1},
 		{"a missing model by its code", endpointtest.Config{ChatStatus: 400, ChatCode: "model_not_found"}, on, 422, "model_refused", 1},
 		{"a context that is too small", endpointtest.Config{ContextRefusal: true}, on, 422, "too_small", 1},
-		{"a request nothing takes", endpointtest.Config{Modes: []string{}}, on, 422, "request_refused", 4},
+		{"a request nothing takes", endpointtest.Config{Modes: []string{}}, on, 422, "request_refused", 5},
 		{"no credit", endpointtest.Config{ChatStatus: 402}, on, 502, "quota", 1},
 		{"a failing server", endpointtest.Config{ChatStatus: 500}, on, 502, "upstream", 1},
 	} {

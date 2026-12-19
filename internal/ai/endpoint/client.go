@@ -65,7 +65,7 @@ type ChatRequest struct {
 	System string
 	User   string
 	// Schema is the JSON Schema the reply must follow. It is sent as given in
-	// the two schema modes, so its property order survives: the constrained
+	// the three schema modes, so its property order survives: the constrained
 	// grammar emits properties in schema order, which a re-encoded map would
 	// sort away. The other modes do not send it.
 	Schema json.RawMessage
@@ -127,17 +127,23 @@ func buildChat(r ChatRequest) ([]byte, error) {
 	if r.Effort != "" && !r.Effort.Valid() {
 		return nil, &Error{Reason: ReasonConfig, Cause: errors.New("unknown reasoning effort")}
 	}
+	if r.Mode == ModeSchemaCompletionEffort && r.Effort == EffortDefault {
+		return nil, &Error{Reason: ReasonConfig, Cause: errors.New("no effort for this reply mode")}
+	}
 	req := chatBody{Model: r.Model, MaxTokens: EffortDefault.MaxTokens()}
 	switch r.Mode {
-	case ModeSchemaEffort, ModeSchema:
+	case ModeSchemaEffort, ModeSchemaCompletionEffort, ModeSchema:
 		var top map[string]json.RawMessage
 		if err := json.Unmarshal(r.Schema, &top); err != nil || top == nil {
 			return nil, &Error{Reason: ReasonConfig, Cause: errors.New("the schema is not a JSON object")}
 		}
 		req.ResponseFormat = &responseForm{Type: "json_schema", JSONSchema: &jsonSchema{Name: "output", Strict: true, Schema: r.Schema}}
-		if r.Mode == ModeSchemaEffort {
+		switch r.Mode {
+		case ModeSchemaEffort:
 			req.MaxTokens, req.ReasoningEffort = r.Effort.MaxTokens(), r.Effort.Wire()
-		} else {
+		case ModeSchemaCompletionEffort:
+			req.MaxTokens, req.MaxCompletionTokens, req.ReasoningEffort = 0, r.Effort.MaxTokens(), r.Effort.Wire()
+		default:
 			req.MaxTokens, req.MaxCompletionTokens = 0, EffortDefault.MaxTokens()
 		}
 	case ModeObject:

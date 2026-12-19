@@ -29,7 +29,7 @@ func TestSchemaOrderAndShape(t *testing.T) {
 func TestPromptIsConstantWithNoValue(t *testing.T) {
 	a, b := buildFull(), Build(canaryInput(), ago(24*time.Hour), at(9, 0))
 	da, db := a.Digest(), b.Digest()
-	for _, mode := range []endpoint.Mode{endpoint.ModeSchemaEffort, endpoint.ModeSchema, endpoint.ModeObject, endpoint.ModePrompt} {
+	for _, mode := range endpoint.Modes() {
 		sa, ua := Prompt(da, mode)
 		sb, ub := Prompt(db, mode)
 		if sa != sb {

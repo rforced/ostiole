@@ -1015,7 +1015,8 @@ describe('AiAssistantSection', () => {
     })
 
     it.each([
-      ['schema-effort', 'JSON schema, low reasoning effort'],
+      ['schema-effort', 'JSON schema'],
+      ['schema-completion-effort', 'JSON schema'],
       ['schema', 'JSON schema'],
       ['object', 'JSON object'],
       ['prompt', 'none'],

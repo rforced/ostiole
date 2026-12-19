@@ -32,12 +32,13 @@ const (
 )
 
 // Config is what the fake does. The zero value is a server that wants no key,
-// accepts all four reply modes and lists two models.
+// accepts all five reply modes and lists two models.
 type Config struct {
 	// Key, when set, is the bearer token every request needs; others get 401.
 	Key string
 	// Modes are the reply modes a chat request may use, by name
-	// ("schema-effort", "schema", "object", "prompt"). Nil accepts all; any
+	// ("schema-effort", "schema-completion-effort", "schema", "object",
+	// "prompt"). Nil accepts all; any
 	// other request is refused with a 400.
 	Modes []string
 	// List says how the model list answers.
@@ -189,7 +190,8 @@ func (s *Server) Aborted() int {
 }
 
 // ModeOf names the reply mode a chat request body uses: "schema-effort",
-// "schema", "object" or "prompt", and "" for a body that fits none.
+// "schema-completion-effort", "schema", "object" or "prompt", and "" for a
+// body that fits none.
 func ModeOf(body []byte) string {
 	var b struct {
 		ResponseFormat *struct {
@@ -213,6 +215,8 @@ func ModeOf(body []byte) string {
 		return ""
 	case b.MaxTokens > 0 && b.MaxCompletionTokens == 0:
 		return "schema-effort"
+	case b.ReasoningEffort != "" && b.MaxTokens == 0 && b.MaxCompletionTokens > 0:
+		return "schema-completion-effort"
 	case b.ReasoningEffort == "" && b.MaxTokens == 0 && b.MaxCompletionTokens > 0:
 		return "schema"
 	}

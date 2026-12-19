@@ -278,11 +278,16 @@ test('set up from nothing: save the address and the key, load the models, pick o
   expect(seen).toHaveLength(1)
   await expect(switchOf(card)).toBeEnabled()
   await switchOf(card).check()
-  // It refuses json_schema twice, then takes json_object.
+  // It refuses json_schema three times, then takes json_object.
   await expect
     .poll(() => readSettings(page))
     .toMatchObject({ enabled: true, model: MODEL, mode: 'object' })
-  expect(seen.filter(isChat).map(formatOf)).toEqual(['json_schema', 'json_schema', 'json_object'])
+  expect(seen.filter(isChat).map(formatOf)).toEqual([
+    'json_schema',
+    'json_schema',
+    'json_schema',
+    'json_object',
+  ])
   expect(seen.filter(isChat).every((s) => s.auth === `Bearer ${KEY}`)).toBe(true)
   await expect(card.getByText('Reply format: JSON object.')).toBeVisible()
   await expect(key).not.toHaveValue(KEY)

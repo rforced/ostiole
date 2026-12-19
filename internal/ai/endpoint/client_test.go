@@ -29,6 +29,7 @@ func TestChatRequestShape(t *testing.T) {
 		format string
 	}{
 		{ModeSchemaEffort, []string{"model", "messages", "max_tokens", "stream", "response_format", "reasoning_effort"}, "max_tokens", true, "json_schema"},
+		{ModeSchemaCompletionEffort, []string{"model", "messages", "max_completion_tokens", "stream", "response_format", "reasoning_effort"}, "max_completion_tokens", true, "json_schema"},
 		{ModeSchema, []string{"model", "messages", "max_completion_tokens", "stream", "response_format"}, "max_completion_tokens", false, "json_schema"},
 		{ModeObject, []string{"model", "messages", "max_tokens", "stream", "response_format"}, "max_tokens", false, "json_object"},
 		{ModePrompt, []string{"model", "messages", "max_tokens", "stream"}, "max_tokens", false, ""},
@@ -113,6 +114,9 @@ func TestChatEffortSetsTheCap(t *testing.T) {
 		{ModeSchemaEffort, EffortDefault, "max_tokens", "16000", ""},
 		{ModeSchemaEffort, EffortMedium, "max_tokens", "32000", `"medium"`},
 		{ModeSchemaEffort, EffortHigh, "max_tokens", "48000", `"high"`},
+		{ModeSchemaCompletionEffort, "", "max_completion_tokens", "16000", `"low"`},
+		{ModeSchemaCompletionEffort, EffortMedium, "max_completion_tokens", "32000", `"medium"`},
+		{ModeSchemaCompletionEffort, EffortHigh, "max_completion_tokens", "48000", `"high"`},
 		{ModeSchema, EffortHigh, "max_completion_tokens", "16000", ""},
 		{ModeObject, EffortHigh, "max_tokens", "16000", ""},
 		{ModePrompt, EffortMedium, "max_tokens", "16000", ""},
@@ -221,6 +225,7 @@ func TestChatRefusesBeforeSending(t *testing.T) {
 	}{
 		"array schema":                     {ModeSchema, `[1]`, ""},
 		"null schema":                      {ModeSchemaEffort, `null`, ""},
+		"object array":                     {ModeSchemaCompletionEffort, `[1]`, ""},
 		"missing":                          {ModeSchema, ``, ""},
 		"invalid json":                     {ModeSchema, `{"a":`, ""},
 		"string schema":                    {ModeSchemaEffort, `"x"`, ""},
@@ -228,6 +233,7 @@ func TestChatRefusesBeforeSending(t *testing.T) {
 		"unknown mode":                     {"json", testSchema, ""},
 		"unknown effort":                   {ModeSchemaEffort, testSchema, "none"},
 		"effort on a mode that sends none": {ModePrompt, testSchema, "max"},
+		"completion mode with no effort":   {ModeSchemaCompletionEffort, testSchema, EffortDefault},
 	} {
 		r := testReq(tc.mode)
 		r.Schema = json.RawMessage(tc.schema)

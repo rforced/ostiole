@@ -304,7 +304,8 @@ const removeEndpoint = useAsync(
 const refresh = useAsync(told(() => ai.refreshModels()))
 
 const MODE_WORDS: Record<Mode, string> = {
-  'schema-effort': 'JSON schema, low reasoning effort',
+  'schema-effort': 'JSON schema',
+  'schema-completion-effort': 'JSON schema',
   schema: 'JSON schema',
   object: 'JSON object',
   prompt: 'none',

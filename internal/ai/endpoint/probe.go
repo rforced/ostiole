@@ -11,11 +11,14 @@ import (
 // Mode is the request shape an endpoint accepts for a structured reply.
 type Mode string
 
-// The four modes, in the order Probe tries them.
+// The five modes, in the order Probe tries them.
 const (
-	// ModeSchemaEffort sends the schema as a strict json_schema, a low
+	// ModeSchemaEffort sends the schema as a strict json_schema, the
 	// reasoning_effort and max_tokens.
 	ModeSchemaEffort Mode = "schema-effort"
+	// ModeSchemaCompletionEffort sends the schema as a strict json_schema,
+	// the reasoning_effort and max_completion_tokens.
+	ModeSchemaCompletionEffort Mode = "schema-completion-effort"
 	// ModeSchema sends the schema as a strict json_schema and
 	// max_completion_tokens, with no reasoning_effort.
 	ModeSchema Mode = "schema"
@@ -25,15 +28,15 @@ const (
 	ModePrompt Mode = "prompt"
 )
 
-var ladder = [...]Mode{ModeSchemaEffort, ModeSchema, ModeObject, ModePrompt}
+var ladder = [...]Mode{ModeSchemaEffort, ModeSchemaCompletionEffort, ModeSchema, ModeObject, ModePrompt}
 
-// Modes lists the four modes in the order Probe tries them.
+// Modes lists the five modes in the order Probe tries them.
 func Modes() []Mode { return slices.Clone(ladder[:]) }
 
-// Valid reports whether m is one of the four modes.
+// Valid reports whether m is one of the five modes.
 func (m Mode) Valid() bool {
 	switch m {
-	case ModeSchemaEffort, ModeSchema, ModeObject, ModePrompt:
+	case ModeSchemaEffort, ModeSchemaCompletionEffort, ModeSchema, ModeObject, ModePrompt:
 		return true
 	}
 	return false
@@ -44,15 +47,22 @@ func (m Mode) Valid() bool {
 func (m Mode) SchemaInText() bool { return m == ModeObject || m == ModePrompt }
 
 // SendsSchema says the request carries the schema as its reply format.
-func (m Mode) SendsSchema() bool { return m == ModeSchemaEffort || m == ModeSchema }
+func (m Mode) SendsSchema() bool {
+	return m == ModeSchemaEffort || m == ModeSchemaCompletionEffort || m == ModeSchema
+}
 
-// Probe finds the first mode the endpoint accepts, trying the four in order
+// SendsEffort says the request carries the reasoning effort and its cap.
+func (m Mode) SendsEffort() bool { return m == ModeSchemaEffort || m == ModeSchemaCompletionEffort }
+
+// Probe finds the first mode the endpoint accepts, trying the five in order
 // with r (its Mode is ignored), which should be a small real request: the cap
 // on the reply is the one Chat sends, so a model whose output limit or context
-// is too small for it is refused here rather than at the first ask.
+// is too small for it is refused here rather than at the first ask. With
+// EffortDefault the second rung is skipped: without an effort its body is the
+// third rung's.
 //
 // A rung is accepted on a 2xx whose reply is one complete JSON object; on the
-// two schema rungs the object must also hold the schema's required top-level
+// three schema rungs the object must also hold the schema's required top-level
 // keys, and a schema rung that fails this counts as refused: the next rung is
 // tried, so an endpoint that drops the reply format is found at object. Empty
 // text, a cut-off, prose and anything else that is not one object stop the
@@ -60,15 +70,20 @@ func (m Mode) SendsSchema() bool { return m == ModeSchemaEffort || m == ModeSche
 // refusal and a body that is not a completion at all with ReasonUpstream. A
 // rung is refused on a 400, 422 or 501 and the next is
 // tried. Any other refusal (401, 403, 402, 404 and the rest), a transport
-// failure, a refusal that names the context length and a refusal whose code is
-// model_not_found stop the probe with that error: another request shape cannot
-// help, and each rung may be billed. When the last rung is refused too, its
-// own error comes back, with ReasonRequest for a 501. Each rung is one Chat
-// call, so at most four requests reach the endpoint.
+// failure and a refusal whose code is model_not_found stop the probe with that
+// error: another request shape cannot help, and each rung may be billed. A
+// refusal that names the context length stops it too, so the administrator
+// is told to lower the effort rather than silently stepped down to a smaller
+// cap. When the last rung is refused too, its own error comes back, with
+// ReasonRequest for a 501. Each rung is one Chat call, so at most five
+// requests reach the endpoint.
 func (c *Client) Probe(ctx context.Context, key string, r ChatRequest) (Mode, error) {
 	var last *Error
 	required := requiredKeys(r.Schema)
 	for _, m := range ladder {
+		if m == ModeSchemaCompletionEffort && r.Effort == EffortDefault {
+			continue
+		}
 		r.Mode = m
 		body, err := buildChat(r)
 		if err != nil {
@@ -105,7 +120,7 @@ func (c *Client) Probe(ctx context.Context, key string, r ChatRequest) (Mode, er
 }
 
 // judge says whether the reply to the probe's question is one complete JSON
-// object. On the two schema rungs the object must also hold every top-level
+// object. On the three schema rungs the object must also hold every top-level
 // key the schema requires: a server that honours the schema always writes
 // them, and one that silently drops the reply format does not. A content
 // filter's refusal is ReasonUpstream, the endpoint not answering as an

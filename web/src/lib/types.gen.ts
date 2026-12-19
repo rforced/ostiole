@@ -3382,7 +3382,7 @@ export interface AiSettingsReply {
   keyCleared?: boolean
 }
 
-export type Mode = 'schema-effort' | 'schema' | 'object' | 'prompt'
+export type Mode = 'schema-effort' | 'schema-completion-effort' | 'schema' | 'object' | 'prompt'
 
 export interface AiSettingsRequest {
   enabled: boolean
