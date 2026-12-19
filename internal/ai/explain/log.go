@@ -59,7 +59,67 @@ type logSubject struct {
 	Destination *logAddrView      `json:"destination,omitempty"`
 	MatchedRule *propose.RuleView `json:"matchedRule,omitempty"`
 	RuleNote    string            `json:"ruleNote,omitempty"`
+	Expected    *logExpected      `json:"expected,omitempty"`
 	LeftOut     map[string]int    `json:"left out,omitempty"`
+}
+
+type logExpected struct {
+	Reason string `json:"reason"`
+}
+
+// fact is the fixed sentence of a routine block, shown beside the
+// explanation.
+func (e *logExpected) fact() string {
+	return "Ostiole counts this as a routine block: " + e.Reason + "."
+}
+
+// expectedLogBlock marks the blocks Ostiole counts as routine, so the model
+// leaves its suggestions empty. Drops on an internal zone and reverse-path
+// drops are left out: they often point at a missing route or a tight limit.
+func expectedLogBlock(entry fwlog.Entry, cfg *model.Config, zone string) *logExpected {
+	external := false
+	if cfg != nil && zone != "" {
+		if z, ok := cfg.Zone(zone); ok {
+			external = z.External
+		}
+	}
+	reason := ""
+	switch entry.Kind {
+	case "default-drop", "zone-drop":
+		if external {
+			reason = "unsolicited traffic on an external zone dropped by the default policy"
+		}
+	case "protect-scanner", "protect-synflood", "protect-icmpflood":
+		if external {
+			reason = "traffic on an external zone dropped by scan or flood protection"
+		}
+	case "block-impossible", "block-tcp-flags", "block-ip-options", "block-routing-header", "block-hop-by-hop":
+		reason = "malformed packet dropped by packet hardening"
+	case "block-private", "block-bogons":
+		reason = "private, loopback or bogon source dropped by interface filtering"
+	}
+	if reason == "" {
+		return nil
+	}
+	return &logExpected{Reason: reason}
+}
+
+func logZone(entry fwlog.Entry, cfg *model.Config) string {
+	if entry.Zone != "" || entry.InIface == "" || cfg == nil {
+		return entry.Zone
+	}
+	if in, ok := cfg.Interface(entry.InIface); ok && in.Enabled && in.Zone != "" {
+		return in.Zone
+	}
+	return ""
+}
+
+// LogChecks returns Ostiole's plain-code check sentences for a blocked firewall log entry.
+func LogChecks(e fwlog.Entry, cfg *model.Config) []string {
+	if expected := expectedLogBlock(e, cfg, logZone(e, cfg)); expected != nil {
+		return []string{expected.fact()}
+	}
+	return nil
 }
 
 // Log builds the subject of one blocked firewall log entry against the running
@@ -90,21 +150,24 @@ func Log(entry fwlog.Entry, cfg *model.Config, v propose.ContextView, live []net
 	if !entry.Time.IsZero() {
 		ev.Time = entry.Time.UTC().Format(time.RFC3339)
 	}
+	zone := logZone(entry, cfg)
+	expected := expectedLogBlock(entry, cfg, zone)
 	if overCap {
+		facts := []string{logFactNow}
+		var checks []string
+		if expected != nil {
+			checks = []string{expected.fact()}
+			facts = append(facts, checks...)
+		}
 		return Subject{
-			Text:      compact(logSubject{Entry: ev}),
+			Text:      compact(logSubject{Entry: ev, Expected: expected}),
 			Truncated: true,
-			Facts:     []string{logFactNow},
+			Facts:     facts,
+			Checks:    checks,
 		}
 	}
 
-	sub := logSubject{Entry: ev}
-	zone := entry.Zone
-	if zone == "" && entry.InIface != "" && cfg != nil {
-		if in, ok := cfg.Interface(entry.InIface); ok && in.Enabled && in.Zone != "" {
-			zone = in.Zone
-		}
-	}
+	sub := logSubject{Entry: ev, Expected: expected}
 	sub.Zone = propose.Clean(zone, false)
 	if entry.OutIface == "" {
 		sub.OutNote = "to the router itself, or not yet routed"
@@ -156,7 +219,12 @@ func Log(entry fwlog.Entry, cfg *model.Config, v propose.ContextView, live []net
 	if unparsed > 0 {
 		facts = append(facts, unreadFact(unparsed))
 	}
-	return Subject{Text: compact(sub), Truncated: cut, Facts: facts}
+	var checks []string
+	if expected != nil {
+		checks = []string{expected.fact()}
+		facts = append(facts, checks...)
+	}
+	return Subject{Text: compact(sub), Truncated: cut, Facts: facts, Checks: checks}
 }
 
 func routerAddrsAndBroadcasts(cfg *model.Config, live []netip.Prefix) (routerIPs, broadcasts map[netip.Addr]bool) {

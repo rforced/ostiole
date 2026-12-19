@@ -40,8 +40,8 @@ func TestLogSubjectGolden(t *testing.T) {
 	if s.Truncated {
 		t.Error("small log entry was reported as cut")
 	}
-	if !slices.Equal(s.Facts, []string{logFactNow}) {
-		t.Errorf("facts = %q, want %q", s.Facts, []string{logFactNow})
+	if !slices.Equal(s.Facts, []string{logFactNow}) || len(s.Checks) != 0 {
+		t.Errorf("facts = %q, checks = %q, want only %q", s.Facts, s.Checks, logFactNow)
 	}
 	if strings.Contains(s.Text, "ostiole:r:") || strings.Contains(s.Text, `"seq"`) || strings.Contains(s.Text, `"length"`) {
 		t.Errorf("subject holds raw prefix, seq or length: %s", s.Text)
@@ -77,6 +77,117 @@ func TestLogSubjectSmallestWhenOverCap(t *testing.T) {
 	}
 	if strings.Contains(s.Text, "ostiole:r:") {
 		t.Errorf("overCap subject holds raw prefix: %s", s.Text)
+	}
+}
+
+func TestLogSubjectMarksRoutineBlocksOnly(t *testing.T) {
+	cfg, devs := fixture(t)
+	if z, ok := cfg.Zone("wan"); !ok || !z.External {
+		t.Fatal("the fixture has no external zone wan")
+	}
+	const (
+		policy   = "Ostiole counts this as a routine block: unsolicited traffic on an external zone dropped by the default policy."
+		flood    = "Ostiole counts this as a routine block: traffic on an external zone dropped by scan or flood protection."
+		hardened = "Ostiole counts this as a routine block: malformed packet dropped by packet hardening."
+		filtered = "Ostiole counts this as a routine block: private, loopback or bogon source dropped by interface filtering."
+	)
+	for _, c := range []struct {
+		kind, zone, in, want string
+	}{
+		{"default-drop", "wan", "", policy},
+		{"zone-drop", "", "eth0", policy},
+		{"protect-scanner", "wan", "", flood},
+		{"protect-synflood", "wan", "", flood},
+		{"protect-icmpflood", "", "eth0", flood},
+		{"block-impossible", "lan", "", hardened},
+		{"block-tcp-flags", "", "", hardened},
+		{"block-ip-options", "wan", "", hardened},
+		{"block-routing-header", "lan", "", hardened},
+		{"block-hop-by-hop", "", "eth1", hardened},
+		{"block-private", "wan", "", filtered},
+		{"block-bogons", "", "eth0", filtered},
+		{"default-drop", "lan", "", ""},
+		{"zone-drop", "", "eth2", ""},
+		{"default-drop", "", "", ""},
+		{"protect-scanner", "lan", "", ""},
+		{"protect-synflood", "guest", "", ""},
+		{"protect-icmpflood", "", "eth1", ""},
+		{"block-spoofed", "lan", "", ""},
+		{"block-dot", "wan", "", ""},
+		{"block-doh", "wan", "", ""},
+		{"rule", "wan", "", ""},
+		{"proxy", "wan", "", ""},
+		{"other", "wan", "", ""},
+	} {
+		entry := fwlog.Entry{Kind: c.kind, Action: "drop", Zone: c.zone, InIface: c.in, Family: "ipv4", Proto: "tcp", Src: "198.51.100.7", Dst: "192.0.2.1", DstPort: 22}
+		if c.kind == "rule" {
+			entry.RuleID = "guest-drop"
+		}
+		for _, overCap := range []bool{false, true} {
+			s := Log(entry, cfg, propose.View(cfg, devs), nil, overCap)
+			var sub struct {
+				Expected *logExpected `json:"expected"`
+			}
+			if err := json.Unmarshal([]byte(s.Text), &sub); err != nil {
+				t.Fatal(err)
+			}
+			if c.want == "" {
+				if sub.Expected != nil || slices.ContainsFunc(s.Facts, func(f string) bool { return strings.Contains(f, "routine") }) {
+					t.Errorf("%s zone %q in %q overCap %v: marked routine: %s %q", c.kind, c.zone, c.in, overCap, s.Text, s.Facts)
+				}
+				continue
+			}
+			if sub.Expected == nil || sub.Expected.fact() != c.want || !slices.Contains(s.Facts, c.want) || s.Facts[0] != logFactNow || !slices.Equal(s.Checks, []string{c.want}) {
+				t.Errorf("%s zone %q in %q overCap %v: expected %+v, facts %q, want %q", c.kind, c.zone, c.in, overCap, sub.Expected, s.Facts, c.want)
+			}
+		}
+	}
+}
+
+func TestLogChecksAgreesWithLog(t *testing.T) {
+	cfg, devs := fixture(t)
+	cfg.Interfaces = append(cfg.Interfaces, model.Interface{Name: "eth9", Enabled: false, Zone: "wan"})
+	v := propose.View(cfg, devs)
+	for _, c := range []struct {
+		cfg            *model.Config
+		kind, zone, in string
+	}{
+		{cfg, "default-drop", "wan", ""},
+		{cfg, "zone-drop", "", "eth0"},
+		{cfg, "zone-drop", "", "eth9"},
+		{cfg, "protect-scanner", "wan", ""},
+		{cfg, "protect-synflood", "wan", ""},
+		{cfg, "protect-icmpflood", "", "eth0"},
+		{cfg, "block-impossible", "lan", ""},
+		{cfg, "block-tcp-flags", "", ""},
+		{cfg, "block-ip-options", "wan", ""},
+		{cfg, "block-routing-header", "lan", ""},
+		{cfg, "block-hop-by-hop", "", "eth1"},
+		{cfg, "block-private", "wan", ""},
+		{cfg, "block-bogons", "", "eth0"},
+		{cfg, "default-drop", "lan", ""},
+		{cfg, "zone-drop", "", "eth2"},
+		{cfg, "protect-scanner", "lan", ""},
+		{cfg, "block-spoofed", "lan", ""},
+		{cfg, "block-dot", "wan", ""},
+		{cfg, "block-doh", "wan", ""},
+		{cfg, "rule", "wan", ""},
+		{cfg, "proxy", "wan", ""},
+		{cfg, "other", "wan", ""},
+		{nil, "block-impossible", "", ""},
+		{nil, "default-drop", "wan", ""},
+	} {
+		entry := fwlog.Entry{Kind: c.kind, Action: "drop", Zone: c.zone, InIface: c.in, Family: "ipv4", Proto: "tcp", Src: "198.51.100.7", Dst: "192.0.2.1", DstPort: 22}
+		if c.kind == "rule" {
+			entry.RuleID = "guest-drop"
+		}
+		got := LogChecks(entry, c.cfg)
+		for _, overCap := range []bool{false, true} {
+			want := Log(entry, c.cfg, v, nil, overCap).Checks
+			if !slices.Equal(got, want) {
+				t.Errorf("%s zone %q in %q nilCfg=%v overCap=%v: LogChecks = %q, Log.Checks = %q", c.kind, c.zone, c.in, c.cfg == nil, overCap, got, want)
+			}
+		}
 	}
 }
 
@@ -181,8 +292,8 @@ func TestLogSubjectMissingRuleProxyAndUnparsedFacts(t *testing.T) {
 		logFactNow,
 		"2 values of this item could not be read and were not sent. The explanation does not cover them.",
 	}
-	if !slices.Equal(both.Facts, wantFacts) {
-		t.Errorf("facts = %q, want %q", both.Facts, wantFacts)
+	if !slices.Equal(both.Facts, wantFacts) || len(both.Checks) != 0 {
+		t.Errorf("facts = %q, checks = %q, want %q and no checks", both.Facts, both.Checks, wantFacts)
 	}
 	if !strings.Contains(both.Text, `"namedBy":"device"`) || !strings.Contains(both.Text, `"namedBy":"admin"`) {
 		t.Errorf("expected both device and admin namedBy in %s", both.Text)

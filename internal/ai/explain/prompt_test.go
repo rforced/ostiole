@@ -179,6 +179,15 @@ func TestTheLogTextHoldsTheKindGlossary(t *testing.T) {
 			t.Errorf("the log text does not say %q", want)
 		}
 	}
+	for _, want := range []string{
+		"When expected is present, Ostiole counts this block as routine",
+		"make suggestions []",
+		"On any log line, do not suggest opening, allowing, accepting, permitting or forwarding traffic, or weakening a rule or a protection.",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the log text does not say %q", want)
+		}
+	}
 	if strings.Contains(text, "AllowIPOptions") {
 		t.Error("the log text names Go field AllowIPOptions instead of the UI setting")
 	}
@@ -212,7 +221,7 @@ func TestPromptHoldsTheContextThenTheSubjectAsData(t *testing.T) {
 }
 
 func TestPromptPutsTheSchemaInTheTextOnlyWhenTheModeSendsNone(t *testing.T) {
-	for _, mode := range []endpoint.Mode{endpoint.ModeSchema, endpoint.ModeSchemaEffort, endpoint.ModeObject, endpoint.ModePrompt} {
+	for _, mode := range endpoint.Modes() {
 		system, _ := Prompt(KindAlias, "c", "s", mode)
 		holds := strings.Contains(system, "Reply format") && strings.Contains(system, `"required":["summary","points","caveats","suggestions"]`)
 		if holds != mode.SchemaInText() {

@@ -1636,6 +1636,12 @@ func TestAIExplainLogValidatesEntryAndUsesRunningAction(t *testing.T) {
 	if !strings.Contains(subjectOf(t, p41Pv.Text), `"proto":"proto-41"`) {
 		t.Errorf("proto-41 subject = %s", subjectOf(t, p41Pv.Text))
 	}
+	if !strings.Contains(subjectOf(t, p41Pv.Text), `"expected":{"reason":"unsolicited traffic on an external zone dropped by the default policy"}`) {
+		t.Errorf("a wan zone drop is not marked routine: %s", subjectOf(t, p41Pv.Text))
+	}
+	if strings.Contains(subjectOf(t, pv.Text), `"expected"`) {
+		t.Errorf("a rule's drop is marked routine: %s", subjectOf(t, pv.Text))
+	}
 
 	// Full explain call records audit.AIExplainLog with no target/detail, logs kind=explain-log without prompt or seq, and returns fixed fact.
 	exStatus, exRaw := h.reply(t, http.MethodPost, "/api/v1/ai/explain", aiExplainRequest{Kind: "log", Seq: dropSeq, Time: &dropAt, PreviewHash: pv.Hash})
