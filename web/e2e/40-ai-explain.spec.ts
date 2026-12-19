@@ -54,11 +54,17 @@ function explanation(user: string) {
   if (subject.alias)
     points.push({ kind: 'alias', ref: subject.alias.name, text: 'Holds one host.' })
   points.push({ kind: 'rule', ref: 'no-such-rule', text: 'Nothing else is affected.' })
+  const suggestions = subject.rule
+    ? [
+        { kind: 'rule', ref: subject.rule.id, text: 'Narrow it to the printing port.' },
+        { kind: 'rule', ref: 'no-such-rule', text: 'Remove the rule that is not there.' },
+      ]
+    : []
   return {
     summary: COPIED,
     points,
     caveats: ['Written from the configuration only.'],
-    suggestions: [],
+    suggestions,
   }
 }
 
@@ -216,10 +222,27 @@ test('explain a rule: read what is sent, ask, and find the answer in the model b
   await expect(dialog.getByRole('region', { name: 'Checked by Ostiole' })).toHaveCount(1)
 
   // A reference to the rule links to it; one the draft lacks is plain text.
-  const link = model.getByRole('link', { name: 'Rule ex-first' })
+  const points = model.locator('[data-point]')
+  const link = points.getByRole('link', { name: 'Rule ex-first' })
   await expect(link).toHaveAttribute('href', '/firewall/rules#lan')
-  await expect(model.getByRole('link')).toHaveCount(1)
+  await expect(points.getByRole('link')).toHaveCount(1)
   await expect(model.getByText('Nothing else is affected.')).toBeVisible()
+
+  // The model's suggestions sit inside its box under their own label, with the same link rules.
+  const suggestions = model.locator('[data-suggestions]')
+  await expect(page.locator('[data-suggestions]')).toHaveCount(1)
+  await expect(suggestions).toContainText("The assistant's own opinion, not checked by Ostiole.")
+  await expect(suggestions.locator('[data-suggestion]')).toHaveText([
+    'Rule ex-first: Narrow it to the printing port.',
+    'Remove the rule that is not there.',
+  ])
+  await expect(suggestions.getByRole('link', { name: 'Rule ex-first' })).toHaveAttribute(
+    'href',
+    '/firewall/rules#lan',
+  )
+  await expect(suggestions.getByRole('link')).toHaveCount(1)
+  await expect(suggestions.getByRole('button')).toHaveCount(0)
+  await expect(fact).not.toContainText('Narrow it to the printing port.')
 
   // What went out is the text that was read, in the stored format, with the saved key.
   const calls = seen.slice(start).filter(isExplain)
@@ -267,6 +290,9 @@ test('explain an alias', async ({ page }) => {
     'href',
     '/firewall/aliases',
   )
+  // No suggestions, no heading for them.
+  await expect(model.locator('[data-suggestions]')).toHaveCount(0)
+  await expect(model).not.toContainText('Suggestions')
   expect(seen.slice(start).filter(isExplain)).toHaveLength(1)
 })
 

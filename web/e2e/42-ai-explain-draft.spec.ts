@@ -220,6 +220,9 @@ test('explain the draft: risks first, the text read, then the model in its own b
   )
   await expect(model.getByRole('link')).toHaveCount(1)
   await expect(model.locator('[data-unlinked]')).toHaveText('Rule ex-lan-in')
+  // An empty list of suggestions shows nothing for them.
+  await expect(model.locator('[data-suggestions]')).toHaveCount(0)
+  await expect(model).not.toContainText("The assistant's own opinion")
 
   // The router's line follows the model's text, outside its box, and the list above is unchanged.
   await expect(panel.locator('[data-checks-line]')).toHaveText(CHECKS_COUNT)

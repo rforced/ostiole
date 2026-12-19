@@ -14,6 +14,7 @@ const MODEL = 'acme/model-a'
 const SUBJECT = '\n\nSubject:\n'
 const SUMMARY = 'Blocked by rule block-web on eth1.'
 const POINT = 'Matched TCP traffic to port 443.'
+const SUGGESTION = 'Check whether the host at 203.0.113.10 still serves port 443.'
 const FIXED_FACT =
   'Explained against the rules as they are now. They may have changed since this packet.'
 
@@ -114,7 +115,7 @@ test.beforeAll(async () => {
               summary: SUMMARY,
               points: [{ kind: 'none', ref: '', text: POINT }],
               caveats: ['Explained from the running configuration.'],
-              suggestions: [],
+              suggestions: [{ kind: 'none', ref: '', text: SUGGESTION }],
             }
           : { items: [], warnings: [], explanation: 'ok' }
         return json(200, {
@@ -227,6 +228,9 @@ test('explains a seeded dropped packet end to end and returns 404 entry_gone for
   await expect(dialog).toContainText(SUMMARY)
   await expect(dialog).toContainText(POINT)
   await expect(checked).toContainText(FIXED_FACT)
+  const model = dialog.getByRole('region', { name: 'From the Model' })
+  await expect(model.locator('[data-suggestions] [data-suggestion]')).toHaveText(SUGGESTION)
+  await expect(checked).not.toContainText(SUGGESTION)
 
   // An entry the ring does not hold gets exactly 404 entry_gone.
   const gone = await page.request.post('/api/v1/ai/explain', {

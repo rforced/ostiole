@@ -51,7 +51,7 @@ function explanation(user: string) {
     summary: COPIED,
     points,
     caveats: ['Written from the configuration only.'],
-    suggestions: [],
+    suggestions: [{ kind: 'none', ref: '', text: 'Move the wide rule below the narrow one.' }],
   }
 }
 
@@ -212,6 +212,9 @@ test('finds a shadowed pair, explains the review, and removes the shadowed rule 
     '/firewall/rules#lan',
   )
   await expect(model.getByRole('link')).toHaveCount(2)
+  const suggestion = model.locator('[data-suggestions] [data-suggestion]')
+  await expect(suggestion).toHaveText('Move the wide rule below the narrow one.')
+  await expect(checked).not.toContainText('Move the wide rule below the narrow one.')
   const calls = seen.slice(start).filter(isExplain)
   expect(calls).toHaveLength(1)
   expect(sent).toContain(userOf(calls[0] ?? { body: '{"messages":[]}' }))

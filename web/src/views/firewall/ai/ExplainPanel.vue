@@ -7,6 +7,7 @@ import AppNotice from '@/components/AppNotice.vue'
 import ErrorLine from '@/components/ErrorLine.vue'
 import { errorMessage } from '@/lib/async'
 import { formatCount } from '@/lib/format'
+import type { AiExplainPoint } from '@/lib/types.gen'
 import { KIND_LABEL, useRefLink } from '@/lib/refLink'
 import { OFF_TEXT, useAiStore } from '@/stores/ai'
 import {
@@ -231,15 +232,17 @@ const label = computed(() => {
 
 const linkOf = useRefLink()
 
-/** The points with where each reference leads and how it reads. */
-const points = computed(() =>
-  (explained.value?.points ?? []).map((p) => ({
+/** Points or suggestions with where each reference leads and how it reads. */
+const linked = (list: AiExplainPoint[]) =>
+  list.map((p) => ({
     text: p.text,
     ref: p.ref,
     label: `${KIND_LABEL[p.kind] ?? p.kind} ${p.ref}`,
     to: linkOf(p.kind, p.ref),
-  })),
-)
+  }))
+
+const points = computed(() => linked(explained.value?.points ?? []))
+const suggestions = computed(() => linked(explained.value?.suggestions ?? []))
 
 const usage = computed(() => {
   const e = explained.value
@@ -342,6 +345,22 @@ const usage = computed(() => {
             {{ p.text }}
           </li>
         </ul>
+        <div v-if="suggestions.length" class="space-y-1 border-t border-line pt-2" data-suggestions>
+          <p class="text-sm font-medium">Suggestions</p>
+          <p class="text-sm text-ink-muted">The assistant's own opinion, not checked by Ostiole.</p>
+          <ul class="space-y-1.5 text-sm">
+            <li v-for="(s, i) in suggestions" :key="i" data-suggestion>
+              <span v-if="s.ref"
+                ><RouterLink v-if="s.to" :to="s.to" class="link" @click="$emit('navigate')">{{
+                  s.label
+                }}</RouterLink
+                ><span v-else class="text-ink-muted" data-unlinked>{{ s.label }}</span
+                >{{ ':' }}</span
+              >
+              {{ s.text }}
+            </li>
+          </ul>
+        </div>
         <div v-if="explained.caveats.length" class="space-y-1">
           <p class="text-sm font-medium">Caveats</p>
           <ul class="list-disc space-y-0.5 pl-5 text-sm">

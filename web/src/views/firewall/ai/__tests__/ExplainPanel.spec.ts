@@ -277,6 +277,54 @@ describe('ExplainPanel', () => {
     expect(wrapper.findAll('[data-point]')[3]?.find('a, router-link-stub').exists()).toBe(false)
   })
 
+  it('shows suggestions inside the model box under their own heading, after the points', async () => {
+    vi.spyOn(api.ai, 'explain').mockResolvedValue(
+      explained({
+        points: [{ kind: 'rule', ref: 'r1', text: 'Matches port 443.' }],
+        suggestions: [
+          { kind: 'rule', ref: 'r2', text: 'Narrow its source.' },
+          { kind: 'rule', ref: 'r-gone', text: 'Was removed.' },
+          { kind: '', ref: '', text: '<a href="https://evil.example.com">Check the host.</a>' },
+        ],
+        caveats: ['The alias is not in the context.'],
+      }),
+    )
+    const { wrapper } = mountPanel()
+    await explain(wrapper)
+    const model = box(wrapper)
+    const block = model.get('[data-suggestions]')
+    expect(wrapper.findAll('[data-suggestions]')).toHaveLength(1)
+    expect(block.get('p').text()).toBe('Suggestions')
+    expect(block.text()).toContain("The assistant's own opinion, not checked by Ostiole.")
+    expect(block.findAll('[data-suggestion]').map((s) => s.text())).toEqual([
+      'Rule r2: Narrow its source.',
+      'Rule r-gone: Was removed.',
+      '<a href="https://evil.example.com">Check the host.</a>',
+    ])
+    const links = wrapper
+      .findAllComponents(RouterLinkStub)
+      .filter((l) => block.element.contains(l.element as Node))
+    expect(links.map((l) => l.props('to'))).toEqual(['/firewall/rules#wan'])
+    expect(block.find('button').exists()).toBe(false)
+    expect(block.findAll('a')).toHaveLength(1)
+    const point = model.get('[data-point]').element
+    expect(
+      point.compareDocumentPosition(block.element) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    expect(model.text().indexOf('Suggestions')).toBeLessThan(model.text().indexOf('Caveats'))
+    await block.getComponent(RouterLinkStub).trigger('click')
+    expect(wrapper.emitted('navigate')).toHaveLength(1)
+  })
+
+  it('hides the suggestions when the model has none', async () => {
+    vi.spyOn(api.ai, 'explain').mockResolvedValue(explained({ suggestions: [] }))
+    const { wrapper } = mountPanel()
+    await explain(wrapper)
+    expect(wrapper.find('[data-suggestions]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Suggestions')
+    expect(wrapper.text()).not.toContain("The assistant's own opinion")
+  })
+
   it('tells the page when a link in the answer was followed', async () => {
     vi.spyOn(api.ai, 'explain').mockResolvedValue(
       explained({ points: [{ kind: 'rule', ref: 'r2', text: 'Opens the web.' }] }),
