@@ -34,7 +34,7 @@ const config = useConfigStore()
 const title = computed(() => {
   switch (props.kind) {
     case 'rule':
-      return `Explain Rule ${props.target}`
+      return auth.readOnly ? `Checks for Rule ${props.target}` : `Explain Rule ${props.target}`
     case 'alias':
       return `Explain Alias ${props.target}`
     case 'review':
@@ -47,6 +47,11 @@ const title = computed(() => {
 })
 
 const description = computed(() => {
+  if (auth.readOnly && props.kind === 'rule')
+    return 'What Ostiole checked for this rule. Nothing changes.'
+  if (auth.readOnly && props.kind === 'log') {
+    return 'What Ostiole checked for this logged packet. Nothing changes.'
+  }
   switch (props.kind) {
     case 'system':
       return 'The system rules the draft would make, for every zone. Nothing in the draft changes.'

@@ -6,7 +6,12 @@ import { nextTick } from 'vue'
 import { ApiError, api } from '@/lib/api'
 import type { AiExplainReply, AiPreviewReply, AiSettingsReply, Config } from '@/lib/types.gen'
 import { useAiStore } from '@/stores/ai'
-import { useAiExplainStore, type ExplainKind } from '@/stores/aiExplain'
+import {
+  RISKS_RETRY_MAX_MS,
+  RISKS_RETRY_MS,
+  useAiExplainStore,
+  type ExplainKind,
+} from '@/stores/aiExplain'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
 import { emptyConfig, must, rule, sessionOf } from '@/test/fixtures'
@@ -48,6 +53,14 @@ const preview = (over: Partial<AiPreviewReply> = {}): AiPreviewReply => ({
   ...over,
 })
 
+/** The preview as a viewer, or anyone with the assistant off, gets it: Ostiole's notes and no text. */
+const notesOnly = (facts: string[] = []): AiPreviewReply => ({
+  text: '',
+  hash: '',
+  truncated: false,
+  facts,
+})
+
 function mountPanel(
   kind: ExplainKind = 'rule',
   target = 'r1',
@@ -81,6 +94,7 @@ const hasButton = (wrapper: ReturnType<typeof mount>, label: string) =>
 const box = (wrapper: ReturnType<typeof mount>) => wrapper.find('[data-model-box]')
 
 async function explain(wrapper: ReturnType<typeof mount>) {
+  await flushPromises()
   await button(wrapper, 'Explain').trigger('click')
   await flushPromises()
 }
@@ -88,22 +102,447 @@ async function explain(wrapper: ReturnType<typeof mount>) {
 describe('ExplainPanel', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
+    vi.spyOn(api.ai, 'explainPreview').mockResolvedValue(notesOnly())
   })
   afterEach(() => {
     vi.useRealTimers()
   })
 
-  it('sends nothing and shows no preview until asked', () => {
+  it('sends nothing to the model and shows no preview until asked', async () => {
     const asked = vi.spyOn(api.ai, 'explain')
-    const previewed = vi.spyOn(api.ai, 'explainPreview')
+    const previewed = vi.spyOn(api.ai, 'explainPreview').mockResolvedValue(notesOnly())
     const { wrapper } = mountPanel()
+    await flushPromises()
     expect(wrapper.text()).toContain(
       "This router's configuration and device list go as they are, with this rule. Sent to api.example.com.",
     )
     expect(wrapper.find('#explain-preview').exists()).toBe(false)
     expect(box(wrapper).exists()).toBe(false)
     expect(asked).not.toHaveBeenCalled()
+    expect(previewed).toHaveBeenCalledTimes(1)
+  })
+
+  it("shows Ostiole's notes on a rule or a log line before anything is sent", async () => {
+    const asked = vi.spyOn(api.ai, 'explain')
+    const previewed = vi
+      .spyOn(api.ai, 'explainPreview')
+      .mockResolvedValue(notesOnly(['This rule accepts traffic from anywhere.']))
+    const { wrapper } = mountPanel('rule', 'r1', true, { fact: false })
+    await flushPromises()
+    expect(previewed).toHaveBeenLastCalledWith(
+      expect.objectContaining({ kind: 'rule', target: 'r1' }),
+      expect.any(AbortSignal),
+    )
+    expect(wrapper.find('[data-checked]').text()).toContain(
+      'This rule accepts traffic from anywhere.',
+    )
+    expect(wrapper.find('#explain-preview').exists()).toBe(false)
+    expect(asked).not.toHaveBeenCalled()
+
+    previewed.mockResolvedValue(notesOnly(['Ostiole counts this as a routine block.']))
+    const log = mountPanel('log', '42:2026-12-12T14:30:00Z', true, { fact: false })
+    await log.wrapper.setProps({ log: { seq: 42, time: '2026-12-12T14:30:00Z' } })
+    await flushPromises()
+    expect(previewed).toHaveBeenLastCalledWith(
+      { kind: 'log', seq: 42, time: '2026-12-12T14:30:00Z' },
+      expect.any(AbortSignal),
+    )
+    expect(log.wrapper.find('[data-checked]').text()).toContain(
+      'Ostiole counts this as a routine block.',
+    )
+  })
+
+  it("shows a ready operator only Ostiole's checks until the explanation brings the notes on what was sent", async () => {
+    vi.spyOn(api.ai, 'explainPreview').mockResolvedValue(preview({ facts: undefined }))
+    const sent = 'Explained against the rules as they are now.'
+    vi.spyOn(api.ai, 'explain').mockResolvedValue(withFacts(explained(), [sent]))
+    const { wrapper, ai } = mountPanel('log', '42:2026-12-12T14:30:00Z', true, { fact: false })
+    ai.settings = settings({ logsReady: true })
+    await wrapper.setProps({ log: { seq: 42, time: '2026-12-12T14:30:00Z' } })
+    await flushPromises()
+    expect(wrapper.get('[data-checked] [data-facts-empty]').text()).toBe('Not a routine block.')
+    expect(wrapper.get('[data-checked]').text()).not.toContain(sent)
+
+    await explain(wrapper)
+    expect(wrapper.get('[data-checked] [data-facts]').text()).toContain(sent)
+    expect(wrapper.find('[data-facts-empty]').exists()).toBe(false)
+  })
+
+  it('shows the notes with the assistant off, and asks for none for the other kinds', async () => {
+    const previewed = vi
+      .spyOn(api.ai, 'explainPreview')
+      .mockResolvedValue(notesOnly(['This rule accepts traffic from anywhere.']))
+    const { wrapper } = mountPanel('rule', 'r1', false, { fact: false })
+    await flushPromises()
+    expect(wrapper.find('[data-checked]').text()).toContain(
+      'This rule accepts traffic from anywhere.',
+    )
+    expect(wrapper.text()).toContain('The AI assistant is turned off.')
+
+    previewed.mockClear()
+    mountPanel('alias', 'servers')
+    mountPanel('system', '')
+    mountPanel('draft', '')
+    await flushPromises()
     expect(previewed).not.toHaveBeenCalled()
+  })
+
+  it('reloads the notes on a rule when the draft changes, and stops the load on close', async () => {
+    const signals: AbortSignal[] = []
+    vi.spyOn(api.ai, 'explainPreview').mockImplementation((_, s) => {
+      if (s) signals.push(s)
+      return new Promise<never>(() => {})
+    })
+    const { wrapper, config } = mountPanel()
+    expect(signals).toHaveLength(1)
+    config.upsertRule({ ...rule({ id: 'r1', zone: 'lan' }), description: 'edited' })
+    await flushPromises()
+    expect(signals).toHaveLength(2)
+    expect(signals[0]?.aborted).toBe(true)
+    await wrapper.setProps({ active: false })
+    expect(signals.every((s) => s.aborted)).toBe(true)
+  })
+
+  it('says Reading… until the notes land, then that there were none, or why they did not', async () => {
+    let land: (r: AiPreviewReply) => void = () => {}
+    const previewed = vi
+      .mocked(api.ai.explainPreview)
+      .mockImplementationOnce(() => new Promise((r) => (land = r)))
+    const { wrapper, config } = mountPanel('rule', 'r1', true, { fact: false })
+    const empty = () => wrapper.get('[data-checked] [data-facts-empty]').text()
+    expect(empty()).toBe('Reading…')
+    land(notesOnly())
+    await flushPromises()
+    expect(empty()).toBe('No risks found.')
+
+    const limited = new ApiError(429, 'too many requests; try again in 7 seconds')
+    limited.retryAfter = 7
+    previewed.mockRejectedValueOnce(limited)
+    config.upsertRule({ ...rule({ id: 'r1', zone: 'lan' }), description: 'edited' })
+    await flushPromises()
+    expect(wrapper.find('[data-facts-empty]').exists()).toBe(false)
+    expect(wrapper.get('[data-checked] [role=alert]').text()).toBe(
+      'Too many requests. Try again in 7 seconds.',
+    )
+
+    const log = mountPanel('log', '42:2026-12-12T14:30:00Z', true, { fact: false })
+    await log.wrapper.setProps({ log: { seq: 42, time: '2026-12-12T14:30:00Z' } })
+    await flushPromises()
+    expect(log.wrapper.get('[data-facts-empty]').text()).toBe('Not a routine block.')
+  })
+
+  it('shows the checks the server sends as they are, and keeps them after a failed explanation', async () => {
+    vi.mocked(api.ai.explainPreview).mockResolvedValue(notesOnly(['A risk.']))
+    for (const [ready, role] of [
+      [true, 'viewer'],
+      [false, 'operator'],
+    ] as const) {
+      const { wrapper } = mountPanel('rule', 'r1', ready, { fact: false, role })
+      await flushPromises()
+      expect(wrapper.get('[data-facts]').text()).toBe('A risk.')
+    }
+
+    vi.spyOn(api.ai, 'explain').mockRejectedValue(new TypeError('Failed to fetch'))
+    const { wrapper } = mountPanel('rule', 'r1', true, { fact: false })
+    await flushPromises()
+    await explain(wrapper)
+    expect(wrapper.find('[role=alert]').exists()).toBe(true)
+    expect(wrapper.get('[data-facts]').text()).toBe('A risk.')
+  })
+
+  it('clears a stale facts error once a preview or an explanation succeeds', async () => {
+    const previewed = vi
+      .mocked(api.ai.explainPreview)
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(preview({ facts: ['A risk.'] }))
+    const asked = vi.spyOn(api.ai, 'explain')
+    const { wrapper } = mountPanel('rule', 'r1', true, { fact: false })
+    await flushPromises()
+    expect(wrapper.get('[data-checked] [role=alert]').text()).toBe('Failed to fetch.')
+
+    await button(wrapper, 'Show what will be sent').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-checked] [role=alert]').exists()).toBe(false)
+    expect(wrapper.get('[data-checked] [data-facts]').text()).toBe('A risk.')
+
+    // Empty facts after a failed initial load show the empty line, not Reading… or the old error.
+    previewed
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(preview({ facts: [] }))
+    const emptyPreview = mountPanel('rule', 'r1', true, { fact: false })
+    await flushPromises()
+    expect(emptyPreview.wrapper.find('[data-checked] [role=alert]').exists()).toBe(true)
+    await button(emptyPreview.wrapper, 'Show what will be sent').trigger('click')
+    await flushPromises()
+    expect(emptyPreview.wrapper.find('[data-checked] [role=alert]').exists()).toBe(false)
+    expect(emptyPreview.wrapper.get('[data-checked] [data-facts-empty]').text()).toBe(
+      'No risks found.',
+    )
+
+    // A successful explanation clears the stale facts error too, whether or not risks were found.
+    previewed.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    asked.mockResolvedValueOnce(explained({ facts: [] }))
+    const afterExplain = mountPanel('rule', 'r1', true, { fact: false })
+    await flushPromises()
+    expect(afterExplain.wrapper.find('[data-checked] [role=alert]').exists()).toBe(true)
+    await explain(afterExplain.wrapper)
+    expect(afterExplain.wrapper.find('[data-checked] [role=alert]').exists()).toBe(false)
+    expect(afterExplain.wrapper.get('[data-checked] [data-facts-empty]').text()).toBe(
+      'No risks found.',
+    )
+
+    // A stale-preview reply carrying fresh facts clears the stale facts error too.
+    previewed.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    const staleErr = new ApiError(409, 'changed', [], 'stale_preview')
+    staleErr.body = {
+      error: 'changed',
+      code: 'stale_preview',
+      preview: preview({ hash: 'h2', facts: ['Fresh risk.'] }),
+    }
+    asked.mockRejectedValueOnce(staleErr)
+    const afterStale = mountPanel('rule', 'r1', true, { fact: false })
+    await flushPromises()
+    expect(afterStale.wrapper.find('[data-checked] [role=alert]').exists()).toBe(true)
+    await explain(afterStale.wrapper)
+    expect(afterStale.wrapper.find('[data-checked] [role=alert]').exists()).toBe(false)
+    expect(afterStale.wrapper.get('[data-checked] [data-facts]').text()).toBe('Fresh risk.')
+
+    // A failed explanation that carried no facts leaves the facts error in place.
+    previewed.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    asked.mockRejectedValueOnce(new TypeError('Still offline'))
+    const stillFailed = mountPanel('rule', 'r1', true, { fact: false })
+    await flushPromises()
+    await explain(stillFailed.wrapper)
+    expect(stillFailed.wrapper.get('[data-checked] [role=alert]').text()).toBe('Failed to fetch.')
+    expect(stillFailed.wrapper.find('[data-checked] [data-facts-empty]').exists()).toBe(false)
+  })
+
+  it('keeps checks read from Explain when Explain again runs or fails, and never keeps sent-notes', async () => {
+    const limited = new ApiError(429, 'too many requests')
+    limited.retryAfter = 7
+    const previewed = vi.mocked(api.ai.explainPreview).mockRejectedValueOnce(limited)
+    let failSecond: (e: Error) => void = () => {}
+    const unread = '2 values of this item could not be read.'
+    const asked = vi
+      .spyOn(api.ai, 'explain')
+      .mockResolvedValueOnce(
+        explained({
+          checks: ['Rule r1 opens the WAN.'],
+          facts: [unread, 'Rule r1 opens the WAN.'],
+        }),
+      )
+      .mockImplementationOnce(() => new Promise((_, reject) => (failSecond = reject)))
+
+    const { wrapper } = mountPanel('rule', 'r1', true, { fact: false })
+    await flushPromises()
+    expect(wrapper.get('[data-checked] [role=alert]').text()).toBe(
+      'Too many requests. Try again in 7 seconds.',
+    )
+
+    await explain(wrapper)
+    expect(wrapper.find('[data-checked] [role=alert]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-checked] [data-facts] li').map((li) => li.text())).toEqual([
+      'Rule r1 opens the WAN.',
+      unread,
+    ])
+    expect(wrapper.find('[data-facts-empty]').exists()).toBe(false)
+
+    // While Explain again is in flight, Ostiole's check stays, the sent-note goes away, and No risks found never shows.
+    await button(wrapper, 'Explain again').trigger('click')
+    expect(wrapper.findAll('[data-checked] [data-facts] li').map((li) => li.text())).toEqual([
+      'Rule r1 opens the WAN.',
+    ])
+    expect(wrapper.find('[data-facts-empty]').exists()).toBe(false)
+
+    // If the retry fails, the read check stays and the sent-note stays gone.
+    failSecond(new TypeError('Failed to fetch'))
+    await flushPromises()
+    expect(wrapper.findAll('[data-checked] [data-facts] li').map((li) => li.text())).toEqual([
+      'Rule r1 opens the WAN.',
+    ])
+    expect(wrapper.find('[data-facts-empty]').exists()).toBe(false)
+
+    // Same sequence for a routine log line whose 200-failed explanation brought Ostiole's checks and a sent-note.
+    const sent = 'Explained against the rules as they are now.'
+    const routine = 'Ostiole counts this as a routine block.'
+    previewed.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    let failLogRetry: (e: Error) => void = () => {}
+    asked
+      .mockResolvedValueOnce(
+        explained({
+          status: 'failed',
+          reason: 'bad_reply',
+          summary: '',
+          checks: [routine],
+          facts: [sent, routine],
+        }),
+      )
+      .mockImplementationOnce(() => new Promise((_, reject) => (failLogRetry = reject)))
+    const log = mountPanel('log', '42:2026-12-12T14:30:00Z', true, { fact: false })
+    log.ai.settings = settings({ logsReady: true })
+    await log.wrapper.setProps({ log: { seq: 42, time: '2026-12-12T14:30:00Z' } })
+    await flushPromises()
+    expect(log.wrapper.get('[data-checked] [role=alert]').text()).toBe('Failed to fetch.')
+
+    await explain(log.wrapper)
+    expect(log.wrapper.find('[data-checked] [role=alert]').exists()).toBe(false)
+    expect(log.wrapper.findAll('[data-checked] [data-facts] li').map((li) => li.text())).toEqual([
+      routine,
+      sent,
+    ])
+
+    await button(log.wrapper, 'Try again').trigger('click')
+    expect(log.wrapper.findAll('[data-checked] [data-facts] li').map((li) => li.text())).toEqual([
+      routine,
+    ])
+    expect(log.wrapper.find('[data-facts-empty]').exists()).toBe(false)
+
+    failLogRetry(new TypeError('Failed to fetch'))
+    await flushPromises()
+    expect(log.wrapper.findAll('[data-checked] [data-facts] li').map((li) => li.text())).toEqual([
+      routine,
+    ])
+    expect(log.wrapper.find('[data-facts-empty]').exists()).toBe(false)
+
+    // Non-routine log: the sent-note survives Show what will be sent while the answer is shown,
+    // and disappears on Explain again and after a failed retry, restoring Not a routine block.
+    previewed.mockResolvedValueOnce(notesOnly([])).mockResolvedValueOnce(preview({ facts: [] }))
+    let failNonRoutine: (e: Error) => void = () => {}
+    asked
+      .mockResolvedValueOnce(explained({ checks: [], facts: [sent] }))
+      .mockImplementationOnce(() => new Promise((_, reject) => (failNonRoutine = reject)))
+    const plain = mountPanel('log', '43:2026-12-12T14:31:00Z', true, { fact: false })
+    plain.ai.settings = settings({ logsReady: true })
+    await plain.wrapper.setProps({ log: { seq: 43, time: '2026-12-12T14:31:00Z' } })
+    await flushPromises()
+    expect(plain.wrapper.get('[data-checked] [data-facts-empty]').text()).toBe(
+      'Not a routine block.',
+    )
+
+    await explain(plain.wrapper)
+    expect(plain.wrapper.get('[data-checked] [data-facts]').text()).toBe(sent)
+    expect(plain.wrapper.find('[data-facts-empty]').exists()).toBe(false)
+
+    await button(plain.wrapper, 'Show what will be sent').trigger('click')
+    await flushPromises()
+    expect(plain.wrapper.find('#explain-preview').exists()).toBe(true)
+    expect(plain.wrapper.get('[data-checked] [data-facts]').text()).toBe(sent)
+
+    await button(plain.wrapper, 'Explain again').trigger('click')
+    expect(plain.wrapper.find('[data-facts]').exists()).toBe(false)
+    expect(plain.wrapper.get('[data-checked] [data-facts-empty]').text()).toBe(
+      'Not a routine block.',
+    )
+
+    failNonRoutine(new TypeError('Failed to fetch'))
+    await flushPromises()
+    expect(plain.wrapper.find('[data-facts]').exists()).toBe(false)
+    expect(plain.wrapper.get('[data-checked] [data-facts-empty]').text()).toBe(
+      'Not a routine block.',
+    )
+  })
+
+  it('disables Explain and Show what will be sent while checks are reading, then enables them', async () => {
+    let land: (r: AiPreviewReply) => void = () => {}
+    const previewed = vi
+      .mocked(api.ai.explainPreview)
+      .mockImplementationOnce(() => new Promise((r) => (land = r)))
+    const asked = vi.spyOn(api.ai, 'explain')
+
+    const { wrapper } = mountPanel('rule', 'r1', true, { fact: false })
+    expect(wrapper.get('[data-checked] [data-facts-empty]').text()).toBe('Reading…')
+    expect(button(wrapper, 'Explain').element.disabled).toBe(true)
+    expect(button(wrapper, 'Show what will be sent').element.disabled).toBe(true)
+    await button(wrapper, 'Explain').trigger('click')
+    await button(wrapper, 'Show what will be sent').trigger('click')
+    expect(asked).not.toHaveBeenCalled()
+    expect(previewed).toHaveBeenCalledTimes(1)
+
+    land(notesOnly())
+    await flushPromises()
+    expect(button(wrapper, 'Explain').element.disabled).toBe(false)
+    expect(button(wrapper, 'Show what will be sent').element.disabled).toBe(false)
+
+    // Once a failed facts load settles, both buttons work as usual.
+    let fail: (e: Error) => void = () => {}
+    previewed.mockImplementationOnce(() => new Promise((_, reject) => (fail = reject)))
+    const failed = mountPanel('rule', 'r1', true, { fact: false })
+    expect(button(failed.wrapper, 'Explain').element.disabled).toBe(true)
+    expect(button(failed.wrapper, 'Show what will be sent').element.disabled).toBe(true)
+    fail(new TypeError('Failed to fetch'))
+    await flushPromises()
+    expect(button(failed.wrapper, 'Explain').element.disabled).toBe(false)
+    expect(button(failed.wrapper, 'Show what will be sent').element.disabled).toBe(false)
+
+    // Kinds without an upfront facts load keep both buttons enabled at once.
+    const system = mountPanel('system', '')
+    expect(button(system.wrapper, 'Explain').element.disabled).toBe(false)
+    expect(button(system.wrapper, 'Show what will be sent').element.disabled).toBe(false)
+  })
+
+  it('retries reading checks once after Retry-After (capped) or fallback on risks_busy', async () => {
+    vi.useFakeTimers()
+    const busy = (retryAfter = 5) => {
+      const e = new ApiError(429, 'a risk check is already running', [], 'risks_busy')
+      e.retryAfter = retryAfter
+      return e
+    }
+    const previewed = vi
+      .mocked(api.ai.explainPreview)
+      .mockRejectedValueOnce(busy(5))
+      .mockResolvedValueOnce(notesOnly(['A risk.']))
+
+    const { wrapper } = mountPanel('rule', 'r1', true, { fact: false })
+    await flushPromises()
+    expect(wrapper.get('[data-checked] [data-facts-empty]').text()).toBe('Reading…')
+    expect(wrapper.find('[data-checked] [role=alert]').exists()).toBe(false)
+    expect(button(wrapper, 'Explain').element.disabled).toBe(true)
+    expect(button(wrapper, 'Show what will be sent').element.disabled).toBe(true)
+
+    vi.advanceTimersByTime(4999)
+    await flushPromises()
+    expect(previewed).toHaveBeenCalledTimes(1)
+    expect(button(wrapper, 'Explain').element.disabled).toBe(true)
+
+    vi.advanceTimersByTime(1)
+    await flushPromises()
+    expect(previewed).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-checked] [data-facts]').text()).toBe('A risk.')
+    expect(wrapper.find('[data-checked] [role=alert]').exists()).toBe(false)
+    expect(button(wrapper, 'Explain').element.disabled).toBe(false)
+    expect(button(wrapper, 'Show what will be sent').element.disabled).toBe(false)
+
+    // Retry-After above 10 s is capped at RISKS_RETRY_MAX_MS; absent Retry-After uses RISKS_RETRY_MS.
+    previewed.mockClear()
+    previewed.mockRejectedValueOnce(busy(30)).mockResolvedValueOnce(notesOnly(['Capped.']))
+    const capped = mountPanel('rule', 'r1', true, { fact: false })
+    await flushPromises()
+    vi.advanceTimersByTime(RISKS_RETRY_MAX_MS)
+    await flushPromises()
+    expect(capped.wrapper.get('[data-checked] [data-facts]').text()).toBe('Capped.')
+
+    previewed.mockClear()
+    previewed.mockRejectedValueOnce(busy(0)).mockResolvedValueOnce(notesOnly(['Fallback.']))
+    const fallback = mountPanel('rule', 'r1', true, { fact: false })
+    await flushPromises()
+    vi.advanceTimersByTime(RISKS_RETRY_MS)
+    await flushPromises()
+    expect(fallback.wrapper.get('[data-checked] [data-facts]').text()).toBe('Fallback.')
+
+    // If the retry is busy too, the failure shows and the buttons become usable.
+    previewed.mockClear()
+    previewed.mockRejectedValueOnce(busy(5)).mockRejectedValueOnce(busy(5))
+    const again = mountPanel('rule', 'r1', true, { fact: false })
+    await flushPromises()
+    vi.advanceTimersByTime(5000)
+    await flushPromises()
+    expect(previewed).toHaveBeenCalledTimes(2)
+    expect(again.wrapper.get('[data-checked] [role=alert]').text()).toBe(
+      'A risk check is already running. Try again in a moment.',
+    )
+    expect(again.wrapper.find('[data-facts-empty]').exists()).toBe(false)
+    expect(button(again.wrapper, 'Explain').element.disabled).toBe(false)
+    expect(button(again.wrapper, 'Show what will be sent').element.disabled).toBe(false)
   })
 
   it('names what goes with each kind', () => {
@@ -141,6 +580,7 @@ describe('ExplainPanel', () => {
   it('shows the exact text that would be sent, and can hide it', async () => {
     const previewed = vi.spyOn(api.ai, 'explainPreview').mockResolvedValue(preview())
     const { wrapper } = mountPanel()
+    await flushPromises()
     await button(wrapper, 'Show what will be sent').trigger('click')
     await flushPromises()
     expect(previewed).toHaveBeenCalledWith(
@@ -155,6 +595,7 @@ describe('ExplainPanel', () => {
   it('says when the preview was cut to fit', async () => {
     vi.spyOn(api.ai, 'explainPreview').mockResolvedValue(preview({ truncated: true }))
     const { wrapper } = mountPanel()
+    await flushPromises()
     await button(wrapper, 'Show what will be sent').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain(
@@ -166,6 +607,7 @@ describe('ExplainPanel', () => {
     vi.spyOn(api.ai, 'explainPreview').mockResolvedValue(preview())
     const asked = vi.spyOn(api.ai, 'explain').mockResolvedValue(explained())
     const { wrapper } = mountPanel()
+    await flushPromises()
     await button(wrapper, 'Show what will be sent').trigger('click')
     await flushPromises()
     await explain(wrapper)
@@ -424,6 +866,7 @@ describe('ExplainPanel', () => {
         }),
     )
     const { wrapper } = mountPanel()
+    await flushPromises()
     await button(wrapper, 'Explain').trigger('click')
     expect(button(wrapper, 'Explaining…').element.disabled).toBe(true)
     expect(hasButton(wrapper, 'Stop')).toBe(true)
@@ -448,6 +891,7 @@ describe('ExplainPanel', () => {
   it('cannot be asked twice at once', async () => {
     const asked = vi.spyOn(api.ai, 'explain').mockReturnValue(new Promise(() => {}))
     const { wrapper } = mountPanel()
+    await flushPromises()
     await button(wrapper, 'Explain').trigger('click')
     await button(wrapper, 'Explaining…').trigger('click')
     expect(asked).toHaveBeenCalledTimes(1)
@@ -458,6 +902,7 @@ describe('ExplainPanel', () => {
     let signal: AbortSignal | undefined
     const asked = vi.spyOn(api.ai, 'explain').mockResolvedValueOnce(explained())
     const { wrapper, config } = mountPanel()
+    await flushPromises()
     await button(wrapper, 'Show what will be sent').trigger('click')
     await flushPromises()
     await explain(wrapper)
@@ -496,6 +941,7 @@ describe('ExplainPanel', () => {
     let ruleSignal: AbortSignal | undefined
     hang((s) => (ruleSignal = s))
     const rulePanel = mountPanel('rule', 'r1')
+    await flushPromises()
     await button(rulePanel.wrapper, 'Explain').trigger('click')
     rulePanel.config.saved = { ...emptyConfig(), rules: [] }
     await flushPromises()
@@ -525,6 +971,7 @@ describe('ExplainPanel', () => {
   it('does not ask while the assistant is off, and says so', async () => {
     const asked = vi.spyOn(api.ai, 'explain')
     const { wrapper } = mountPanel('rule', 'r1', false)
+    await flushPromises()
     expect(wrapper.text()).toContain('The AI assistant is turned off.')
     expect(wrapper.text()).not.toContain('Sent to')
     expect(button(wrapper, 'Explain').element.disabled).toBe(true)
@@ -549,7 +996,8 @@ describe('ExplainPanel', () => {
       ]),
     )
     const { wrapper } = mountPanel('rule', 'r1', true, { fact: false })
-    expect(wrapper.find('[data-checked]').exists()).toBe(false)
+    await flushPromises()
+    expect(wrapper.get('[data-checked] [data-facts-empty]').text()).toBe('No risks found.')
     await explain(wrapper)
     const checked = wrapper.get('[data-checked]')
     expect(checked.get('h3').text()).toBe('Checked by Ostiole')
@@ -575,14 +1023,16 @@ describe('ExplainPanel', () => {
   it('keeps no read-out of what is sent for an older draft, and stops waiting for it', async () => {
     let signal: AbortSignal | undefined
     let answer: (r: AiPreviewReply) => void = () => {}
-    vi.spyOn(api.ai, 'explainPreview').mockImplementation(
+    const previewed = vi.spyOn(api.ai, 'explainPreview').mockResolvedValue(notesOnly())
+    const { wrapper, config } = mountPanel()
+    await flushPromises()
+    previewed.mockImplementationOnce(
       (_, s) =>
         new Promise((resolve) => {
           signal = s
           answer = resolve
         }),
     )
-    const { wrapper, config } = mountPanel()
     await button(wrapper, 'Show what will be sent').trigger('click')
     expect(button(wrapper, 'Reading…').element.disabled).toBe(true)
 
@@ -598,8 +1048,9 @@ describe('ExplainPanel', () => {
   })
 
   it('says a refused read-out in one sentence, and drops the sentence when the draft changes', async () => {
-    vi.spyOn(api.ai, 'explainPreview').mockRejectedValue(new ApiError(409, 'off', [], 'ai_off'))
     const { wrapper, config } = mountPanel()
+    await flushPromises()
+    vi.mocked(api.ai.explainPreview).mockRejectedValueOnce(new ApiError(409, 'off', [], 'ai_off'))
     await button(wrapper, 'Show what will be sent').trigger('click')
     await flushPromises()
     expect(wrapper.get('[role=alert]').text()).toBe('The AI assistant is turned off.')
@@ -610,13 +1061,13 @@ describe('ExplainPanel', () => {
   })
 
   it('keeps a refused read-out and the stale notice when only what is saved moves', async () => {
-    const refused = vi
-      .spyOn(api.ai, 'explainPreview')
-      .mockRejectedValue(new ApiError(409, 'off', [], 'ai_off'))
+    const refused = vi.mocked(api.ai.explainPreview)
     const err = new ApiError(409, 'changed', [], 'stale_preview')
     err.body = { error: 'changed', code: 'stale_preview', preview: preview({ hash: 'h2' }) }
     vi.spyOn(api.ai, 'explain').mockRejectedValue(err)
     const { wrapper, config } = mountPanel()
+    await flushPromises()
+    refused.mockRejectedValueOnce(new ApiError(409, 'off', [], 'ai_off'))
     await button(wrapper, 'Show what will be sent').trigger('click')
     await flushPromises()
     expect(wrapper.find('[role=alert]').exists()).toBe(true)
@@ -639,8 +1090,9 @@ describe('ExplainPanel', () => {
   })
 
   it('keeps a refused read-out when the draft is rebuilt with its keys in another order', async () => {
-    vi.spyOn(api.ai, 'explainPreview').mockRejectedValue(new ApiError(409, 'off', [], 'ai_off'))
     const { wrapper, config } = mountPanel()
+    await flushPromises()
+    vi.mocked(api.ai.explainPreview).mockRejectedValueOnce(new ApiError(409, 'off', [], 'ai_off'))
     await button(wrapper, 'Show what will be sent').trigger('click')
     await flushPromises()
     const backwards = (v: unknown): unknown =>
@@ -665,20 +1117,22 @@ describe('ExplainPanel', () => {
       return new Promise<never>(() => {})
     }
     vi.spyOn(api.ai, 'explain').mockImplementation(hang)
-    vi.spyOn(api.ai, 'explainPreview').mockImplementation(hang)
+    const previewed = vi.spyOn(api.ai, 'explainPreview').mockResolvedValue(notesOnly())
 
     for (const stop of [
       (w: ReturnType<typeof mount>) => w.setProps({ target: 'r2' }),
       (w: ReturnType<typeof mount>) => w.setProps({ active: false }),
       (w: ReturnType<typeof mount>) => Promise.resolve(w.unmount()),
     ]) {
-      signals.length = 0
       const { wrapper } = mountPanel()
+      await flushPromises()
+      signals.length = 0
       await button(wrapper, 'Explain').trigger('click')
       await flushPromises()
-      expect(signals).toHaveLength(1)
+      const sent = [...signals]
+      expect(sent).toHaveLength(1)
       await stop(wrapper)
-      expect(signals.every((s) => s.aborted)).toBe(true)
+      expect(sent[0]?.aborted).toBe(true)
     }
 
     // The read-out is stopped by the same three.
@@ -687,12 +1141,15 @@ describe('ExplainPanel', () => {
       (w: ReturnType<typeof mount>) => w.setProps({ active: false }),
       (w: ReturnType<typeof mount>) => Promise.resolve(w.unmount()),
     ]) {
-      signals.length = 0
       const { wrapper } = mountPanel()
+      await flushPromises()
+      previewed.mockImplementationOnce(hang)
+      signals.length = 0
       await button(wrapper, 'Show what will be sent').trigger('click')
-      expect(signals).toHaveLength(1)
+      const sent = [...signals]
+      expect(sent).toHaveLength(1)
       await stop(wrapper)
-      expect(signals.every((s) => s.aborted)).toBe(true)
+      expect(sent[0]?.aborted).toBe(true)
     }
   })
 
@@ -704,6 +1161,7 @@ describe('ExplainPanel', () => {
         }),
     )
     const { wrapper } = mountPanel()
+    await flushPromises()
     await button(wrapper, 'Explain').trigger('click')
     await wrapper.setProps({ active: false })
     await flushPromises()
@@ -711,21 +1169,27 @@ describe('ExplainPanel', () => {
     expect(button(wrapper, 'Explain').element.disabled).toBe(false)
   })
 
-  it('cannot be used by a viewer', async () => {
+  it('shows a viewer only what Ostiole checked, with no way to ask the model', async () => {
     const asked = vi.spyOn(api.ai, 'explain')
-    const previewed = vi.spyOn(api.ai, 'explainPreview')
+    const previewed = vi
+      .spyOn(api.ai, 'explainPreview')
+      .mockResolvedValue(notesOnly(['This rule accepts traffic from anywhere.']))
     const { wrapper } = mountPanel('rule', 'r1', true, { role: 'viewer' })
-    expect(button(wrapper, 'Explain').element.disabled).toBe(true)
-    expect(button(wrapper, 'Show what will be sent').element.disabled).toBe(true)
-    await button(wrapper, 'Explain').trigger('click')
-    await button(wrapper, 'Show what will be sent').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-checked]').text()).toContain(
+      'This rule accepts traffic from anywhere.',
+    )
+    expect(wrapper.findAll('button')).toHaveLength(0)
+    expect(wrapper.text()).not.toContain('Sent to')
+    expect(wrapper.text()).not.toContain("This router's configuration")
     expect(asked).not.toHaveBeenCalled()
-    expect(previewed).not.toHaveBeenCalled()
+    expect(previewed).toHaveBeenCalledTimes(1)
   })
 
   it('shows the read-out again when the panel is opened again for the same draft', async () => {
     vi.spyOn(api.ai, 'explainPreview').mockResolvedValue(preview())
     const { wrapper, store } = mountPanel()
+    await flushPromises()
     await button(wrapper, 'Show what will be sent').trigger('click')
     await flushPromises()
     wrapper.unmount()
@@ -751,7 +1215,13 @@ describe('ExplainPanel', () => {
 
   describe('when what it waits for ends', () => {
     const ends: [string, (w: ReturnType<typeof mountPanel>) => Promise<unknown>][] = [
-      ['another item', ({ wrapper }) => wrapper.setProps({ target: 'r2' })],
+      [
+        'another item',
+        async ({ wrapper }) => {
+          await wrapper.setProps({ target: 'r2' })
+          await flushPromises()
+        },
+      ],
       [
         'an edit of the draft',
         async ({ config }) => {
@@ -771,6 +1241,7 @@ describe('ExplainPanel', () => {
         vi.spyOn(api.ai, 'explain').mockImplementation(never)
         const ctx = mountPanel()
         const { wrapper } = ctx
+        await flushPromises()
         await button(wrapper, 'Explain').trigger('click')
         await vi.advanceTimersByTimeAsync(12_000)
         expect(wrapper.text()).toContain('Waiting for api.example.com')
@@ -787,9 +1258,11 @@ describe('ExplainPanel', () => {
       })
 
       it(`clears the reading of what is sent at once on ${name}, whatever the request does`, async () => {
-        vi.spyOn(api.ai, 'explainPreview').mockImplementation(never)
+        const previewed = vi.spyOn(api.ai, 'explainPreview').mockResolvedValue(notesOnly())
         const ctx = mountPanel()
         const { wrapper } = ctx
+        await flushPromises()
+        previewed.mockImplementationOnce(never)
         await button(wrapper, 'Show what will be sent').trigger('click')
         expect(hasButton(wrapper, 'Reading…')).toBe(true)
 
@@ -803,11 +1276,11 @@ describe('ExplainPanel', () => {
         const stale = new ApiError(409, 'changed', [], 'stale_preview')
         stale.body = { error: 'changed', code: 'stale_preview', preview: preview({ hash: 'h2' }) }
         const asked = vi.spyOn(api.ai, 'explain').mockRejectedValueOnce(stale)
-        vi.spyOn(api.ai, 'explainPreview').mockRejectedValueOnce(
-          new ApiError(409, 'off', [], 'ai_off'),
-        )
+        const previewed = vi.spyOn(api.ai, 'explainPreview').mockResolvedValue(notesOnly())
         const ctx = mountPanel()
         const { wrapper } = ctx
+        await flushPromises()
+        previewed.mockRejectedValueOnce(new ApiError(409, 'off', [], 'ai_off'))
         await button(wrapper, 'Show what will be sent').trigger('click')
         await flushPromises()
         expect(wrapper.text()).toContain('The AI assistant is turned off.')
@@ -836,6 +1309,7 @@ describe('ExplainPanel', () => {
         () => new Promise((resolve) => answers.push(resolve)),
       )
       const { wrapper, config } = mountPanel()
+      await flushPromises()
       await button(wrapper, 'Explain').trigger('click')
 
       config.upsertRule({ ...rule({ id: 'r1', zone: 'lan' }), description: 'edited' })
@@ -861,10 +1335,10 @@ describe('ExplainPanel', () => {
 
     it('writes no read-out that answers after it was stopped', async () => {
       let answer: (r: AiPreviewReply) => void = () => {}
-      vi.spyOn(api.ai, 'explainPreview').mockImplementation(
-        () => new Promise((resolve) => (answer = resolve)),
-      )
+      const previewed = vi.spyOn(api.ai, 'explainPreview').mockResolvedValue(notesOnly())
       const ctx = mountPanel()
+      await flushPromises()
+      previewed.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)))
       await button(ctx.wrapper, 'Show what will be sent').trigger('click')
       await ctx.wrapper.setProps({ active: false })
       answer(preview())

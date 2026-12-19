@@ -1,12 +1,14 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, nextTick } from 'vue'
 
 import { ApiError, api } from '@/lib/api'
 import type { AiExplainReply, AiPreviewReply, AiSettingsReply, Config } from '@/lib/types.gen'
 import { useAiStore } from '@/stores/ai'
 import {
+  RISKS_RETRY_MAX_MS,
+  RISKS_RETRY_MS,
   logTargetKey,
   useAiExplainStore,
   useCanExplain,
@@ -57,6 +59,9 @@ function setup() {
 describe('AI explain store', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
   })
 
   it('sends the draft with the kind and the target, and no target for the system rules', async () => {
@@ -194,11 +199,20 @@ describe('AI explain store', () => {
   it('hands back the new text when what would be sent has changed, and keeps no result', async () => {
     const { store } = setup()
     const err = new ApiError(409, 'changed', [], 'stale_preview')
-    err.body = { error: 'changed', code: 'stale_preview', preview: preview({ hash: 'h2' }) }
+    err.body = {
+      error: 'changed',
+      code: 'stale_preview',
+      preview: preview({ hash: 'h2', facts: ['A newer risk.'] }),
+    }
     vi.spyOn(api.ai, 'explain').mockRejectedValue(err)
     expect(await store.explain('rule', 'r1', 'h1')).toMatchObject({ hash: 'h2' })
     expect(store.outcome('rule', 'r1')).toBeNull()
     expect(store.previewOf('rule', 'r1')).toMatchObject({ hash: 'h2' })
+    expect(store.factsOf('rule', 'r1')).toEqual({
+      state: 'read',
+      checks: ['A newer risk.'],
+      error: '',
+    })
   })
 
   it('records a failure for a stale answer that carries no new text', async () => {
@@ -279,6 +293,337 @@ describe('AI explain store', () => {
     fail(new ApiError(409, 'off', [], 'ai_off'))
     await expect(late).resolves.toBeUndefined()
     expect(store.previewOf('rule', 'r1')).toBeNull()
+  })
+
+  it("reads Ostiole's notes from the preview without opening it, and records state per item", async () => {
+    const { store } = setup()
+    expect(store.factsOf('rule', 'r1')).toEqual({ state: 'idle', checks: [], error: '' })
+    let land: (r: AiPreviewReply) => void = () => {}
+    const previewed = vi
+      .spyOn(api.ai, 'explainPreview')
+      .mockImplementationOnce(() => new Promise((r) => (land = r)))
+    const loading = store.loadFacts('rule', 'r1')
+    expect(store.factsOf('rule', 'r1')).toEqual({ state: 'reading', checks: [], error: '' })
+    land(preview({ facts: ['A risk.'] }))
+    await loading
+    expect(previewed.mock.lastCall?.[0]).toMatchObject({ kind: 'rule', target: 'r1' })
+    expect(store.factsOf('rule', 'r1')).toEqual({ state: 'read', checks: ['A risk.'], error: '' })
+    expect(store.previewOf('rule', 'r1')).toBeNull()
+
+    const log = { seq: 42, time: '2026-12-12T14:30:00Z' }
+    previewed.mockResolvedValueOnce(preview({ text: '', hash: '', facts: ['Routine.'] }))
+    await store.loadFacts('log', '', undefined, log)
+    expect(store.factsOf('log', '', log)).toEqual({
+      state: 'read',
+      checks: ['Routine.'],
+      error: '',
+    })
+    expect(store.factsOf('log', logTargetKey(log))).toEqual({
+      state: 'read',
+      checks: ['Routine.'],
+      error: '',
+    })
+
+    previewed.mockRejectedValueOnce(new ApiError(404, 'no', [], 'no_such_item'))
+    await store.loadFacts('rule', 'r2')
+    expect(store.factsOf('rule', 'r2')).toEqual({
+      state: 'failed',
+      checks: [],
+      error: 'That rule is not in the draft.',
+    })
+    previewed.mockRejectedValueOnce(new Error('network down'))
+    await store.loadFacts('rule', 'r2')
+    expect(store.factsOf('rule', 'r2')).toEqual({
+      state: 'failed',
+      checks: [],
+      error: 'Network down.',
+    })
+
+    store.reset()
+    expect(store.factsOf('rule', 'r1')).toEqual({ state: 'idle', checks: [], error: '' })
+    expect(store.factsOf('log', logTargetKey(log))).toEqual({
+      state: 'idle',
+      checks: [],
+      error: '',
+    })
+  })
+
+  it('updates the facts entry from every reply that carries checks and keeps read checks on failure', async () => {
+    const { store } = setup()
+    const previewed = vi.spyOn(api.ai, 'explainPreview')
+    const asked = vi.spyOn(api.ai, 'explain')
+
+    previewed.mockRejectedValueOnce(new Error('network down'))
+    await store.loadFacts('rule', 'r1')
+    expect(store.factsOf('rule', 'r1')).toEqual({
+      state: 'failed',
+      checks: [],
+      error: 'Network down.',
+    })
+
+    previewed.mockResolvedValueOnce(preview({ facts: ['From preview.'] }))
+    await store.preview('rule', 'r1')
+    expect(store.factsOf('rule', 'r1')).toEqual({
+      state: 'read',
+      checks: ['From preview.'],
+      error: '',
+    })
+
+    asked.mockResolvedValueOnce(
+      explained({ checks: ['From explain.'], facts: ['Sent note.', 'From explain.'] }),
+    )
+    await store.explain('rule', 'r1')
+    expect(store.outcome('rule', 'r1')).toMatchObject({
+      status: 'explained',
+      facts: ['Sent note.', 'From explain.'],
+    })
+    expect(store.factsOf('rule', 'r1')).toEqual({
+      state: 'read',
+      checks: ['From explain.'],
+      error: '',
+    })
+
+    // Forgetting the outcome or hitting failed requests never drops or blanks already-read checks,
+    // and never leaves a sent-note in the checks entry.
+    store.forget('rule', 'r1')
+    expect(store.factsOf('rule', 'r1')).toEqual({
+      state: 'read',
+      checks: ['From explain.'],
+      error: '',
+    })
+    asked.mockRejectedValueOnce(new TypeError('failed to fetch'))
+    await store.explain('rule', 'r1')
+    expect(store.factsOf('rule', 'r1')).toEqual({
+      state: 'read',
+      checks: ['From explain.'],
+      error: '',
+    })
+    previewed.mockRejectedValueOnce(new TypeError('failed to fetch'))
+    await expect(store.preview('rule', 'r1')).rejects.toThrow('Failed to fetch.')
+    expect(store.factsOf('rule', 'r1')).toEqual({
+      state: 'read',
+      checks: ['From explain.'],
+      error: '',
+    })
+    previewed.mockRejectedValueOnce(new TypeError('failed to fetch'))
+    await store.loadFacts('rule', 'r1')
+    expect(store.factsOf('rule', 'r1')).toEqual({
+      state: 'read',
+      checks: ['From explain.'],
+      error: '',
+    })
+
+    // A 200 failed model reply still updates the entry from checks only, never facts.
+    asked.mockResolvedValueOnce(
+      explained({
+        status: 'failed',
+        reason: 'bad_reply',
+        summary: '',
+        checks: ['On failed reply.'],
+        facts: ['Sent note.', 'On failed reply.'],
+      }),
+    )
+    await store.explain('rule', 'r1')
+    expect(store.factsOf('rule', 'r1')).toEqual({
+      state: 'read',
+      checks: ['On failed reply.'],
+      error: '',
+    })
+
+    // A non-routine log explain carries only a sent-note in facts and [] in checks.
+    const log = { seq: 42, time: '2026-12-12T14:30:00Z' }
+    asked.mockResolvedValueOnce(
+      explained({ checks: [], facts: ['Explained against the rules as they are now.'] }),
+    )
+    await store.explain('log', '', undefined, undefined, log)
+    expect(store.factsOf('log', '', log)).toEqual({ state: 'read', checks: [], error: '' })
+    store.forget('log', '', log)
+    asked.mockRejectedValueOnce(new TypeError('failed to fetch'))
+    await store.explain('log', '', undefined, undefined, log)
+    expect(store.factsOf('log', '', log)).toEqual({ state: 'read', checks: [], error: '' })
+
+    // Aborting an in-flight facts load on an unread item clears the reading state at once.
+    const stop = new AbortController()
+    previewed.mockReturnValueOnce(new Promise(() => {}))
+    void store.loadFacts('rule', 'r2', stop.signal)
+    expect(store.factsOf('rule', 'r2')).toEqual({ state: 'reading', checks: [], error: '' })
+    stop.abort()
+    expect(store.factsOf('rule', 'r2')).toEqual({ state: 'idle', checks: [], error: '' })
+  })
+
+  it('retries loadFacts once on risks_busy using Retry-After (capped) or fallback, and stops if aborted', async () => {
+    vi.useFakeTimers()
+    const { store } = setup()
+    const busy = (retryAfter = 5) => {
+      const e = new ApiError(429, 'a risk check is already running', [], 'risks_busy')
+      e.retryAfter = retryAfter
+      return e
+    }
+    const previewed = vi
+      .spyOn(api.ai, 'explainPreview')
+      .mockRejectedValueOnce(busy(5))
+      .mockResolvedValueOnce(preview({ facts: ['A risk.'] }))
+
+    const ok = store.loadFacts('rule', 'r1')
+    await flushPromises()
+    expect(previewed).toHaveBeenCalledTimes(1)
+    expect(store.factsOf('rule', 'r1')).toEqual({ state: 'reading', checks: [], error: '' })
+    vi.advanceTimersByTime(4999)
+    await flushPromises()
+    expect(previewed).toHaveBeenCalledTimes(1)
+    vi.advanceTimersByTime(1)
+    await flushPromises()
+    await ok
+    expect(previewed).toHaveBeenCalledTimes(2)
+    expect(store.factsOf('rule', 'r1')).toEqual({ state: 'read', checks: ['A risk.'], error: '' })
+
+    // Retry-After above 10 s is capped at RISKS_RETRY_MAX_MS.
+    previewed.mockClear()
+    previewed.mockRejectedValueOnce(busy(30)).mockResolvedValueOnce(preview({ facts: ['Capped.'] }))
+    const capped = store.loadFacts('rule', 'r-cap')
+    await flushPromises()
+    vi.advanceTimersByTime(RISKS_RETRY_MAX_MS - 1)
+    await flushPromises()
+    expect(previewed).toHaveBeenCalledTimes(1)
+    vi.advanceTimersByTime(1)
+    await flushPromises()
+    await capped
+    expect(previewed).toHaveBeenCalledTimes(2)
+    expect(store.factsOf('rule', 'r-cap')).toEqual({
+      state: 'read',
+      checks: ['Capped.'],
+      error: '',
+    })
+
+    // Without Retry-After, loadFacts falls back to RISKS_RETRY_MS.
+    previewed.mockClear()
+    previewed
+      .mockRejectedValueOnce(busy(0))
+      .mockResolvedValueOnce(preview({ facts: ['Fallback.'] }))
+    const fallback = store.loadFacts('rule', 'r-fb')
+    await flushPromises()
+    vi.advanceTimersByTime(RISKS_RETRY_MS - 1)
+    await flushPromises()
+    expect(previewed).toHaveBeenCalledTimes(1)
+    vi.advanceTimersByTime(1)
+    await flushPromises()
+    await fallback
+    expect(previewed).toHaveBeenCalledTimes(2)
+    expect(store.factsOf('rule', 'r-fb')).toEqual({
+      state: 'read',
+      checks: ['Fallback.'],
+      error: '',
+    })
+
+    // A second risks_busy fails without retrying again.
+    previewed.mockClear()
+    previewed.mockRejectedValueOnce(busy(5)).mockRejectedValueOnce(busy(5))
+    const fail = store.loadFacts('rule', 'r2')
+    await flushPromises()
+    vi.advanceTimersByTime(5000)
+    await flushPromises()
+    await fail
+    expect(previewed).toHaveBeenCalledTimes(2)
+    expect(store.factsOf('rule', 'r2')).toEqual({
+      state: 'failed',
+      checks: [],
+      error: 'A risk check is already running. Try again in a moment.',
+    })
+
+    // Aborting during the pause cancels the retry and clears the reading state at once.
+    previewed.mockClear()
+    previewed.mockRejectedValueOnce(busy(5))
+    const stop = new AbortController()
+    const aborted = store.loadFacts('rule', 'r3', stop.signal)
+    await flushPromises()
+    expect(store.factsOf('rule', 'r3')).toEqual({ state: 'reading', checks: [], error: '' })
+    stop.abort()
+    expect(store.factsOf('rule', 'r3')).toEqual({ state: 'idle', checks: [], error: '' })
+    vi.advanceTimersByTime(RISKS_RETRY_MAX_MS * 2)
+    await flushPromises()
+    await aborted
+    expect(previewed).toHaveBeenCalledTimes(1)
+    expect(store.factsOf('rule', 'r3')).toEqual({ state: 'idle', checks: [], error: '' })
+  })
+
+  it('words facts-only rate limits and viewer missing-rule errors neutrally', async () => {
+    const { store } = setup()
+    const previewed = vi.spyOn(api.ai, 'explainPreview')
+    const asked = vi.spyOn(api.ai, 'explain')
+    const limited = (retryAfter: number, code = '') => {
+      const e = new ApiError(429, 'too many requests', [], code)
+      e.retryAfter = retryAfter
+      return e
+    }
+
+    for (const [retryAfter, want] of [
+      [7, 'Too many requests. Try again in 7 seconds.'],
+      [1, 'Too many requests. Try again in 1 second.'],
+      [90, 'Too many requests. Try again in 2 minutes.'],
+      [0, 'Too many requests. Try again in a minute.'],
+    ] as const) {
+      previewed.mockRejectedValueOnce(limited(retryAfter))
+      await store.loadFacts('rule', 'r1')
+      expect(store.factsOf('rule', 'r1')).toEqual({ state: 'failed', checks: [], error: want })
+    }
+
+    // Preview and explain still keep the assistant-facing rate-limit wording.
+    previewed.mockRejectedValueOnce(limited(7))
+    await expect(store.preview('rule', 'r1')).rejects.toThrow(
+      'Too many questions. Try again in 7 seconds.',
+    )
+    asked.mockRejectedValueOnce(limited(7))
+    await store.explain('rule', 'r1')
+    expect(store.outcome('rule', 'r1')).toEqual({
+      status: 'failed',
+      text: 'Too many questions. Try again in 7 seconds.',
+      facts: [],
+    })
+    asked.mockRejectedValueOnce(limited(5, 'risks_busy'))
+    await store.explain('rule', 'r1')
+    expect(store.outcome('rule', 'r1')).toEqual({
+      status: 'failed',
+      text: 'A risk check is already running. Try again in a moment.',
+      facts: [],
+    })
+
+    // A viewer reads the saved configuration, never a draft.
+    useAuthStore().user = sessionOf({ username: 'look', role: 'viewer' })
+    await nextTick()
+    previewed.mockRejectedValueOnce(new ApiError(404, 'no', [], 'no_such_item'))
+    await store.loadFacts('rule', 'r2')
+    expect(store.factsOf('rule', 'r2')).toEqual({
+      state: 'failed',
+      checks: [],
+      error: 'That rule is not in the saved configuration.',
+    })
+  })
+
+  it('keeps the notes of a preview with no text, opens nothing, and reads the settings again', async () => {
+    const { store } = setup()
+    const read = vi.spyOn(api.ai, 'settings').mockResolvedValue({
+      enabled: false,
+      ready: false,
+      model: '',
+      host: '',
+    })
+    vi.spyOn(api.ai, 'explainPreview').mockResolvedValueOnce(
+      preview({ text: '', hash: '', facts: ['A risk.'] }),
+    )
+    await store.preview('rule', 'r1')
+    await flushPromises()
+    expect(store.previewOf('rule', 'r1')).toBeNull()
+    expect(store.factsOf('rule', 'r1')).toEqual({ state: 'read', checks: ['A risk.'], error: '' })
+    expect(read).toHaveBeenCalledTimes(1)
+  })
+
+  it('drops the notes on a rule when the draft changes', async () => {
+    const { config, store } = setup()
+    vi.spyOn(api.ai, 'explainPreview').mockResolvedValueOnce(preview({ facts: ['A risk.'] }))
+    await store.loadFacts('rule', 'r1')
+    config.upsertRule({ ...rule({ id: 'r1', zone: 'lan' }), description: 'edited' })
+    await nextTick()
+    expect(store.factsOf('rule', 'r1')).toEqual({ state: 'idle', checks: [], error: '' })
   })
 
   it('keeps no preview that came for an older draft, and drops the one it holds', async () => {

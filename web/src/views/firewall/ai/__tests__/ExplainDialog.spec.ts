@@ -247,32 +247,56 @@ describe('ExplainDialog', () => {
     expect(wrapper.getComponent(stubs.AppDialog).props('readOnly')).toBeUndefined()
   })
 
-  it('reads nothing and asks nothing for a viewer', async () => {
+  it('shows a viewer what Ostiole checked, and reads no settings and asks no model', async () => {
     const asked = vi.spyOn(api.ai, 'explain')
+    const previewed = vi
+      .spyOn(api.ai, 'explainPreview')
+      .mockResolvedValue({ text: '', hash: '', truncated: false, facts: ['A risk.'] })
     const { wrapper, read } = mountDialog('rule', 'r1', true, { role: 'viewer' })
     await flushPromises()
     expect(read).not.toHaveBeenCalled()
-    const explain = must(wrapper.findAll('button').find((b) => b.text() === 'Explain'))
-    expect(explain.element.disabled).toBe(true)
-    await explain.trigger('click')
+    expect(wrapper.get('[data-title]').attributes('data-title')).toBe('Checks for Rule r1')
+    expect(wrapper.find('[data-description]').attributes('data-description')).toBe(
+      'What Ostiole checked for this rule. Nothing changes.',
+    )
+    expect(wrapper.find('[data-checked]').text()).toContain('A risk.')
+    expect(wrapper.findAll('button')).toHaveLength(0)
+    expect(previewed).toHaveBeenCalledTimes(1)
     expect(asked).not.toHaveBeenCalled()
+
+    const log = mountDialog('log', '42:2026-12-12T14:30:00Z', true, { role: 'viewer' })
+    expect(log.wrapper.get('[data-title]').attributes('data-title')).toBe('Why Was This Blocked')
+    expect(log.wrapper.find('[data-description]').attributes('data-description')).toBe(
+      'What Ostiole checked for this logged packet. Nothing changes.',
+    )
   })
 
   it('stops what is in flight at once when it is closed, before the dialog is gone', async () => {
+    let signals: AbortSignal[] = []
     const hang = (_: unknown, s?: AbortSignal) => {
       signals.push(s as AbortSignal)
       return new Promise<never>(() => {})
     }
-    let signals: AbortSignal[] = []
+    const notesOnly = { text: '', hash: '', truncated: false, facts: [] }
     vi.spyOn(api.ai, 'explain').mockImplementation(hang)
-    vi.spyOn(api.ai, 'explainPreview').mockImplementation(hang)
+    const previewed = vi.spyOn(api.ai, 'explainPreview').mockImplementation(hang)
     // A dialog that stays mounted while it fades out.
     const fading = {
       props: ['open', 'title', 'description', 'readOnly'],
       template: '<div><slot /></div>',
     }
+
+    // Closing while Ostiole's notes are still reading aborts that load at once.
+    const loading = mountDialog('rule', 'r1', true, { dialog: fading })
+    await flushPromises()
+    expect(signals).toHaveLength(1)
+    expect(signals[0]?.aborted).toBe(false)
+    await loading.wrapper.setProps({ open: false })
+    expect(signals[0]?.aborted).toBe(true)
+
     for (const label of ['Show what will be sent', 'Explain']) {
       signals = []
+      previewed.mockResolvedValueOnce(notesOnly).mockImplementation(hang)
       const { wrapper } = mountDialog('rule', 'r1', true, { dialog: fading })
       await flushPromises()
       await must(wrapper.findAll('button').find((b) => b.text() === label)).trigger('click')

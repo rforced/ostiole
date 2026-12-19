@@ -82,11 +82,30 @@ const canAsk = computed(
     (props.kind === 'log' ? props.log !== null && ai.logsReady : config.draft !== null && ai.ready),
 )
 
-const preview = computed(() => explain.previewOf(props.kind, props.target))
-const outcome = computed(() => explain.outcome(props.kind, props.target))
+const preview = computed(() => explain.previewOf(props.kind, props.target, props.log))
+const outcome = computed(() => explain.outcome(props.kind, props.target, props.log))
 const explained = computed(() => (outcome.value?.status === 'explained' ? outcome.value : null))
 const failure = computed(() => (outcome.value?.status === 'failed' ? outcome.value.text : ''))
-const facts = computed(() => outcome.value?.facts ?? [])
+const ruleHeld = computed(
+  () => props.kind === 'rule' && !!config.draft?.rules?.some((r) => r.id === props.target),
+)
+const loadsFacts = computed(() => ruleHeld.value || (props.kind === 'log' && props.log !== null))
+const factsEntry = computed(() => explain.factsOf(props.kind, props.target, props.log))
+const facts = computed(() => {
+  const checks = factsEntry.value.checks
+  const extra = (outcome.value?.facts ?? []).filter((f) => !checks.includes(f))
+  return [...checks, ...extra]
+})
+const factsReading = computed(() => loadsFacts.value && factsEntry.value.state === 'reading')
+const EMPTY: Partial<Record<ExplainKind, string>> = {
+  rule: 'No risks found.',
+  log: 'Not a routine block.',
+}
+const factsEmpty = computed(() => {
+  if (factsEntry.value.state === 'reading') return 'Reading…'
+  if (factsEntry.value.state === 'read') return EMPTY[props.kind] ?? ''
+  return ''
+})
 
 function stopTicker() {
   window.clearInterval(ticker)
@@ -154,13 +173,44 @@ watch(
   },
 )
 
+// Ostiole's notes on a rule or a log line show before anything is sent, to every role and with the assistant off.
+let factsLoad: AbortController | null = null
+let factsFor = ''
+watch(
+  () => [
+    props.active,
+    props.kind,
+    props.target,
+    props.log?.seq,
+    props.log?.time,
+    props.kind === 'rule' ? config.edits : 0,
+    props.kind === 'log' ? explain.logGeneration : explain.generation,
+  ],
+  ([active, kind, target, seq, time, , gen]) => {
+    const want =
+      active && ((kind === 'rule' && ruleHeld.value) || (kind === 'log' && props.log))
+        ? `${kind}\n${target}\n${seq}\n${time}\n${gen}\n${kind === 'rule' ? fingerprint(config.draft) : ''}`
+        : ''
+    if (want === factsFor) return
+    factsFor = want
+    factsLoad?.abort()
+    factsLoad = null
+    if (!want || factsEntry.value.state === 'read') return
+    const mine = new AbortController()
+    factsLoad = mine
+    void explain.loadFacts(props.kind, props.target, mine.signal, props.log ?? undefined)
+  },
+  { immediate: true },
+)
+
 onBeforeUnmount(() => {
   stopTicker()
   abortAll()
+  factsLoad?.abort()
 })
 
 async function showPreview() {
-  if (previewBusy.value || !canAsk.value) return
+  if (previewBusy.value || factsReading.value || !canAsk.value) return
   const mine = new AbortController()
   previewing = mine
   previewBusy.value = true
@@ -182,13 +232,13 @@ async function showPreview() {
 }
 
 async function run() {
-  if (asking.value || !canAsk.value) return
+  if (asking.value || factsReading.value || !canAsk.value) return
   const mine = new AbortController()
   controller = mine
   asking.value = true
   stopped.value = false
   stale.value = false
-  explain.forget(props.kind, props.target)
+  explain.forget(props.kind, props.target, props.log)
   startTicker()
   try {
     const fresh = await explain.explain(
@@ -217,7 +267,7 @@ async function run() {
 
 function hide() {
   stale.value = false
-  explain.hidePreview(props.kind, props.target)
+  explain.hidePreview(props.kind, props.target, props.log)
 }
 
 function stop() {
@@ -255,7 +305,7 @@ const usage = computed(() => {
 <template>
   <div class="space-y-4">
     <section
-      v-if="$slots.facts || facts.length"
+      v-if="$slots.facts || facts.length || loadsFacts"
       aria-label="Checked by Ostiole"
       class="space-y-1"
       data-checked
@@ -265,65 +315,72 @@ const usage = computed(() => {
       <ul v-if="facts.length" class="list-disc space-y-0.5 pl-5 text-sm" data-facts>
         <li v-for="(f, i) in facts" :key="i">{{ f }}</li>
       </ul>
+      <p v-else-if="loadsFacts && factsEmpty" class="text-sm text-ink-muted" data-facts-empty>
+        {{ factsEmpty }}
+      </p>
+      <ErrorLine v-if="loadsFacts && factsEntry.error">{{ factsEntry.error }}</ErrorLine>
     </section>
 
-    <AppNotice v-if="off" kind="info" role="status">{{ offText }}</AppNotice>
-    <p class="text-sm text-ink-muted">
-      This router's configuration and device list go as they are, with {{ NOUN[kind] }}.
-      <template v-if="kind === 'system'">
-        That includes the reverse proxy's access entries, with their descriptions and sources, and
-        each zone's anti-lockout source list.
-      </template>
-      <template v-if="kind === 'draft'">
-        Settings in the other parts, DHCP, DNS, notifications, the reverse proxy, cron jobs and
-        sign-in among them, go only as a count of how many changed in each part.
-      </template>
-      <template v-if="host && !off">Sent to {{ host }}.</template>
-    </p>
+    <template v-if="!auth.readOnly">
+      <AppNotice v-if="off" kind="info" role="status">{{ offText }}</AppNotice>
+      <p class="text-sm text-ink-muted">
+        This router's configuration and device list go as they are, with {{ NOUN[kind] }}.
+        <template v-if="kind === 'system'">
+          That includes the reverse proxy's access entries, with their descriptions and sources, and
+          each zone's anti-lockout source list.
+        </template>
+        <template v-if="kind === 'draft'">
+          Settings in the other parts, DHCP, DNS, notifications, the reverse proxy, cron jobs and
+          sign-in among them, go only as a count of how many changed in each part.
+        </template>
+        <template v-if="host && !off">Sent to {{ host }}.</template>
+      </p>
 
-    <div class="space-y-2">
-      <div class="flex flex-wrap items-center gap-3">
-        <ActionButton
-          label="Show what will be sent"
-          busy-label="Reading…"
-          :busy="previewBusy"
-          :disabled="!canAsk || asking"
-          @click="showPreview"
-        />
-        <button v-if="preview" type="button" class="link-action" @click="hide">Hide it</button>
-        <span class="grow"></span>
-        <button v-if="asking" type="button" class="btn-secondary" @click="stop">Stop</button>
-        <ActionButton
-          kind="primary"
-          :label="label"
-          busy-label="Explaining…"
-          :busy="asking"
-          :disabled="!canAsk || previewBusy"
-          @click="run"
-        />
+      <div class="space-y-2">
+        <div class="flex flex-wrap items-center gap-3">
+          <ActionButton
+            label="Show what will be sent"
+            busy-label="Reading…"
+            :busy="previewBusy"
+            :disabled="!canAsk || asking || factsReading"
+            @click="showPreview"
+          />
+          <button v-if="preview" type="button" class="link-action" @click="hide">Hide it</button>
+          <span class="grow"></span>
+          <button v-if="asking" type="button" class="btn-secondary" @click="stop">Stop</button>
+          <ActionButton
+            kind="primary"
+            :label="label"
+            busy-label="Explaining…"
+            :busy="asking"
+            :disabled="!canAsk || previewBusy || factsReading"
+            @click="run"
+          />
+        </div>
+        <ErrorLine v-if="previewError">{{ previewError }}</ErrorLine>
+        <AppNotice v-if="stale" kind="info" role="status">
+          What would be sent changed since you read it. Read the new text, then explain again.
+        </AppNotice>
+        <template v-if="preview">
+          <pre
+            id="explain-preview"
+            class="max-h-72 overflow-auto rounded-lg border border-line bg-surface-2 p-3 font-mono text-code break-words whitespace-pre-wrap"
+            >{{ preview.text }}</pre>
+          <p v-if="preview.truncated" class="text-sm text-ink-muted">
+            Part of what will be sent is cut to fit, so the model sees only the rest.
+          </p>
+        </template>
       </div>
-      <ErrorLine v-if="previewError">{{ previewError }}</ErrorLine>
-      <AppNotice v-if="stale" kind="info" role="status">
-        What would be sent changed since you read it. Read the new text, then explain again.
-      </AppNotice>
-      <template v-if="preview">
-        <pre
-          id="explain-preview"
-          class="max-h-72 overflow-auto rounded-lg border border-line bg-surface-2 p-3 font-mono text-code break-words whitespace-pre-wrap"
-          >{{ preview.text }}</pre>
-        <p v-if="preview.truncated" class="text-sm text-ink-muted">
-          Part of what will be sent is cut to fit, so the model sees only the rest.
-        </p>
-      </template>
-    </div>
 
-    <p v-if="asking && elapsed >= WAIT_SHOWN" class="text-sm text-ink-muted">
-      Waiting for {{ host || 'the endpoint' }}, {{ clock }}. A slow model can take several minutes.
-    </p>
-    <AppNotice v-if="stopped && !asking" kind="info" role="status">
-      Stopped. The endpoint may still finish this request and bill it.
-    </AppNotice>
-    <ErrorLine v-if="failure">{{ failure }}</ErrorLine>
+      <p v-if="asking && elapsed >= WAIT_SHOWN" class="text-sm text-ink-muted">
+        Waiting for {{ host || 'the endpoint' }}, {{ clock }}. A slow model can take several
+        minutes.
+      </p>
+      <AppNotice v-if="stopped && !asking" kind="info" role="status">
+        Stopped. The endpoint may still finish this request and bill it.
+      </AppNotice>
+      <ErrorLine v-if="failure">{{ failure }}</ErrorLine>
+    </template>
 
     <template v-if="explained">
       <section

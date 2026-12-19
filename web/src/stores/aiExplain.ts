@@ -28,6 +28,40 @@ export interface ExplainLogTarget {
 /** Stable cache key segment for a log entry target. */
 export const logTargetKey = (e: ExplainLogTarget) => `${e.seq}:${e.time}`
 
+/** Ostiole's own checks for one item, and whether they have been read. */
+export interface FactsEntry {
+  state: 'idle' | 'reading' | 'read' | 'failed'
+  checks: string[]
+  error: string
+}
+
+/** Fallback pause before loadFacts retries once after risks_busy when Retry-After is absent (ms). */
+export const RISKS_RETRY_MS = 500
+/** Cap on Retry-After for loadFacts's single risks_busy retry (ms). */
+export const RISKS_RETRY_MAX_MS = 10_000
+
+const risksRetryMs = (retryAfter: number) =>
+  retryAfter > 0 ? Math.min(retryAfter * 1000, RISKS_RETRY_MAX_MS) : RISKS_RETRY_MS
+
+const IDLE_FACTS: FactsEntry = { state: 'idle', checks: [], error: '' }
+
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve()
+      return
+    }
+    let timer = 0
+    const done = () => {
+      window.clearTimeout(timer)
+      signal?.removeEventListener('abort', done)
+      resolve()
+    }
+    timer = window.setTimeout(done, ms)
+    signal?.addEventListener('abort', done, { once: true })
+  })
+}
+
 /** How one explanation ended, as the panel shows it. `facts` are the router's own notes, never the model's. */
 export type ExplainOutcome =
   | {
@@ -61,7 +95,7 @@ const sentence = (text: string) => {
   return `${t.charAt(0).toUpperCase()}${t.slice(1)}${/[.!?]$/.test(t) ? '' : '.'}`
 }
 
-function refused(e: ApiError, kind: ExplainKind) {
+function refused(e: ApiError, kind: ExplainKind, { facts = false, readOnly = false } = {}) {
   if (e.status === 409 && e.code === 'logs_off') {
     return 'Sending firewall log lines to the AI assistant is turned off. An administrator can turn it on under System › General.'
   }
@@ -72,6 +106,9 @@ function refused(e: ApiError, kind: ExplainKind) {
     return 'Only blocked packets with addresses can be explained.'
   }
   if (e.status === 404 && e.code === 'no_such_item') {
+    if (facts && readOnly && kind !== 'alias') {
+      return 'That rule is not in the saved configuration.'
+    }
     return `That ${kind === 'alias' ? 'alias' : 'rule'} is not in the draft.`
   }
   if (e.status === 400 && e.code === 'nothing_to_explain') {
@@ -86,7 +123,7 @@ function refused(e: ApiError, kind: ExplainKind) {
     }
     return 'The draft does not pass the router checks yet, so the system rules cannot be explained.'
   }
-  return refusal(e)
+  return facts ? refusal(e, 'Too many requests') : refusal(e)
 }
 
 function take(r: AiExplainReply): ExplainOutcome {
@@ -118,7 +155,8 @@ export function fingerprint(v: unknown) {
   )
 }
 
-const keyOf = (kind: ExplainKind, target: string) => `${kind}:${target}`
+const keyOf = (kind: ExplainKind, target: string, log?: ExplainLogTarget | null) =>
+  `${kind}:${kind === 'log' && log ? logTargetKey(log) : target}`
 
 /**
  * What the model said about a rule, an alias, the system rules or the whole
@@ -130,8 +168,13 @@ const keyOf = (kind: ExplainKind, target: string) => `${kind}:${target}`
 export const useAiExplainStore = defineStore('aiExplain', () => {
   const config = useConfigStore()
   const auth = useAuthStore()
+  const ai = useAiStore()
   const results = ref<Record<string, ExplainOutcome>>({})
   const previews = ref<Record<string, AiPreviewReply>>({})
+  /** Ostiole's own checks on an item, read from any reply that carries them. */
+  const facts = ref<Record<string, FactsEntry>>({})
+  const activeLoad = new Map<string, number>()
+  let loadSeq = 0
   /** Moves whenever draft-bound explanations are dropped, so a panel can end what it was waiting for. */
   const generation = ref(0)
   /** Moves with `generation`, and also when what is saved changes, which only the draft's explanation depends on. */
@@ -153,7 +196,8 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
   const holdingDraft = () =>
     draftCalls > 0 ||
     Object.keys(results.value).some((k) => !isLogKey(k)) ||
-    Object.keys(previews.value).some((k) => !isLogKey(k))
+    Object.keys(previews.value).some((k) => !isLogKey(k)) ||
+    Object.keys(facts.value).some((k) => !isLogKey(k))
 
   function dropWhere(match: (k: string) => boolean) {
     for (const k of Object.keys(results.value)) {
@@ -161,6 +205,12 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
     }
     for (const k of Object.keys(previews.value)) {
       if (match(k)) delete previews.value[k]
+    }
+    for (const k of Object.keys(facts.value)) {
+      if (match(k)) delete facts.value[k]
+    }
+    for (const k of activeLoad.keys()) {
+      if (match(k)) activeLoad.delete(k)
     }
   }
 
@@ -179,6 +229,8 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
   function reset() {
     results.value = {}
     previews.value = {}
+    facts.value = {}
+    activeLoad.clear()
     baseline = ''
     generation.value++
     draftGeneration.value++
@@ -201,26 +253,46 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
   watch(
     () => config.saved,
     () => {
-      delete results.value[keyOf('draft', '')]
-      delete previews.value[keyOf('draft', '')]
+      const k = keyOf('draft', '')
+      delete results.value[k]
+      delete previews.value[k]
+      delete facts.value[k]
+      activeLoad.delete(k)
       draftGeneration.value++
     },
   )
 
-  function outcome(kind: ExplainKind, target = ''): ExplainOutcome | null {
-    return results.value[keyOf(kind, target)] ?? null
+  function setFacts(key: string, checks: string[]) {
+    activeLoad.delete(key)
+    facts.value[key] = { state: 'read', checks, error: '' }
   }
 
-  function previewOf(kind: ExplainKind, target = ''): AiPreviewReply | null {
-    return previews.value[keyOf(kind, target)] ?? null
+  function outcome(
+    kind: ExplainKind,
+    target = '',
+    log?: ExplainLogTarget | null,
+  ): ExplainOutcome | null {
+    return results.value[keyOf(kind, target, log)] ?? null
   }
 
-  function forget(kind: ExplainKind, target = '') {
-    delete results.value[keyOf(kind, target)]
+  function previewOf(
+    kind: ExplainKind,
+    target = '',
+    log?: ExplainLogTarget | null,
+  ): AiPreviewReply | null {
+    return previews.value[keyOf(kind, target, log)] ?? null
   }
 
-  function hidePreview(kind: ExplainKind, target = '') {
-    delete previews.value[keyOf(kind, target)]
+  function factsOf(kind: ExplainKind, target = '', log?: ExplainLogTarget | null): FactsEntry {
+    return facts.value[keyOf(kind, target, log)] ?? IDLE_FACTS
+  }
+
+  function forget(kind: ExplainKind, target = '', log?: ExplainLogTarget | null) {
+    delete results.value[keyOf(kind, target, log)]
+  }
+
+  function hidePreview(kind: ExplainKind, target = '', log?: ExplainLogTarget | null) {
+    delete previews.value[keyOf(kind, target, log)]
   }
 
   function request(
@@ -246,6 +318,93 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
     }
   }
 
+  function previewBody(kind: ExplainKind, target: string, log?: ExplainLogTarget) {
+    if (kind === 'log') {
+      if (!log) throw new Error('No log entry to explain.')
+      return { body: logRequest(log), key: keyOf(kind, target, log) }
+    }
+    const draft = config.draft
+    if (!draft) throw new Error('No draft to explain.')
+    if (!baseline || !holdingDraft()) baseline = fingerprint(draft)
+    return { body: request(kind, target, draft), key: keyOf(kind, target) }
+  }
+
+  /**
+   * Reads Ostiole's own checks on an item from the preview, for every role and
+   * with the assistant off. Sends nothing to the model and opens no preview.
+   * Retries once after Retry-After (capped) on risks_busy, and never overwrites
+   * checks that have already been read on failure.
+   */
+  async function loadFacts(
+    kind: ExplainKind,
+    target = '',
+    signal?: AbortSignal,
+    log?: ExplainLogTarget,
+  ): Promise<void> {
+    if (signal?.aborted) return
+    let req: ReturnType<typeof previewBody>
+    try {
+      req = previewBody(kind, target, log)
+    } catch (e) {
+      const key = keyOf(kind, target, log)
+      if (facts.value[key]?.state !== 'read') {
+        facts.value[key] = { state: 'failed', checks: [], error: errorMessage(e) }
+      }
+      return
+    }
+    const { body, key } = req
+    const gen = genOf(kind)
+    const token = ++loadSeq
+    activeLoad.set(key, token)
+    if (facts.value[key]?.state !== 'read') {
+      facts.value[key] = { state: 'reading', checks: [], error: '' }
+    }
+    const current = () => !signal?.aborted && gen === genOf(kind) && activeLoad.get(key) === token
+    const clearReading = () => {
+      if (activeLoad.get(key) !== token) return
+      activeLoad.delete(key)
+      if (facts.value[key]?.state === 'reading') delete facts.value[key]
+    }
+    signal?.addEventListener('abort', clearReading, { once: true })
+    if (kind !== 'log') draftCalls++
+    try {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const reply = await api.ai.explainPreview(body, signal)
+          if (current()) setFacts(key, reply.facts ?? [])
+          return
+        } catch (e) {
+          if (!current()) return
+          if (
+            attempt === 0 &&
+            e instanceof ApiError &&
+            e.status === 429 &&
+            e.code === 'risks_busy'
+          ) {
+            await pause(risksRetryMs(e.retryAfter), signal)
+            if (!current()) return
+            continue
+          }
+          if (facts.value[key]?.state !== 'read') {
+            facts.value[key] = {
+              state: 'failed',
+              checks: [],
+              error:
+                e instanceof ApiError
+                  ? refused(e, kind, { facts: true, readOnly: auth.readOnly })
+                  : sentence(errorMessage(e)),
+            }
+          }
+          return
+        }
+      }
+    } finally {
+      signal?.removeEventListener('abort', clearReading)
+      clearReading()
+      if (kind !== 'log') draftCalls--
+    }
+  }
+
   /** Asks what would be sent and keeps it for the panel. Sends nothing. A failure is thrown as one sentence. */
   async function preview(
     kind: ExplainKind,
@@ -253,26 +412,19 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
     signal?: AbortSignal,
     log?: ExplainLogTarget,
   ) {
-    let body: AiExplainRequest
-    let keyTarget = target
-    if (kind === 'log') {
-      if (!log) throw new Error('No log entry to explain.')
-      body = logRequest(log)
-      keyTarget = target || logTargetKey(log)
-    } else {
-      const draft = config.draft
-      if (!draft) throw new Error('No draft to explain.')
-      body = request(kind, target, draft)
-    }
-    if (kind !== 'log' && config.draft && (!baseline || !holdingDraft())) {
-      baseline = fingerprint(config.draft)
-    }
+    const { body, key } = previewBody(kind, target, log)
     const gen = genOf(kind)
     if (kind !== 'log') draftCalls++
     try {
       const reply = await api.ai.explainPreview(body, signal)
       if (!signal?.aborted && gen === genOf(kind)) {
-        previews.value[keyOf(kind, keyTarget)] = reply
+        setFacts(key, reply.facts ?? [])
+        if (reply.text) {
+          previews.value[key] = reply
+        } else {
+          // Only the notes came back: the assistant was turned off since the settings were read.
+          void ai.loadSettings({ fresh: true }).catch(() => {})
+        }
       }
     } catch (e) {
       if (signal?.aborted || gen !== genOf(kind)) return
@@ -299,11 +451,9 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
     log?: ExplainLogTarget,
   ): Promise<AiPreviewReply | null> {
     let body: AiExplainRequest
-    let keyTarget = target
     if (kind === 'log') {
       if (!log) return null
       body = logRequest(log, previewHash)
-      keyTarget = target || logTargetKey(log)
     } else {
       const draft = config.draft
       if (!draft) return null
@@ -313,19 +463,24 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
       baseline = fingerprint(config.draft)
     }
     const gen = genOf(kind)
-    const key = keyOf(kind, keyTarget)
+    const key = keyOf(kind, target, log)
     const keep = (o: ExplainOutcome) => {
       if (gen === genOf(kind)) results.value[key] = o
     }
     if (kind !== 'log') draftCalls++
     try {
-      keep(take(await api.ai.explain(body, signal)))
+      const reply = await api.ai.explain(body, signal)
+      if (signal?.aborted || gen !== genOf(kind)) return null
+      const out = take(reply)
+      results.value[key] = out
+      setFacts(key, reply.checks ?? [])
     } catch (e) {
       if (signal?.aborted || gen !== genOf(kind)) return null
       const fresh = e instanceof ApiError && e.status === 409 && e.code === 'stale_preview'
       const newer = fresh ? (e.body as AiStaleReply | null)?.preview : undefined
       if (newer) {
         previews.value[key] = newer
+        setFacts(key, newer.facts ?? [])
         return newer
       }
       keep({
@@ -349,6 +504,8 @@ export const useAiExplainStore = defineStore('aiExplain', () => {
     logGeneration,
     outcome,
     previewOf,
+    factsOf,
+    loadFacts,
     forget,
     hidePreview,
     preview,
