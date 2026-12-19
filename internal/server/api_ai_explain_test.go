@@ -557,6 +557,25 @@ func TestAIExplainSaysInFactsWhatDidNotReadAndKeepsTheModelsCaveatsApart(t *test
 	}
 }
 
+func TestAIExplainARuleCarriesOstiolesRisksAsFacts(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.say(explanation(t, "It drops the lan.", nil))
+	h.cfg.Rules = append(h.cfg.Rules, model.Rule{ID: "lan-drop", Enabled: true, Zone: "lan", Action: model.ActionDrop, Protocol: model.ProtocolAny})
+	if err := h.cfg.Validate(); err != nil {
+		t.Fatalf("the draft is not valid: %v", err)
+	}
+	got := h.explained(t, "rule", "lan-drop")
+	want := "Rule lan-drop blocks traffic in zone lan and could cut off your access to this router."
+	if !slices.Contains(got.Facts, want) {
+		t.Errorf("facts = %q, want %q", got.Facts, want)
+	}
+	pv := h.explainPreviewReply(t, "rule", "lan-drop")
+	if !strings.Contains(pv.Text, `"risks":[{"codes":["may_lock_out"],"text":"`+want+`"}]`) {
+		t.Errorf("the preview does not carry the rule's risks:\n%.600s", pv.Text)
+	}
+}
+
 func TestAIExplainTruncatedSaysWhenACapCutTheSubject(t *testing.T) {
 	t.Parallel()
 	h := newExplainHarness(t)

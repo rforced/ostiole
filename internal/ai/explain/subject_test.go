@@ -12,6 +12,7 @@ import (
 	"ostiole/internal/ai/propose"
 	"ostiole/internal/model"
 	"ostiole/internal/nft"
+	"ostiole/internal/rulecheck"
 )
 
 func decodeSubject(t *testing.T, s Subject) map[string]json.RawMessage {
@@ -34,11 +35,15 @@ func TestItemSubjectsGolden(t *testing.T) {
 		{"subject-rule.golden.json", KindRule, "lan-print"},
 		{"subject-alias.golden.json", KindAlias, "printers"},
 	} {
-		s, ok := Item(c.kind, v, c.target)
+		s, ok := Item(c.kind, cfg, v, c.target)
 		if !ok {
 			t.Fatalf("%s: no such item", c.target)
 		}
-		if s.Truncated || len(s.Facts) != 0 {
+		var want []string
+		if c.kind == KindRule {
+			want = []string{"Rule lan-print has this router itself as its destination."}
+		}
+		if s.Truncated || !slices.Equal(s.Facts, want) {
 			t.Errorf("%s: truncated %v, facts %q", c.target, s.Truncated, s.Facts)
 		}
 		golden(t, c.name, s.Text+"\n")
@@ -64,7 +69,7 @@ func TestItemFindsByIDOrNameAndNothingElse(t *testing.T) {
 		{KindSystem, "printers", false},
 		{KindDraft, "lan-print", false},
 	} {
-		if _, ok := Item(c.kind, v, c.target); ok != c.ok {
+		if _, ok := Item(c.kind, cfg, v, c.target); ok != c.ok {
 			t.Errorf("Item(%s, %q) found = %v, want %v", c.kind, c.target, ok, c.ok)
 		}
 	}
@@ -72,14 +77,14 @@ func TestItemFindsByIDOrNameAndNothingElse(t *testing.T) {
 
 func TestItemHoldsOneRowOnly(t *testing.T) {
 	cfg, devs := fixture(t)
-	s, _ := Item(KindRule, propose.View(cfg, devs), "lan-print")
+	s, _ := Item(KindRule, cfg, propose.View(cfg, devs), "lan-print")
 	for _, other := range []string{"guest-drop", "tablet", "webports", "192.0.2.10", "nas"} {
 		if strings.Contains(s.Text, other) {
 			t.Errorf("the rule's subject holds %q", other)
 		}
 	}
-	if keys := decodeSubject(t, s); len(keys) != 1 || keys["rule"] == nil {
-		t.Errorf("the subject holds %d keys, want the rule alone", len(keys))
+	if keys := decodeSubject(t, s); len(keys) != 2 || keys["rule"] == nil || keys["risks"] == nil {
+		t.Errorf("the subject holds %d keys, want the rule and its risks alone", len(keys))
 	}
 }
 
@@ -94,7 +99,7 @@ func TestItemCapsAListAtFiftyValuesAndSaysHowManyWereLeftOut(t *testing.T) {
 	cfg.Aliases[0].Entries = append(hosts(200), "https://lists.example.net/printers.txt")
 	v := propose.View(cfg, devs)
 
-	s, ok := Item(KindRule, v, "lan-print")
+	s, ok := Item(KindRule, cfg, v, "lan-print")
 	if !ok || !s.Truncated {
 		t.Fatalf("ok = %v, truncated = %v", ok, s.Truncated)
 	}
@@ -115,7 +120,7 @@ func TestItemCapsAListAtFiftyValuesAndSaysHowManyWereLeftOut(t *testing.T) {
 		t.Errorf("left out = %v, want %v", got.LeftOut, want)
 	}
 
-	s, ok = Item(KindAlias, v, "printers")
+	s, ok = Item(KindAlias, cfg, v, "printers")
 	if !ok || !s.Truncated {
 		t.Fatalf("alias: ok = %v, truncated = %v", ok, s.Truncated)
 	}
@@ -138,12 +143,12 @@ func TestItemCapsAListAtFiftyValuesAndSaysHowManyWereLeftOut(t *testing.T) {
 func TestItemCapIsExactlyFifty(t *testing.T) {
 	cfg, devs := fixture(t)
 	cfg.Aliases[0].Entries = hosts(50)
-	s, _ := Item(KindAlias, propose.View(cfg, devs), "printers")
+	s, _ := Item(KindAlias, cfg, propose.View(cfg, devs), "printers")
 	if s.Truncated || strings.Contains(s.Text, "left out") {
 		t.Errorf("a list of 50 values was cut: %s", s.Text)
 	}
 	cfg.Aliases[0].Entries = hosts(51)
-	s, _ = Item(KindAlias, propose.View(cfg, devs), "printers")
+	s, _ = Item(KindAlias, cfg, propose.View(cfg, devs), "printers")
 	if !s.Truncated || !strings.Contains(s.Text, `"left out":{"entries":1}`) {
 		t.Errorf("a list of 51 values was not cut by one: %s", s.Text)
 	}
@@ -167,13 +172,16 @@ func TestItemWithValuesThatDidNotReadAddsTheFixedFact(t *testing.T) {
 			kind Kind
 			name string
 		}{{KindRule, "lan-print"}, {KindAlias, "printers"}} {
-			s, ok := Item(target.kind, v, target.name)
+			s, ok := Item(target.kind, cfg, v, target.name)
 			if !ok {
 				t.Fatal("not found")
 			}
 			var got []string
 			if c.want != "" {
 				got = []string{c.want}
+				if target.kind == KindRule {
+					got = append(got, riskUncheckedFact)
+				}
 			}
 			if !slices.Equal(s.Facts, got) {
 				t.Errorf("%s with %d unread: facts = %q, want %q", target.kind, len(c.bad), s.Facts, got)
@@ -194,14 +202,91 @@ func TestItemOfARuleCarriesItsLimitAndCountsAUnitItCannotRead(t *testing.T) {
 	cfg, devs := fixture(t)
 	rule := &cfg.Rules[len(cfg.Rules)-2]
 	rule.Limit = &model.RateLimit{Rate: 5, Unit: model.PerMinute, Burst: 10}
-	s, _ := Item(KindRule, propose.View(cfg, devs), "lan-print")
+	s, _ := Item(KindRule, nil, propose.View(cfg, devs), "lan-print")
 	if !strings.Contains(s.Text, `"limit":{"rate":5`) || !strings.Contains(s.Text, `"unit":"minute"`) || len(s.Facts) != 0 {
 		t.Errorf("the limit is not in the subject: %s", s.Text)
 	}
 	rule.Limit.Unit = "fortnight"
-	s, _ = Item(KindRule, propose.View(cfg, devs), "lan-print")
-	if strings.Contains(s.Text, "fortnight") || !strings.Contains(s.Text, `"unparsed":1`) || len(s.Facts) != 1 {
+	s, _ = Item(KindRule, nil, propose.View(cfg, devs), "lan-print")
+	if strings.Contains(s.Text, "fortnight") || !strings.Contains(s.Text, `"unparsed":1`) || len(s.Facts) != 1 || len(s.Checks) != 0 {
 		t.Errorf("a unit that did not read was sent or not counted: %s", s.Text)
+	}
+}
+
+func TestItemOfARuleCarriesItsRisksAsFacts(t *testing.T) {
+	cfg, devs := fixture(t)
+	cfg.Zones[len(cfg.Zones)-1].External = true
+	cfg.Rules = append(cfg.Rules, model.Rule{ID: "guest-web", Description: "zzsecretdesc", Enabled: true, Zone: "guest",
+		Action: model.ActionAccept, Protocol: model.ProtocolTCP, Destination: model.Endpoint{Addresses: []string{"192.0.2.10"}, Ports: []string{"443"}}})
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("the config is not valid: %v", err)
+	}
+	s, ok := Item(KindRule, cfg, propose.View(cfg, devs), "guest-web")
+	if !ok {
+		t.Fatal("guest-web: not found")
+	}
+	var sub struct {
+		Risks []ruleRisk `json:"risks"`
+	}
+	if err := json.Unmarshal([]byte(s.Text), &sub); err != nil {
+		t.Fatal(err)
+	}
+	if len(sub.Risks) != 1 || !slices.Contains(sub.Risks[0].Codes, "opens_wan") {
+		t.Fatalf("risks = %+v, want one that opens the WAN", sub.Risks)
+	}
+	if !slices.Equal(s.Facts, []string{sub.Risks[0].Text}) || !slices.Equal(s.Checks, s.Facts) {
+		t.Errorf("facts = %q, checks = %q, want the risk's sentence %q", s.Facts, s.Checks, sub.Risks[0].Text)
+	}
+	for _, r := range sub.Risks {
+		if strings.Contains(r.Text, "zzsecretdesc") || strings.Contains(r.Text, "lan-print") {
+			t.Errorf("a risk is about something else: %q", r.Text)
+		}
+	}
+
+	web := &cfg.Rules[len(cfg.Rules)-1]
+	web.Enabled = false
+	s, _ = Item(KindRule, cfg, propose.View(cfg, devs), "guest-web")
+	if strings.Contains(s.Text, `"risks"`) || len(s.Facts) != 0 {
+		t.Errorf("a rule without risks carries some: %s %q", s.Text, s.Facts)
+	}
+	web.Enabled = true
+
+	s, _ = Item(KindRule, nil, propose.View(cfg, devs), "guest-web")
+	if strings.Contains(s.Text, `"risks"`) || len(s.Facts) != 0 {
+		t.Errorf("no configuration carries risks: %s %q", s.Text, s.Facts)
+	}
+	web.Zone = "nosuchzone"
+	if cfg.Validate() == nil {
+		t.Fatal("the broken draft validates")
+	}
+	s, _ = Item(KindRule, cfg, propose.View(cfg, devs), "guest-web")
+	want := []string{riskUncheckedFact}
+	if strings.Contains(s.Text, `"risks"`) || !slices.Equal(s.Facts, want) || !slices.Equal(s.Checks, want) {
+		t.Errorf("an invalid draft: %s, facts %q, checks %q, want only %q", s.Text, s.Facts, s.Checks, want)
+	}
+	if strings.Contains(s.Text, riskUncheckedFact) {
+		t.Errorf("the unchecked note went to the model: %s", s.Text)
+	}
+}
+
+func TestRuleRiskRowsKeepFullCheckTextWhileBoundingModelText(t *testing.T) {
+	wantFull := "Rule r1 opens the WAN. " + strings.Repeat("a", maxRiskText) + " tail."
+	raw := "Rule r1 opens the WAN.\n" + strings.Repeat("a", maxRiskText) + "\u202e tail."
+	found := []rulecheck.Risk{
+		{Kind: rulecheck.KindPortForward, ID: "r1", Codes: []string{rulecheck.CodeOpensWAN}, Text: "Wrong kind."},
+		{Kind: rulecheck.KindRule, ID: "other", Codes: []string{rulecheck.CodeOpensWAN}, Text: "Wrong rule."},
+		{Kind: rulecheck.KindRule, ID: "r1", Codes: []string{rulecheck.CodeOpensWAN, rulecheck.CodeAnyToAny}, Text: raw},
+	}
+	cut := false
+	risks, checks := ruleRiskRows(found, "r1", &cut)
+	if !cut {
+		t.Error("cut = false, want true when model risk text exceeds maxRiskText")
+	}
+	if !slices.Equal(checks, []string{wantFull}) {
+		t.Errorf("checks = %q, want cleaned untruncated %q", checks, wantFull)
+	}
+	if len(risks) != 1 || utf8.RuneCountInString(risks[0].Text) != maxRiskText || !strings.HasPrefix(wantFull, risks[0].Text) {
+		t.Errorf("risks = %+v, want one risk bounded to %d runes", risks, maxRiskText)
 	}
 }
 

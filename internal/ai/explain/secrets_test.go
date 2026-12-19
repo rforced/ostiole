@@ -223,7 +223,7 @@ func itemOutgoing(t *testing.T, kind Kind, target, want string) outgoing {
 		t.Fatalf("planted %d markers; the walk is broken", planted)
 	}
 	ctx, _, _ := propose.Context(cfg, devs)
-	s, ok := Item(kind, propose.View(cfg, devs), target)
+	s, ok := Item(kind, cfg, propose.View(cfg, devs), target)
 	if !ok {
 		t.Fatalf("%s %s: not found", kind, target)
 	}

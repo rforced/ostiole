@@ -46,9 +46,11 @@ type Explanation struct {
 
 // Subject is what follows the context in the user message: compact JSON,
 // whether a cap cut it, and the fixed sentences the server says beside the
-// model's text about what was sent.
+// model's text. Checks is the part of Facts that plain code found about the
+// item, without the notes on what was sent.
 type Subject struct {
 	Text      string
 	Truncated bool
 	Facts     []string
+	Checks    []string
 }

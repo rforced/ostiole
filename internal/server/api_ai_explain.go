@@ -173,7 +173,7 @@ func (a *api) planExplain(ctx context.Context, who string, kind explain.Kind, re
 		}
 	case explain.KindRule, explain.KindAlias:
 		var ok bool
-		if sub, ok = explain.Item(kind, propose.View(cfg, nil), req.Target); !ok {
+		if sub, ok = explain.Item(kind, cfg, propose.View(cfg, nil), req.Target); !ok {
 			return nil, &aiRefusal{status: http.StatusNotFound, code: "no_such_item", msg: "the draft has no such " + string(kind)}
 		}
 	case explain.KindSystem:

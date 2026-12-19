@@ -1,1 +1,1 @@
-{"rule":{"id":"lan-print","description":"Print from the lan","enabled":true,"zone":"lan","action":"accept","protocol":"tcp","source":{},"destination":{"alias":"printers","ports":["631","9100"]}}}
+{"rule":{"id":"lan-print","description":"Print from the lan","enabled":true,"zone":"lan","action":"accept","protocol":"tcp","source":{},"destination":{"alias":"printers","ports":["631","9100"]}},"risks":[{"codes":["router_itself"],"text":"Rule lan-print has this router itself as its destination."}]}

@@ -137,6 +137,18 @@ func TestTheReviewTextSaysWhatItsFindingsAre(t *testing.T) {
 	}
 }
 
+func TestTheRuleTextSaysItsRisksAreOstiolesChecks(t *testing.T) {
+	want := "When risks is present, those are Ostiole's own checks of this rule. Explain them. Do not repeat them in suggestions."
+	if !strings.Contains(systemText(KindRule), want) {
+		t.Errorf("the rule's text does not say %q", want)
+	}
+	for _, kind := range []Kind{KindDraft, KindAlias, KindSystem, KindReview, KindLog} {
+		if strings.Contains(systemText(kind), want) {
+			t.Errorf("%s: holds the rule's risk line", kind)
+		}
+	}
+}
+
 func TestTheLogTextHoldsTheKindGlossary(t *testing.T) {
 	text := systemText(KindLog)
 	kinds := []string{"rule", "proxy", "zone-drop", "default-drop", "block-private", "block-bogons"}
