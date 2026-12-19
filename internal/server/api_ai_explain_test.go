@@ -219,8 +219,13 @@ func TestAIExplainSendsWhatWasPreviewedAndRecordsLittle(t *testing.T) {
 		if got.Usage == nil || got.Usage.In != 10 || got.Usage.Out != 5 {
 			t.Errorf("%s: usage = %+v", c.kind, got.Usage)
 		}
-		if got.Facts == nil || len(got.Facts) != 0 || !strings.Contains(string(raw), `"facts":[]`) {
-			t.Errorf("%s: facts = %v in %s, want an empty list", c.kind, got.Facts, raw)
+		// The planted secrets leave a draft that does not validate.
+		wantFacts := []string{}
+		if c.kind == "rule" {
+			wantFacts = []string{factUnchecked}
+		}
+		if got.Facts == nil || !slices.Equal(got.Facts, wantFacts) {
+			t.Errorf("%s: facts = %v in %s, want %q", c.kind, got.Facts, raw, wantFacts)
 		}
 		want := []aiExplainPoint{{"rule", explainRuleID, "This rule."}, {"alias", "office_hosts", "That alias."}, {"", "", "No such rule."}}
 		if !slices.Equal(got.Points, want) || !slices.Equal(got.Caveats, []string{"It does not say how the lan reaches them."}) {
@@ -398,11 +403,12 @@ func TestAIExplainMakesNoCallWhenItShouldNot(t *testing.T) {
 	h.say(explanation(t, "?", nil))
 	silent := func(what string, status int, want string) {
 		t.Helper()
-		for _, path := range []string{"/api/v1/ai/explain", "/api/v1/ai/explain/preview"} {
-			got, raw := h.reply(t, http.MethodPost, path, h.explainBody("rule", explainRuleID, ""))
-			if got != status || !strings.Contains(string(raw), want) {
-				t.Errorf("%s on %s: %d %s, want %d with %q", what, path, got, raw, status, want)
-			}
+		got, raw := h.reply(t, http.MethodPost, "/api/v1/ai/explain", h.explainBody("rule", explainRuleID, ""))
+		if got != status || !strings.Contains(string(raw), want) {
+			t.Errorf("%s on /api/v1/ai/explain: %d %s, want %d with %q", what, got, raw, status, want)
+		}
+		if pv := h.explainPreviewReply(t, "rule", explainRuleID); pv.Text != "" || pv.Hash != "" {
+			t.Errorf("%s on the preview: %+v, want facts alone", what, pv)
 		}
 		if n := len(h.fake.Requests()); n != 0 || len(h.auditExplains(t)) != 0 || h.log.String() != "" {
 			t.Errorf("%s: %d calls, audit %+v, log %q", what, n, h.auditExplains(t), h.log.String())
@@ -428,10 +434,8 @@ func TestAIExplainMakesNoCallWhenItShouldNot(t *testing.T) {
 	}
 
 	viewer := signedInAs(t, h.as, "eyes", auth.RoleViewer)
-	for _, path := range []string{"/api/v1/ai/explain", "/api/v1/ai/explain/preview"} {
-		if resp, raw := doAs(t, h.srv, viewer, http.MethodPost, path, h.explainBody("rule", explainRuleID, "")); resp.StatusCode != http.StatusForbidden {
-			t.Errorf("a viewer on %s = %d %s, want 403", path, resp.StatusCode, raw)
-		}
+	if resp, raw := doAs(t, h.srv, viewer, http.MethodPost, "/api/v1/ai/explain", h.explainBody("rule", explainRuleID, "")); resp.StatusCode != http.StatusForbidden {
+		t.Errorf("a viewer on /api/v1/ai/explain = %d %s, want 403", resp.StatusCode, raw)
 	}
 	op := signedInAs(t, h.as, "ops", auth.RoleOperator)
 	if resp, raw := doAs(t, h.srv, op, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("rule", explainRuleID, "")); resp.StatusCode != http.StatusOK {
@@ -537,7 +541,7 @@ func TestAIExplainSaysInFactsWhatDidNotReadAndKeepsTheModelsCaveatsApart(t *test
 	rule := &h.cfg.Rules[len(h.cfg.Rules)-1]
 	rule.Source.Addresses = []string{"2001:db8::1%eth1", "192.0.2.77", "not-an-address"}
 	got := h.explained(t, "rule", explainRuleID)
-	want := []string{"2 values of this item could not be read and were not sent. The explanation does not cover them."}
+	want := []string{"2 values of this item could not be read and were not sent. The explanation does not cover them.", factUnchecked}
 	if !slices.Equal(got.Facts, want) || !slices.Equal(got.Caveats, []string{"The model's own caveat."}) {
 		t.Errorf("facts = %q, caveats = %q", got.Facts, got.Caveats)
 	}
@@ -1351,7 +1355,138 @@ func TestAIExplainReviewPreviewRespectsReviewHold(t *testing.T) {
 	}
 }
 
-func newLogExplainHarness(t *testing.T, withRing bool, applyRunning bool) (*askHarness, *fwlog.Ring) {
+func TestAIExplainRulePreviewRespectsRisksHold(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.save(t, h.cfg)
+	h.say(explanation(t, "Done.", nil))
+
+	// Full path: holdRisks refuses a concurrent rule preview and rule explain
+	// for the same caller without blocking another kind or another caller.
+	release, err := h.api.limits.holdRisks("user:admin")
+	if err != nil {
+		t.Fatalf("holdRisks: %v", err)
+	}
+	for _, path := range []string{"/api/v1/ai/explain/preview", "/api/v1/ai/explain"} {
+		resp, raw := do(t, h.srv, http.MethodPost, path, h.explainBody("rule", explainRuleID, ""))
+		if got := fields(t, raw); resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" || got["code"] != "risks_busy" {
+			t.Errorf("%s while risks held = %d Retry-After=%q body=%s, want 429 risks_busy", path, resp.StatusCode, resp.Header.Get("Retry-After"), raw)
+		}
+	}
+	if n := len(h.fake.Requests()); n != 0 || len(h.auditExplains(t)) != 0 {
+		t.Errorf("held rule explain: %d calls, %d audit entries", n, len(h.auditExplains(t)))
+	}
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("alias", "office_hosts", "")); resp.StatusCode != http.StatusOK {
+		t.Errorf("alias preview while risks held = %d %s, want 200", resp.StatusCode, raw)
+	}
+	op := signedInAs(t, h.as, "ops", auth.RoleOperator)
+	if resp, raw := doAs(t, h.srv, op, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("rule", explainRuleID, "")); resp.StatusCode != http.StatusOK {
+		t.Errorf("other caller rule preview while risks held = %d %s, want 200", resp.StatusCode, raw)
+	}
+	release()
+
+	for range 2 {
+		if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("rule", explainRuleID, "")); resp.StatusCode != http.StatusOK {
+			t.Errorf("rule preview after release = %d %s, want 200", resp.StatusCode, raw)
+		}
+	}
+
+	// Facts-only path (viewer): holdRisks refuses a concurrent rule preview.
+	viewer := signedInAs(t, h.as, "eyes", auth.RoleViewer)
+	release, err = h.api.limits.holdRisks("user:eyes")
+	if err != nil {
+		t.Fatalf("viewer holdRisks: %v", err)
+	}
+	resp, raw := doAs(t, h.srv, viewer, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("rule", explainRuleID, ""))
+	if got := fields(t, raw); resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" || got["code"] != "risks_busy" ||
+		strings.Contains(string(raw), "draft") {
+		t.Errorf("viewer rule preview while risks held = %d Retry-After=%q body=%s, want 429 risks_busy without draft wording", resp.StatusCode, resp.Header.Get("Retry-After"), raw)
+	}
+	release()
+	if resp, raw := doAs(t, h.srv, viewer, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("rule", explainRuleID, "")); resp.StatusCode != http.StatusOK {
+		t.Errorf("viewer rule preview after release = %d %s, want 200", resp.StatusCode, raw)
+	}
+
+	// Facts-only path (operator with the assistant off): holdRisks applies too.
+	off := h.ready()
+	off.Enabled = false
+	if err := h.settings.Set(off); err != nil {
+		t.Fatal(err)
+	}
+	release, err = h.api.limits.holdRisks("user:ops")
+	if err != nil {
+		t.Fatalf("ops holdRisks: %v", err)
+	}
+	resp, raw = doAs(t, h.srv, op, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("rule", explainRuleID, ""))
+	if got := fields(t, raw); resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" || got["code"] != "risks_busy" {
+		t.Errorf("assistant-off rule preview while risks held = %d Retry-After=%q body=%s, want 429 risks_busy", resp.StatusCode, resp.Header.Get("Retry-After"), raw)
+	}
+	release()
+	if resp, raw := doAs(t, h.srv, op, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("rule", explainRuleID, "")); resp.StatusCode != http.StatusOK {
+		t.Errorf("assistant-off rule preview after release = %d %s, want 200", resp.StatusCode, raw)
+	}
+}
+
+func TestAIExplainRuleTakesTheRisksBucket(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.save(t, h.cfg)
+	h.say(explanation(t, "Done.", nil))
+
+	risksBody := configRequest{Config: (*draftConfig)(h.cfg)}
+	ruleBody := h.explainBody("rule", explainRuleID, "")
+
+	// Full path: one rule preview plus 59 /config/risks calls fill the 60/min risks bucket.
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain/preview", ruleBody); resp.StatusCode != http.StatusOK {
+		t.Fatalf("first rule preview = %d %s, want 200", resp.StatusCode, raw)
+	}
+	for i := range 59 {
+		if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/config/risks", risksBody); resp.StatusCode != http.StatusOK {
+			t.Fatalf("risks %d: %d %s", i+1, resp.StatusCode, raw)
+		}
+	}
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/config/risks", risksBody); resp.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("risks 60 after one rule preview = %d %s, want 429", resp.StatusCode, raw)
+	}
+	for _, path := range []string{"/api/v1/ai/explain/preview", "/api/v1/ai/explain"} {
+		resp, raw := do(t, h.srv, http.MethodPost, path, ruleBody)
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Errorf("%s with risks bucket exhausted = %d %s, want 429", path, resp.StatusCode, raw)
+		}
+		if wait, err := strconv.Atoi(resp.Header.Get("Retry-After")); err != nil || wait < 1 || wait > 60 {
+			t.Errorf("%s Retry-After = %q, want 1..60", path, resp.Header.Get("Retry-After"))
+		}
+	}
+	if n := len(h.fake.Requests()); n != 0 || len(h.auditExplains(t)) != 0 {
+		t.Errorf("rate-limited rule explain: %d calls, %d audit entries", n, len(h.auditExplains(t)))
+	}
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("alias", "office_hosts", "")); resp.StatusCode != http.StatusOK {
+		t.Errorf("alias preview with risks bucket exhausted = %d %s, want 200", resp.StatusCode, raw)
+	}
+
+	// Facts-only path (viewer): charges and respects the same 60/min risks bucket.
+	viewer := signedInAs(t, h.as, "eyes", auth.RoleViewer)
+	if resp, raw := doAs(t, h.srv, viewer, http.MethodPost, "/api/v1/ai/explain/preview", ruleBody); resp.StatusCode != http.StatusOK {
+		t.Fatalf("viewer first rule preview = %d %s, want 200", resp.StatusCode, raw)
+	}
+	for i := range 59 {
+		if resp, raw := doAs(t, h.srv, viewer, http.MethodPost, "/api/v1/config/risks", risksBody); resp.StatusCode != http.StatusOK {
+			t.Fatalf("viewer risks %d: %d %s", i+1, resp.StatusCode, raw)
+		}
+	}
+	if resp, raw := doAs(t, h.srv, viewer, http.MethodPost, "/api/v1/config/risks", risksBody); resp.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("viewer risks 60 after one rule preview = %d %s, want 429", resp.StatusCode, raw)
+	}
+	resp, raw := doAs(t, h.srv, viewer, http.MethodPost, "/api/v1/ai/explain/preview", ruleBody)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("viewer rule preview with risks bucket exhausted = %d %s, want 429", resp.StatusCode, raw)
+	}
+	if wait, err := strconv.Atoi(resp.Header.Get("Retry-After")); err != nil || wait < 1 || wait > 60 {
+		t.Errorf("viewer Retry-After = %q, want 1..60", resp.Header.Get("Retry-After"))
+	}
+}
+
+func newLogExplainHarness(t *testing.T, withRing bool, applyRunning bool, edit ...func(*Deps)) (*askHarness, *fwlog.Ring) {
 	t.Helper()
 	var buf safeBuffer
 	leases := filepath.Join(t.TempDir(), "leases")
@@ -1371,6 +1506,9 @@ func newLogExplainHarness(t *testing.T, withRing bool, applyRunning bool) (*askH
 			},
 		}
 		d.AI.Log = slog.New(slog.NewTextHandler(&buf, nil))
+		for _, f := range edit {
+			f(d)
+		}
 	})
 	h.setUp(t)
 	s := h.ready()
@@ -1429,7 +1567,7 @@ func TestAIExplainLogRequiresSwitchAndRunningLogAndConfig(t *testing.T) {
 	at := time.Date(2026, 12, 12, 14, 30, 0, 0, time.UTC)
 	body := aiExplainRequest{Kind: "log", Seq: 1, Time: &at}
 
-	// Switch off -> 409 logs_off on both preview and explain, with 0 calls.
+	// Switch off -> 409 logs_off on explain and facts alone on the preview, with 0 calls.
 	h, ring := newLogExplainHarness(t, true, true)
 	e := fwlog.Entry{
 		Kind: "rule", RuleID: "drop-web", Action: "drop",
@@ -1442,11 +1580,14 @@ func TestAIExplainLogRequiresSwitchAndRunningLogAndConfig(t *testing.T) {
 	if err := h.settings.Set(off); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"/api/v1/ai/explain/preview", "/api/v1/ai/explain"} {
-		status, raw := h.reply(t, http.MethodPost, path, body)
-		if status != http.StatusConflict || !strings.Contains(string(raw), `"code":"logs_off"`) {
-			t.Errorf("%s with SendLogs off = %d %s, want 409 logs_off", path, status, raw)
-		}
+	if status, raw := h.reply(t, http.MethodPost, "/api/v1/ai/explain", body); status != http.StatusConflict || !strings.Contains(string(raw), `"code":"logs_off"`) {
+		t.Errorf("explain with SendLogs off = %d %s, want 409 logs_off", status, raw)
+	}
+	if status, raw := h.reply(t, http.MethodPost, "/api/v1/ai/explain/preview", body); status != http.StatusOK || strings.Contains(string(raw), "System:") {
+		t.Errorf("preview with SendLogs off = %d %s, want 200 with facts alone", status, raw)
+	}
+	if n := len(h.fake.Requests()); n != 0 {
+		t.Errorf("SendLogs off: %d endpoint calls", n)
 	}
 
 	// No firewall log running (a.fwlog == nil) -> 503.
@@ -1465,6 +1606,196 @@ func TestAIExplainLogRequiresSwitchAndRunningLogAndConfig(t *testing.T) {
 		if status != http.StatusServiceUnavailable {
 			t.Errorf("%s with nil Effective = %d %s, want 503", path, status, raw)
 		}
+	}
+}
+
+// factsHarness is the log harness with a risky rule in the draft and a
+// routine wan drop in the firewall log.
+func factsHarness(t *testing.T, edit ...func(*Deps)) (*askHarness, aiExplainRequest, aiExplainRequest) {
+	t.Helper()
+	h, ring := newLogExplainHarness(t, true, true, edit...)
+	h.cfg.Rules = append(h.cfg.Rules, model.Rule{ID: "lan-drop", Enabled: true, Zone: "lan", Action: model.ActionDrop, Protocol: model.ProtocolAny})
+	if err := h.cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h.save(t, h.cfg)
+	at := time.Date(2026, 12, 12, 14, 30, 0, 0, time.UTC)
+	ring.Add(fwlog.Entry{Time: at, Kind: "zone-drop", Zone: "wan", Action: "drop",
+		InIface: "eth0", Family: "ipv4", Proto: "tcp", Src: "203.0.113.9", Dst: "203.0.113.55", DstPort: 23})
+	return h, h.explainBody("rule", "lan-drop", ""), aiExplainRequest{Kind: "log", Seq: ring.Newest(), Time: &at}
+}
+
+const (
+	factUnchecked = "Ostiole's rule checks did not run: the configuration does not validate."
+	factRisk      = "Rule lan-drop blocks traffic in zone lan and could cut off your access to this router."
+	factRoutine   = "Ostiole counts this as a routine block: unsolicited traffic on an external zone dropped by the default policy."
+)
+
+func previewAs(t *testing.T, h *askHarness, cookie *http.Cookie, body aiExplainRequest) (int, aiPreviewReply, []byte) {
+	t.Helper()
+	var status int
+	var raw []byte
+	if cookie == nil {
+		status, raw = h.reply(t, http.MethodPost, "/api/v1/ai/explain/preview", body)
+	} else {
+		resp, b := doAs(t, h.srv, cookie, http.MethodPost, "/api/v1/ai/explain/preview", body)
+		status, raw = resp.StatusCode, b
+	}
+	var out aiPreviewReply
+	if status == http.StatusOK {
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return status, out, raw
+}
+
+func wantFactsAlone(t *testing.T, h *askHarness, what string, cookie *http.Cookie, rule, log aiExplainRequest) {
+	t.Helper()
+	for _, c := range []struct {
+		body aiExplainRequest
+		fact string
+	}{{rule, factRisk}, {log, factRoutine}} {
+		status, got, raw := previewAs(t, h, cookie, c.body)
+		if status != http.StatusOK || got.Text != "" || got.Hash != "" || got.Truncated || !slices.Contains(got.Facts, c.fact) {
+			t.Errorf("%s, %s preview = %d %s, want 200 with facts alone holding %q", what, c.body.Kind, status, raw, c.fact)
+		}
+	}
+	if status, got, raw := previewAs(t, h, cookie, log); status != http.StatusOK || !slices.Equal(got.Facts, []string{factRoutine}) {
+		t.Errorf("%s, log preview = %d %s, want only %q and no note on what was sent", what, status, raw, factRoutine)
+	}
+	if n := len(h.fake.Requests()); n != 0 || len(h.auditExplains(t)) != 0 || len(h.auditLogExplains(t)) != 0 || h.log.String() != "" {
+		t.Errorf("%s: %d calls, audit %+v %+v, log %q", what, n, h.auditExplains(t), h.auditLogExplains(t), h.log.String())
+	}
+}
+
+func TestAIExplainPreviewSaysTheChecksDidNotRunOnAnInvalidDraft(t *testing.T) {
+	t.Parallel()
+	h, rule, _ := factsHarness(t, func(d *Deps) { d.AI.Store = nil })
+	h.cfg.Rules[len(h.cfg.Rules)-1].Limit = &model.RateLimit{Rate: 5, Unit: "fortnight", Burst: 10}
+	if h.cfg.Validate() == nil {
+		t.Fatal("the broken draft validates")
+	}
+	want := []string{factUnchecked}
+	if status, got, raw := previewAs(t, h, nil, rule); status != http.StatusOK || !slices.Equal(got.Facts, want) {
+		t.Errorf("an invalid draft's facts = %d %s, want only %q", status, raw, want)
+	}
+}
+
+func TestAIExplainPreviewChecksAViewersRuleInTheSavedConfig(t *testing.T) {
+	t.Parallel()
+	h, _, _ := factsHarness(t)
+	h.cfg.Interfaces = append(h.cfg.Interfaces,
+		model.Interface{Name: "eth5", Enabled: true, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone}},
+		model.Interface{Name: "ppp0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrPPP}, IPv6: model.IPv6{Mode: model.AddrNone},
+			PPPoE: &model.PPPoE{Parent: "eth5", Username: "isp-user", Password: "pppoe-secret"}})
+	if err := h.cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h.save(t, h.cfg)
+	redacted := h.cfg.Redacted()
+	if redacted.Validate() == nil {
+		t.Fatal("the redacted copy validates, so this test checks nothing")
+	}
+	viewer := signedInAs(t, h.as, "eyes", auth.RoleViewer)
+	body := aiExplainRequest{Kind: "rule", Config: (*draftConfig)(redacted), Target: "lan-drop"}
+	if status, got, raw := previewAs(t, h, viewer, body); status != http.StatusOK || !slices.Contains(got.Facts, factRisk) {
+		t.Errorf("a viewer's rule preview on a redacted copy = %d %s, want %q", status, raw, factRisk)
+	}
+	other := cloneCfg(t, redacted)
+	other.Rules = slices.DeleteFunc(other.Rules, func(r model.Rule) bool { return r.ID == "lan-drop" })
+	body.Config = (*draftConfig)(other)
+	if status, got, raw := previewAs(t, h, viewer, body); status != http.StatusOK || !slices.Contains(got.Facts, factRisk) {
+		t.Errorf("a viewer's rule preview with a body of their own = %d %s, want the saved rule's %q", status, raw, factRisk)
+	}
+	missing := aiExplainRequest{Kind: "rule", Config: (*draftConfig)(redacted), Target: "no-such-rule"}
+	if status, _, raw := previewAs(t, h, viewer, missing); status != http.StatusNotFound || fields(t, raw)["code"] != "no_such_item" ||
+		!strings.Contains(string(raw), "the saved configuration has no such rule") || strings.Contains(string(raw), "draft") {
+		t.Errorf("a viewer's missing rule preview = %d %s, want 404 no_such_item for the saved configuration", status, raw)
+	}
+	off := h.ready()
+	off.Enabled = false
+	if err := h.settings.Set(off); err != nil {
+		t.Fatal(err)
+	}
+	op := signedInAs(t, h.as, "ops", auth.RoleOperator)
+	opMissing := aiExplainRequest{Kind: "rule", Config: (*draftConfig)(h.cfg), Target: "no-such-rule"}
+	if status, _, raw := previewAs(t, h, op, opMissing); status != http.StatusNotFound || fields(t, raw)["code"] != "no_such_item" ||
+		!strings.Contains(string(raw), "the draft has no such rule") {
+		t.Errorf("an assistant-off operator's missing rule preview = %d %s, want 404 no_such_item for the draft", status, raw)
+	}
+}
+
+func TestAIExplainPreviewGivesFactsAloneToWhoCannotSend(t *testing.T) {
+	t.Parallel()
+	h, rule, log := factsHarness(t)
+	viewer := signedInAs(t, h.as, "eyes", auth.RoleViewer)
+	wantFactsAlone(t, h, "a viewer", viewer, rule, log)
+	for _, body := range []aiExplainRequest{rule, log} {
+		if resp, raw := doAs(t, h.srv, viewer, http.MethodPost, "/api/v1/ai/explain", body); resp.StatusCode != http.StatusForbidden {
+			t.Errorf("a viewer's %s explanation = %d %s, want 403", body.Kind, resp.StatusCode, raw)
+		}
+	}
+
+	op := signedInAs(t, h.as, "ops", auth.RoleOperator)
+	for _, c := range []struct {
+		body aiExplainRequest
+		fact string
+	}{{rule, factRisk}, {log, factRoutine}} {
+		status, got, raw := previewAs(t, h, op, c.body)
+		// Before anything is sent, the facts are Ostiole's checks alone, with no note on what was sent.
+		if status != http.StatusOK || !strings.HasPrefix(got.Text, "System:\n") || got.Hash == "" || !slices.Equal(got.Facts, []string{c.fact}) {
+			t.Errorf("a ready operator, %s preview = %d %s, want text, hash and only %q", c.body.Kind, status, raw, c.fact)
+		}
+	}
+
+	noLogs := h.ready()
+	if err := h.settings.Set(noLogs); err != nil {
+		t.Fatal(err)
+	}
+	if status, got, raw := previewAs(t, h, op, rule); status != http.StatusOK || got.Hash == "" {
+		t.Errorf("an operator's rule preview with logs off = %d %s, want the text", status, raw)
+	}
+	if status, got, raw := previewAs(t, h, op, log); status != http.StatusOK || got.Text != "" || got.Hash != "" || !slices.Contains(got.Facts, factRoutine) {
+		t.Errorf("an operator's log preview with logs off = %d %s, want facts alone", status, raw)
+	}
+
+	off := h.ready()
+	off.Enabled = false
+	if err := h.settings.Set(off); err != nil {
+		t.Fatal(err)
+	}
+	wantFactsAlone(t, h, "an operator with the assistant off", op, rule, log)
+	wantFactsAlone(t, h, "an admin with the assistant off", nil, rule, log)
+	if status, raw := h.reply(t, http.MethodPost, "/api/v1/ai/explain", rule); status != http.StatusConflict || !strings.Contains(string(raw), "ai_off") {
+		t.Errorf("explain with the assistant off = %d %s, want 409 ai_off", status, raw)
+	}
+}
+
+func TestAIExplainPreviewGivesFactsAloneWithNoAssistant(t *testing.T) {
+	t.Parallel()
+	h, rule, log := factsHarness(t, func(d *Deps) { d.AI.Store = nil })
+	wantFactsAlone(t, h, "no assistant", nil, rule, log)
+	wantFactsAlone(t, h, "a viewer with no assistant", signedInAs(t, h.as, "eyes", auth.RoleViewer), rule, log)
+	if status, raw := h.reply(t, http.MethodPost, "/api/v1/ai/explain", rule); status != http.StatusServiceUnavailable {
+		t.Errorf("explain with no assistant = %d %s, want 503", status, raw)
+	}
+}
+
+func TestAIExplainPreviewLimitsViewers(t *testing.T) {
+	t.Parallel()
+	h, rule, _ := factsHarness(t)
+	viewer := signedInAs(t, h.as, "eyes", auth.RoleViewer)
+	for i := range 30 {
+		if status, _, raw := previewAs(t, h, viewer, rule); status != http.StatusOK {
+			t.Fatalf("a viewer's preview %d: %d %s", i+1, status, raw)
+		}
+	}
+	if status, _, raw := previewAs(t, h, viewer, rule); status != http.StatusTooManyRequests {
+		t.Errorf("a viewer's 31st preview = %d %s, want 429", status, raw)
+	}
+	if status, _, raw := previewAs(t, h, nil, rule); status != http.StatusOK {
+		t.Errorf("another caller's preview = %d %s", status, raw)
 	}
 }
 
@@ -1662,5 +1993,102 @@ func TestAIExplainLogValidatesEntryAndUsesRunningAction(t *testing.T) {
 	}
 	if entries := h.auditExplains(t); len(entries) != 0 {
 		t.Errorf("log explain wrote ai.explain instead of ai.explain.log: %+v", entries)
+	}
+}
+
+func TestAIExplainReplyChecksHoldOnlyOstiolesChecks(t *testing.T) {
+	t.Parallel()
+
+	// Rule: clean rule gets checks:[], unreadable rule puts only factUnchecked in checks (not the unread sent-note) on both explained and failed replies.
+	h := newExplainHarness(t)
+	h.say(explanation(t, "It lets the lan print.", nil))
+	status, raw := h.explain(t, "rule", explainRuleID, "")
+	wantStatus(t, "clean rule explain", status, http.StatusOK, raw)
+	var clean aiExplainReply
+	if err := json.Unmarshal(raw, &clean); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"checks":[]`) || len(clean.Checks) != 0 || len(clean.Facts) != 0 {
+		t.Errorf("clean rule reply = %s, want checks:[] and empty facts", raw)
+	}
+
+	rule := &h.cfg.Rules[len(h.cfg.Rules)-1]
+	rule.Source.Addresses = []string{"2001:db8::1%eth1", "not-an-address"}
+	wantRuleFacts := []string{
+		"2 values of this item could not be read and were not sent. The explanation does not cover them.",
+		factUnchecked,
+	}
+	wantRuleChecks := []string{factUnchecked}
+	if got := h.explained(t, "rule", explainRuleID); got.Status != aiExplained ||
+		!slices.Equal(got.Facts, wantRuleFacts) || !slices.Equal(got.Checks, wantRuleChecks) {
+		t.Errorf("unreadable rule explained: facts=%q checks=%q", got.Facts, got.Checks)
+	}
+	h.rawEndpoint(t, "not JSON", "stop")
+	if failed := h.explained(t, "rule", explainRuleID); failed.Status != aiExplainFailed ||
+		!slices.Equal(failed.Facts, wantRuleFacts) || !slices.Equal(failed.Checks, wantRuleChecks) {
+		t.Errorf("unreadable rule failed: facts=%q checks=%q", failed.Facts, failed.Checks)
+	}
+
+	// Risky rule and routine log: checks holds only Ostiole's checks, never the sent-note.
+	h2, ruleReq, routineLogReq := factsHarness(t)
+	h2.say(explanation(t, "Checked.", nil))
+	status, raw = h2.reply(t, http.MethodPost, "/api/v1/ai/explain", ruleReq)
+	wantStatus(t, "risky rule explain", status, http.StatusOK, raw)
+	var risky aiExplainReply
+	if err := json.Unmarshal(raw, &risky); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(risky.Checks, []string{factRisk}) || !slices.Equal(risky.Facts, []string{factRisk}) {
+		t.Errorf("risky rule: facts=%q checks=%q", risky.Facts, risky.Checks)
+	}
+
+	wantLogNow := "Explained against the rules as they are now. They may have changed since this packet."
+	for _, fail := range []bool{false, true} {
+		if fail {
+			h2.rawEndpoint(t, "not JSON", "stop")
+		}
+		logsOn := h2.settings.Get()
+		logsOn.SendLogs = true
+		if err := h2.settings.Set(logsOn); err != nil {
+			t.Fatal(err)
+		}
+		status, raw = h2.reply(t, http.MethodPost, "/api/v1/ai/explain", routineLogReq)
+		wantStatus(t, "routine log explain", status, http.StatusOK, raw)
+		var got aiExplainReply
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got.Facts, []string{wantLogNow, factRoutine}) || !slices.Equal(got.Checks, []string{factRoutine}) {
+			t.Errorf("routine log (fail=%v): facts=%q checks=%q", fail, got.Facts, got.Checks)
+		}
+	}
+
+	// Non-routine log: facts has the sent-note, while checks is always [] on explained and failed replies.
+	h3, ring := newLogExplainHarness(t, true, true)
+	h3.say(explanation(t, "Blocked by rule.", nil))
+	at := time.Date(2026, 12, 12, 14, 30, 0, 0, time.UTC)
+	ring.Add(fwlog.Entry{
+		Time: at, Kind: "rule", RuleID: "drop-web", Action: "drop",
+		InIface: "eth1", Family: "ipv4", Proto: "tcp", Src: "192.0.2.50", Dst: "198.51.100.80", DstPort: 443,
+	})
+	nonRoutineReq := aiExplainRequest{Kind: "log", Seq: ring.Newest(), Time: &at}
+	for _, fail := range []bool{false, true} {
+		if fail {
+			h3.rawEndpoint(t, "not JSON", "stop")
+			logsOn := h3.settings.Get()
+			logsOn.SendLogs = true
+			if err := h3.settings.Set(logsOn); err != nil {
+				t.Fatal(err)
+			}
+		}
+		status, raw = h3.reply(t, http.MethodPost, "/api/v1/ai/explain", nonRoutineReq)
+		wantStatus(t, "non-routine log explain", status, http.StatusOK, raw)
+		var got aiExplainReply
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"checks":[]`) || len(got.Checks) != 0 || !slices.Equal(got.Facts, []string{wantLogNow}) {
+			t.Errorf("non-routine log (fail=%v): raw=%s", fail, raw)
+		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"ostiole/internal/ai/explain"
 	"ostiole/internal/ai/propose"
 	"ostiole/internal/audit"
+	"ostiole/internal/auth"
 	"ostiole/internal/fwlog"
 	"ostiole/internal/model"
 	"ostiole/internal/network"
@@ -21,7 +22,7 @@ import (
 )
 
 func (a *api) registerAIExplain(mux *router) {
-	mux.HandleFunc("POST /api/v1/ai/explain/preview", a.write(a.needAI(a.aiExplainPreview)))
+	mux.HandleFunc("POST /api/v1/ai/explain/preview", a.read(a.aiExplainPreview))
 	mux.HandleFunc("POST /api/v1/ai/explain", a.write(a.needAI(a.aiExplain)))
 }
 
@@ -171,10 +172,31 @@ func (a *api) planExplain(ctx context.Context, who string, kind explain.Kind, re
 		if saved, err = a.savedOrEmpty(); err != nil {
 			return nil, err
 		}
-	case explain.KindRule, explain.KindAlias:
+	case explain.KindRule:
+		var ok bool
+		var err error
+		sub, ok, err = func() (explain.Subject, bool, error) {
+			release, err := a.limits.holdRisks(who)
+			if err != nil {
+				return explain.Subject{}, false, err
+			}
+			defer release()
+			if err := a.limits.take("risks", who); err != nil {
+				return explain.Subject{}, false, err
+			}
+			s, ok := explain.Item(kind, cfg, propose.View(cfg, nil), req.Target)
+			return s, ok, nil
+		}()
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, &aiRefusal{status: http.StatusNotFound, code: "no_such_item", msg: "the draft has no such rule"}
+		}
+	case explain.KindAlias:
 		var ok bool
 		if sub, ok = explain.Item(kind, cfg, propose.View(cfg, nil), req.Target); !ok {
-			return nil, &aiRefusal{status: http.StatusNotFound, code: "no_such_item", msg: "the draft has no such " + string(kind)}
+			return nil, &aiRefusal{status: http.StatusNotFound, code: "no_such_item", msg: "the draft has no such alias"}
 		}
 	case explain.KindSystem:
 		var err error
@@ -255,28 +277,97 @@ func (a *api) planExplain(ctx context.Context, who string, kind explain.Kind, re
 	outgoing := "System:\n" + system + "\n\nUser:\n" + user
 	sum := sha256.Sum256([]byte(outgoing))
 	return &explainPlan{cfg: cfg, saved: saved, system: system, user: user, facts: sub.Facts, preview: aiPreviewReply{
-		Text: outgoing, Hash: hex.EncodeToString(sum[:]), Truncated: truncated || sub.Truncated,
+		Text: outgoing, Hash: hex.EncodeToString(sum[:]), Truncated: truncated || sub.Truncated, Facts: sub.Checks,
 	}}, nil
 }
 
-// aiExplainPreview sends nothing.
+// planExplainFacts works out, by plain code alone, the checks of a rule or a
+// log entry for a caller who cannot send to the model, without the notes on
+// what was sent. An operator's rule is
+// read from the draft sent; a viewer's from the saved configuration, the one
+// their redacted copy came from. A log entry is read against the running
+// configuration. It never reads the assistant's settings or the devices.
+// Other kinds have no facts here.
+func (a *api) planExplainFacts(who string, kind explain.Kind, req aiExplainRequest, operator bool) ([]string, error) {
+	switch kind {
+	case explain.KindRule:
+		release, err := a.limits.holdRisks(who)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		if err := a.limits.take("risks", who); err != nil {
+			return nil, err
+		}
+		cfg := req.Config.config()
+		if !operator {
+			// A viewer holds the redacted copy, which fails Validate, so its risks would never be checked.
+			if a.engine == nil {
+				return nil, &unavailable{errors.New("no configuration is saved yet")}
+			}
+			saved, err := a.engine.Store().Load()
+			if err != nil {
+				return nil, err
+			}
+			cfg = saved
+		}
+		sub, ok := explain.Item(kind, cfg, propose.View(cfg, nil), req.Target)
+		if !ok {
+			msg := "the draft has no such rule"
+			if !operator {
+				msg = "the saved configuration has no such rule"
+			}
+			return nil, &aiRefusal{status: http.StatusNotFound, code: "no_such_item", msg: msg}
+		}
+		return sub.Checks, nil
+	case explain.KindLog:
+		if a.fwlog == nil {
+			return nil, &unavailable{errors.New("firewall log not available (daemon not running as root?)")}
+		}
+		if a.engine == nil || a.engine.Effective() == nil {
+			return nil, &unavailable{errors.New("no configuration is running yet")}
+		}
+		cfg := a.engine.Effective()
+		e, ok := a.fwlog.Get(req.Seq)
+		if !ok || !e.Time.Equal(*req.Time) {
+			return nil, &aiRefusal{status: http.StatusNotFound, code: "entry_gone", msg: "that log entry is no longer in memory"}
+		}
+		e = withAction(e, ruleActions(cfg))
+		if !logExplainable(e) {
+			return nil, &aiRefusal{status: http.StatusBadRequest, code: "not_explainable", msg: "only blocked packets with addresses can be explained"}
+		}
+		return explain.LogChecks(e, cfg), nil
+	}
+	return nil, nil
+}
+
+// aiExplainPreview sends nothing. A caller who could send gets the text that
+// would go out with its facts; anyone else, viewers included, gets the facts
+// alone, so the reply says nothing about the assistant's state.
 func (a *api) aiExplainPreview(w http.ResponseWriter, r *http.Request) error {
 	req, kind, err := explainRequest(r)
 	if err != nil {
 		return err
 	}
-	s := a.assistant.Store.Get()
-	if refusal := aiReady(s); refusal != nil {
-		return refusal
-	}
-	if kind == explain.KindLog {
-		if refusal := logsNeeds(s); refusal != nil {
-			return refusal
-		}
-	}
 	who := a.limiterKey(r)
 	if err := a.limits.take("preview", who); err != nil {
 		return err
+	}
+	p, ok := a.caller(r)
+	operator := ok && p.Role.Allows(auth.RoleOperator)
+	canSend := operator && a.assistant.Store != nil && a.assistant.Models != nil
+	var s ai.Settings
+	if canSend {
+		s = a.assistant.Store.Get()
+		canSend = aiReady(s) == nil && (kind != explain.KindLog || logsNeeds(s) == nil)
+	}
+	if !canSend {
+		facts, err := a.planExplainFacts(who, kind, req, operator)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, aiPreviewReply{Facts: facts})
+		return nil
 	}
 	plan, err := a.planExplain(r.Context(), who, kind, req, s.Mode)
 	if err != nil {
@@ -337,8 +428,8 @@ func (a *api) aiExplain(w http.ResponseWriter, r *http.Request) error {
 	defer log.write(r.Context(), a.assistant.Log)
 	out := aiExplainReply{
 		Model: log.model, Truncated: plan.preview.Truncated, Usage: &aiUsage{In: reply.Usage.In, Out: reply.Usage.Out},
-		Facts: append([]string{}, plan.facts...), Points: []aiExplainPoint{}, Caveats: []string{},
-		Suggestions: []aiExplainPoint{},
+		Facts: append([]string{}, plan.facts...), Checks: append([]string{}, plan.preview.Facts...),
+		Points: []aiExplainPoint{}, Caveats: []string{}, Suggestions: []aiExplainPoint{},
 	}
 	finish := func(status aiExplainStatus, reason string) error {
 		out.Status, out.Reason = status, reason

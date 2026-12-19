@@ -879,6 +879,12 @@ describe('AI store asking', () => {
       status: 'error',
       text: 'A rule review is already running. Try again in a moment.',
     })
+    refused(429, 'a draft risk check is already running', 'risks_busy', 5)
+    await store.ask(cfg)
+    expect(store.outcome).toEqual({
+      status: 'error',
+      text: 'A risk check is already running. Try again in a moment.',
+    })
     refused(400, 'the question must be 1 to 1000 characters')
     await store.ask(cfg)
     expect(store.outcome).toEqual({

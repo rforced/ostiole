@@ -55,6 +55,8 @@ type aiExplainPoint struct {
 // aiExplainReply is the answer to an explanation. Facts are sentences the
 // server adds about what was sent, such as values of the item that did not
 // read: its own words, never the model's, and there on a failed reply too.
+// Checks holds only Ostiole's own checks of the item, without sentences about
+// what was sent, on a failed reply too.
 // Summary, Points, Caveats and Suggestions are the model's text, cleaned and
 // capped; Suggestions are its own opinion, never Ostiole's checks. Cut
 // says a cap shortened or dropped some of it, and Truncated that a cap cut
@@ -68,6 +70,7 @@ type aiExplainReply struct {
 	Truncated   bool             `json:"truncated"`
 	Cut         bool             `json:"cut"`
 	Facts       []string         `json:"facts"`
+	Checks      []string         `json:"checks"`
 	Summary     string           `json:"summary"`
 	Points      []aiExplainPoint `json:"points"`
 	Caveats     []string         `json:"caveats"`

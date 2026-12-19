@@ -28,11 +28,15 @@ type aiPreviewRequest struct {
 }
 
 // aiPreviewReply is the exact text that would go out, system text, context
-// and question, and its SHA-256. Truncated says a cap cut the context.
+// and question, and its SHA-256. Truncated says a cap cut the context. Facts
+// are Ostiole's own checks of an explanation's subject, never the notes on
+// what was sent; they come alone, with no text or hash, to a caller who
+// cannot send.
 type aiPreviewReply struct {
-	Text      string `json:"text"`
-	Hash      string `json:"hash"`
-	Truncated bool   `json:"truncated"`
+	Text      string   `json:"text"`
+	Hash      string   `json:"hash"`
+	Truncated bool     `json:"truncated"`
+	Facts     []string `json:"facts,omitempty"`
 }
 
 // aiAskRequest sends a question. PreviewHash is the hash of a preview the

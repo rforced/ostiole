@@ -219,10 +219,10 @@ func (l *limiter) holdReview(who string) (func(), error) {
 	return l.holdOne("review", who, "review_busy", "a rule review from this account is already running; try again shortly")
 }
 
-// holdRisks lets one draft risk check by who run at a time; a second is 429
-// with the code risks_busy.
+// holdRisks lets one risk check by who run at a time; a second is 429 with
+// the code risks_busy.
 func (l *limiter) holdRisks(who string) (func(), error) {
-	return l.holdOne("risks", who, "risks_busy", "a draft risk check from this account is already running; try again shortly")
+	return l.holdOne("risks", who, "risks_busy", "a risk check from this account is already running; try again shortly")
 }
 
 // limiterKey names the caller. A personal token counts as its owner, so

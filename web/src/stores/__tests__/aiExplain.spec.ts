@@ -26,6 +26,7 @@ const explained = (over: Partial<AiExplainReply> = {}): AiExplainReply => ({
   caveats: ['The alias is not in the context.'],
   suggestions: [],
   facts: [],
+  checks: [],
   usage: { in: 1200, out: 80 },
   ...over,
 })

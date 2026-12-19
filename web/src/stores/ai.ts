@@ -101,14 +101,15 @@ const REFUSED: Record<string, string> = {
   ask_busy: 'A question from this account is still waiting for its answer.',
   ask_busy_router: 'The assistant is busy with other questions. Try again shortly.',
   review_busy: 'A rule review is already running. Try again in a moment.',
+  risks_busy: 'A risk check is already running. Try again in a moment.',
 }
 
 /** What a refused ask or explanation says, by the code the router answered with. */
-export function refusal(e: ApiError) {
+export function refusal(e: ApiError, tooMany = 'Too many questions') {
   const text = REFUSED[e.code]
   if (text) return text
   if (e.status === 429) {
-    return `Too many questions. Try again in ${e.retryAfter > 0 ? waitText(e.retryAfter) : 'a minute'}.`
+    return `${tooMany}. Try again in ${e.retryAfter > 0 ? waitText(e.retryAfter) : 'a minute'}.`
   }
   return sentence(e.message)
 }

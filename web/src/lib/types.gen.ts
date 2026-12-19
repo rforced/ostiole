@@ -3430,6 +3430,7 @@ export interface AiPreviewReply {
   text: string
   hash: string
   truncated: boolean
+  facts?: string[]
 }
 
 export interface AiAskRequest {
@@ -3498,6 +3499,7 @@ export interface AiExplainReply {
   truncated: boolean
   cut: boolean
   facts: string[] | null
+  checks: string[] | null
   summary: string
   points: AiExplainPoint[] | null
   caveats: string[] | null

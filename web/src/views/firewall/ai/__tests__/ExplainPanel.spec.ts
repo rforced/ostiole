@@ -30,6 +30,7 @@ const explained = (over: Partial<AiExplainReply> = {}): AiExplainReply => ({
   caveats: [],
   suggestions: [],
   facts: [],
+  checks: [],
   usage: { in: 1200, out: 80 },
   ...over,
 })
