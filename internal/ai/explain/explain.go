@@ -37,10 +37,11 @@ type Point struct {
 // Explanation is a decoded reply. Cut says a cap shortened or dropped some of
 // the model's text.
 type Explanation struct {
-	Summary string
-	Points  []Point
-	Caveats []string
-	Cut     bool
+	Summary     string
+	Points      []Point
+	Caveats     []string
+	Suggestions []Point
+	Cut         bool
 }
 
 // Subject is what follows the context in the user message: compact JSON,

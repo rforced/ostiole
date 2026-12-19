@@ -28,6 +28,7 @@ const explained = (over: Partial<AiExplainReply> = {}): AiExplainReply => ({
   summary: 'Lets lan reach the web.',
   points: [],
   caveats: [],
+  suggestions: [],
   facts: [],
   usage: { in: 1200, out: 80 },
   ...over,

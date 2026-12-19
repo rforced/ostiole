@@ -114,6 +114,7 @@ test.beforeAll(async () => {
               summary: SUMMARY,
               points: [{ kind: 'none', ref: '', text: POINT }],
               caveats: ['Explained from the running configuration.'],
+              suggestions: [],
             }
           : { items: [], warnings: [], explanation: 'ok' }
         return json(200, {

@@ -47,7 +47,12 @@ function explanation(user: string) {
   const ids = [...new Set((subject.changes ?? []).map((c) => c.id).filter(Boolean))]
   const points = ids.map((ref) => ({ kind: 'rule', ref, text: 'Is part of this draft.' }))
   points.push({ kind: 'rule', ref: 'no-such-rule', text: 'Nothing else is affected.' })
-  return { summary: COPIED, points, caveats: ['Written from the configuration only.'] }
+  return {
+    summary: COPIED,
+    points,
+    caveats: ['Written from the configuration only.'],
+    suggestions: [],
+  }
 }
 
 test.beforeAll(async () => {

@@ -72,6 +72,66 @@ func TestDecodeReadsTheSchemaStrictly(t *testing.T) {
 	}
 }
 
+func TestDecodeReadsMissingOrNullSuggestionsAsNone(t *testing.T) {
+	for name, text := range map[string]string{
+		"missing": `{"summary":"x","points":[],"caveats":[]}`,
+		"null":    `{"summary":"x","points":[],"caveats":[],"suggestions":null}`,
+		"empty":   `{"summary":"x","points":[],"caveats":[],"suggestions":[]}`,
+	} {
+		ex, err := Decode(KindRule, []byte(text), decodeCfg())
+		if err != nil || ex.Suggestions == nil || len(ex.Suggestions) != 0 || ex.Cut {
+			t.Errorf("%s: %+v %v", name, ex, err)
+		}
+	}
+	for name, text := range map[string]string{
+		"a string":                  `{"summary":"x","points":[],"caveats":[],"suggestions":"check it"}`,
+		"strings":                   `{"summary":"x","points":[],"caveats":[],"suggestions":["check it"]}`,
+		"an unknown suggestion key": `{"summary":"x","points":[],"caveats":[],"suggestions":[{"kind":"none","ref":"","text":"y","fix":"z"}]}`,
+	} {
+		if _, err := Decode(KindRule, []byte(text), decodeCfg()); !errors.Is(err, ErrBadReply) {
+			t.Errorf("%s: err = %v, want a bad reply", name, err)
+		}
+	}
+}
+
+func TestDecodeCapsSuggestionsAndKeepsOnlyRealReferences(t *testing.T) {
+	text := strings.Repeat("s", 400)
+	w := wireReply{Summary: "x"}
+	for range 10 {
+		w.Suggestions = append(w.Suggestions, wirePoint{Kind: "none", Text: text})
+	}
+	ex, err := Decode(KindRule, reply(t, w), decodeCfg())
+	if err != nil || ex.Cut || len(ex.Suggestions) != 10 || ex.Suggestions[9].Text != text {
+		t.Fatalf("suggestions at their caps were changed: %v %v", ex, err)
+	}
+	for name, f := range map[string]func(*wireReply){
+		"a long suggestion": func(w *wireReply) { w.Suggestions[0].Text = text + "x" },
+		"an 11th":           func(w *wireReply) { w.Suggestions = append(w.Suggestions, wirePoint{Kind: "none", Text: "one more"}) },
+	} {
+		w2 := w
+		w2.Suggestions = append([]wirePoint(nil), w.Suggestions...)
+		f(&w2)
+		ex, err := Decode(KindRule, reply(t, w2), decodeCfg())
+		if err != nil || !ex.Cut || len(ex.Suggestions) > 10 || utf8.RuneCountInString(ex.Suggestions[0].Text) > 400 {
+			t.Errorf("%s: the caps were not held: %v", name, err)
+		}
+	}
+
+	ex, err = Decode(KindRule, reply(t, wireReply{Summary: "x", Suggestions: []wirePoint{
+		{Kind: "rule", Ref: "lan-print", Text: "Narrow the source.\u202e"},
+		{Kind: "rule", Ref: "gone", Text: "no such rule"},
+		{Kind: "none", Text: " \u200b "},
+		{Kind: "none", Ref: "", Text: "Check the host."},
+	}}), decodeCfg())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Point{{Kind: "rule", Ref: "lan-print", Text: "Narrow the source."}, {Text: "no such rule"}, {Text: "Check the host."}}
+	if fmt.Sprint(ex.Suggestions) != fmt.Sprint(want) {
+		t.Errorf("suggestions = %+v, want %+v", ex.Suggestions, want)
+	}
+}
+
 func TestDecodeKeepsTheCapsWholeAndSaysWhenItCut(t *testing.T) {
 	summary := strings.Repeat("é", 1200)
 	point := strings.Repeat("p", 600)

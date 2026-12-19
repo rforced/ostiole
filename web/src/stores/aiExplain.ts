@@ -36,6 +36,7 @@ export type ExplainOutcome =
       summary: string
       points: AiExplainPoint[]
       caveats: string[]
+      suggestions: AiExplainPoint[]
       facts: string[]
       truncated: boolean
       cut: boolean
@@ -100,6 +101,7 @@ function take(r: AiExplainReply): ExplainOutcome {
     summary: r.summary,
     points: r.points ?? [],
     caveats: r.caveats ?? [],
+    suggestions: r.suggestions ?? [],
     facts,
     truncated: r.truncated,
     cut: r.cut,

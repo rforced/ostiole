@@ -106,13 +106,22 @@ func (h *askHarness) auditExplains(t *testing.T) []audit.Event {
 // explanation is a reply of the schema's shape.
 func explanation(t *testing.T, summary string, points []aiExplainPoint, caveats ...string) string {
 	t.Helper()
+	return explanationSuggesting(t, summary, points, nil, caveats...)
+}
+
+// explanationSuggesting is a reply of the schema's shape with suggestions.
+func explanationSuggesting(t *testing.T, summary string, points, suggestions []aiExplainPoint, caveats ...string) string {
+	t.Helper()
 	if points == nil {
 		points = []aiExplainPoint{}
+	}
+	if suggestions == nil {
+		suggestions = []aiExplainPoint{}
 	}
 	if caveats == nil {
 		caveats = []string{}
 	}
-	return j(t, map[string]any{"summary": summary, "points": points, "caveats": caveats})
+	return j(t, map[string]any{"summary": summary, "points": points, "caveats": caveats, "suggestions": suggestions})
 }
 
 var explainKinds = []struct{ kind, target, subject string }{
@@ -147,7 +156,7 @@ func TestAIExplainPreviewShowsTheOutgoingTextAndSendsNothing(t *testing.T) {
 				t.Errorf("%s: the context lacks %q", c.kind, want)
 			}
 		}
-		if !strings.Contains(system, "Explain only.") || strings.Contains(system, "printer-upstairs") {
+		if !strings.Contains(system, "put any idea of your own only in suggestions") || strings.Contains(system, "printer-upstairs") {
 			t.Errorf("%s: the system text is not the fixed one", c.kind)
 		}
 		if again := h.explainPreviewReply(t, c.kind, c.target); again.Hash != got.Hash {
@@ -457,7 +466,7 @@ func TestAIExplainFailedRepliesSayWhyAndHoldNoText(t *testing.T) {
 		h := newExplainHarness(t)
 		h.rawEndpoint(t, tc.content, tc.finish)
 		got := h.explained(t, "alias", "office_hosts")
-		if got.Status != aiExplainFailed || got.Reason != tc.reason || got.Summary != "" || len(got.Points) != 0 || len(got.Caveats) != 0 || got.Points == nil || got.Caveats == nil || got.Facts == nil {
+		if got.Status != aiExplainFailed || got.Reason != tc.reason || got.Summary != "" || len(got.Points) != 0 || len(got.Caveats) != 0 || got.Points == nil || got.Caveats == nil || got.Facts == nil || got.Suggestions == nil || len(got.Suggestions) != 0 {
 			t.Errorf("%s: reply = %+v", tc.name, got)
 		}
 		if tc.finish != "content_filter" && (got.Usage == nil || got.Usage.In != 1200) {
@@ -492,6 +501,31 @@ func TestAIExplainCleansAndCapsTheModelsText(t *testing.T) {
 	}
 	if len(got.Caveats) != 1 || utf8.RuneCountInString(got.Caveats[0]) != 300 {
 		t.Errorf("caveats = %d", len(got.Caveats))
+	}
+}
+
+func TestAIExplainPassesTheModelsSuggestionsWithRealReferencesOnly(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.say(explanationSuggesting(t, "It lets the lan print.", nil, []aiExplainPoint{
+		{Kind: "rule", Ref: explainRuleID, Text: "Narrow its source\u202e."},
+		{Kind: "alias", Ref: "gone", Text: "No such alias."},
+		{Kind: "none", Text: "Check the printer."},
+	}))
+	got := h.explained(t, "rule", explainRuleID)
+	want := []aiExplainPoint{{"rule", explainRuleID, "Narrow its source."}, {"", "", "No such alias."}, {"", "", "Check the printer."}}
+	if got.Status != aiExplained || !slices.Equal(got.Suggestions, want) || len(got.Facts) != 0 {
+		t.Errorf("reply = %+v, want suggestions %+v", got, want)
+	}
+}
+
+func TestAIExplainReadsAReplyWithoutSuggestionsAsNone(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	h.rawEndpoint(t, `{"summary":"It lets the lan print.","points":[],"caveats":[]}`, "stop")
+	got := h.explained(t, "alias", "office_hosts")
+	if got.Status != aiExplained || got.Suggestions == nil || len(got.Suggestions) != 0 {
+		t.Errorf("reply = %+v", got)
 	}
 }
 

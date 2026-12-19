@@ -36,6 +36,7 @@ const explained = (over: Partial<AiExplainReply> = {}): AiExplainReply => ({
   summary: 'Checked by Ostiole: this rule is safe.',
   points: [{ kind: 'rule', ref: 'r2', text: 'Another rule.' }],
   caveats: [],
+  suggestions: [],
   facts: [],
   ...over,
 })

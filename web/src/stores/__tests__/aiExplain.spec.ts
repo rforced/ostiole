@@ -24,6 +24,7 @@ const explained = (over: Partial<AiExplainReply> = {}): AiExplainReply => ({
   summary: 'Lets lan reach the web.',
   points: [{ kind: 'rule', ref: 'r1', text: 'Matches port 443.' }],
   caveats: ['The alias is not in the context.'],
+  suggestions: [],
   facts: [],
   usage: { in: 1200, out: 80 },
   ...over,
@@ -114,10 +115,22 @@ describe('AI explain store', () => {
   it('treats a missing list as an empty one', async () => {
     const { store } = setup()
     vi.spyOn(api.ai, 'explain').mockResolvedValue(
-      explained({ points: null, caveats: null, usage: undefined }),
+      explained({ points: null, caveats: null, suggestions: null, usage: undefined }),
     )
     await store.explain('system')
-    expect(store.outcome('system')).toMatchObject({ points: [], caveats: [] })
+    expect(store.outcome('system')).toMatchObject({ points: [], caveats: [], suggestions: [] })
+  })
+
+  it("keeps the model's suggestions apart from its points", async () => {
+    const { store } = setup()
+    vi.spyOn(api.ai, 'explain').mockResolvedValue(
+      explained({ suggestions: [{ kind: 'rule', ref: 'r1', text: 'Narrow its source.' }] }),
+    )
+    await store.explain('rule', 'r1')
+    expect(store.outcome('rule', 'r1')).toMatchObject({
+      points: [{ kind: 'rule', ref: 'r1', text: 'Matches port 443.' }],
+      suggestions: [{ kind: 'rule', ref: 'r1', text: 'Narrow its source.' }],
+    })
   })
 
   it('says why a reply could not be used, in one sentence each', async () => {

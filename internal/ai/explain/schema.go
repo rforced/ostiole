@@ -33,13 +33,27 @@ const schema = `{
         "additionalProperties":false
       }
     },
-    "caveats":{"type":"array","items":{"type":"string"}}
+    "caveats":{"type":"array","items":{"type":"string"}},
+    "suggestions":{
+      "type":"array",
+      "items":{
+        "type":"object",
+        "properties":{
+          "kind":{"type":"string","enum":["none","rule","portForward","outboundRule","oneToOne","alias","zone"]},
+          "ref":{"type":"string"},
+          "text":{"type":"string"}
+        },
+        "required":["kind","ref","text"],
+        "additionalProperties":false
+      }
+    }
   },
-  "required":["summary","points","caveats"],
+  "required":["summary","points","caveats","suggestions"],
   "additionalProperties":false
 }`
 
 // Schema is the JSON Schema the reply of a kind must follow, the body of the
 // response_format json_schema. It has no field for a risk, a verdict, a
-// severity or a fix: the model explains, and code decides.
+// severity or a fix: the model explains, and code decides. Suggestions are the
+// model's own opinion in the shape of points (ADR-0088).
 func Schema(_ Kind) json.RawMessage { return json.RawMessage(schema) }

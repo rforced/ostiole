@@ -58,6 +58,7 @@ function explanation(user: string) {
     summary: COPIED,
     points,
     caveats: ['Written from the configuration only.'],
+    suggestions: [],
   }
 }
 

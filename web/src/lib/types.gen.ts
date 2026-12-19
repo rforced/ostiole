@@ -3501,6 +3501,7 @@ export interface AiExplainReply {
   summary: string
   points: AiExplainPoint[] | null
   caveats: string[] | null
+  suggestions: AiExplainPoint[] | null
 }
 
 export type AiExplainStatus = 'explained' | 'failed'

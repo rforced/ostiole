@@ -14,11 +14,13 @@ import (
 
 // The caps of the model's text, in characters and in count.
 const (
-	maxSummary    = 1200
-	maxPoints     = 30
-	maxPointText  = 600
-	maxCaveats    = 5
-	maxCaveatText = 300
+	maxSummary        = 1200
+	maxPoints         = 30
+	maxPointText      = 600
+	maxCaveats        = 5
+	maxCaveatText     = 300
+	maxSuggestions    = 10
+	maxSuggestionText = 400
 	// maxRefLength is the longest name the context shows.
 	maxRefLength = 64
 )
@@ -31,9 +33,10 @@ var (
 )
 
 type wireReply struct {
-	Summary string      `json:"summary"`
-	Points  []wirePoint `json:"points"`
-	Caveats []string    `json:"caveats"`
+	Summary     string      `json:"summary"`
+	Points      []wirePoint `json:"points"`
+	Caveats     []string    `json:"caveats"`
+	Suggestions []wirePoint `json:"suggestions"`
 }
 
 type wirePoint struct {
@@ -46,7 +49,9 @@ type wirePoint struct {
 // after the object, and a summary. Each text is cleaned as the assistant's are
 // and then cut at this package's caps, and any cut sets Cut. A point's
 // reference stays only when its kind and id name something in one of cfgs;
-// otherwise the point keeps its text and loses the reference.
+// otherwise the point keeps its text and loses the reference. Suggestions read
+// as points do; a reply without them, or with null, has none, so a mode with
+// no strict schema does not fail over an empty list.
 func Decode(_ Kind, text []byte, cfgs ...*model.Config) (*Explanation, error) {
 	var w wireReply
 	dec := json.NewDecoder(bytes.NewReader(text))
@@ -61,29 +66,15 @@ func Decode(_ Kind, text []byte, cfgs ...*model.Config) (*Explanation, error) {
 	if _, err := dec.Token(); err != io.EOF || w.Points == nil || w.Caveats == nil {
 		return nil, ErrBadReply
 	}
-	out := &Explanation{Points: []Point{}, Caveats: []string{}}
+	out := &Explanation{Caveats: []string{}}
 	var cut bool
 	out.Summary = shorten(propose.Clean(w.Summary, true), maxSummary, &cut)
 	if out.Summary == "" {
 		return nil, ErrBadReply
 	}
 	known := refs(cfgs)
-	for _, p := range w.Points {
-		t := shorten(propose.Clean(p.Text, false), maxPointText, &cut)
-		if t == "" {
-			continue
-		}
-		if len(out.Points) == maxPoints {
-			cut = true
-			break
-		}
-		pt := Point{Text: t}
-		kind, ref := propose.Clean(p.Kind, false), propose.Clean(p.Ref, false)
-		if known[kind][ref] {
-			pt.Kind, pt.Ref = kind, ref
-		}
-		out.Points = append(out.Points, pt)
-	}
+	out.Points = decodePoints(w.Points, known, maxPoints, maxPointText, &cut)
+	out.Suggestions = decodePoints(w.Suggestions, known, maxSuggestions, maxSuggestionText, &cut)
 	for _, c := range w.Caveats {
 		t := shorten(propose.Clean(c, false), maxCaveatText, &cut)
 		if t == "" {
@@ -97,6 +88,27 @@ func Decode(_ Kind, text []byte, cfgs ...*model.Config) (*Explanation, error) {
 	}
 	out.Cut = cut
 	return out, nil
+}
+
+func decodePoints(raw []wirePoint, known map[string]map[string]bool, maxItems, maxText int, cut *bool) []Point {
+	out := []Point{}
+	for _, p := range raw {
+		t := shorten(propose.Clean(p.Text, false), maxText, cut)
+		if t == "" {
+			continue
+		}
+		if len(out) == maxItems {
+			*cut = true
+			break
+		}
+		pt := Point{Text: t}
+		kind, ref := propose.Clean(p.Kind, false), propose.Clean(p.Ref, false)
+		if known[kind][ref] {
+			pt.Kind, pt.Ref = kind, ref
+		}
+		out = append(out, pt)
+	}
+	return out
 }
 
 func shorten(s string, n int, cut *bool) string {

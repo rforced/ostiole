@@ -338,6 +338,7 @@ func (a *api) aiExplain(w http.ResponseWriter, r *http.Request) error {
 	out := aiExplainReply{
 		Model: log.model, Truncated: plan.preview.Truncated, Usage: &aiUsage{In: reply.Usage.In, Out: reply.Usage.Out},
 		Facts: append([]string{}, plan.facts...), Points: []aiExplainPoint{}, Caveats: []string{},
+		Suggestions: []aiExplainPoint{},
 	}
 	finish := func(status aiExplainStatus, reason string) error {
 		out.Status, out.Reason = status, reason
@@ -364,5 +365,8 @@ func (a *api) aiExplain(w http.ResponseWriter, r *http.Request) error {
 		out.Points = append(out.Points, aiExplainPoint{Kind: p.Kind, Ref: p.Ref, Text: p.Text})
 	}
 	out.Caveats = append(out.Caveats, ex.Caveats...)
+	for _, p := range ex.Suggestions {
+		out.Suggestions = append(out.Suggestions, aiExplainPoint{Kind: p.Kind, Ref: p.Ref, Text: p.Text})
+	}
 	return finish(aiExplained, "")
 }

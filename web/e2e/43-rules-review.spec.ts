@@ -47,7 +47,12 @@ function explanation(user: string) {
   ]
   const points = ids.map((ref) => ({ kind: 'rule', ref, text: 'Part of a review finding.' }))
   points.push({ kind: 'rule', ref: 'no-such-rule', text: 'Nothing else is affected.' })
-  return { summary: COPIED, points, caveats: ['Written from the configuration only.'] }
+  return {
+    summary: COPIED,
+    points,
+    caveats: ['Written from the configuration only.'],
+    suggestions: [],
+  }
 }
 
 test.beforeAll(async () => {
