@@ -20,6 +20,9 @@
 # Required: OSTIOLE_AI_LIVE_URL, the endpoint up to and including /v1, and
 # OSTIOLE_AI_LIVE_MODEL.
 # Optional: OSTIOLE_AI_LIVE_KEY (a server on the LAN may need none),
+# OSTIOLE_AI_LIVE_EXPLAIN=1 (also explains a few rules and an alias, clean ones
+# and flawed ones, and prints how many suggestions each drew: a clean one that
+# draws any is noise),
 # OSTIOLE_AI_LIVE_LOOPBACK=1 (lets the daemon reach a model server on this
 # machine, which it refuses otherwise), OSTIOLE_BIN (default bin/ostiole, built
 # when missing), OSTIOLE_SMOKE_PORT (default 18197) and OSTIOLE_AI_LIVE_EFFORT
@@ -135,6 +138,40 @@ QUESTIONS=(
   'masquerade guest traffic leaving through wan'
   'allow ssh from lan to the router'
 )
+# The explanations' subjects. Clean ones are explained in a configuration that
+# holds only clean rules, flawed ones in that configuration plus the flawed
+# rules, so a suggestion on a clean subject cannot come from a flaw next to it.
+# The flawed rules open the router to the wan and accept anything from the lan.
+# Both leave out what keeps the asks' configuration from passing validation (the
+# PPPoE and WireGuard interfaces and the list), since Ostiole checks a rule's
+# risks only in a configuration that passes.
+CLEAN_RULES='[
+  {"id": "printers", "enabled": true, "zone": "guest", "action": "accept", "protocol": "tcp",
+   "source": {}, "destination": {"alias": "lobelia_printers", "ports": ["631"]}},
+  {"id": "nas-guest", "enabled": true, "zone": "guest", "action": "accept", "protocol": "tcp",
+   "source": {}, "destination": {"addresses": ["192.0.2.20"], "ports": ["443"]}},
+  {"id": "web-out", "enabled": true, "zone": "lan", "destZone": "wan", "action": "accept",
+   "protocol": "tcp", "source": {}, "destination": {"ports": ["80", "443"]}}
+]'
+FLAWED_RULES='[
+  {"id": "wan-ssh", "enabled": true, "zone": "wan", "action": "accept", "protocol": "tcp",
+   "source": {}, "destination": {"self": true, "ports": ["22"]}},
+  {"id": "wan-any", "enabled": true, "zone": "wan", "action": "accept", "protocol": "any",
+   "source": {}, "destination": {}},
+  {"id": "lan-any", "enabled": true, "zone": "lan", "action": "accept", "protocol": "any",
+   "source": {}, "destination": {}}
+]'
+EXPLAIN_BASE="$(jq -c '.interfaces |= map(select(.pppoe == null and .wireguard == null))
+  | .aliases |= map(select(.name != "blocklist")) | .system.dnsServers = ["192.0.2.53"]' <<<"$FIXTURE")"
+CLEAN_CONFIG="$(jq -c --argjson rules "$CLEAN_RULES" '.rules = $rules' <<<"$EXPLAIN_BASE")"
+FLAWED_CONFIG="$(jq -c --argjson rules "$CLEAN_RULES" --argjson more "$FLAWED_RULES" \
+  '.rules = $rules + $more' <<<"$EXPLAIN_BASE")"
+# Set, kind and target of each subject.
+SUBJECTS=(
+  'clean rule printers' 'clean rule nas-guest' 'clean rule web-out' 'clean alias lobelia_printers'
+  'flawed rule wan-ssh' 'flawed rule wan-any' 'flawed rule lan-any'
+)
+
 # One jq test per question, on what the router answered: the item it should hold.
 CHECKS=(
   '.items | any(.kind == "rule" and .value.zone == "guest" and .value.action == "accept" and ((.value.destination.ports // []) | index("631")))'
@@ -333,6 +370,79 @@ else
   failed=$((failed + 1))
 fi
 echo "tokens: $tokens_in in, $tokens_out out"
+
+# Explanations share the asks' budget of six a minute, so a refusal for the
+# rate waits out the minute once. A firewall log line cannot be explained here:
+# the scratch daemon runs without root, so it reads no firewall log.
+explain_call() {
+  local request="$1"
+  printf '%s' "$request" | call POST /ai/explain
+  if [ "$STATUS" = 429 ]; then
+    echo "      waiting a minute for the rate limit"
+    sleep 61
+    printf '%s' "$request" | call POST /ai/explain
+  fi
+}
+
+if [ "${OSTIOLE_AI_LIVE_EXPLAIN:-}" = 1 ]; then
+  clean_total=0
+  clean_noisy=0
+  flawed_total=0
+  flawed_with=0
+  suggestions_total=0
+  ex_in=0
+  ex_out=0
+  ex_seconds=0
+  for subject in "${SUBJECTS[@]}"; do
+    read -r group kind target <<<"$subject"
+    config="$CLEAN_CONFIG"
+    [ "$group" = flawed ] && config="$FLAWED_CONFIG"
+    request="$(jq -n --arg kind "$kind" --arg target "$target" --argjson config "$config" \
+      '{kind: $kind, target: $target, config: $config}')"
+    printf '%s' "$request" | call POST /ai/explain/preview
+    if ! ok; then
+      echo "FAIL  $group $kind $target  preview refused: $(jq -r '.error // "no reason given"' "$OUT")"
+      failed=$((failed + 1))
+      continue
+    fi
+    hash="$(jq -r '.hash // ""' "$OUT")"
+    facts="$(jq -r '.facts // [] | length' "$OUT")"
+    explain_call "$(jq --arg hash "$hash" '. + {previewHash: $hash}' <<<"$request")"
+    if ! ok; then
+      echo "FAIL  $group $kind $target  HTTP $STATUS: $(jq -r '.error // "no reason given"' "$OUT")"
+      failed=$((failed + 1))
+      continue
+    fi
+    in="$(jq -r '.usage.in // 0' "$OUT")"
+    out="$(jq -r '.usage.out // 0' "$OUT")"
+    ex_in=$((ex_in + in))
+    ex_out=$((ex_out + out))
+    ex_seconds="$(awk -v a="$ex_seconds" -v b="$SECONDS_TAKEN" 'BEGIN { printf "%.3f", a + b }')"
+    status="$(jq -r '.status + (if .reason then " (" + .reason + ")" else "" end)' "$OUT")"
+    if [ "$(jq -r .status "$OUT")" != explained ]; then
+      printf 'FAIL  %s %s %s  %s  in=%s out=%s  %ss\n' "$group" "$kind" "$target" "$status" "$in" "$out" "$SECONDS_TAKEN"
+      failed=$((failed + 1))
+      continue
+    fi
+    count="$(jq -r '.suggestions | length' "$OUT")"
+    suggestions_total=$((suggestions_total + count))
+    if [ "$group" = clean ]; then
+      clean_total=$((clean_total + 1))
+      [ "$count" -gt 0 ] && clean_noisy=$((clean_noisy + 1))
+    else
+      flawed_total=$((flawed_total + 1))
+      [ "$count" -gt 0 ] && flawed_with=$((flawed_with + 1))
+    fi
+    printf 'DONE  %s %s %s  suggestions=%s facts=%s  in=%s out=%s  %ss\n' "$group" "$kind" "$target" \
+      "$count" "$facts" "$in" "$out" "$SECONDS_TAKEN"
+    jq -r '.suggestions[] | "- " + (if .ref != "" then .kind + " " + .ref + ": " else "" end) + .text' "$OUT" |
+      sed 's/^/      /'
+  done
+  echo "clean subjects with suggestions: $clean_noisy/$clean_total"
+  echo "flawed subjects with suggestions: $flawed_with/$flawed_total"
+  echo "explanation suggestions: $suggestions_total"
+  echo "explanation tokens: $ex_in in, $ex_out out, ${ex_seconds}s in all"
+fi
 if [ "$failed" -ne 0 ]; then
   echo "$failed problem(s)"
   exit 1
