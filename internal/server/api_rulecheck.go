@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 
+	"ostiole/internal/auth"
 	"ostiole/internal/model"
 	"ostiole/internal/rulecheck"
 	"ostiole/internal/store"
@@ -62,8 +63,9 @@ func (a *api) configRisks(w http.ResponseWriter, r *http.Request) error {
 
 // rulesReview checks the draft in the body for shadowed rules, WAN openings
 // and wide internal accepts. A draft that does not validate is 422, so the
-// shadowing proof never reads an entry the renderer would skip. The answer
-// never reads or depends on secrets.
+// shadowing proof never reads an entry the renderer would skip. A viewer's
+// review reads the saved configuration instead, since their redacted copy
+// fails Validate; with nothing saved it is empty. The answer never reads or depends on secrets.
 func (a *api) rulesReview(w http.ResponseWriter, r *http.Request) error {
 	var req configRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -82,6 +84,17 @@ func (a *api) rulesReview(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	draft := req.Config.config()
+	if p, ok := a.caller(r); ok && !p.Role.Allows(auth.RoleOperator) {
+		saved, err := a.engine.Store().Load()
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusOK, rulesReviewReply{Report: rulecheck.Report{Findings: []rulecheck.ReviewFinding{}, NotJudged: map[string]int{}}})
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		draft = saved
+	}
 	if err := draft.Validate(); err != nil {
 		return err
 	}

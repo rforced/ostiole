@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -13,8 +15,11 @@ import (
 	"time"
 
 	"ostiole/internal/auth"
+	"ostiole/internal/engine"
 	"ostiole/internal/model"
+	"ostiole/internal/nft/nfttest"
 	"ostiole/internal/rulecheck"
+	"ostiole/internal/store"
 )
 
 func reviewDraft() *model.Config {
@@ -116,6 +121,13 @@ func TestRulesReviewWorksForEveryRoleWithoutAI(t *testing.T) {
 		var got rulesReviewReply
 		if err := json.Unmarshal(raw, &got); err != nil {
 			t.Fatal(err)
+		}
+		if role == auth.RoleViewer {
+			// Nothing is saved, and a viewer's review reads the saved configuration.
+			if got.Findings == nil || len(got.Findings) != 0 {
+				t.Errorf("viewer with nothing saved: findings = %s, want []", raw)
+			}
+			continue
 		}
 		if !slices.ContainsFunc(got.Findings, func(f rulecheck.ReviewFinding) bool {
 			return f.Code == rulecheck.CodeShadowed && len(f.Items) > 0 && f.Items[0].ID == "lan-drop-web"
@@ -244,5 +256,77 @@ func TestRulesReviewCancelledContextWritesNothing(t *testing.T) {
 	}
 	if rec.Body.Len() != 0 {
 		t.Errorf("wrote body %q on cancelled context, want nothing", rec.Body.String())
+	}
+}
+
+// withPPPoE adds a WAN link with a PPPoE password, a secret a viewer's
+// redacted copy blanks, so that copy no longer validates.
+func withPPPoE(t *testing.T, cfg *model.Config) *model.Config {
+	t.Helper()
+	cfg.Interfaces = append(cfg.Interfaces,
+		model.Interface{Name: "eth5", Enabled: true, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrNone}},
+		model.Interface{Name: "ppp0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrPPP}, IPv6: model.IPv6{Mode: model.AddrNone},
+			PPPoE: &model.PPPoE{Parent: "eth5", Username: "isp-user", Password: "pppoe-secret"}})
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Redacted().Validate() == nil {
+		t.Fatal("the redacted copy validates, so this test checks nothing")
+	}
+	return cfg
+}
+
+// savedServer is a server whose store holds saved, with an admin set up.
+func savedServer(t *testing.T, saved *model.Config) (*httptest.Server, *auth.Service) {
+	t.Helper()
+	dir := t.TempDir()
+	if _, err := store.New(dir).Save(saved, "", store.Author{}); err != nil {
+		t.Fatal(err)
+	}
+	eng := engine.New(store.New(dir), &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
+	as, err := auth.NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(Handler(Deps{Engine: eng, Auth: as}))
+	jar, _ := cookiejar.New(nil)
+	srv.Client().Jar = jar
+	t.Cleanup(srv.Close)
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir)); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup: %d %s", resp.StatusCode, raw)
+	}
+	return srv, as
+}
+
+func TestRulesReviewReadsAViewersSavedConfig(t *testing.T) {
+	t.Parallel()
+	saved := withPPPoE(t, reviewDraft())
+	srv, as := savedServer(t, saved)
+	viewer := signedInAs(t, as, "eyes", auth.RoleViewer)
+	shadowed := func(raw []byte) bool {
+		var got rulesReviewReply
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		return slices.ContainsFunc(got.Findings, func(f rulecheck.ReviewFinding) bool {
+			return f.Code == rulecheck.CodeShadowed && len(f.Items) > 0 && f.Items[0].ID == "lan-drop-web"
+		})
+	}
+	body := configRequest{Config: (*draftConfig)(saved.Redacted())}
+	if resp, raw := doAs(t, srv, viewer, http.MethodPost, "/api/v1/rules/review", body); resp.StatusCode != http.StatusOK || !shadowed(raw) {
+		t.Errorf("a viewer's review of the redacted copy = %d %s, want the saved shadowed rule", resp.StatusCode, raw)
+	}
+	other := starter()
+	body.Config = (*draftConfig)(other)
+	if resp, raw := doAs(t, srv, viewer, http.MethodPost, "/api/v1/rules/review", body); resp.StatusCode != http.StatusOK || !shadowed(raw) {
+		t.Errorf("a viewer's review with a body of their own = %d %s, want the saved shadowed rule", resp.StatusCode, raw)
+	}
+	op := signedInAs(t, as, "ops", auth.RoleOperator)
+	if resp, raw := doAs(t, srv, op, http.MethodPost, "/api/v1/rules/review", body); resp.StatusCode != http.StatusOK || shadowed(raw) {
+		t.Errorf("an operator's review of their draft = %d %s, want the draft's findings", resp.StatusCode, raw)
+	}
+	body.Config = (*draftConfig)(saved.Redacted())
+	if resp, raw := doAs(t, srv, op, http.MethodPost, "/api/v1/rules/review", body); resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Errorf("an operator's review of a draft with a blank secret = %d %s, want 422", resp.StatusCode, raw)
 	}
 }
