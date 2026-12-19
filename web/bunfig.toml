@@ -1,6 +1,6 @@
 [install]
 exact = true
-minimumReleaseAge = 259200
+minimumReleaseAge = "3d"
 auto = "disable"
 ignoreScripts = true
 

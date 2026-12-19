@@ -2,8 +2,8 @@
 
 ## Setup
 
-- Go 1.27 or newer, [bun](https://bun.sh), [task](https://taskfile.dev), and golangci-lint v2
-  built with the same Go.
+- Go 1.27 or newer, [bun](https://bun.sh) 1.5 or newer, [task](https://taskfile.dev), and
+  golangci-lint v2 built with the same Go.
 - `task ci` runs what CI runs: lint, test, build. Run it before opening a pull request.
 - `task e2e` builds the binary and runs Playwright against it.
 - `scripts/ci/test-systems.sh [image…]` runs the per-distribution container tests locally with

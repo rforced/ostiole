@@ -50,7 +50,7 @@ jobs:
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       - run: bun install --frozen-lockfile
       # glob and minimatch are fixed only in majors that no dependant allows:
       # glob 13.0.7 (fix 14.0.6, GHSA-qxr8-q827-836c and GHSA-c6wh-w8c3-cv3g)
