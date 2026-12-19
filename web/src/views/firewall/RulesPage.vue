@@ -469,13 +469,12 @@ onMounted(() => {
                 </button>
               </template>
               <button
-                v-if="canExplain"
                 type="button"
                 class="link-action"
-                :aria-label="`Explain rule ${r.id}`"
+                :aria-label="auth.readOnly ? `Checks for rule ${r.id}` : `Explain rule ${r.id}`"
                 @click="explain('rule', r.id)"
               >
-                Explain
+                {{ auth.readOnly ? 'Checks' : 'Explain' }}
               </button>
               <button type="button" class="link-action" @click="edit(r)">
                 {{ auth.readOnly ? 'View' : 'Edit' }}

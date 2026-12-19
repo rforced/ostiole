@@ -639,8 +639,15 @@ const explainStub = {
     template: '<div data-explain :data-kind="kind" :data-target="target" :data-open="open" />',
   },
 }
+const isRuleExplain = (b: ReturnType<VueWrapper['find']>) =>
+  /^(Explain rule|Checks for rule) /.test(b.attributes('aria-label') ?? '')
+// The system rules keep the assistant's gate; a rule's Explain shows Ostiole's checks to everyone.
 const explainButtons = (wrapper: VueWrapper) =>
-  wrapper.findAll('button').filter((b) => b.text() === 'Explain')
+  wrapper.findAll('button').filter((b) => b.text() === 'Explain' && !isRuleExplain(b))
+const ruleExplainButtons = (wrapper: VueWrapper) =>
+  wrapper
+    .findAll('button')
+    .filter((b) => ['Explain', 'Checks'].includes(b.text()) && isRuleExplain(b))
 
 describe('RulesPage Explain', () => {
   beforeEach(() => {
@@ -670,13 +677,16 @@ describe('RulesPage Explain', () => {
     }
   })
 
-  it('offers nothing to a viewer, who cannot read the assistant either', async () => {
+  it("offers a viewer only a rule's Checks, and reads no assistant settings", async () => {
     const wrapper = await as('viewer', assistant())
     expect(explainButtons(wrapper)).toHaveLength(0)
+    expect(ruleExplainButtons(wrapper).length).toBeGreaterThan(0)
+    expect(wrapper.get('button[aria-label="Checks for rule r-web"]').text()).toBe('Checks')
+    expect(wrapper.find('button[aria-label="Explain rule r-web"]').exists()).toBe(false)
     expect(api.ai.settings).not.toHaveBeenCalled()
   })
 
-  it('offers nothing while the assistant is off or not set up, or when the router has none', async () => {
+  it("offers only a rule's Explain while the assistant is off or not set up, or when the router has none", async () => {
     for (const reply of [
       assistant({ enabled: false, ready: false }),
       assistant({ ready: false }),
@@ -684,16 +694,20 @@ describe('RulesPage Explain', () => {
       setActivePinia(createPinia())
       const wrapper = await as('admin', reply)
       expect(explainButtons(wrapper)).toHaveLength(0)
+      expect(ruleExplainButtons(wrapper).length).toBeGreaterThan(0)
     }
     setActivePinia(createPinia())
     useAuthStore().user = sessionOf({ username: 'u', role: 'admin' })
     vi.mocked(api.ai.settings).mockRejectedValue(new Error('the AI assistant is not available'))
     const wrapper = await mountPage('/firewall/rules', explainStub)
     expect(explainButtons(wrapper)).toHaveLength(0)
+    expect(ruleExplainButtons(wrapper).length).toBeGreaterThan(0)
   })
 
-  it('appears when the settings arrive after the page, and goes when the assistant is turned off', async () => {
+  it('shows the system Explain when the settings arrive after the page, and drops it when the assistant is turned off', async () => {
     const wrapper = await as('admin', assistant({ enabled: false, ready: false }))
+    const rules = ruleExplainButtons(wrapper).length
+    expect(rules).toBeGreaterThan(0)
     expect(explainButtons(wrapper)).toHaveLength(0)
     useAiStore().settings = assistant()
     await nextTick()
@@ -701,6 +715,7 @@ describe('RulesPage Explain', () => {
     useAiStore().settings = assistant({ enabled: false, ready: false })
     await nextTick()
     expect(explainButtons(wrapper)).toHaveLength(0)
+    expect(ruleExplainButtons(wrapper)).toHaveLength(rules)
   })
 
   it('opens the explanation of that rule', async () => {

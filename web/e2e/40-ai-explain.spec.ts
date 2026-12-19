@@ -165,7 +165,9 @@ async function seed(page: Page) {
   })
 }
 
-test('no Explain button appears while the assistant is not set up, and nothing is sent', async ({
+const RISK = 'Rule ex-first matches any source and any destination.'
+
+test('with the assistant not set up, a rule shows only what Ostiole checked, and nothing is sent', async ({
   page,
 }) => {
   await login(page)
@@ -174,7 +176,14 @@ test('no Explain button appears while the assistant is not set up, and nothing i
   await page.goto('/firewall/rules#lan')
   await expect(page.getByRole('button', { name: 'Add rule' })).toBeVisible()
   await expect(page.getByRole('checkbox', { name: 'Enable ex-first' })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Explain rule ex-first' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Explain the system rules' })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Explain rule ex-first' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Explain Rule ex-first' })
+  await expect(dialog.getByRole('region', { name: 'Checked by Ostiole' })).toContainText(RISK)
+  await expect(dialog.getByText('The AI assistant is turned off.')).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Explain', exact: true })).toBeDisabled()
+  await dialog.getByRole('button', { name: 'Close', exact: true }).last().click()
+  await expect(dialog).toHaveCount(0)
   await page.goto('/firewall/aliases')
   await expect(page.getByRole('button', { name: 'Add alias' })).toBeVisible()
   await expect(page.getByRole('button', { name: /^Explain/ })).toHaveCount(0)
@@ -199,6 +208,7 @@ test('explain a rule: read what is sent, ask, and find the answer in the model b
   const fact = dialog.getByRole('region', { name: 'Checked by Ostiole' })
   await expect(fact).toContainText('accept any from any to any in lan')
   await expect(fact).toContainText('first rule')
+  await expect(fact).toContainText(RISK)
   await expect(dialog.getByRole('region', { name: 'From the Model' })).toHaveCount(0)
 
   // The text is there when asked for, holds the rule as it is, and sends nothing.
@@ -325,7 +335,7 @@ test('explain the system rules, from the group row on Rules and from Ruleset', a
 
 const VIEWER = { username: 'vera', password: 'a viewer for the explanations' }
 
-test('a viewer is offered no Explain, and both routes refuse it', async ({
+test('a viewer sees what Ostiole checked for a rule, and nothing reaches the model', async ({
   page,
   browser,
   baseURL,
@@ -350,7 +360,18 @@ test('a viewer is offered no Explain, and both routes refuse it', async ({
 
     await viewer.goto('/firewall/rules#lan')
     await expect(viewer.getByRole('checkbox', { name: 'Enable ex-first' })).toBeVisible()
-    await expect(viewer.getByRole('button', { name: /^Explain/ })).toHaveCount(0)
+    await expect(viewer.getByRole('button', { name: 'Explain the system rules' })).toHaveCount(0)
+    await expect(viewer.getByRole('button', { name: 'Explain rule ex-first' })).toHaveCount(0)
+    await viewer.getByRole('button', { name: 'Checks for rule ex-first' }).click()
+    const dialog = viewer.getByRole('dialog', { name: 'Checks for Rule ex-first' })
+    await expect(dialog).toContainText('What Ostiole checked for this rule. Nothing changes.')
+    await expect(dialog.getByRole('region', { name: 'Checked by Ostiole' })).toContainText(RISK)
+    await expect(dialog.getByRole('button', { name: 'Explain', exact: true })).toHaveCount(0)
+    await expect(dialog.getByRole('button', { name: 'Show what will be sent' })).toHaveCount(0)
+    await expect(dialog.getByText(/Sent to/)).toHaveCount(0)
+    await dialog.getByRole('button', { name: 'Close', exact: true }).last().click()
+    await expect(dialog).toHaveCount(0)
+
     await viewer.goto('/firewall/aliases')
     await expect(viewer.getByRole('cell', { name: 'office_hosts' })).toBeVisible()
     await expect(viewer.getByRole('button', { name: /^Explain/ })).toHaveCount(0)
@@ -358,12 +379,21 @@ test('a viewer is offered no Explain, and both routes refuse it', async ({
     await expect(viewer.getByRole('button', { name: 'Show confirmed ruleset' })).toBeVisible()
     await expect(viewer.getByRole('button', { name: /^Explain/ })).toHaveCount(0)
 
-    for (const route of ['/api/v1/ai/explain/preview', '/api/v1/ai/explain']) {
-      const reply = await viewer.request.post(route, {
-        data: { kind: 'system', config },
+    const facts = await viewer.request.post('/api/v1/ai/explain/preview', {
+      data: { kind: 'rule', target: 'ex-first', config },
+      headers,
+    })
+    expect(facts.status()).toBe(200)
+    const read = (await facts.json()) as { text: string; hash: string; facts?: string[] }
+    expect(read.text).toBe('')
+    expect(read.hash).toBe('')
+    expect(read.facts).toContain(RISK)
+    for (const kind of ['rule', 'system']) {
+      const reply = await viewer.request.post('/api/v1/ai/explain', {
+        data: { kind, config, ...(kind === 'rule' ? { target: 'ex-first' } : {}) },
         headers,
       })
-      expect(reply.status(), route).toBe(403)
+      expect(reply.status(), kind).toBe(403)
     }
     expect((await viewer.request.get('/api/v1/ai/settings')).status()).toBe(403)
   } finally {
