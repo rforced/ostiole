@@ -12,7 +12,6 @@ import {
   logTargetKey,
   useAiExplainStore,
   useCanExplain,
-  useCanExplainLogs,
 } from '@/stores/aiExplain'
 import { useAuthStore } from '@/stores/auth'
 import { useConfigStore } from '@/stores/config'
@@ -777,11 +776,8 @@ describe('AI explain store', () => {
 })
 
 const Probe = defineComponent({
-  props: {
-    logs: { type: Boolean, default: false },
-  },
-  setup(props) {
-    const can = props.logs ? useCanExplainLogs() : useCanExplain()
+  setup() {
+    const can = useCanExplain()
     return () => h('span', can.value ? 'yes' : 'no')
   },
 })
@@ -985,33 +981,6 @@ describe('AI explain store, the draft against what is saved', () => {
       await store.explain('log', key, undefined, undefined, log)
       expect(store.outcome('log', key)).toEqual({ status: 'failed', text: want, facts: [] })
     }
-  })
-
-  it('useCanExplainLogs loads settings for operators and requires logsReady', async () => {
-    setActivePinia(createPinia())
-    const settingsSpy = vi.spyOn(api.ai, 'settings').mockResolvedValue({
-      enabled: true,
-      ready: true,
-      logsReady: true,
-      model: 'acme/model-a',
-      host: 'api.example.com',
-    })
-    useAuthStore().user = sessionOf({ username: 'op', role: 'operator' })
-
-    const w = mount(Probe, { props: { logs: true } })
-    await flushPromises()
-    expect(settingsSpy).toHaveBeenCalledTimes(1)
-    expect(w.text()).toBe('yes')
-    useAiStore().settings = {
-      enabled: true,
-      ready: true,
-      logsReady: false,
-      model: 'acme/model-a',
-      host: 'api.example.com',
-    }
-    await nextTick()
-    expect(w.text()).toBe('no')
-    w.unmount()
   })
 
   it('keeps log explanations across draft edits, and drops them on sign-out or resetLog', async () => {

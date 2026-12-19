@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net'
 import type { Page } from '@playwright/test'
 
 import { expect, test } from './fixtures'
-import { login } from './helpers'
+import { enterUsername, login } from './helpers'
 
 test.describe.configure({ mode: 'serial' })
 
@@ -19,6 +19,9 @@ const FIXED_FACT =
   'Explained against the rules as they are now. They may have changed since this packet.'
 
 const DROP_TIME = '2026-12-12T14:30:00Z'
+const ROUTINE =
+  'Ostiole counts this as a routine block: unsolicited traffic on an external zone dropped by the default policy.'
+const ROUTINE_TIME = '2026-12-12T14:31:00Z'
 const SEEDED_ENTRIES = [
   {
     seq: 12,
@@ -65,7 +68,29 @@ const SEEDED_ENTRIES = [
     tcpFlags: 'SYN',
     length: 60,
   },
+  {
+    seq: 22,
+    time: ROUTINE_TIME,
+    kind: 'default-drop',
+    action: 'drop',
+    zone: 'wan',
+    in: 'eth0',
+    family: 'ipv4',
+    proto: 'tcp',
+    src: '198.51.100.30',
+    srcPort: 40000,
+    dst: '203.0.113.10',
+    dstPort: 23,
+    tcpFlags: 'SYN',
+    length: 60,
+  },
 ]
+
+const whyButton = (page: Page, hasText: string) =>
+  page
+    .getByRole('region', { name: 'Log', exact: true })
+    .locator('tbody tr', { hasText })
+    .getByRole('button', { name: 'Why was this blocked' })
 
 test.use({ fakeFirewallLog: { entries: SEEDED_ENTRIES } })
 
@@ -172,38 +197,47 @@ test('explains a seeded dropped packet end to end and returns 404 entry_gone for
 }) => {
   await login(page)
 
-  // Assistant on, sendLogs off: real seeded rows appear, no button on any row.
+  // Assistant on, sendLogs off: the eligible blocked rows still open what Ostiole checked.
   await setAssistant(page, false)
+  const start = seen.length
   await page.goto('/firewall/log')
   const logCard = page.getByRole('region', { name: 'Log', exact: true })
-  await expect(logCard.locator('tbody tr')).toHaveCount(3)
-  await expect(logCard.getByRole('button', { name: 'Why was this blocked' })).toHaveCount(0)
-
-  // Turn sendLogs on: only the eligible drop row (block-web) gets the button.
-  await setAssistant(page, true)
-  const start = seen.length
-  await page.reload()
-  await expect(logCard.locator('tbody tr')).toHaveCount(3)
+  await expect(logCard.locator('tbody tr')).toHaveCount(4)
   const explainButtons = logCard.getByRole('button', { name: 'Why was this blocked' })
-  await expect(explainButtons).toHaveCount(1)
+  await expect(explainButtons).toHaveCount(2)
+  await expect(whyButton(page, 'allow-dns')).toHaveCount(0)
+  await whyButton(page, '198.51.100.30').click()
+  const dialog = page.getByRole('dialog', { name: 'Why Was This Blocked' })
+  await expect(dialog.getByRole('region', { name: 'Checked by Ostiole' })).toContainText(ROUTINE)
   await expect(
-    logCard.locator('tbody tr', { hasText: 'block-web' }).getByRole('button', {
-      name: 'Why was this blocked',
-    }),
+    dialog.getByText('Sending firewall log lines to the AI assistant is turned off.'),
   ).toBeVisible()
-  await expect(
-    logCard.locator('tbody tr', { hasText: 'allow-dns' }).getByRole('button', {
-      name: 'Why was this blocked',
-    }),
-  ).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: 'Explain', exact: true })).toBeDisabled()
+  await dialog.getByRole('button', { name: 'Close', exact: true }).last().click()
+  await expect(dialog).toHaveCount(0)
+  expect(seen.slice(start).filter(isChat)).toHaveLength(0)
+
+  // With sendLogs on, what would be sent marks the routine block.
+  await setAssistant(page, true)
+  await page.reload()
+  await expect(logCard.locator('tbody tr')).toHaveCount(4)
+  await expect(explainButtons).toHaveCount(2)
+  await whyButton(page, '198.51.100.30').click()
+  await dialog.getByRole('button', { name: 'Show what will be sent' }).click()
+  await expect(dialog.locator('#explain-preview')).toContainText('"expected":{"reason":')
+  await dialog.getByRole('button', { name: 'Close', exact: true }).last().click()
+  await expect(dialog).toHaveCount(0)
+  expect(seen.slice(start).filter(isChat)).toHaveLength(0)
 
   // Opening the dialog shows the row's checked facts and sends nothing yet.
-  await explainButtons.click()
-  const dialog = page.getByRole('dialog', { name: 'Why Was This Blocked' })
+  await whyButton(page, 'block-web').click()
   await expect(dialog).toBeVisible()
   const checked = dialog.getByRole('region', { name: 'Checked by Ostiole' })
   await expect(checked).toContainText('block-web')
   await expect(checked).toContainText('203.0.113.10:443')
+  await expect(checked).not.toContainText(ROUTINE)
+  await expect(checked).toContainText('Not a routine block.')
+  await expect(checked).not.toContainText(FIXED_FACT)
   expect(seen.slice(start).filter(isChat)).toHaveLength(0)
 
   // Pressing Explain posts ONLY { kind: 'log', seq, time } and explains the real ring entry.
@@ -228,6 +262,7 @@ test('explains a seeded dropped packet end to end and returns 404 entry_gone for
   await expect(dialog).toContainText(SUMMARY)
   await expect(dialog).toContainText(POINT)
   await expect(checked).toContainText(FIXED_FACT)
+  await expect(checked).not.toContainText('Not a routine block.')
   const model = dialog.getByRole('region', { name: 'From the Model' })
   await expect(model.locator('[data-suggestions] [data-suggestion]')).toHaveText(SUGGESTION)
   await expect(checked).not.toContainText(SUGGESTION)
@@ -239,4 +274,64 @@ test('explains a seeded dropped packet end to end and returns 404 entry_gone for
   })
   expect(gone.status()).toBe(404)
   expect((await gone.json()) as { code?: string }).toMatchObject({ code: 'entry_gone' })
+})
+
+const VIEWER = { username: 'lina', password: 'a viewer for the log explanations' }
+
+test('a viewer sees what Ostiole checked for a blocked packet, and nothing reaches the model', async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  await login(page)
+  await setAssistant(page, true)
+  const created = await page.request.post('/api/v1/users', {
+    data: { ...VIEWER, role: 'viewer' },
+    headers,
+  })
+  expect(created.ok(), await created.text()).toBe(true)
+  const start = seen.length
+
+  const context = await browser.newContext({ baseURL })
+  try {
+    const viewer = await context.newPage()
+    await viewer.goto('/login')
+    await enterUsername(viewer, VIEWER.username)
+    await viewer.getByLabel('Password', { exact: true }).fill(VIEWER.password)
+    await viewer.getByRole('button', { name: 'Sign in' }).click()
+    await expect(viewer).toHaveURL(/\/$/)
+
+    await viewer.goto('/firewall/log')
+    await expect(
+      viewer
+        .getByRole('region', { name: 'Log', exact: true })
+        .getByRole('button', { name: 'Why was this blocked' }),
+    ).toHaveCount(2)
+    await whyButton(viewer, '198.51.100.30').click()
+    const dialog = viewer.getByRole('dialog', { name: 'Why Was This Blocked' })
+    await expect(dialog).toContainText(
+      'What Ostiole checked for this logged packet. Nothing changes.',
+    )
+    await expect(dialog.getByRole('region', { name: 'Checked by Ostiole' })).toContainText(ROUTINE)
+    await expect(dialog.getByRole('button', { name: 'Explain', exact: true })).toHaveCount(0)
+    await expect(dialog.getByRole('button', { name: 'Show what will be sent' })).toHaveCount(0)
+
+    const facts = await viewer.request.post('/api/v1/ai/explain/preview', {
+      data: { kind: 'log', seq: 22, time: ROUTINE_TIME },
+      headers,
+    })
+    expect(facts.status()).toBe(200)
+    const read = (await facts.json()) as { text: string; hash: string; facts?: string[] }
+    expect(read.text).toBe('')
+    expect(read.hash).toBe('')
+    expect(read.facts).toContain(ROUTINE)
+    const asked = await viewer.request.post('/api/v1/ai/explain', {
+      data: { kind: 'log', seq: 22, time: ROUTINE_TIME },
+      headers,
+    })
+    expect(asked.status()).toBe(403)
+  } finally {
+    await context.close()
+  }
+  expect(seen.slice(start).filter(isChat)).toHaveLength(0)
 })

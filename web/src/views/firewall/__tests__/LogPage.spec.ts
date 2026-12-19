@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, type Session } from '@/lib/api'
 import { fwlogValues } from '@/lib/fwlog'
 import { LAND_MS, SETTLE_MS } from '@/lib/log'
-import type { AiSettingsReply, Config, FwlogEntry, Services } from '@/lib/types.gen'
+import type { Config, FwlogEntry, Services } from '@/lib/types.gen'
 import { matches } from '@/lib/search'
 import { draftOf, fixture, must, type DeepPartial } from '@/test/fixtures'
 import { useAiStore } from '@/stores/ai'
@@ -357,14 +357,8 @@ describe('LogPage AI explain button', () => {
     store.saved = structuredClone(draft)
   })
 
-  it('adds the button to already-rendered rows once AI settings arrive, and opens ExplainDialog with row facts', async () => {
+  it('offers the button on eligible blocked rows without reading the AI settings, and opens ExplainDialog with row facts', async () => {
     useAuthStore().user = { username: 'op', role: 'operator' } as Session
-    let resolveSettings!: (s: AiSettingsReply) => void
-    vi.mocked(api.ai.settings).mockReturnValueOnce(
-      new Promise<AiSettingsReply>((res) => {
-        resolveSettings = res
-      }),
-    )
 
     const dropRow = entry({
       seq: 20,
@@ -395,19 +389,8 @@ describe('LogPage AI explain button', () => {
 
     const w = mount(LogPage, { global: { stubs: { ExplainDialog: explainDialogStub } } })
     await flushPromises()
-    // Rows are already on screen, before AI settings return -> no buttons yet.
     expect(rows(w)).toHaveLength(5)
-    expect(w.findAll('[data-explain-log]')).toHaveLength(0)
-
-    // Settings land after the rows -> v-memo re-renders rows and shows the button on eligible rows only.
-    resolveSettings({
-      enabled: true,
-      ready: true,
-      logsReady: true,
-      model: 'acme/model-a',
-      host: 'api.example.com',
-    })
-    await flushPromises()
+    expect(api.ai.settings).not.toHaveBeenCalled()
     const btns = w.findAll('[data-explain-log]')
     expect(btns).toHaveLength(2)
     expect(must(btns[0]).text()).toBe('Why was this blocked')
@@ -467,18 +450,16 @@ describe('LogPage AI explain button', () => {
     expect(must(rows(w)[2]).find('[data-explain-log]').exists()).toBe(false)
   })
 
-  it('hides the button for viewers and when the log switch is off', async () => {
+  it('shows the button to viewers and with the log switch off', async () => {
     const dropRow = entry({ seq: 20, kind: 'rule', ruleId: 'block-iot', action: 'drop' })
     serve([dropRow], 1)
 
-    // Viewer: never loads AI settings and sees no button.
     useAuthStore().user = { username: 'eyes', role: 'viewer' } as Session
     const viewer = mount(LogPage, { global: { stubs: { ExplainDialog: explainDialogStub } } })
     await flushPromises()
-    expect(viewer.findAll('[data-explain-log]')).toHaveLength(0)
+    expect(viewer.findAll('[data-explain-log]')).toHaveLength(1)
     expect(api.ai.settings).not.toHaveBeenCalled()
 
-    // Operator with assistant on but sendLogs off -> logsReady false -> no button.
     setActivePinia(createPinia())
     const cfgStore = useConfigStore()
     const draft = {
@@ -497,7 +478,7 @@ describe('LogPage AI explain button', () => {
     }
     const off = mount(LogPage, { global: { stubs: { ExplainDialog: explainDialogStub } } })
     await flushPromises()
-    expect(off.findAll('[data-explain-log]')).toHaveLength(0)
+    expect(off.findAll('[data-explain-log]')).toHaveLength(1)
   })
 
   it('shows the button on streamed drop rows arriving after Clear or on an empty ring', async () => {

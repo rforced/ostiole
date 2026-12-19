@@ -540,25 +540,3 @@ export function useCanExplain() {
   )
   return computed(() => auth.loggedIn && !auth.readOnly && ai.ready)
 }
-
-/**
- * Whether the Log page may offer "Why was this blocked": for an operator or
- * an admin while both the assistant and the log-lines switch are on.
- */
-export function useCanExplainLogs() {
-  const auth = useAuthStore()
-  const ai = useAiStore()
-  watch(
-    () => auth.loggedIn && !auth.readOnly,
-    async (may) => {
-      if (!may || ai.settings) return
-      try {
-        await ai.loadSettings()
-      } catch {
-        /* no assistant here, so no button */
-      }
-    },
-    { immediate: true },
-  )
-  return computed(() => auth.loggedIn && !auth.readOnly && ai.logsReady)
-}
