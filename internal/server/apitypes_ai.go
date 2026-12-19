@@ -49,6 +49,9 @@ type aiSettingsReply struct {
 	// Mode is the request shape the last probe found, empty when none has
 	// run for these settings. Administrators only.
 	Mode endpoint.Mode `json:"mode,omitempty"`
+	// Effort is the saved reasoning effort, empty before an endpoint is
+	// saved. Administrators only.
+	Effort endpoint.Effort `json:"effort,omitempty"`
 	// PlainHTTP says the endpoint's scheme is http. Administrators only.
 	PlainHTTP *bool `json:"plainHttp,omitempty"`
 	// Updated is the stamp of the last save, empty when never saved; a save
@@ -84,6 +87,9 @@ type aiSettingsRequest struct {
 	// keeps the saved one. It needs an endpoint, and works while the assistant
 	// is off.
 	SendLogs *bool `json:"sendLogs,omitempty"`
+	// Effort sets the reasoning effort; absent keeps the saved one. It needs
+	// an endpoint.
+	Effort *endpoint.Effort `json:"effort,omitempty"`
 }
 
 // aiBasedOnRequest is the optional body of a Test and of a model refresh:

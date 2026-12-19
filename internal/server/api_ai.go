@@ -161,6 +161,9 @@ func (a *api) aiReply(admin bool) aiSettingsReply {
 	keySet, plain, updated, ep, report, sendLogs := s.Key != "", strings.HasPrefix(s.Endpoint, "http://"), s.Stamp(), s.Endpoint, s.Report, s.SendLogs
 	rep.Endpoint, rep.KeySet, rep.PlainHTTP, rep.Updated, rep.Mode, rep.Report, rep.SendLogs = &ep, &keySet, &plain, &updated, s.Mode, &report, &sendLogs
 	rep.Damaged = damaged
+	if s.Endpoint != "" {
+		rep.Effort = s.Effort.Effective()
+	}
 	return rep
 }
 
@@ -306,6 +309,8 @@ func (a *api) planAISave(cur ai.Settings, req aiSettingsRequest) (next ai.Settin
 			return ai.Settings{}, false, &badRequest{errors.New("the report switch needs an endpoint")}
 		case req.SendLogs != nil && *req.SendLogs:
 			return ai.Settings{}, false, &badRequest{errors.New("the log lines switch needs an endpoint")}
+		case req.Effort != nil:
+			return ai.Settings{}, false, &badRequest{errors.New("reasoning effort needs an endpoint")}
 		}
 		next, _ = ai.Change(cur, ai.ChangeRequest{})
 		return next, false, nil
@@ -325,8 +330,12 @@ func (a *api) planAISave(cur ai.Settings, req aiSettingsRequest) (next ai.Settin
 	if req.ClearKey && req.Key != "" {
 		return ai.Settings{}, false, &badRequest{errors.New("send a key or ask for it to be removed, not both")}
 	}
+	if req.Effort != nil && !req.Effort.Valid() {
+		return ai.Settings{}, false, &badRequest{errors.New("reasoning effort must be default, low, medium or high")}
+	}
 	next, keyCleared = ai.Change(cur, ai.ChangeRequest{
-		Enabled: req.Enabled, Endpoint: base, Model: strings.TrimSpace(req.Model), Report: req.Report, SendLogs: req.SendLogs, Key: req.Key, ClearKey: req.ClearKey,
+		Enabled: req.Enabled, Endpoint: base, Model: strings.TrimSpace(req.Model), Effort: req.Effort,
+		Report: req.Report, SendLogs: req.SendLogs, Key: req.Key, ClearKey: req.ClearKey,
 	})
 	if next.Key != "" {
 		if err := backup.CheckAIKey(next.Key); err != nil {
@@ -398,7 +407,7 @@ func (a *api) probeAISave(r *http.Request, next ai.Settings) (endpoint.Mode, err
 	}
 	mode, err := a.probeAI(r, next)
 	if err != nil {
-		return "", probeRefusal(err)
+		return "", probeRefusal(err, next.Effort)
 	}
 	return mode, nil
 }
@@ -411,6 +420,7 @@ func (a *api) probeAI(r *http.Request, s ai.Settings) (endpoint.Mode, error) {
 	defer cancel()
 	return a.aiClient(s.Endpoint).Probe(ctx, s.Key, endpoint.ChatRequest{
 		Model:  s.Model,
+		Effort: s.Effort,
 		System: "Answer with JSON only.",
 		User:   "Return no items and the explanation ok.",
 		Schema: propose.Schema(),
@@ -426,9 +436,9 @@ type aiFailure struct {
 	msg          string
 }
 
-// failureOf classifies a failed probe or model list. An error that is not an
-// endpoint.Error reads as an upstream one.
-func failureOf(err error) aiFailure {
+// failureOf classifies a failed probe or model list at effort. An error that
+// is not an endpoint.Error reads as an upstream one.
+func failureOf(err error, effort endpoint.Effort) aiFailure {
 	e, ok := errors.AsType[*endpoint.Error](err)
 	if !ok {
 		return aiFailure{"upstream", "upstream", http.StatusBadGateway, "the endpoint did not answer properly"}
@@ -441,10 +451,14 @@ func failureOf(err error) aiFailure {
 	case endpoint.ReasonEndpoint:
 		return aiFailure{"endpoint_refused", "endpoint_refused", http.StatusUnprocessableEntity, endpointRefusedText(e.Cause)}
 	case endpoint.ReasonTooLarge:
+		if effort == endpoint.EffortMedium || effort == endpoint.EffortHigh {
+			return aiFailure{"too_small", "too_small", http.StatusUnprocessableEntity,
+				"the model's context is smaller than an answer needs at this reasoning effort; try a lower effort"}
+		}
 		return aiFailure{"too_small", "too_small", http.StatusUnprocessableEntity, "the model's context is smaller than an answer needs"}
 	case endpoint.ReasonRequest:
 		return aiFailure{"request_refused", "request_refused", http.StatusUnprocessableEntity,
-			"the endpoint refused the request; the model may not accept this request or a 16000-token answer"}
+			"the endpoint refused the request; the model may not accept this request or its reply token limit"}
 	case endpoint.ReasonBadReply:
 		return aiFailure{"bad_reply", "bad_reply", http.StatusUnprocessableEntity,
 			"the model answered, but not with one JSON object; another model may follow the reply format"}
@@ -469,9 +483,9 @@ func failureOf(err error) aiFailure {
 // is a reason in the Test answer and a 502 code everywhere else.
 const unknownHostText = "the endpoint's name does not resolve, so check its address"
 
-// probeRefusal is a failed probe as the error a save answers with.
-func probeRefusal(err error) error {
-	f := failureOf(err)
+// probeRefusal is a failed probe at effort as the error a save answers with.
+func probeRefusal(err error, effort endpoint.Effort) error {
+	f := failureOf(err, effort)
 	msg := f.msg
 	if f.status == http.StatusBadGateway {
 		msg += "; nothing was saved"
@@ -522,7 +536,7 @@ func (a *api) settleTest(r *http.Request, s ai.Settings, mode endpoint.Mode, pro
 		return aiTestReply{}, aiSettingsMoved()
 	}
 	if probeErr != nil {
-		return aiTestReply{Reason: failureOf(probeErr).reason}, nil
+		return aiTestReply{Reason: failureOf(probeErr, s.Effort).reason}, nil
 	}
 	if mode != s.Mode {
 		s.Mode = mode
@@ -609,7 +623,7 @@ func (a *api) settleModels(s ai.Settings, list endpoint.ModelList, err error, at
 // the endpoint failing here: only the key, the connection rule and the
 // certificate have an answer of their own, and the rest is a 502.
 func listRefusal(err error) error {
-	f := failureOf(err)
+	f := failureOf(err, "")
 	switch f.code {
 	case "model_refused", "too_small", "request_refused":
 		f = aiFailure{"upstream", "upstream", http.StatusBadGateway, "the endpoint did not answer properly: " + aiErrText(err)}

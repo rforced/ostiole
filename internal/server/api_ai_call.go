@@ -106,7 +106,7 @@ func (a *api) aiCall(ctx context.Context, job aiJob) (endpoint.ChatReply, *askLo
 	callCtx, cancel := a.aiCallContext(ctx, job.kind)
 	defer cancel()
 	reply, err := a.aiClient(s.Endpoint).Chat(callCtx, s.Key, endpoint.ChatRequest{
-		Model: s.Model, System: system, User: user, Schema: job.schema, Mode: s.Mode,
+		Model: s.Model, Effort: s.Effort, System: system, User: user, Schema: job.schema, Mode: s.Mode,
 	})
 	if err != nil {
 		refusal := log.fail(err)

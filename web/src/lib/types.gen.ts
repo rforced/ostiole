@@ -3376,6 +3376,7 @@ export interface AiSettingsReply {
   endpoint?: string
   keySet?: boolean
   mode?: Mode
+  effort?: Effort
   plainHttp?: boolean
   updated?: string
   damaged?: boolean
@@ -3383,6 +3384,8 @@ export interface AiSettingsReply {
 }
 
 export type Mode = 'schema-effort' | 'schema-completion-effort' | 'schema' | 'object' | 'prompt'
+
+export type Effort = 'default' | 'low' | 'medium' | 'high'
 
 export interface AiSettingsRequest {
   enabled: boolean
@@ -3393,6 +3396,7 @@ export interface AiSettingsRequest {
   clearKey?: boolean
   report?: boolean
   sendLogs?: boolean
+  effort?: Effort
 }
 
 export interface AiBasedOnRequest {

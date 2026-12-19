@@ -386,6 +386,9 @@ func TestAISettingsShapeByRole(t *testing.T) {
 	if _, ok := got["mode"]; ok {
 		t.Errorf("a mode before any probe: %s", raw)
 	}
+	if _, ok := got["effort"]; ok {
+		t.Errorf("an effort before any endpoint: %s", raw)
+	}
 
 	set := h.setUp(t)
 	op := signedInAs(t, h.as, "ops", auth.RoleOperator)
@@ -404,7 +407,7 @@ func TestAISettingsShapeByRole(t *testing.T) {
 	_, raw = h.reply(t, http.MethodGet, "/api/v1/ai/settings", nil)
 	got = fields(t, raw)
 	if got["endpoint"] != h.fake.URL() || got["keySet"] != true || got["mode"] != "schema-effort" || got["plainHttp"] != true ||
-		got["updated"] != set.Stamp() || got["updated"] == "" || got["host"] != host || got["ready"] != true {
+		got["updated"] != set.Stamp() || got["updated"] == "" || got["host"] != host || got["ready"] != true || got["effort"] != "low" {
 		t.Errorf("admin reply = %s", raw)
 	}
 	if strings.Contains(string(raw), aiKeyGood) {
@@ -630,6 +633,9 @@ func TestAISaveRefusals(t *testing.T) {
 		{"a model name of the wrong shape", endpointtest.Config{}, with(map[string]any{"model": "not a model"}), 400, "", 0},
 		{"a key and clearKey together", endpointtest.Config{}, with(map[string]any{"clearKey": true}), 400, "", 0},
 		{"a stale form", endpointtest.Config{}, with(map[string]any{"basedOn": "2020-01-01T00:00:00Z"}), 409, "settings_changed", 0},
+		{"an unknown effort", endpointtest.Config{}, with(map[string]any{"effort": "max"}), 400, "", 0},
+		{"an empty effort", endpointtest.Config{}, with(map[string]any{"effort": ""}), 400, "", 0},
+		{"an effort with no endpoint", endpointtest.Config{}, map[string]any{"endpoint": "", "effort": "low"}, 400, "", 0},
 		{"a key the endpoint refuses", endpointtest.Config{Key: aiKeyWrong}, on, 422, "key_refused", 1},
 		{"a model the endpoint does not know", endpointtest.Config{ChatStatus: 404}, on, 422, "model_refused", 1},
 		{"a missing model by its code", endpointtest.Config{ChatStatus: 400, ChatCode: "model_not_found"}, on, 422, "model_refused", 1},
@@ -662,6 +668,91 @@ func TestAISaveRefusals(t *testing.T) {
 		}
 		if after := h.settings.Get(); after != before {
 			t.Fatalf("%s: a refused save changed the settings: %v", tc.name, after)
+		}
+	}
+}
+
+func TestAIEffortRefusalsSayWhy(t *testing.T) {
+	t.Parallel()
+	h := newAIHarness(t)
+	h.saveOff(t)
+	for _, tc := range []struct {
+		body map[string]any
+		want string
+	}{
+		{map[string]any{"effort": "max"}, "reasoning effort must be default, low, medium or high"},
+		{map[string]any{"effort": ""}, "reasoning effort must be default, low, medium or high"},
+		{map[string]any{"endpoint": "", "effort": "high"}, "reasoning effort needs an endpoint"},
+	} {
+		status, raw := h.put(t, tc.body)
+		if msg, _ := fields(t, raw)["error"].(string); status != http.StatusBadRequest || msg != tc.want {
+			t.Errorf("%v = %d %s, want 400 %q", tc.body, status, raw, tc.want)
+		}
+	}
+}
+
+func TestAIEffortIsSavedSentAndKept(t *testing.T) {
+	t.Parallel()
+	h := newAIHarness(t)
+	h.saveOff(t)
+	on := map[string]any{"enabled": true, "model": aiModelA, "key": aiKeyGood}
+	body := maps.Clone(on)
+	body["effort"] = "high"
+	status, raw := h.put(t, body)
+	wantStatus(t, "save at high", status, http.StatusOK, raw)
+	if got := fields(t, raw)["effort"]; got != "high" {
+		t.Errorf("effort in the answer = %v, want high: %s", got, raw)
+	}
+	if s := h.settings.Get(); s.Effort != endpoint.EffortHigh {
+		t.Errorf("saved effort = %q, want high", s.Effort)
+	}
+	reqs := h.fake.Requests()
+	if len(reqs) == 0 || !strings.Contains(string(reqs[len(reqs)-1].Body), `"reasoning_effort":"high"`) {
+		t.Errorf("the probe did not ask for high effort: %v", reqs)
+	}
+
+	h.fake.Reset()
+	h.resetLimits()
+	status, raw = h.put(t, on)
+	wantStatus(t, "save with no effort", status, http.StatusOK, raw)
+	if s := h.settings.Get(); s.Effort != endpoint.EffortHigh || s.Mode == "" {
+		t.Errorf("a save with no effort left %+v, want high and the probed mode", s)
+	}
+	if got := calls(h.fake, aiChatPath); got != 0 {
+		t.Errorf("a save that changed nothing probed %d times", got)
+	}
+
+	body["effort"] = "medium"
+	status, raw = h.put(t, body)
+	wantStatus(t, "save at medium", status, http.StatusOK, raw)
+	if got := calls(h.fake, aiChatPath); got != 1 {
+		t.Errorf("changing the effort probed %d times, want 1", got)
+	}
+}
+
+func TestAITooSmallPointsAtALowerEffort(t *testing.T) {
+	t.Parallel()
+	h := newAIHarness(t)
+	h.saveOff(t)
+	h.fake.Set(func(c *endpointtest.Config) { c.ContextRefusal = true })
+	for _, tc := range []struct {
+		effort string
+		lower  bool
+	}{{"default", false}, {"low", false}, {"medium", true}, {"high", true}} {
+		h.resetLimits()
+		status, raw := h.put(t, map[string]any{"enabled": true, "model": aiModelA, "key": aiKeyGood, "effort": tc.effort})
+		got := fields(t, raw)
+		msg, _ := got["error"].(string)
+		if status != http.StatusUnprocessableEntity || got["code"] != "too_small" {
+			t.Errorf("%s: %d %s, want 422 too_small", tc.effort, status, raw)
+		}
+		if strings.Contains(msg, "try a lower effort") != tc.lower {
+			t.Errorf("%s: %q, lower effort hint want %v", tc.effort, msg, tc.lower)
+		}
+		for _, name := range []string{"low", "medium", "high", "default"} {
+			if strings.Contains(msg, " "+name+" ") || strings.HasSuffix(msg, " "+name) {
+				t.Errorf("%s: %q names an effort", tc.effort, msg)
+			}
 		}
 	}
 }
@@ -1164,19 +1255,19 @@ func TestAIUnknownHostHasItsOwnSentence(t *testing.T) {
 	gone := &endpoint.Error{Reason: endpoint.ReasonUpstream, UnknownHost: true, Cause: &net.DNSError{Err: "no such host", Name: "llm.example.org", IsNotFound: true}}
 	plain := &endpoint.Error{Reason: endpoint.ReasonUpstream, Status: http.StatusBadGateway}
 
-	if f := failureOf(gone); f.reason != "unknown_host" || f.code != "unknown_host" || f.status != http.StatusBadGateway || f.msg != unknownHostText {
+	if f := failureOf(gone, ""); f.reason != "unknown_host" || f.code != "unknown_host" || f.status != http.StatusBadGateway || f.msg != unknownHostText {
 		t.Errorf("failureOf = %+v", f)
 	}
-	if f := failureOf(plain); f.reason != "upstream" || f.msg == unknownHostText {
+	if f := failureOf(plain, ""); f.reason != "upstream" || f.msg == unknownHostText {
 		t.Errorf("an ordinary failure = %+v", f)
 	}
-	for name, err := range map[string]error{"save": probeRefusal(gone), "refresh": listRefusal(gone), "ask": new(askLog).fail(gone)} {
+	for name, err := range map[string]error{"save": probeRefusal(gone, ""), "refresh": listRefusal(gone), "ask": new(askLog).fail(gone)} {
 		ref, ok := errors.AsType[*aiRefusal](err)
 		if !ok || ref.code != "unknown_host" || ref.status != http.StatusBadGateway || !strings.Contains(ref.msg, unknownHostText) {
 			t.Errorf("%s: %#v", name, err)
 		}
 	}
-	if strings.Contains(probeRefusal(gone).Error(), "llm.example.org") {
+	if strings.Contains(probeRefusal(gone, "").Error(), "llm.example.org") {
 		t.Error("the name is in the answer")
 	}
 }
