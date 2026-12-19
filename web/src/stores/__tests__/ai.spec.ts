@@ -608,6 +608,24 @@ describe('AI store', () => {
       expect(failureText('model', true)).toBe(failureText('model'))
       expect(failureText('nonsense')).toBeUndefined()
     })
+
+    it('points a model too small at medium or high effort to a lower one', () => {
+      const lower =
+        "The model's context is smaller than an answer needs at this reasoning effort; try a lower effort."
+      expect(failureText('too_small', false, true)).toBe(lower)
+      expect(failureText('too_small')).toBe("The model's context is smaller than an answer needs.")
+      expect(failureText('request_refused', false, true)).toBe(failureText('request_refused'))
+      expect(settingsText(e(422, 'x', 'too_small'), { saved: true, highEffort: true })).toBe(lower)
+      expect(settingsText(e(422, 'x', 'too_small'), { saved: true })).toBe(
+        "The model's context is smaller than an answer needs.",
+      )
+    })
+
+    it('names no answer size when the endpoint refuses the request', () => {
+      expect(failureText('request_refused')).toBe(
+        'The endpoint refused the request. The model may not accept this request or its reply token limit.',
+      )
+    })
   })
 
   it('takes the settings a restore wrote', async () => {
@@ -824,6 +842,12 @@ describe('AI store asking', () => {
     expect(store.outcome).toEqual({
       status: 'error',
       text: 'The endpoint did not answer in time.',
+    })
+    refused(502, 'the request is larger than this model accepts', 'too_large')
+    await store.ask(cfg)
+    expect(store.outcome).toEqual({
+      status: 'error',
+      text: 'The request is larger than this model accepts. An administrator can check it under System › General.',
     })
     refused(502, 'the endpoint refused the API key', 'auth')
     await store.ask(cfg)

@@ -213,6 +213,7 @@ async function readSettings(page: Page) {
     host: string
     endpoint?: string
     model: string
+    effort?: string
     keySet?: boolean
     mode?: string
     updated?: string
@@ -273,21 +274,36 @@ test('set up from nothing: save the address and the key, load the models, pick o
   expect(seen).toHaveLength(1)
   expect(seen[0]).toMatchObject({ path: '/v1/models', auth: `Bearer ${KEY}` })
 
-  // The picked model goes with the switch, in the one save that probes the endpoint.
+  // The picked model and effort go with the switch, in the one save that probes the endpoint.
   await model.selectOption(MODEL)
+  const effort = card.getByLabel('Reasoning effort', { exact: true })
+  await expect(effort).toHaveValue('low')
+  await effort.selectOption('high')
   expect(seen).toHaveLength(1)
   await expect(switchOf(card)).toBeEnabled()
   await switchOf(card).check()
   // It refuses json_schema three times, then takes json_object.
   await expect
     .poll(() => readSettings(page))
-    .toMatchObject({ enabled: true, model: MODEL, mode: 'object' })
+    .toMatchObject({ enabled: true, model: MODEL, effort: 'high', mode: 'object' })
   expect(seen.filter(isChat).map(formatOf)).toEqual([
     'json_schema',
     'json_schema',
     'json_schema',
     'json_object',
   ])
+  const limits = seen.filter(isChat).map((s) => {
+    const b = JSON.parse(s.body) as Record<string, unknown>
+    return [b.reasoning_effort, b.max_tokens, b.max_completion_tokens]
+  })
+  expect(limits.slice(0, 3)).toEqual([
+    ['high', 48000, undefined],
+    ['high', undefined, 48000],
+    [undefined, undefined, 16000],
+  ])
+  await expect(effort).toBeEnabled()
+  await expect(effort).toHaveValue('high')
+  await expect(card).not.toContainText(/effort is (not )?sent/i)
   expect(seen.filter(isChat).every((s) => s.auth === `Bearer ${KEY}`)).toBe(true)
   await expect(card.getByText('Reply format: JSON object.')).toBeVisible()
   await expect(key).not.toHaveValue(KEY)
@@ -542,7 +558,7 @@ test('an operator can ask, sees only where it goes, and cannot see the settings'
       unknown
     >
     expect(settings).toMatchObject({ ready: true, host: HOST, model: MODEL })
-    for (const hidden of ['endpoint', 'keySet', 'mode', 'plainHttp', 'updated']) {
+    for (const hidden of ['endpoint', 'effort', 'keySet', 'mode', 'plainHttp', 'updated']) {
       expect(settings).not.toHaveProperty(hidden)
     }
 
@@ -566,12 +582,20 @@ test('a backup holds the key, removing it is offline, and the settings come back
   await page.getByRole('button', { name: 'Download backup' }).click()
   const file = await (await download).path()
   const saved = JSON.parse(readFileSync(file, 'utf8')) as {
-    assistant?: { enabled: boolean; endpoint: string; model: string; mode: string; key: string }
+    assistant?: {
+      enabled: boolean
+      endpoint: string
+      model: string
+      effort: string
+      mode: string
+      key: string
+    }
   }
   expect(saved.assistant).toEqual({
     enabled: true,
     endpoint: BASE,
     model: MODEL,
+    effort: 'high',
     mode: 'object',
     key: KEY,
   })
@@ -591,13 +615,16 @@ test('a backup holds the key, removing it is offline, and the settings come back
   await page.getByLabel('Backup file').setInputFiles(file)
   const summary = page.getByRole('note').filter({ hasText: 'What it would change' })
   await expect(summary).toContainText(`on, ${MODEL} at ${HOST}, with a key.`)
+  await expect(summary).not.toContainText(/effort/i)
   const restore = summary.getByRole('button', { name: 'Restore AI assistant settings' })
   await expect(restore).toBeVisible()
   expect(await readSettings(page)).toMatchObject({ keySet: false })
   // The endpoint is still saved, so the file's settings go over it only once confirmed.
   await restore.click()
   await confirmDialog(page, { confirm: 'Restore' })
-  await expect.poll(() => readSettings(page)).toMatchObject({ enabled: true, keySet: true })
+  await expect
+    .poll(() => readSettings(page))
+    .toMatchObject({ enabled: true, keySet: true, effort: 'high' })
   expect(seen.length).toBe(before)
 
   card = await openCard(page)

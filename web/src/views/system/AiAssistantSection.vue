@@ -10,7 +10,7 @@ import SectionCard from '@/components/SectionCard.vue'
 import ToggleRow from '@/components/ToggleRow.vue'
 import { useAsync } from '@/lib/async'
 import { formatWhen } from '@/lib/format'
-import type { Mode } from '@/lib/types.gen'
+import type { Effort, Mode } from '@/lib/types.gen'
 import { SELF_SIGNED, failureText, settingsText, staleSettings, useAiStore } from '@/stores/ai'
 
 const ai = useAiStore()
@@ -20,6 +20,7 @@ const reportOn = ref(false)
 const sendLogsOn = ref(false)
 const endpointInput = ref('')
 const model = ref('')
+const effort = ref<Effort>('low')
 const typingModel = ref(false)
 const keyInput = ref('')
 const replacing = ref(false)
@@ -29,6 +30,7 @@ const tested = ref<{ ok: boolean; text: string; mode?: Mode } | null>(null)
 
 const savedEndpoint = computed(() => ai.settings?.endpoint ?? '')
 const savedModel = computed(() => ai.settings?.model ?? '')
+const savedEffort = computed<Effort>(() => ai.settings?.effort ?? 'low')
 
 // A field the person has changed is theirs; a read of the settings moves the rest.
 watch(
@@ -40,6 +42,7 @@ watch(
     sendLogsOn.value = s.sendLogs === true
     if (!was || endpointInput.value === (was.endpoint ?? '')) endpointInput.value = s.endpoint ?? ''
     if (!was || model.value === was.model) model.value = s.model
+    if (!was || effort.value === (was.effort ?? 'low')) effort.value = s.effort ?? 'low'
   },
   { immediate: true },
 )
@@ -48,6 +51,7 @@ watch(
 function reseed() {
   endpointInput.value = savedEndpoint.value
   model.value = savedModel.value
+  effort.value = savedEffort.value
   typingModel.value = false
   keyInput.value = ''
   replacing.value = false
@@ -75,7 +79,11 @@ const typedEndpoint = computed(() => normalEndpoint(endpointInput.value))
 const endpointDirty = computed(() => typedEndpoint.value !== savedEndpoint.value)
 const keyDirty = computed(() => typedKey.value !== '')
 const modelDirty = computed(() => model.value.trim() !== savedModel.value)
-const dirty = computed(() => endpointDirty.value || keyDirty.value || modelDirty.value)
+const effortDirty = computed(() => effort.value !== savedEffort.value)
+const dirty = computed(
+  () => endpointDirty.value || keyDirty.value || modelDirty.value || effortDirty.value,
+)
+const highEffort = (e: Effort) => e === 'medium' || e === 'high'
 
 // A key saved for the endpoint that is saved goes with the save only while the endpoint stays.
 const keyEditing = computed(() => !keySet.value || replacing.value || endpointDirty.value)
@@ -179,7 +187,7 @@ const saveKeyless = computed(() => !keyDirty.value && (!keySet.value || endpoint
  */
 function told<A extends unknown[], T>(
   fn: (...args: A) => Promise<T>,
-  { saves = false, noKey = () => keyless.value } = {},
+  { saves = false, noKey = () => keyless.value, high = () => highEffort(savedEffort.value) } = {},
 ) {
   return async (...args: A) => {
     failure.value = ''
@@ -187,7 +195,7 @@ function told<A extends unknown[], T>(
       return await fn(...args)
     } catch (e) {
       if (staleSettings(e)) reseed()
-      const text = settingsText(e, { saved: saves, keyless: noKey() })
+      const text = settingsText(e, { saved: saves, keyless: noKey(), highEffort: high() })
       failure.value = text
       throw new Error(text, { cause: e })
     }
@@ -208,12 +216,13 @@ const save = useAsync(
         enabled: ai.settings?.enabled ?? false,
         endpoint: endpointInput.value.trim(),
         model: model.value.trim(),
+        effort: effort.value,
         ...(typedKey.value ? { key: typedKey.value } : {}),
       })
       keyCleared.value = reply.keyCleared === true
       reseed()
     },
-    { saves: true, noKey: () => saveKeyless.value },
+    { saves: true, noKey: () => saveKeyless.value, high: () => highEffort(effort.value) },
   ),
 )
 
@@ -223,12 +232,13 @@ const toggle = useAsync(
       await ai.save({
         enabled: enabled.value,
         model: enabled.value ? pickedModel.value : savedModel.value,
+        ...(enabled.value && effortDirty.value ? { effort: effort.value } : {}),
       })
       keyCleared.value = false
       tested.value = null
       return true
     },
-    { saves: true },
+    { saves: true, high: () => highEffort(effort.value) },
   ),
 )
 
@@ -325,13 +335,15 @@ const test = useAsync(
         }
       : {
           ok: false,
-          text: failureText(r.reason ?? '', keyless.value) ?? 'The endpoint could not be tested.',
+          text:
+            failureText(r.reason ?? '', keyless.value, highEffort(savedEffort.value)) ??
+            'The endpoint could not be tested.',
         }
   }),
 )
 
 // A result is about the settings as they were tested.
-watch([endpointInput, model, keyInput], () => {
+watch([endpointInput, model, effort, keyInput], () => {
   tested.value = null
 })
 
@@ -400,8 +412,12 @@ const switchHint = computed(() => {
   if (endpointDirty.value || keyDirty.value) return 'Save the changes first.'
   if (savedEndpoint.value === '') return 'Save an endpoint first.'
   if (pickedModel.value === '') return 'Pick a model first.'
+  if (modelDirty.value && effortDirty.value)
+    return 'Saves the model and the reasoning effort picked here and sends a short test request to the endpoint.'
   if (modelDirty.value)
     return 'Saves the model picked here and sends a short test request to the endpoint.'
+  if (effortDirty.value)
+    return 'Saves the reasoning effort picked here and sends a short test request to the endpoint.'
   return 'Sends a short test request to the endpoint.'
 })
 const canSetReport = computed(
@@ -633,6 +649,19 @@ const removeEndpointText = computed(() => {
               />
               <p class="text-sm text-ink-muted">{{ loadHint }}</p>
             </div>
+          </FormField>
+
+          <FormField
+            id="ai-effort"
+            label="Reasoning effort"
+            hint="Higher effort is slower and costs more."
+          >
+            <select id="ai-effort" v-model="effort" class="input" :disabled="busy">
+              <option value="default">Endpoint default</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+            </select>
           </FormField>
         </div>
 

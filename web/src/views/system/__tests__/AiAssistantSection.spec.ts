@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError, api } from '@/lib/api'
 import type { AiModelsReply, AiSettingsReply } from '@/lib/types.gen'
-import { SELF_SIGNED } from '@/stores/ai'
+import { SELF_SIGNED, useAiStore } from '@/stores/ai'
 import { useAuthStore } from '@/stores/auth'
 import { useConfirmStore } from '@/stores/confirm'
 import { must, sessionOf } from '@/test/fixtures'
@@ -45,6 +45,7 @@ const saved = (over: Partial<AiSettingsReply> = {}): AiSettingsReply => ({
   host: 'api.example.com',
   endpoint: ENDPOINT,
   model: MODEL,
+  effort: 'low',
   updated: STAMP,
   ...over,
 })
@@ -231,6 +232,7 @@ describe('AiAssistantSection', () => {
         enabled: false,
         endpoint: ENDPOINT,
         model: MODEL,
+        effort: 'low',
         basedOn: '',
         key: 'typed-key',
       })
@@ -402,6 +404,7 @@ describe('AiAssistantSection', () => {
         enabled: false,
         endpoint: OTHER_ENDPOINT,
         model: MODEL,
+        effort: 'low',
         basedOn: STAMP,
       })
       expect(wrapper.get('[role=status]').text()).toBe(
@@ -1049,7 +1052,7 @@ describe('AiAssistantSection', () => {
       ['too_small', "The model's context is smaller than an answer needs."],
       [
         'request_refused',
-        'The endpoint refused the request. The model may not accept this request or a 16000-token answer.',
+        'The endpoint refused the request. The model may not accept this request or its reply token limit.',
       ],
       [
         'endpoint_refused',
@@ -1151,6 +1154,7 @@ describe('AiAssistantSection', () => {
         enabled: true,
         endpoint: ENDPOINT,
         model: OTHER,
+        effort: 'low',
         basedOn: STAMP,
       })
       expect(button(wrapper, 'Save').element.disabled).toBe(true)
@@ -1222,6 +1226,161 @@ describe('AiAssistantSection', () => {
       await flushPromises()
       expect(field(wrapper, 'ai-model').element.tagName).toBe('INPUT')
       expect(wrapper.text()).toContain('Models are not loaded.')
+    })
+  })
+
+  describe('reasoning effort', () => {
+    const effortOf = (wrapper: Wrapper) => wrapper.get<HTMLSelectElement>('#ai-effort')
+
+    it('offers the endpoint default and three levels, low before a first save', async () => {
+      const wrapper = await open()
+      const select = effortOf(wrapper)
+      expect(select.findAll('option').map((o) => [o.element.value, o.text()])).toEqual([
+        ['default', 'Endpoint default'],
+        ['low', 'Low'],
+        ['medium', 'Medium'],
+        ['high', 'High'],
+      ])
+      expect(select.element.value).toBe('low')
+      expect(select.element.disabled).toBe(false)
+      expect(wrapper.get('label[for=ai-effort]').text()).toBe('Reasoning effort')
+      expect(must(select.element.parentElement).textContent).toContain(
+        'Higher effort is slower and costs more.',
+      )
+    })
+
+    it.each(['schema-effort', 'schema-completion-effort', 'schema', 'object', 'prompt'] as const)(
+      'shows the saved effort and stays enabled with the %s format',
+      async (mode) => {
+        const wrapper = await open(saved({ enabled: true, ready: true, mode, effort: 'high' }))
+        expect(effortOf(wrapper).element.value).toBe('high')
+        expect(effortOf(wrapper).element.disabled).toBe(false)
+        expect(wrapper.text()).not.toMatch(/effort is (not )?sent/i)
+        expect(wrapper.text()).not.toMatch(/Reply format: [^.]*effort/)
+      },
+    )
+
+    it('is a change to save, sent with the save, and says it tests while on', async () => {
+      const wrapper = await open(saved({ keySet: true, enabled: true, ready: true }), loaded)
+      await effortOf(wrapper).setValue('high')
+      expect(button(wrapper, 'Save').element.disabled).toBe(false)
+      expect(beside(wrapper, 'Save')).toContain('Sends a short test request to the endpoint.')
+      await effortOf(wrapper).setValue('low')
+      expect(button(wrapper, 'Save').element.disabled).toBe(true)
+      await effortOf(wrapper).setValue('default')
+      vi.mocked(api.ai.saveSettings).mockResolvedValue(
+        saved({ keySet: true, enabled: true, ready: true, effort: 'default', updated: 'T2' }),
+      )
+      await button(wrapper, 'Save').trigger('click')
+      await flushPromises()
+      expect(api.ai.saveSettings).toHaveBeenCalledWith({
+        enabled: true,
+        endpoint: ENDPOINT,
+        model: MODEL,
+        effort: 'default',
+        basedOn: STAMP,
+      })
+      expect(effortOf(wrapper).element.value).toBe('default')
+      expect(button(wrapper, 'Save').element.disabled).toBe(true)
+    })
+
+    it('turns on with the effort picked, and says it saves it', async () => {
+      const wrapper = await open(saved({ keySet: true }), loaded)
+      await effortOf(wrapper).setValue('medium')
+      expect(switchHint(wrapper)).toBe(
+        'Saves the reasoning effort picked here and sends a short test request to the endpoint.',
+      )
+      await field(wrapper, 'ai-model').setValue(OTHER)
+      expect(switchHint(wrapper)).toBe(
+        'Saves the model and the reasoning effort picked here and sends a short test request to the endpoint.',
+      )
+      vi.mocked(api.ai.saveSettings).mockResolvedValue(
+        saved({ enabled: true, ready: true, keySet: true, model: OTHER, effort: 'medium' }),
+      )
+      await switchOf(wrapper).setValue(true)
+      await flushPromises()
+      expect(api.ai.saveSettings).toHaveBeenCalledWith({
+        enabled: true,
+        endpoint: ENDPOINT,
+        model: OTHER,
+        effort: 'medium',
+        basedOn: STAMP,
+      })
+      expect(effortOf(wrapper).element.value).toBe('medium')
+    })
+
+    it.each([
+      [
+        'high',
+        "The model's context is smaller than an answer needs at this reasoning effort; try a lower effort.",
+      ],
+      [
+        'medium',
+        "The model's context is smaller than an answer needs at this reasoning effort; try a lower effort.",
+      ],
+      ['low', "The model's context is smaller than an answer needs."],
+      ['default', "The model's context is smaller than an answer needs."],
+    ] as const)(
+      'points a too small model at %s to a lower effort when it is one',
+      async (effort, text) => {
+        const wrapper = await open(saved({ keySet: true, enabled: true, ready: true }), loaded)
+        await effortOf(wrapper).setValue(effort)
+        await field(wrapper, 'ai-model').setValue(OTHER)
+        vi.mocked(api.ai.saveSettings).mockRejectedValue(
+          new ApiError(422, 'too small', [], 'too_small'),
+        )
+        await button(wrapper, 'Save').trigger('click')
+        await flushPromises()
+        expect(wrapper.get('[role=alert]').text()).toBe(text)
+        expect(effortOf(wrapper).element.value).toBe(effort)
+
+        const tested = await open(saved({ keySet: true, enabled: true, ready: true, effort }))
+        vi.mocked(api.ai.test).mockResolvedValue({ ok: false, reason: 'too_small' })
+        await button(tested, 'Test').trigger('click')
+        await flushPromises()
+        expect(tested.get('[role=status]').text()).toBe(text)
+      },
+    )
+
+    it('clears a test result when it changes', async () => {
+      const wrapper = await open(saved({ keySet: true, enabled: true, ready: true }))
+      vi.mocked(api.ai.test).mockResolvedValue({ ok: true, mode: 'object' })
+      await button(wrapper, 'Test').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('The endpoint answered.')
+      await effortOf(wrapper).setValue('high')
+      expect(wrapper.text()).not.toContain('The endpoint answered.')
+    })
+
+    it('follows a read of the settings while untouched, and keeps a picked one', async () => {
+      const ai = useAiStore()
+      const wrapper = await open(saved())
+      ai.settings = saved({ effort: 'medium', updated: 'T2' })
+      await flushPromises()
+      expect(effortOf(wrapper).element.value).toBe('medium')
+      await effortOf(wrapper).setValue('high')
+      ai.settings = saved({ effort: 'default', updated: 'T3' })
+      await flushPromises()
+      expect(effortOf(wrapper).element.value).toBe('high')
+    })
+
+    it('goes back to the saved effort when the settings changed elsewhere', async () => {
+      const wrapper = await open(saved({ keySet: true, enabled: true, ready: true }))
+      await effortOf(wrapper).setValue('high')
+      vi.mocked(api.ai.saveSettings).mockRejectedValue(
+        new ApiError(409, 'the settings changed', [], 'settings_changed'),
+      )
+      vi.mocked(api.ai.settings).mockResolvedValue(
+        saved({ keySet: true, enabled: true, ready: true, effort: 'medium', updated: 'T3' }),
+      )
+      vi.mocked(api.ai.models).mockResolvedValue(none)
+      await button(wrapper, 'Save').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[role=alert]').text()).toBe(
+        'These settings changed elsewhere. Check them and try again.',
+      )
+      expect(effortOf(wrapper).element.value).toBe('medium')
+      expect(button(wrapper, 'Save').element.disabled).toBe(true)
     })
   })
 
@@ -1459,7 +1618,7 @@ describe('AiAssistantSection', () => {
       ['too_small', "The model's context is smaller than an answer needs."],
       [
         'request_refused',
-        'The endpoint refused the request. The model may not accept this request or a 16000-token answer.',
+        'The endpoint refused the request. The model may not accept this request or its reply token limit.',
       ],
       ['quota', 'The endpoint says the account is out of credit.'],
     ])('says a refused save, %s, as the test would', async (code, text) => {
@@ -1674,6 +1833,7 @@ describe('AiAssistantSection', () => {
       expect(field(wrapper, 'ai-endpoint').element.disabled).toBe(true)
       expect(field(wrapper, 'ai-key').element.disabled).toBe(true)
       expect(field(wrapper, 'ai-model').element.disabled).toBe(true)
+      expect(field(wrapper, 'ai-effort').element.disabled).toBe(true)
     })
   })
 

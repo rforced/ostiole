@@ -97,6 +97,7 @@ const REFUSED: Record<string, string> = {
   endpoint_refused: `This router does not send questions to the endpoint's address. ${ADMIN}`,
   unknown_host: `The endpoint's name does not resolve. ${ADMIN_ADDRESS}`,
   timeout: 'The endpoint did not answer in time.',
+  too_large: `The request is larger than this model accepts. ${ADMIN}`,
   ask_busy: 'A question from this account is still waiting for its answer.',
   ask_busy_router: 'The assistant is busy with other questions. Try again shortly.',
   review_busy: 'A rule review is already running. Try again in a moment.',
@@ -127,7 +128,7 @@ const FAILURE: Record<string, string> = {
   model: 'The endpoint does not know this model, or its address is wrong.',
   too_small: "The model's context is smaller than an answer needs.",
   request_refused:
-    'The endpoint refused the request. The model may not accept this request or a 16000-token answer.',
+    'The endpoint refused the request. The model may not accept this request or its reply token limit.',
   endpoint_refused:
     'This router does not send to that address. The router itself, loopback and link-local addresses are refused, and plain http only works for a private address.',
   certificate: SELF_SIGNED,
@@ -145,8 +146,11 @@ const REASON_OF_CODE: Record<string, string> = { key_refused: 'auth', model_refu
  * A failure by its reason. An endpoint that answers 401 to a call that sent no
  * key wants one; it did not refuse a key.
  */
-export function failureText(reason: string, keyless = false) {
+export function failureText(reason: string, keyless = false, highEffort = false) {
   if (reason === 'auth' && keyless) return 'The endpoint wants a key.'
+  if (reason === 'too_small' && highEffort) {
+    return "The model's context is smaller than an answer needs at this reasoning effort; try a lower effort."
+  }
   return FAILURE[reason]
 }
 
@@ -179,13 +183,17 @@ function answered(message: string) {
 
 /**
  * A failed settings call as a sentence for the card. `saved` is a save, whose
- * 502 left everything as it was; `keyless` says no key went with the call.
+ * 502 left everything as it was; `keyless` says no key went with the call;
+ * `highEffort` says the call ran at medium or high reasoning effort.
  */
-export function settingsText(e: unknown, { saved = false, keyless = false } = {}) {
+export function settingsText(
+  e: unknown,
+  { saved = false, keyless = false, highEffort = false } = {},
+) {
   if (!(e instanceof ApiError)) return sentence(errorMessage(e))
   const text = SETTINGS_REFUSED[e.code]
   if (text) return text
-  const failure = failureText(REASON_OF_CODE[e.code] ?? e.code, keyless)
+  const failure = failureText(REASON_OF_CODE[e.code] ?? e.code, keyless, highEffort)
   if (failure) {
     const said = `${failure}${e.code === 'upstream' ? answered(e.message) : ''}`
     return saved && e.status === 502 ? `${said} Nothing was saved.` : said
