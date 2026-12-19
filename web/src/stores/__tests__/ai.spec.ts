@@ -819,11 +819,11 @@ describe('AI store asking', () => {
       status: 'error',
       text: "The endpoint's name does not resolve. An administrator can check its address under System › General.",
     })
-    refused(502, 'the endpoint did not answer within three minutes', 'timeout')
+    refused(502, 'the endpoint did not answer in time', 'timeout')
     await store.ask(cfg)
     expect(store.outcome).toEqual({
       status: 'error',
-      text: 'The endpoint did not answer within three minutes.',
+      text: 'The endpoint did not answer in time.',
     })
     refused(502, 'the endpoint refused the API key', 'auth')
     await store.ask(cfg)

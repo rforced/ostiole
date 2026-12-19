@@ -173,7 +173,7 @@ describe('AI explain store', () => {
       'The endpoint did not answer.',
     )
     expect(await refuse('rule', new ApiError(502, 'x', [], 'timeout'))).toBe(
-      'The endpoint did not answer within three minutes.',
+      'The endpoint did not answer in time.',
     )
   })
 

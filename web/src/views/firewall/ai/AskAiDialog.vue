@@ -275,7 +275,7 @@ const usage = computed(() => {
           <template v-if="host && !off">Sent to {{ host }}.</template>
         </p>
         <p v-if="asking && elapsed >= WAIT_SHOWN" class="text-sm text-ink-muted">
-          Waiting for {{ host || 'the endpoint' }}, {{ clock }}. A slow model can take up to three
+          Waiting for {{ host || 'the endpoint' }}, {{ clock }}. A slow model can take several
           minutes.
         </p>
         <AppNotice v-if="stopped && !asking" kind="info" role="status">

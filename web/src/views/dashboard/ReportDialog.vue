@@ -32,8 +32,6 @@ const props = defineProps({
 const open = defineModel('open', { type: Boolean, default: false })
 const emit = defineEmits<{ summarised: [report: StatusReport] }>()
 
-/** The most a summary can take: the router gives up on the endpoint after this long. */
-const DEADLINE_SECONDS = 90
 /** A slow model is waited for; the line that says so shows after this many seconds. */
 const WAIT_SHOWN = 10
 
@@ -282,8 +280,8 @@ function stop() {
         </p>
       </div>
       <p v-if="summarising && elapsed >= WAIT_SHOWN" class="text-sm text-ink-muted">
-        Waiting for {{ host || 'the endpoint' }}, {{ clock }}. A slow model can take up to
-        {{ DEADLINE_SECONDS }} seconds.
+        Waiting for {{ host || 'the endpoint' }}, {{ clock }}. A slow model can take several
+        minutes.
       </p>
       <AppNotice v-if="stopped && !summarising" kind="info" role="status">
         Stopped. The endpoint may still finish this request and bill it.

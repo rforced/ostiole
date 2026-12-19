@@ -380,7 +380,9 @@ describe('ExplainPanel', () => {
     expect(wrapper.text()).not.toContain('Waiting for')
 
     await vi.advanceTimersByTimeAsync(12_000)
-    expect(wrapper.text()).toContain('Waiting for api.example.com, 0:12.')
+    expect(wrapper.text()).toContain(
+      'Waiting for api.example.com, 0:12. A slow model can take several minutes.',
+    )
 
     await button(wrapper, 'Stop').trigger('click')
     await flushPromises()

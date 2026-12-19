@@ -443,7 +443,7 @@ describe('ReportDialog', () => {
       expect(w.text()).not.toContain('Waiting for')
       await vi.advanceTimersByTimeAsync(3_000)
       expect(w.text()).toContain(
-        'Waiting for api.example.com, 0:12. A slow model can take up to 90 seconds.',
+        'Waiting for api.example.com, 0:12. A slow model can take several minutes.',
       )
     })
   })

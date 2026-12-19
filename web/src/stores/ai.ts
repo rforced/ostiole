@@ -96,7 +96,7 @@ const REFUSED: Record<string, string> = {
     'The endpoint refused the request. An administrator can test it under System › General.',
   endpoint_refused: `This router does not send questions to the endpoint's address. ${ADMIN}`,
   unknown_host: `The endpoint's name does not resolve. ${ADMIN_ADDRESS}`,
-  timeout: 'The endpoint did not answer within three minutes.',
+  timeout: 'The endpoint did not answer in time.',
   ask_busy: 'A question from this account is still waiting for its answer.',
   ask_busy_router: 'The assistant is busy with other questions. Try again shortly.',
   review_busy: 'A rule review is already running. Try again in a moment.',

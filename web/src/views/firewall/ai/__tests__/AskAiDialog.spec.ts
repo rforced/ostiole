@@ -333,7 +333,7 @@ describe('AskAiDialog waiting', () => {
     expect(wrapper.text()).not.toContain('Waiting for')
     await settle(1000)
     expect(wrapper.text()).toContain(
-      'Waiting for api.example.com, 0:10. A slow model can take up to three minutes.',
+      'Waiting for api.example.com, 0:10. A slow model can take several minutes.',
     )
     await settle(32000)
     expect(wrapper.text()).toContain('Waiting for api.example.com, 0:42.')
@@ -420,17 +420,15 @@ describe('AskAiDialog waiting', () => {
     expect(wrapper.get('[role=alert]').text()).toBe(text)
   })
 
-  it('says the three minutes when the endpoint does not answer', async () => {
+  it('says it ran out of time when the endpoint does not answer', async () => {
     vi.mocked(api.ai.ask).mockRejectedValue(
-      new ApiError(502, 'the endpoint did not answer within three minutes', [], 'timeout'),
+      new ApiError(502, 'the endpoint did not answer in time', [], 'timeout'),
     )
     const { wrapper } = mountDialog()
     await type(wrapper)
     await button(wrapper, 'Ask').trigger('click')
     await settle()
-    expect(wrapper.get('[role=alert]').text()).toBe(
-      'The endpoint did not answer within three minutes.',
-    )
+    expect(wrapper.get('[role=alert]').text()).toBe('The endpoint did not answer in time.')
   })
 })
 
