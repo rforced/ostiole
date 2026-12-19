@@ -187,3 +187,37 @@ func TestAISettingsNeverPrintTheirKey(t *testing.T) {
 		}
 	}
 }
+
+// The effort goes into the archive once saved and comes back on restore.
+func TestStoreArchiveCarriesTheEffort(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s := NewStore(dir)
+	if err := s.Set(ready()); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Archive(); got == nil || got.Effort != "" {
+		t.Errorf("an unsaved effort: %+v", got)
+	}
+	v := ready()
+	v.Effort = endpoint.EffortDefault
+	if err := s.Set(v); err != nil {
+		t.Fatal(err)
+	}
+	a := s.Archive()
+	if a == nil || a.Effort != endpoint.EffortDefault {
+		t.Fatalf("archive %+v", a)
+	}
+	if err := s.Set(ready()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restore(a); err != nil {
+		t.Fatal(err)
+	}
+	if got := NewStore(dir).Get(); got.Effort != endpoint.EffortDefault {
+		t.Errorf("restored %+v", got)
+	}
+	if err := s.Restore(&backup.AISettings{Endpoint: testEndpoint, Effort: "max"}); err == nil {
+		t.Error("an unknown effort was restored")
+	}
+}

@@ -78,7 +78,7 @@ type Archive struct {
 }
 
 // AISettings is the AI assistant's section of an archive: the switches, the
-// endpoint, the model, the request mode and the key, as the settings file
+// endpoint, the model, the effort, the request mode and the key, as the settings file
 // holds them. It is defined here so this package does not import the
 // assistant's.
 type AISettings struct {
@@ -86,11 +86,13 @@ type AISettings struct {
 	// Report is the switch for sending status report data to the endpoint.
 	Report bool `json:"report,omitempty"`
 	// SendLogs is the switch for sending firewall log lines to the endpoint.
-	SendLogs bool          `json:"sendLogs,omitempty"`
-	Endpoint string        `json:"endpoint"`
-	Model    string        `json:"model,omitempty"`
-	Mode     endpoint.Mode `json:"mode,omitempty"`
-	Key      string        `json:"key,omitempty"`
+	SendLogs bool   `json:"sendLogs,omitempty"`
+	Endpoint string `json:"endpoint"`
+	Model    string `json:"model,omitempty"`
+	// Effort is carried so a restore brings it back; nothing prints it.
+	Effort endpoint.Effort `json:"effort,omitempty"`
+	Mode   endpoint.Mode   `json:"mode,omitempty"`
+	Key    string          `json:"key,omitempty"`
 }
 
 // String hides the key and the path of the endpoint, so a log line or an
@@ -132,7 +134,8 @@ func (s *AISettings) OrNil() *AISettings {
 }
 
 // valid says the section is one a restore may write: the endpoint is a
-// normal form, the key, the model and the mode have the right shape, and the
+// normal form, the key, the model, the effort and the mode have the right
+// shape, the mode is one the probe can reach with that effort, and the
 // feature is not on without a model and a mode.
 func (s *AISettings) valid() bool {
 	if n, err := endpoint.Parse(s.Endpoint); err != nil || n != s.Endpoint {
@@ -140,7 +143,9 @@ func (s *AISettings) valid() bool {
 	}
 	return (s.Key == "" || CheckAIKey(s.Key) == nil) &&
 		(s.Model == "" || CheckAIModel(s.Model) == nil) &&
+		(s.Effort == "" || s.Effort.Valid()) &&
 		(s.Mode == "" || s.Mode.Valid()) &&
+		(s.Mode != endpoint.ModeSchemaCompletionEffort || s.Effort != endpoint.EffortDefault) &&
 		(!s.Enabled || s.Model != "" && s.Mode != "")
 }
 

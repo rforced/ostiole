@@ -455,6 +455,8 @@ func TestParseKeepsAGoodAISection(t *testing.T) {
 		"a model with @":   {`{` + ep + `,"model":"example@2026"}`, &AISettings{Endpoint: aiEndpoint, Model: "example@2026"}},
 		"a vendor prefix":  {`{` + ep + `,"model":"google/gemma-example"}`, &AISettings{Endpoint: aiEndpoint, Model: "google/gemma-example"}},
 		"unknown field":    {`{` + ep + `,"key":"k","later":1}`, &AISettings{Endpoint: aiEndpoint, Key: "k"}},
+		"an effort":        {`{` + ep + `,"effort":"high","mode":"schema-completion-effort"}`, &AISettings{Endpoint: aiEndpoint, Effort: endpoint.EffortHigh, Mode: endpoint.ModeSchemaCompletionEffort}},
+		"endpoint default": {`{` + ep + `,"effort":"default","mode":"schema-effort"}`, &AISettings{Endpoint: aiEndpoint, Effort: endpoint.EffortDefault, Mode: endpoint.ModeSchemaEffort}},
 		"null":             {`null`, nil},
 	} {
 		got, err := Parse(withAI(t, raw, tc.section))
@@ -502,6 +504,10 @@ func TestParseDropsABadAISection(t *testing.T) {
 		"model too long":                  `{` + ep + `,"model":"` + strings.Repeat("a", 201) + `"}`,
 		"an unknown mode":                 `{` + ep + `,"mode":"fast"}`,
 		"a mode in capitals":              `{` + ep + `,"mode":"Schema"}`,
+		"an unknown effort":               `{` + ep + `,"effort":"max"}`,
+		"an empty effort string":          `{` + ep + `,"effort":"none"}`,
+		"an effort in capitals":           `{` + ep + `,"effort":"High"}`,
+		"default on the completion rung":  `{` + ep + `,"effort":"default","mode":"schema-completion-effort"}`,
 		"on without a model":              `{"enabled":true,` + ep + `,"mode":"schema"}`,
 		"on without a mode":               `{"enabled":true,` + ep + `,"model":"m"}`,
 		"on with only a key":              `{"enabled":true,` + ep + `,"key":"k"}`,
@@ -986,5 +992,31 @@ func TestBlankedRoundTripAndFiltering(t *testing.T) {
 	}
 	if gotObj.Blanked != nil || gotObj.Summary().Blanked != nil {
 		t.Errorf("object blanked = %#v, want nil", gotObj.Blanked)
+	}
+}
+
+// The effort travels with the section so a restore brings it back, and no
+// summary or string names it.
+func TestAISectionCarriesTheEffortSilently(t *testing.T) {
+	t.Parallel()
+	ai := &AISettings{Enabled: true, Endpoint: aiEndpoint, Model: aiModel, Effort: endpoint.EffortMedium, Mode: endpoint.ModeSchema, Key: "key-one"}
+	a, err := Create(cfg(), Options{AI: ai})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := a.Marshal()
+	back, err := Parse(raw)
+	if err != nil || back.AI == nil || *back.AI != *ai || back.AIInvalid {
+		t.Fatalf("AI = %+v, invalid %v, err %v", back.AI, back.AIInvalid, err)
+	}
+	sum, _ := json.Marshal(back.Summary())
+	for _, got := range []string{string(sum), back.AI.String(), fmt.Sprintf("%#v", back.AI)} {
+		if strings.Contains(got, "medium") || strings.Contains(strings.ToLower(got), "effort") {
+			t.Errorf("the effort is in %s", got)
+		}
+	}
+	plain, _ := Create(cfg(), Options{AI: &AISettings{Endpoint: aiEndpoint}})
+	if out, _ := plain.Marshal(); bytes.Contains(out, []byte("effort")) {
+		t.Errorf("an unset effort is in the archive: %s", out)
 	}
 }
