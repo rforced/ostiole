@@ -162,14 +162,30 @@ func (a *api) planExplain(ctx context.Context, who string, kind explain.Kind, re
 	var rows []nft.SystemRule
 	var rep rulecheck.Report
 	var saved *model.Config
+	var risks []rulecheck.Risk
 	var logEntry fwlog.Entry
 	switch kind {
 	case explain.KindDraft:
 		var err error
-		if err = cfg.Validate(); err != nil {
-			return nil, err
-		}
-		if saved, err = a.savedOrEmpty(); err != nil {
+		saved, risks, err = func() (*model.Config, []rulecheck.Risk, error) {
+			release, err := a.limits.holdRisks(who)
+			if err != nil {
+				return nil, nil, err
+			}
+			defer release()
+			if err := a.limits.take("risks", who); err != nil {
+				return nil, nil, err
+			}
+			if err := cfg.Validate(); err != nil {
+				return nil, nil, err
+			}
+			s, err := a.savedOrEmpty()
+			if err != nil {
+				return nil, nil, err
+			}
+			return s, rulecheck.DraftRisks(s, cfg), nil
+		}()
+		if err != nil {
 			return nil, err
 		}
 	case explain.KindRule:
@@ -254,7 +270,7 @@ func (a *api) planExplain(ctx context.Context, who string, kind explain.Kind, re
 		sub = explain.System(rows, len(promptCtx) > propose.MaxContext)
 	case explain.KindDraft:
 		var err error
-		switch sub, err = explain.Draft(saved, cfg, len(promptCtx) > propose.MaxContext); {
+		switch sub, err = explain.DraftWithRisks(saved, cfg, risks, len(promptCtx) > propose.MaxContext); {
 		case errors.Is(err, explain.ErrNothingToExplain):
 			return nil, &aiRefusal{status: http.StatusBadRequest, code: "nothing_to_explain",
 				msg: "Nothing here can be sent. The draft changes only values that never leave the router, such as a password or a key."}

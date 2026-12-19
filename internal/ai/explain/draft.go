@@ -74,11 +74,10 @@ type draftSubject struct {
 	LeftOut  map[string]int `json:"left out,omitempty"`
 }
 
-// draftRisks is the risks of the draft that part 3 holds. DraftRisks compares
-// redacted copies, so a secret in either configuration changes none.
-func draftRisks(saved, draft *model.Config) []risk {
+// convertRisks copies rulecheck risks into part 3's wire shape.
+func convertRisks(in []rulecheck.Risk) []risk {
 	var out []risk
-	for _, r := range rulecheck.DraftRisks(saved, draft) {
+	for _, r := range in {
 		out = append(out, risk{Kind: r.Kind, ID: r.ID, Zone: r.Zone, Codes: r.Codes, Text: r.Text})
 	}
 	return out
@@ -102,7 +101,19 @@ func Draft(saved, draft *model.Config, overCap bool) (Subject, error) {
 	if saved == nil {
 		saved = &model.Config{}
 	}
-	return buildDraft(saved, draft, draftRisks(saved, draft), overCap)
+	return DraftWithRisks(saved, draft, rulecheck.DraftRisks(saved, draft), overCap)
+}
+
+// DraftWithRisks builds the draft subject from risks rulecheck.DraftRisks found for this same saved and
+// draft pair.
+func DraftWithRisks(saved, draft *model.Config, risks []rulecheck.Risk, overCap bool) (Subject, error) {
+	if draft == nil {
+		return Subject{}, ErrNothingToExplain
+	}
+	if saved == nil {
+		saved = &model.Config{}
+	}
+	return buildDraft(saved, draft, convertRisks(risks), overCap)
 }
 
 func buildDraft(saved, draft *model.Config, risks []risk, overCap bool) (Subject, error) {

@@ -11,6 +11,7 @@ import (
 
 	"ostiole/internal/ai/propose"
 	"ostiole/internal/model"
+	"ostiole/internal/rulecheck"
 )
 
 // cloneConfig is a deep copy of cfg, through its JSON.
@@ -569,6 +570,30 @@ func TestDraftOfNoDraftIsNothingToExplain(t *testing.T) {
 	}
 	if _, err := Draft(nil, nil, false); !errors.Is(err, ErrNothingToExplain) {
 		t.Errorf("err = %v", err)
+	}
+	if _, err := DraftWithRisks(saved, nil, nil, false); !errors.Is(err, ErrNothingToExplain) {
+		t.Errorf("DraftWithRisks nil draft = %v", err)
+	}
+}
+
+func TestDraftWithRisksMatchesDraft(t *testing.T) {
+	saved, draft := draftOf(t, func(c *model.Config) {
+		c.Rules = append(c.Rules, model.Rule{ID: "wan-web", Enabled: true, Zone: "wan", Action: model.ActionAccept, Protocol: model.ProtocolTCP,
+			Destination: model.Endpoint{Ports: []string{"8080"}}})
+	})
+	risks := rulecheck.DraftRisks(saved, draft)
+	for _, overCap := range []bool{false, true} {
+		want, err := Draft(saved, draft, overCap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := DraftWithRisks(saved, draft, risks, overCap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("overCap=%v: DraftWithRisks = %+v, want %+v", overCap, got, want)
+		}
 	}
 }
 

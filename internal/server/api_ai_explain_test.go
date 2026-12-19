@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1483,6 +1484,172 @@ func TestAIExplainRuleTakesTheRisksBucket(t *testing.T) {
 	}
 	if wait, err := strconv.Atoi(resp.Header.Get("Retry-After")); err != nil || wait < 1 || wait > 60 {
 		t.Errorf("viewer Retry-After = %q, want 1..60", resp.Header.Get("Retry-After"))
+	}
+}
+
+func TestAIExplainDraftRespectsRisksHold(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	saved := cloneCfg(t, h.cfg)
+	h.save(t, saved)
+	h.cfg.Rules[len(h.cfg.Rules)-1].Description = "Changed"
+	h.say(explanation(t, "Done.", nil))
+
+	draftBody := h.explainBody("draft", "", "")
+	release, err := h.api.limits.holdRisks("user:admin")
+	if err != nil {
+		t.Fatalf("holdRisks: %v", err)
+	}
+	for _, path := range []string{"/api/v1/ai/explain/preview", "/api/v1/ai/explain"} {
+		resp, raw := do(t, h.srv, http.MethodPost, path, draftBody)
+		if got := fields(t, raw); resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" || got["code"] != "risks_busy" {
+			t.Errorf("%s while risks held = %d Retry-After=%q body=%s, want 429 risks_busy", path, resp.StatusCode, resp.Header.Get("Retry-After"), raw)
+		}
+	}
+	if n := len(h.fake.Requests()); n != 0 || len(h.auditExplains(t)) != 0 {
+		t.Errorf("held draft explain: %d calls, %d audit entries", n, len(h.auditExplains(t)))
+	}
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("alias", "office_hosts", "")); resp.StatusCode != http.StatusOK {
+		t.Errorf("alias preview while risks held = %d %s, want 200", resp.StatusCode, raw)
+	}
+	op := signedInAs(t, h.as, "ops", auth.RoleOperator)
+	if resp, raw := doAs(t, h.srv, op, http.MethodPost, "/api/v1/ai/explain/preview", draftBody); resp.StatusCode != http.StatusOK {
+		t.Errorf("other caller draft preview while risks held = %d %s, want 200", resp.StatusCode, raw)
+	}
+	release()
+
+	// The lock is free again after release and after each completed draft preview.
+	for range 2 {
+		if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain/preview", draftBody); resp.StatusCode != http.StatusOK {
+			t.Errorf("draft preview after release = %d %s, want 200", resp.StatusCode, raw)
+		}
+	}
+
+	// The risks lock is released before the model call starts.
+	releaseChat := holdAt(t, h.fake)
+	type result struct {
+		status int
+		raw    []byte
+	}
+	first := make(chan result, 1)
+	go func() {
+		status, raw := h.explain(t, "draft", "", "")
+		first <- result{status, raw}
+	}()
+	endpointtest.Await(t, h.fake.Held(), 1)
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain/preview", draftBody); resp.StatusCode != http.StatusOK {
+		t.Errorf("draft preview during model call = %d %s, want 200", resp.StatusCode, raw)
+	}
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/config/risks", configRequest{Config: (*draftConfig)(h.cfg)}); resp.StatusCode != http.StatusOK {
+		t.Errorf("config risks during draft model call = %d %s, want 200", resp.StatusCode, raw)
+	}
+	releaseChat()
+	r := <-first
+	wantStatus(t, "draft explain", r.status, http.StatusOK, r.raw)
+
+	// An error inside planExplain (nothing_to_explain) still releases the risks lock.
+	h.save(t, h.cfg)
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain/preview", draftBody); resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("unchanged draft preview = %d %s, want 400", resp.StatusCode, raw)
+	}
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/config/risks", configRequest{Config: (*draftConfig)(h.cfg)}); resp.StatusCode != http.StatusOK {
+		t.Errorf("config risks after nothing_to_explain = %d %s, want 200", resp.StatusCode, raw)
+	}
+}
+
+func TestAIExplainDraftReleasesRisksHoldBeforeReadingDevices(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	saved := cloneCfg(t, h.cfg)
+	h.save(t, saved)
+	h.cfg.Rules[len(h.cfg.Rules)-1].Description = "Changed"
+
+	inDevices := make(chan struct{})
+	releaseDevices := make(chan struct{})
+	var enterOnce, releaseOnce sync.Once
+	unlock := func() { releaseOnce.Do(func() { close(releaseDevices) }) }
+	t.Cleanup(unlock)
+	h.api.services.Links = func() ([]network.Link, error) {
+		enterOnce.Do(func() {
+			close(inDevices)
+			<-releaseDevices
+		})
+		return nil, nil
+	}
+
+	draftBody := h.explainBody("draft", "", "")
+	type result struct {
+		status int
+		raw    []byte
+	}
+	done := make(chan result, 1)
+	go func() {
+		// do may end this goroutine through t.Fatal; the deferred send keeps the wait below from hanging.
+		var r result
+		defer func() { done <- r }()
+		resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain/preview", draftBody)
+		r = result{resp.StatusCode, raw}
+	}()
+	select {
+	case <-inDevices:
+	case <-time.After(5 * time.Second):
+		t.Fatal("draft preview did not reach aiDevices")
+	}
+
+	// While the draft preview is reading devices (after validation, saved read and DraftRisks),
+	// the risks lock is already free for the same caller.
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/config/risks", configRequest{Config: (*draftConfig)(h.cfg)}); resp.StatusCode != http.StatusOK {
+		t.Errorf("config risks while draft preview reads devices = %d %s, want 200", resp.StatusCode, raw)
+	}
+	unlock()
+	r := <-done
+	wantStatus(t, "draft preview", r.status, http.StatusOK, r.raw)
+}
+
+func TestAIExplainDraftTakesTheRisksBucket(t *testing.T) {
+	t.Parallel()
+	h := newExplainHarness(t)
+	saved := cloneCfg(t, h.cfg)
+	h.save(t, saved)
+	h.cfg.Rules[len(h.cfg.Rules)-1].Description = "Changed"
+	h.say(explanation(t, "Done.", nil))
+
+	risksBody := configRequest{Config: (*draftConfig)(h.cfg)}
+	draftBody := h.explainBody("draft", "", "")
+
+	// One draft preview, one draft explain, and 58 /config/risks calls fill the 60/min risks bucket.
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain/preview", draftBody); resp.StatusCode != http.StatusOK {
+		t.Fatalf("first draft preview = %d %s, want 200", resp.StatusCode, raw)
+	}
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain", draftBody); resp.StatusCode != http.StatusOK {
+		t.Fatalf("first draft explain = %d %s, want 200", resp.StatusCode, raw)
+	}
+	for i := range 58 {
+		if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/config/risks", risksBody); resp.StatusCode != http.StatusOK {
+			t.Fatalf("risks %d: %d %s", i+1, resp.StatusCode, raw)
+		}
+	}
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/config/risks", risksBody); resp.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("risks 59 after draft preview and explain = %d %s, want 429", resp.StatusCode, raw)
+	}
+	for _, path := range []string{"/api/v1/ai/explain/preview", "/api/v1/ai/explain"} {
+		resp, raw := do(t, h.srv, http.MethodPost, path, draftBody)
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Errorf("%s with risks bucket exhausted = %d %s, want 429", path, resp.StatusCode, raw)
+		}
+		if wait, err := strconv.Atoi(resp.Header.Get("Retry-After")); err != nil || wait < 1 || wait > 60 {
+			t.Errorf("%s Retry-After = %q, want 1..60", path, resp.Header.Get("Retry-After"))
+		}
+	}
+	if n := calls(h.fake, aiChatPath); n != 1 || len(h.auditExplains(t)) != 1 {
+		t.Errorf("rate-limited draft explain: %d calls, %d audit entries, want 1 and 1", n, len(h.auditExplains(t)))
+	}
+	if resp, raw := do(t, h.srv, http.MethodPost, "/api/v1/ai/explain/preview", h.explainBody("alias", "office_hosts", "")); resp.StatusCode != http.StatusOK {
+		t.Errorf("alias preview with risks bucket exhausted = %d %s, want 200", resp.StatusCode, raw)
+	}
+	op := signedInAs(t, h.as, "ops", auth.RoleOperator)
+	if resp, raw := doAs(t, h.srv, op, http.MethodPost, "/api/v1/ai/explain/preview", draftBody); resp.StatusCode != http.StatusOK {
+		t.Errorf("other caller draft preview with admin bucket exhausted = %d %s, want 200", resp.StatusCode, raw)
 	}
 }
 
