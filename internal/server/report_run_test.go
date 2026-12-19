@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/auth"
 	"ostiole/internal/cron"
 	"ostiole/internal/model"
@@ -17,6 +18,21 @@ import (
 	"ostiole/internal/timezone"
 	"ostiole/internal/waflog"
 )
+
+// A run's bound leaves room for the sources and then the summary's own
+// deadline at every effort and mode.
+func TestReportRunBoundFitsTheSummary(t *testing.T) {
+	t.Parallel()
+	var d AIDeps
+	for _, effort := range []endpoint.Effort{"", endpoint.EffortDefault, endpoint.EffortLow, endpoint.EffortMedium, endpoint.EffortHigh} {
+		for _, mode := range []endpoint.Mode{"", endpoint.ModeSchemaEffort, endpoint.ModeSchemaCompletionEffort, endpoint.ModeSchema, endpoint.ModeObject, endpoint.ModePrompt} {
+			deadline, ok := d.deadlineFor("report", effort, mode)
+			if !ok || reportSourcesTimeout+deadline >= reportRunTimeout {
+				t.Errorf("effort %q mode %q: sources %v + summary %v do not fit in %v", effort, mode, reportSourcesTimeout, deadline, reportRunTimeout)
+			}
+		}
+	}
+}
 
 // The holder answers before a server is attached, and a server may attach
 // while a run is going, which the race detector watches.

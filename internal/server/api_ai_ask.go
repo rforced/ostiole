@@ -210,13 +210,11 @@ func (a *api) aiAsk(w http.ResponseWriter, r *http.Request) error {
 type askLog struct {
 	kind, user, host, model string
 	start                   time.Time
-	// deadline is how long the call had, which a timeout names.
-	deadline  time.Duration
-	in, out   int64
-	outcome   string
-	reason    string
-	status    int
-	requestID string
+	in, out                 int64
+	outcome                 string
+	reason                  string
+	status                  int
+	requestID               string
 }
 
 func (l *askLog) fail(err error) error {
@@ -236,7 +234,7 @@ func (l *askLog) fail(err error) error {
 	case endpoint.ReasonQuota:
 		return refuse("quota", "the endpoint says the account is out of credit")
 	case endpoint.ReasonTimeout:
-		return refuse("timeout", "the endpoint did not answer within "+deadlineText(l.deadline))
+		return refuse("timeout", "the endpoint did not answer in time")
 	case endpoint.ReasonModel:
 		return refuse("model_unavailable", "the endpoint does not know this model")
 	case endpoint.ReasonTooLarge:

@@ -22,14 +22,17 @@ import (
 	"ostiole/internal/fetch"
 )
 
-// The deadlines of the calls to the endpoint. Each covers the body read, and
-// the probe's covers all its rungs together.
-const (
-	aiAskTimeout    = 180 * time.Second
-	aiReportTimeout = 90 * time.Second
-	aiProbeTimeout  = 120 * time.Second
-	aiListTimeout   = 30 * time.Second
+// The deadlines of the calls to the endpoint by reasoning effort. Each covers
+// the body read, and the probe's covers all its rungs together.
+type aiDeadlines struct{ ask, report, probe time.Duration }
+
+var (
+	aiDeadlinesLow     = aiDeadlines{180 * time.Second, 90 * time.Second, 120 * time.Second}
+	aiDeadlinesDefault = aiDeadlines{300 * time.Second, 180 * time.Second, 180 * time.Second}
+	aiDeadlinesHigh    = aiDeadlines{480 * time.Second, 240 * time.Second, 240 * time.Second}
 )
+
+const aiListTimeout = 30 * time.Second
 
 // The kinds of the explain calls. They are the kind of an aiJob, the name of
 // the call in the daemon log, and each has the ask deadline.
@@ -57,28 +60,34 @@ type AIDeps struct {
 	askTimeout, reportTimeout, probeTimeout, listTimeout, retryWait time.Duration
 }
 
-// deadline is how long a call of kind may take. A kind that is not named has
-// none, and timeout gives it no time at all, so a new kind fails a test
-// instead of running under another one's limit.
-func (d AIDeps) deadline(kind string) (time.Duration, bool) {
+// deadlineFor is how long a call of kind may take at effort in mode. A kind
+// that is not named has none, so a new kind fails a test instead of running
+// under another one's limit.
+func (d AIDeps) deadlineFor(kind string, effort endpoint.Effort, mode endpoint.Mode) (time.Duration, bool) {
+	tier := effort.Effective()
+	// A mode that sends no effort leaves the model at the endpoint's default,
+	// which hosted reasoning models run at medium.
+	if kind != "probe" && !mode.SendsEffort() {
+		tier = endpoint.EffortDefault
+	}
+	t := aiDeadlinesDefault
+	switch tier {
+	case endpoint.EffortLow:
+		t = aiDeadlinesLow
+	case endpoint.EffortHigh:
+		t = aiDeadlinesHigh
+	}
 	switch kind {
-	case "ask":
-		return durationOr(d.askTimeout, aiAskTimeout), true
-	case aiKindExplainDraft, aiKindExplainItem, aiKindExplainReview, aiKindExplainLog:
-		return durationOr(d.askTimeout, aiAskTimeout), true
+	case "ask", aiKindExplainDraft, aiKindExplainItem, aiKindExplainReview, aiKindExplainLog:
+		return durationOr(d.askTimeout, t.ask), true
 	case "report":
-		return durationOr(d.reportTimeout, aiReportTimeout), true
+		return durationOr(d.reportTimeout, t.report), true
 	case "probe":
-		return durationOr(d.probeTimeout, aiProbeTimeout), true
+		return durationOr(d.probeTimeout, t.probe), true
 	case "list":
 		return durationOr(d.listTimeout, aiListTimeout), true
 	}
 	return 0, false
-}
-
-func (d AIDeps) timeout(kind string) time.Duration {
-	t, _ := d.deadline(kind)
-	return t
 }
 
 func durationOr(d, def time.Duration) time.Duration {
@@ -127,16 +136,16 @@ func (a *api) aiClient(base string) *endpoint.Client {
 	})
 }
 
-// aiContext bounds a call to the endpoint by kind and ends it when the
-// request does or the daemon shuts down.
-func (a *api) aiContext(r *http.Request, kind string) (context.Context, context.CancelFunc) {
-	return a.aiCallContext(r.Context(), kind)
+// aiContext bounds a call to the endpoint by d and ends it when the request
+// does or the daemon shuts down.
+func (a *api) aiContext(r *http.Request, d time.Duration) (context.Context, context.CancelFunc) {
+	return a.aiCallContext(r.Context(), d)
 }
 
 // aiCallContext is aiContext for a caller with no request, such as the
 // daily report.
-func (a *api) aiCallContext(parent context.Context, kind string) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithTimeout(parent, a.assistant.timeout(kind))
+func (a *api) aiCallContext(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(parent, d)
 	go func() {
 		select {
 		case <-a.stopping:
@@ -416,7 +425,8 @@ func (a *api) probeAISave(r *http.Request, next ai.Settings) (endpoint.Mode, err
 // until one is accepted. It sends the proposal schema and two fixed lines,
 // nothing from the configuration.
 func (a *api) probeAI(r *http.Request, s ai.Settings) (endpoint.Mode, error) {
-	ctx, cancel := a.aiContext(r, "probe")
+	d, _ := a.assistant.deadlineFor("probe", s.Effort, endpoint.ModeSchemaEffort)
+	ctx, cancel := a.aiContext(r, d)
 	defer cancel()
 	return a.aiClient(s.Endpoint).Probe(ctx, s.Key, endpoint.ChatRequest{
 		Model:  s.Model,
@@ -588,7 +598,8 @@ func (a *api) refreshAIModels(w http.ResponseWriter, r *http.Request) error {
 	if err := a.limits.take("refresh", a.limiterKey(r)); err != nil {
 		return err
 	}
-	ctx, cancel := a.aiContext(r, "list")
+	d, _ := a.assistant.deadlineFor("list", "", "")
+	ctx, cancel := a.aiContext(r, d)
 	defer cancel()
 	list, err := a.aiClient(s.Endpoint).Models(ctx, s.Key)
 	got, err := a.settleModels(s, list, err, time.Now())

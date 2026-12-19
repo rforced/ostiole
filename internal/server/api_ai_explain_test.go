@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"ostiole/internal/ai/endpoint"
 	"ostiole/internal/ai/endpoint/endpointtest"
 	"ostiole/internal/ai/explain"
 	"ostiole/internal/ai/propose"
@@ -745,7 +746,7 @@ func TestAIExplainEndsAtTheDeadlineOfItsKind(t *testing.T) {
 	h.cfg.Rules = append(h.cfg.Rules, model.Rule{ID: explainRuleID, Enabled: true, Zone: "lan", Action: model.ActionAccept, Protocol: model.ProtocolTCP})
 	holdAt(t, h.fake)
 	status, raw := h.explain(t, "rule", explainRuleID, "")
-	if got := fields(t, raw); status != http.StatusBadGateway || got["code"] != "timeout" || !strings.Contains(string(raw), "within 1 second") {
+	if got := fields(t, raw); status != http.StatusBadGateway || got["code"] != "timeout" || !strings.Contains(string(raw), `"the endpoint did not answer in time"`) {
 		t.Errorf("explain = %d %s, want 502 timeout", status, raw)
 	}
 	endpointtest.Await(t, h.fake.Ended(), 1)
@@ -765,7 +766,7 @@ func TestEveryExplainKindHasACallKindWithADeadline(t *testing.T) {
 		if got != want[kind] {
 			t.Errorf("%s: call kind %q, want %q", kind, got, want[kind])
 		}
-		if dl, ok := d.deadline(got); !ok || dl != 180*time.Second {
+		if dl, ok := d.deadlineFor(got, endpoint.EffortLow, endpoint.ModeSchemaEffort); !ok || dl != 180*time.Second {
 			t.Errorf("%s: %q has deadline %v %v", kind, got, dl, ok)
 		}
 	}

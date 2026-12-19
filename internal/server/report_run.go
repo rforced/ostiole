@@ -17,10 +17,11 @@ import (
 	"ostiole/internal/report"
 )
 
+// reportRunTimeout bounds one run of the daily report as a whole: the sources,
+// the summary at its longest deadline and the queueing.
+var reportRunTimeout = reportSourcesTimeout + aiDeadlinesHigh.report + 30*time.Second
+
 const (
-	// reportRunTimeout bounds one run of the daily report as a whole: the
-	// sources, the summary and the queueing.
-	reportRunTimeout = 150 * time.Second
 	// reportSpacing is how long after a scheduled run another on the same
 	// local date still counts as the same day's, by the monotonic clock.
 	reportSpacing = 20 * time.Hour

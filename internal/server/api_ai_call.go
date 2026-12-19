@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"time"
 
 	"ostiole/internal/ai"
@@ -63,14 +62,14 @@ func aiReady(s ai.Settings) *aiRefusal {
 // line written already; the refusals before that write none.
 func (a *api) aiCall(ctx context.Context, job aiJob) (endpoint.ChatReply, *askLog, error) {
 	var none endpoint.ChatReply
-	deadline, ok := a.assistant.deadline(job.kind)
-	if !ok {
-		return none, nil, fmt.Errorf("the AI call kind %q has no deadline", job.kind)
-	}
 	if a.assistant.Store == nil {
 		return none, nil, &unavailable{errors.New("the AI assistant is not available")}
 	}
 	s := a.assistant.Store.Get()
+	deadline, ok := a.assistant.deadlineFor(job.kind, s.Effort, s.Mode)
+	if !ok {
+		return none, nil, fmt.Errorf("the AI call kind %q has no deadline", job.kind)
+	}
 	if refusal := aiReady(s); refusal != nil {
 		return none, nil, refusal
 	}
@@ -102,8 +101,8 @@ func (a *api) aiCall(ctx context.Context, job aiJob) (endpoint.ChatReply, *askLo
 		job.audit()
 	}
 
-	log := &askLog{kind: job.kind, user: job.user, host: s.Host(), model: s.Model, start: time.Now(), deadline: deadline}
-	callCtx, cancel := a.aiCallContext(ctx, job.kind)
+	log := &askLog{kind: job.kind, user: job.user, host: s.Host(), model: s.Model, start: time.Now()}
+	callCtx, cancel := a.aiCallContext(ctx, deadline)
 	defer cancel()
 	reply, err := a.aiClient(s.Endpoint).Chat(callCtx, s.Key, endpoint.ChatRequest{
 		Model: s.Model, Effort: s.Effort, System: system, User: user, Schema: job.schema, Mode: s.Mode,
@@ -115,29 +114,4 @@ func (a *api) aiCall(ctx context.Context, job aiJob) (endpoint.ChatReply, *askLo
 	}
 	log.in, log.out = reply.Usage.In, reply.Usage.Out
 	return reply, log, nil
-}
-
-var minuteWords = [...]string{"", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"}
-
-// deadlineText is a deadline as the refusal that names it reads.
-func deadlineText(d time.Duration) string {
-	plural := func(n int, unit string) string {
-		if n == 1 {
-			return unit
-		}
-		return unit + "s"
-	}
-	switch {
-	case d >= time.Minute && d%time.Minute == 0:
-		n := int(d / time.Minute)
-		word := strconv.Itoa(n)
-		if n < len(minuteWords) {
-			word = minuteWords[n]
-		}
-		return word + " " + plural(n, "minute")
-	case d >= time.Second && d%time.Second == 0:
-		n := int(d / time.Second)
-		return strconv.Itoa(n) + " " + plural(n, "second")
-	}
-	return d.String()
 }

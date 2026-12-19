@@ -50,7 +50,7 @@ var aiLimits = map[string][]window{
 
 // aiAsksInFlight is how many asks the daemon holds at once, whoever asks:
 // each keeps a draft and a chat reply of up to 1 MiB in memory for as long as
-// 180 seconds.
+// its deadline.
 const aiAsksInFlight = 4
 
 // aiBusyWait is the Retry-After of a busy answer. An ask can last minutes,

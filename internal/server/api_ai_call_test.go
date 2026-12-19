@@ -39,27 +39,48 @@ func callStatus(t *testing.T, err error) (int, string) {
 	return statusFor(err), code
 }
 
-// Every kind aiCall serves has a deadline of its own, and a kind nobody named
-// has none, so it fails here and never runs under another kind's limit.
+// Every kind aiCall serves has a deadline of its own, scaled by the effort
+// on a mode that sends it, and a kind nobody named has none, so it fails here
+// and never runs under another kind's limit.
 func TestAICallKindsHaveDeadlines(t *testing.T) {
 	t.Parallel()
-	var d AIDeps
-	for kind, want := range map[string]time.Duration{
-		"ask": 180 * time.Second, "report": 90 * time.Second, "probe": 120 * time.Second, "list": 30 * time.Second,
-		aiKindExplainDraft: 180 * time.Second, aiKindExplainItem: 180 * time.Second,
-		aiKindExplainReview: 180 * time.Second, aiKindExplainLog: 180 * time.Second,
+	const s = time.Second
+	explains := []string{aiKindExplainDraft, aiKindExplainItem, aiKindExplainReview, aiKindExplainLog}
+	for _, tc := range []struct {
+		effort             endpoint.Effort
+		mode               endpoint.Mode
+		ask, report, probe time.Duration
+	}{
+		{"", endpoint.ModeSchemaEffort, 180 * s, 90 * s, 120 * s},
+		{endpoint.EffortLow, endpoint.ModeSchemaCompletionEffort, 180 * s, 90 * s, 120 * s},
+		{endpoint.EffortDefault, endpoint.ModeSchemaEffort, 300 * s, 180 * s, 180 * s},
+		{endpoint.EffortMedium, endpoint.ModeSchemaEffort, 300 * s, 180 * s, 180 * s},
+		{endpoint.EffortHigh, endpoint.ModeSchemaCompletionEffort, 480 * s, 240 * s, 240 * s},
+		// A mode that sends no effort runs at the endpoint's default, but the
+		// probe tries the effort modes first and keeps the effort's limit.
+		{endpoint.EffortLow, endpoint.ModeSchema, 300 * s, 180 * s, 120 * s},
+		{endpoint.EffortHigh, endpoint.ModeObject, 300 * s, 180 * s, 240 * s},
+		{"", endpoint.ModePrompt, 300 * s, 180 * s, 120 * s},
 	} {
-		if got, ok := d.deadline(kind); !ok || got != want || d.timeout(kind) != want {
-			t.Errorf("%s: %v %v, want %v", kind, got, ok, want)
+		var d AIDeps
+		want := map[string]time.Duration{"ask": tc.ask, "report": tc.report, "probe": tc.probe, "list": 30 * s}
+		for _, kind := range explains {
+			want[kind] = tc.ask
+		}
+		for kind, w := range want {
+			if got, ok := d.deadlineFor(kind, tc.effort, tc.mode); !ok || got != w {
+				t.Errorf("%s at %q in %s: %v %v, want %v", kind, tc.effort, tc.mode, got, ok, w)
+			}
 		}
 	}
-	short := AIDeps{askTimeout: time.Second}
-	for _, kind := range []string{aiKindExplainDraft, aiKindExplainItem, aiKindExplainReview, aiKindExplainLog} {
-		if got, _ := short.deadline(kind); got != time.Second {
-			t.Errorf("%s ignores the ask deadline a test sets: %v", kind, got)
+	short := AIDeps{askTimeout: s, reportTimeout: 2 * s, probeTimeout: 3 * s, listTimeout: 4 * s}
+	for kind, want := range map[string]time.Duration{"ask": s, "report": 2 * s, "probe": 3 * s, "list": 4 * s, aiKindExplainItem: s} {
+		if got, _ := short.deadlineFor(kind, endpoint.EffortHigh, endpoint.ModeSchemaEffort); got != want {
+			t.Errorf("%s ignores the deadline a test sets: %v, want %v", kind, got, want)
 		}
 	}
-	if got, ok := d.deadline("explain-typo"); ok || d.timeout("explain-typo") != 0 || got != 0 {
+	var d AIDeps
+	if got, ok := d.deadlineFor("explain-typo", endpoint.EffortHigh, endpoint.ModeSchemaEffort); ok || got != 0 {
 		t.Errorf("an unnamed kind has a deadline: %v %v", got, ok)
 	}
 
@@ -70,23 +91,6 @@ func TestAICallKindsHaveDeadlines(t *testing.T) {
 	}
 	if n := len(h.fake.Requests()); n != 0 || h.log.String() != "" {
 		t.Errorf("an unnamed kind made %d calls and logged %q", n, h.log.String())
-	}
-}
-
-func TestDeadlineText(t *testing.T) {
-	t.Parallel()
-	for d, want := range map[time.Duration]string{
-		180 * time.Second:             "three minutes",
-		time.Minute:                   "one minute",
-		90 * time.Second:              "90 seconds",
-		time.Second:                   "1 second",
-		12 * time.Minute:              "12 minutes",
-		50 * time.Millisecond:         "50ms",
-		2*time.Minute + 5*time.Second: "125 seconds",
-	} {
-		if got := deadlineText(d); got != want {
-			t.Errorf("deadlineText(%v) = %q, want %q", d, got, want)
-		}
 	}
 }
 
@@ -220,16 +224,16 @@ func TestAICallBuckets(t *testing.T) {
 	}
 }
 
-// A failed call has its line written by aiCall, the refusal names the
-// deadline the kind really had, and both places come back.
-func TestAICallTimeoutNamesTheDeadline(t *testing.T) {
+// A failed call has its line written by aiCall, the refusal names no
+// deadline, and both places come back.
+func TestAICallEndsAtItsDeadline(t *testing.T) {
 	t.Parallel()
 	h := newAskHarness(t)
 	h.api.assistant.reportTimeout = time.Second
 	holdAt(t, h.fake)
 	_, log, err := h.api.aiCall(t.Context(), callJob("report"))
 	if status, code := callStatus(t, err); status != http.StatusBadGateway || code != "timeout" || log != nil ||
-		!strings.Contains(err.Error(), "within 1 second") {
+		err.Error() != "the endpoint did not answer in time" {
 		t.Errorf("a stalled endpoint = %v", err)
 	}
 	endpointtest.Await(t, h.fake.Ended(), 1)
@@ -250,7 +254,7 @@ func TestAICallTimeoutNamesTheDeadline(t *testing.T) {
 func TestAICallContextEndsAtShutdown(t *testing.T) {
 	t.Parallel()
 	h := newAskHarness(t)
-	ctx, cancel := h.api.aiCallContext(context.Background(), "report")
+	ctx, cancel := h.api.aiCallContext(context.Background(), 90*time.Second)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		t.Fatal(err)
