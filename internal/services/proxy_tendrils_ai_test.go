@@ -104,18 +104,21 @@ func (g td) claudeCode(method string, params map[string]any) tdRequest {
 
 // antigravity is a call from Antigravity CLI, which carries its artifacts
 // directory and conversation ids under _meta.antigravity.google/, and a
-// progress token. The WAF's events hide its value; these forms use only the
-// characters its rule hits allow.
+// progress token. A subagent's call names the conversation that started it
+// as parent and root. Its progress token takes the forms its rule hits
+// allow.
 func (g td) antigravity(method string, params map[string]any) tdRequest {
 	if params == nil {
 		params = map[string]any{}
 	}
 	conv, step := g.id(), fmt.Sprint(1+g.r.IntN(400))
+	root := g.id()
 	params["_meta"] = map[string]any{
-		"antigravity.google/artifacts_dir":        "/home/sam/.gemini/antigravity-cli/brain/" + conv,
-		"antigravity.google/conversation_id":      conv,
-		"antigravity.google/root_conversation_id": conv,
-		"progressToken":                           g.pick(conv+":"+step, step+":"+conv, "tok-"+g.b64url(12), "conv="+conv+"&step="+step, conv+","+step),
+		"antigravity.google/artifacts_dir":          "/home/sam/.gemini/antigravity-cli/brain/" + conv,
+		"antigravity.google/conversation_id":        conv,
+		"antigravity.google/parent_conversation_id": root,
+		"antigravity.google/root_conversation_id":   root,
+		"progressToken": g.pick(conv+":"+step, step+":"+conv, "tok-"+g.b64url(12), "conv="+conv+"&step="+step, conv+","+step),
 	}
 	return g.mcp(false, method, params)
 }

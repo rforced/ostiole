@@ -1168,6 +1168,8 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 		{3, g.mcp(false, "tools/call", map[string]any{"name": "get_task", "arguments": map[string]any{"task_id": task},
 			"_meta": map[string]any{"antigravity.google/conversation_id": "a);(b"}})},
 		{3, g.mcp(false, "tools/call", map[string]any{"name": "get_task", "arguments": map[string]any{"task_id": task},
+			"_meta": map[string]any{"antigravity.google/parent_conversation_id": "a);(b"}})},
+		{3, g.mcp(false, "tools/call", map[string]any{"name": "get_task", "arguments": map[string]any{"task_id": task},
 			"_meta": map[string]any{"antigravity.google/other": "a);(b"}})},
 		{3, g.mcp(false, "tools/call", map[string]any{"name": "get_task", "arguments": map[string]any{"task_id": task},
 			"_meta": map[string]any{"progressToken": "a);(b"}})},
