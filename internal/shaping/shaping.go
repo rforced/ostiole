@@ -69,7 +69,8 @@ type Plan struct {
 	// cannot queue in place. It is only created when that direction is
 	// shaped.
 	IFB string
-	// External says this interface faces the internet, which decides which
+	// External says this interface faces away from local hosts (an
+	// internet link, a tunnel, or an unzoned link), which decides which
 	// figure applies to which direction and whether the shaper has to look
 	// through NAT to find the host a packet belongs to.
 	External bool
@@ -88,7 +89,7 @@ func Plans(cfg *model.Config) []Plan {
 	var out []Plan
 	for _, in := range cfg.ShapedInterfaces() {
 		s := *in.Shaping
-		p := Plan{Interface: in.Name, IFB: model.IFBName(in.Name), External: cfg.FacesInternet(in.Name)}
+		p := Plan{Interface: in.Name, IFB: model.IFBName(in.Name), External: !cfg.HostSide(in.Name)}
 		over := overheadFor(s.LinkType(), tagged[in.Name])
 
 		// The kernel queues on the way out of a device, so the direction

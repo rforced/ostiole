@@ -618,18 +618,34 @@ func TestSummarizeLinksPrefersKernelState(t *testing.T) {
 }
 
 // A port the configuration names only as a bridge's member is read from
-// the bridge's side, as Traffic reads it.
+// the bridge's side, as Traffic reads it. VPN tunnels and Tailscale stay
+// on the router's side even in an internal zone.
 func TestAnUnlistedPortTakesItsBridgesSide(t *testing.T) {
 	t.Parallel()
 	cfg := model.Starter(model.StarterOptions{LAN: "br0", LANAddress: "10.0.0.1/24", WAN: "eth0"})
 	lan, _ := cfg.Interface("br0")
 	lan.Bridge = &model.Bridge{Members: []string{"eth1"}}
-	got := summarizeLinks(cfg, []network.Link{{Name: "eth1", Kind: "ethernet"}, {Name: "docker0", Kind: "bridge"}})
+	cfg.Zones = append(cfg.Zones, model.Zone{Name: "vpn"})
+	cfg.Interfaces = append(cfg.Interfaces,
+		model.Interface{Name: "tailscale0", Zone: "vpn", Enabled: true, Tailscale: &model.Tailscale{Port: 41641}},
+		model.Interface{Name: "wg0", Zone: "vpn", Enabled: true, WireGuard: &model.WireGuard{}},
+		model.Interface{Name: "ovpn0", Zone: "vpn", Enabled: true, OpenVPN: &model.OpenVPN{}},
+		model.Interface{Name: "eth2", Enabled: true},
+	)
+	got := summarizeLinks(cfg, []network.Link{
+		{Name: "eth1", Kind: "ethernet"},
+		{Name: "docker0", Kind: "bridge"},
+		{Name: "tailscale0", Kind: "tun"},
+		{Name: "wg0", Kind: "wireguard"},
+		{Name: "ovpn0", Kind: "ovpn"},
+		{Name: "eth2", Kind: "ethernet"},
+	})
 	sides := map[string]bool{}
 	for _, l := range got {
 		sides[l.Name] = l.HostSide
 	}
-	if !sides["br0"] || !sides["eth1"] || sides["eth0"] || sides["docker0"] {
+	if !sides["br0"] || !sides["eth1"] || sides["eth0"] || sides["docker0"] ||
+		sides["tailscale0"] || sides["wg0"] || sides["ovpn0"] || sides["eth2"] {
 		t.Errorf("host sides = %v, want br0 and its member eth1 only", sides)
 	}
 }

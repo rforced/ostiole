@@ -1287,11 +1287,13 @@ func (c *Config) PortMaster(name string) (string, bool) {
 	return "", false
 }
 
-// FacesInternet reports whether the link named is read from the
-// internet's side: its zone is external, or it has no zone, listed or
-// not, and something carried over it does. Shaping and traffic take
-// download from this.
+// FacesInternet reports whether the link named faces the internet: its
+// zone is external, or it has no zone, listed or not, and something
+// carried over it does.
 func (c *Config) FacesInternet(name string) bool {
+	if c == nil {
+		return false
+	}
 	return c.facesInternet(name, map[string]bool{})
 }
 
@@ -1305,6 +1307,38 @@ func (c *Config) facesInternet(name string, seen map[string]bool) bool {
 	}
 	for _, o := range c.Interfaces {
 		if slices.Contains(o.ports(), name) && c.facesInternet(o.Name, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+// HostSide reports whether the link named is read from its hosts' side,
+// what it sends being their download: a non-tunnel interface in a
+// non-external zone, or an unzoned port carrying one and nothing facing
+// the internet. Traffic and shaping take download from this.
+func (c *Config) HostSide(name string) bool {
+	if c == nil || c.FacesInternet(name) {
+		return false
+	}
+	return c.hostSide(name, map[string]bool{})
+}
+
+func (c *Config) hostSide(name string, seen map[string]bool) bool {
+	if seen[name] {
+		return false
+	}
+	seen[name] = true
+	if in, ok := c.Interface(name); ok {
+		if in.Tunnel() || in.Tailscale != nil {
+			return false
+		}
+		if in.Zone != "" {
+			return !c.externalZone(in.Zone)
+		}
+	}
+	for _, o := range c.Interfaces {
+		if slices.Contains(o.ports(), name) && c.hostSide(o.Name, seen) {
 			return true
 		}
 	}
@@ -1331,12 +1365,15 @@ func (c *Config) IPv6Out() bool {
 
 // HostSideLinks are the links read from their hosts' side, what they send
 // being their hosts' download: every configured interface, and every port
-// under one whether listed or not, that does not face the internet.
+// under one whether listed or not, for which HostSide holds.
 func (c *Config) HostSideLinks() map[string]bool {
 	out := map[string]bool{}
+	if c == nil {
+		return out
+	}
 	for _, in := range c.Interfaces {
 		for _, name := range append([]string{in.Name}, in.ports()...) {
-			if !c.FacesInternet(name) {
+			if c.HostSide(name) {
 				out[name] = true
 			}
 		}

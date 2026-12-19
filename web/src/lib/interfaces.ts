@@ -73,20 +73,23 @@ export function segmentInterfaces(cfg?: Config | null): Interface[] {
   )
 }
 
-/**
- * Whether a link is read from the internet's side, as the server's
- * FacesInternet reads it: its zone is external, or it has no zone, listed
- * or not, and something carried over it does. Shaping takes download from
- * this.
- * cfg is a configuration, draft or saved.
- */
-export function facesInternet(cfg: Config | null | undefined, name: string): boolean {
-  const all = cfg?.interfaces ?? []
-  const ports = (o: Interface) => [
+/** Links an interface runs over: bridge/bond members, PPPoE or VLAN parent. */
+function portsOf(o: Interface): string[] {
+  return [
     ...((o.bridge ?? o.bond)?.members ?? []),
     ...(o.pppoe?.parent ? [o.pppoe.parent] : []),
     ...(o.vlan?.parent ? [o.vlan.parent] : []),
   ]
+}
+
+/**
+ * Whether a link faces the internet, as the server's FacesInternet reads
+ * it: its zone is external, or it has no zone, listed or not, and
+ * something carried over it does.
+ * cfg is a configuration, draft or saved.
+ */
+export function facesInternet(cfg: Config | null | undefined, name: string): boolean {
+  const all = cfg?.interfaces ?? []
   const seen = new Set<string>()
   const zones = cfg?.zones ?? []
   const faces = (n: string): boolean => {
@@ -94,7 +97,32 @@ export function facesInternet(cfg: Config | null | undefined, name: string): boo
     seen.add(n)
     const i = all.find((x) => x.name === n)
     if (i?.zone) return Boolean(zones.find((z) => z.name === i.zone)?.external)
-    return all.some((o) => ports(o).includes(n) && faces(o.name))
+    return all.some((o) => portsOf(o).includes(n) && faces(o.name))
   }
   return faces(name)
+}
+
+/**
+ * Whether a link is read from its hosts' side, as the server's HostSide
+ * reads it: a non-tunnel interface in a non-external zone, or an unzoned
+ * port carrying one and nothing facing the internet. Traffic and shaping
+ * take download from this.
+ * cfg is a configuration, draft or saved.
+ */
+export function hostSide(cfg: Config | null | undefined, name: string): boolean {
+  if (!cfg || facesInternet(cfg, name)) return false
+  const all = cfg.interfaces ?? []
+  const seen = new Set<string>()
+  const zones = cfg.zones ?? []
+  const hosts = (n: string): boolean => {
+    if (seen.has(n)) return false
+    seen.add(n)
+    const i = all.find((x) => x.name === n)
+    if (i) {
+      if (isTunnel(i) || i.tailscale) return false
+      if (i.zone) return !zones.find((z) => z.name === i.zone)?.external
+    }
+    return all.some((o) => portsOf(o).includes(n) && hosts(o.name))
+  }
+  return hosts(name)
 }

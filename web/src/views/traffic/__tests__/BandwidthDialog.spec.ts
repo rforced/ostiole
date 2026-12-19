@@ -120,6 +120,31 @@ describe('BandwidthDialog', () => {
     expect(wrapper.text()).toContain('A cap for the hosts behind this interface.')
   })
 
+  // VPN tunnels and Tailscale run over the WAN even in an internal zone,
+  // so their download hint stays line-speed rather than host-cap.
+  it('keeps the line-speed download hint for tunnels in an internal zone', async () => {
+    const base = draft()
+    const { wrapper } = open(null, {
+      ...base,
+      zones: [...(base.zones ?? []), { name: 'vpn' }],
+      interfaces: [
+        ...(base.interfaces ?? []),
+        fixture<Interface>({
+          name: 'tailscale0',
+          zone: 'vpn',
+          enabled: true,
+          tailscale: { port: 41641 },
+        }),
+        fixture<Interface>({ name: 'wg0', zone: 'vpn', enabled: true, wireguard: {} }),
+        fixture<Interface>({ name: 'ovpn0', zone: 'vpn', enabled: true, openvpn: {} }),
+      ],
+    })
+    for (const name of ['tailscale0', 'wg0', 'ovpn0']) {
+      await wrapper.get('#bw-if').setValue(name)
+      expect(wrapper.text()).toContain('what the line really delivers')
+    }
+  })
+
   describe('a link stored as ethernet', () => {
     function stored() {
       const shaping: Shaping = { download: 100_000_000, link: 'ethernet' }

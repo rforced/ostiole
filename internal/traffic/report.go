@@ -58,8 +58,8 @@ func (c *Counter) publish(ev Event) {
 // LinkReport is one link over a window.
 type LinkReport struct {
 	Name string `json:"name"`
-	// Down and Up are its rates now. Down is what arrives on a link facing
-	// the internet, and what leaves towards the hosts on any other.
+	// Down and Up are its rates now. Down is what leaves towards the hosts
+	// on a host-side link, and what arrives on any other.
 	Down   float64 `json:"down"`
 	Up     float64 `json:"up"`
 	Totals Totals  `json:"totals"`

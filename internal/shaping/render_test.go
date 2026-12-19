@@ -136,6 +136,33 @@ func TestAPortFacesWhatItCarries(t *testing.T) {
 	t.Error("eth2.7 has no plan")
 }
 
+// VPN tunnels and Tailscale carry traffic over the WAN even when their zone
+// is not marked external, so shaping keeps download on ingress and upload on
+// egress to match Traffic.
+func TestTunnelsShapeDownloadOnIngressEvenInAnInternalZone(t *testing.T) {
+	t.Parallel()
+	cfg := loadConfig(t, "testdata/full.json")
+	cfg.Zones = append(cfg.Zones, model.Zone{Name: "vpn"})
+	speed := &model.Shaping{Download: 80_000_000, Upload: 20_000_000}
+	cfg.Interfaces = append(cfg.Interfaces,
+		model.Interface{Name: "tailscale0", Zone: "vpn", Enabled: true, Tailscale: &model.Tailscale{Port: 41641}, Shaping: speed},
+		model.Interface{Name: "wg0", Zone: "vpn", Enabled: true, WireGuard: &model.WireGuard{}, Shaping: speed},
+		model.Interface{Name: "ovpn0", Zone: "vpn", Enabled: true, OpenVPN: &model.OpenVPN{}, Shaping: speed},
+	)
+	got := map[string]Plan{}
+	for _, p := range Plans(cfg) {
+		got[p.Interface] = p
+	}
+	for _, name := range []string{"tailscale0", "wg0", "ovpn0"} {
+		p, ok := got[name]
+		if !ok || !p.External || p.Egress == nil || p.Ingress == nil ||
+			p.Egress.Direction != Upload || p.Egress.Rate != 20_000_000 ||
+			p.Ingress.Direction != Download || p.Ingress.Rate != 80_000_000 {
+			t.Errorf("%s = %+v, want external plan with upload on egress and download on ingress", name, p)
+		}
+	}
+}
+
 // A tagged frame carries four bytes the operator never sees, and a
 // dialled session over a tagged link carries them too.
 func TestVLANAddsItsOwnOverhead(t *testing.T) {

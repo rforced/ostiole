@@ -1,6 +1,11 @@
 {
   "config": {
-    "zones": [{ "name": "wan", "external": true }, { "name": "lan" }, { "name": "guest" }],
+    "zones": [
+      { "name": "wan", "external": true },
+      { "name": "lan" },
+      { "name": "guest" },
+      { "name": "vpn" }
+    ],
     "interfaces": [
       { "name": "eth0", "zone": "wan" },
       { "name": "br0", "zone": "lan", "bridge": { "members": ["bond0", "eth3"] } },
@@ -14,7 +19,14 @@
       { "name": "eth6" },
       { "name": "eth7", "zone": "dmz" },
       { "name": "ppp1", "zone": "wan", "pppoe": { "parent": "eth8" } },
-      { "name": "eth9.40", "zone": "lan", "vlan": { "parent": "eth9", "id": 40 } }
+      { "name": "eth9.40", "zone": "lan", "vlan": { "parent": "eth9", "id": 40 } },
+      { "name": "eth10" },
+      { "name": "eth10.10", "zone": "wan", "vlan": { "parent": "eth10", "id": 10 } },
+      { "name": "eth10.20", "zone": "lan", "vlan": { "parent": "eth10", "id": 20 } },
+      { "name": "ap0", "zone": "lan", "wireless": { "ssid": "home", "radio": "wlan0" } },
+      { "name": "tailscale0", "zone": "vpn", "tailscale": { "port": 41641 } },
+      { "name": "wg0", "zone": "vpn", "wireguard": {} },
+      { "name": "ovpn0", "zone": "vpn", "openvpn": {} }
     ]
   },
   "facesInternet": {
@@ -33,18 +45,26 @@
     "ppp1": true,
     "eth8": true,
     "eth9": false,
+    "eth10": true,
+    "eth10.10": true,
+    "eth10.20": false,
+    "ap0": false,
+    "tailscale0": false,
+    "wg0": false,
+    "ovpn0": false,
     "docker0": false
   },
   "hostSide": [
-    "br0",
+    "ap0",
     "bond0",
+    "br0",
     "eth1",
+    "eth10.20",
     "eth2",
     "eth3",
     "eth5",
     "eth5.20",
     "eth5.30",
-    "eth6",
     "eth7",
     "eth9",
     "eth9.40"

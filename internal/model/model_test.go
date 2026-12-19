@@ -2071,13 +2071,18 @@ func TestFacesInternet(t *testing.T) {
 	if err := json.Unmarshal(raw, &cases); err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range cases.FacesInternet {
-		if got := cases.Config.FacesInternet(name); got != want {
-			t.Errorf("FacesInternet(%q) = %v, want %v", name, got, want)
+	want := slices.Sorted(slices.Values(cases.HostSide))
+	for name, wantFace := range cases.FacesInternet {
+		if got := cases.Config.FacesInternet(name); got != wantFace {
+			t.Errorf("FacesInternet(%q) = %v, want %v", name, got, wantFace)
+		}
+		wantHost := slices.Contains(want, name)
+		if got := cases.Config.HostSide(name); got != wantHost {
+			t.Errorf("HostSide(%q) = %v, want %v", name, got, wantHost)
 		}
 	}
 	got := slices.Sorted(maps.Keys(cases.Config.HostSideLinks()))
-	if want := slices.Sorted(slices.Values(cases.HostSide)); !slices.Equal(got, want) {
+	if !slices.Equal(got, want) {
 		t.Errorf("HostSideLinks = %v, want %v", got, want)
 	}
 }

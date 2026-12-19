@@ -4,7 +4,7 @@ import { computed, ref, watch } from 'vue'
 
 import AppDialog from '@/components/AppDialog.vue'
 import FormField from '@/components/FormField.vue'
-import { facesInternet } from '@/lib/interfaces'
+import { hostSide } from '@/lib/interfaces'
 import type { Interface, LinkType, Shaping } from '@/lib/types.gen'
 import { useConfigStore } from '@/stores/config'
 
@@ -117,7 +117,7 @@ watch(
 
 /** Whether the chosen interface faces hosts, which decides how the hints read. */
 const internal = computed(
-  () => Boolean(form.value.interface) && !facesInternet(config.draft, form.value.interface),
+  () => Boolean(form.value.interface) && hostSide(config.draft, form.value.interface),
 )
 
 const downloadHint = computed(() =>

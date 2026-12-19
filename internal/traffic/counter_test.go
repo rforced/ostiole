@@ -334,18 +334,32 @@ func TestLinksCountEverySecond(t *testing.T) {
 
 // A link facing hosts is read from their side: what it sends is what they
 // receive, so it is its down. A bridge's port takes the bridge's side. One
-// facing the internet, and one the configuration does not know, keep what
+// facing the internet, a VPN tunnel or Tailscale even in an internal zone,
+// an unzoned interface, and one the configuration does not know keep what
 // the kernel calls received.
 func TestALinkFacingHostsIsReadFromTheirSide(t *testing.T) {
 	t.Parallel()
 	r := newRouter(t)
 	r.cfg.Traffic.Devices = false
+	r.cfg.Zones = append(r.cfg.Zones, model.Zone{Name: "vpn"})
 	// eth3 is a port of a LAN bridge, named nowhere else.
 	r.cfg.Interfaces = append(r.cfg.Interfaces,
-		model.Interface{Name: "br1", Zone: "lan", Enabled: true, Bridge: &model.Bridge{Members: []string{"eth3"}}})
+		model.Interface{Name: "br1", Zone: "lan", Enabled: true, Bridge: &model.Bridge{Members: []string{"eth3"}}},
+		model.Interface{Name: "ap0", Zone: "lan", Enabled: true, Wireless: &model.WirelessNetwork{SSID: "home", Radio: "wlan0"}},
+		model.Interface{Name: "eth4", Enabled: true},
+		model.Interface{Name: "tailscale0", Zone: "vpn", Enabled: true, Tailscale: &model.Tailscale{Port: 41641}},
+		model.Interface{Name: "wg0", Zone: "vpn", Enabled: true, WireGuard: &model.WireGuard{}},
+		model.Interface{Name: "ovpn0", Zone: "vpn", Enabled: true, OpenVPN: &model.OpenVPN{}},
+	)
 	r.links = append(r.links,
 		network.Link{Name: "eth3", Index: 5, Kind: "ethernet"},
-		network.Link{Name: "docker0", Index: 6, Kind: "bridge"})
+		network.Link{Name: "docker0", Index: 6, Kind: "bridge"},
+		network.Link{Name: "ap0", Index: 7, Kind: "ethernet", Wireless: true},
+		network.Link{Name: "eth4", Index: 8, Kind: "ethernet"},
+		network.Link{Name: "tailscale0", Index: 9, Kind: "tun"},
+		network.Link{Name: "wg0", Index: 10, Kind: "wireguard"},
+		network.Link{Name: "ovpn0", Index: 11, Kind: "ovpn"},
+	)
 	r.c.follow(r.now)
 	ch, cancel := r.c.Subscribe(8)
 	defer cancel()
@@ -363,10 +377,15 @@ func TestALinkFacingHostsIsReadFromTheirSide(t *testing.T) {
 	<-ch
 	ev := <-ch
 	want := map[string]Rate{
-		"eth0":    {ID: "eth0", Down: 1_000_000, Up: 100_000},
-		"eth1":    {ID: "eth1", Down: 100_000, Up: 1_000_000},
-		"eth3":    {ID: "eth3", Down: 100_000, Up: 1_000_000},
-		"docker0": {ID: "docker0", Down: 1_000_000, Up: 100_000},
+		"eth0":       {ID: "eth0", Down: 1_000_000, Up: 100_000},
+		"eth1":       {ID: "eth1", Down: 100_000, Up: 1_000_000},
+		"eth3":       {ID: "eth3", Down: 100_000, Up: 1_000_000},
+		"ap0":        {ID: "ap0", Down: 100_000, Up: 1_000_000},
+		"eth4":       {ID: "eth4", Down: 1_000_000, Up: 100_000},
+		"tailscale0": {ID: "tailscale0", Down: 1_000_000, Up: 100_000},
+		"wg0":        {ID: "wg0", Down: 1_000_000, Up: 100_000},
+		"ovpn0":      {ID: "ovpn0", Down: 1_000_000, Up: 100_000},
+		"docker0":    {ID: "docker0", Down: 1_000_000, Up: 100_000},
 	}
 	for _, l := range ev.Links {
 		if w, ok := want[l.ID]; ok && l != w {

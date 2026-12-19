@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { facesInternet, isTunnel, portMaster } from '@/lib/interfaces'
+import { facesInternet, hostSide, isTunnel, portMaster } from '@/lib/interfaces'
 import type { Config } from '@/lib/types.gen'
 import { fixture } from '@/test/fixtures'
 
@@ -23,6 +23,20 @@ describe('facesInternet', () => {
 
   it('reads nothing into a missing configuration', () => {
     expect(facesInternet(null, 'eth0')).toBe(false)
+  })
+})
+
+describe('hostSide', () => {
+  const hostSet = new Set(cases.hostSide)
+  const names = [...new Set([...Object.keys(cases.facesInternet), ...cases.hostSide])]
+
+  // The server reads the same cases, so the two cannot drift.
+  it.each(names)('%s is host-side', (name) => {
+    expect(hostSide(cases.config as unknown as Config, name)).toBe(hostSet.has(name))
+  })
+
+  it('reads nothing into a missing configuration', () => {
+    expect(hostSide(null, 'eth1')).toBe(false)
   })
 })
 
