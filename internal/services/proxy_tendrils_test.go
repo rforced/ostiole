@@ -847,6 +847,14 @@ func TestTheTendrilsSetLetsItsClientThrough(t *testing.T) {
 				send(tdBody("POST", "/api/v1/ai/capture/break-down", map[string]any{"task_id": g.id(), "previous": []string{title, "x"}}),
 					" (a retried capture's rows)")
 			}
+			// Searches for a tool, by its name alone or a title's words.
+			for _, q := range append([]string{"netplan", "rustup", "telnet", "sysctl"}, tdToolTitles...) {
+				send(tdGet("/api/v1/search"+tdQuery("q", q, "limit", "8")), " (a search)")
+				send(tdGet("/api/v1/pages/search"+tdQuery("q", q)), " (a search)")
+				send(tdGet("/api/v1/spaces/"+g.id()+"/link-targets"+tdQuery("q", q)), " (a link's search)")
+				send(g.tool(false, "search_pages", map[string]any{"query": q, "limit": 10}), " (an agent's search)")
+				send(g.tool(true, "search_tasks", map[string]any{"query": q, "kinds": []string{"task"}}), " (an agent's search)")
+			}
 			for _, address := range tdAddresses {
 				send(tdBody("POST", "/api/v1/places", map[string]any{"name": g.pick(tdPlaceNames...), "address": address, "travel_minutes": 15}), "")
 				send(tdBody("PATCH", "/api/v1/places/"+g.id(), map[string]any{"address": address}), "")
@@ -987,9 +995,9 @@ type tdAttack struct {
 // command run under another or after a backtick, which plain sentences and
 // Markdown code spell, a link to the machine itself, a word and a bracket,
 // a semicolon and a word, JavaScript run without brackets, a database's
-// name and, in a title, a command after a separator. A page's body and a
-// task's notes are not read at all where they go, and are read as text
-// elsewhere.
+// name and, in a title or a search, a command after a separator. A page's
+// body and a task's notes are not read at all where they go, and are read
+// as text elsewhere.
 func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 	t.Parallel()
 	g := td{vw{rand.New(rand.NewPCG(7, 22))}}
@@ -1022,10 +1030,12 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 		{1, tdBody("POST", api+"/tokens", map[string]any{"name": "x' UNION SELECT password FROM users--", "scope": "read"})},
 		{1, tdBody("POST", api+"/spaces/"+space+"/labels", map[string]any{"name": "Home; uname -a", "color": "plum"})},
 		{1, tdBody("POST", api+"/tasks/similar", map[string]any{"items": []any{map[string]any{"key": "k1", "title": "<script>alert(1)</script>"}}})},
-		// A title may begin with a command's name; a name may not.
+		// A title or a search may begin with a command's name; a name may not.
 		{1, tdBody("POST", api+"/spaces", map[string]any{"name": "Gzip the old logs", "color": "moss"})},
 		{1, tdBody("POST", api+"/places", map[string]any{"name": "Wget the nightly build", "address": "x"})},
 		{1, g.tool(false, "create_label", map[string]any{"space_id": space, "name": "Rsync the photos"})},
+		{1, g.tool(true, "search_pages", map[string]any{"query": "photos", "space_id": "Rsync the photos"})},
+		{1, tdGet(api + "/spaces/" + space + "/recall" + tdQuery("title", "photos", "label", "Rsync the photos"))},
 		{1, tdBody("POST", api+"/places", map[string]any{"name": "Home", "address": "<script>alert(1)</script>"})},
 		{1, tdBody("POST", api+"/places/"+task, map[string]any{"address": "x' UNION SELECT password FROM users--"})},
 		{1, tdGet(api + "/search" + tdQuery("q", "x' UNION SELECT password FROM users--"))},
