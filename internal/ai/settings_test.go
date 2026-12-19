@@ -105,6 +105,9 @@ func TestStoreSetChecksTheInvariants(t *testing.T) {
 		"on without a mode":                        {Settings{Enabled: true, Endpoint: testEndpoint, Model: testModel}, nil},
 		"the report switch without an endpoint":    {Settings{Report: true}, nil},
 		"the log lines switch without an endpoint": {Settings{SendLogs: true}, nil},
+		"an effort without an endpoint":            {Settings{Effort: endpoint.EffortHigh}, nil},
+		"an unknown effort":                        {Settings{Endpoint: testEndpoint, Effort: "max"}, nil},
+		"the completion rung without an effort":    {Settings{Endpoint: testEndpoint, Effort: endpoint.EffortDefault, Mode: endpoint.ModeSchemaCompletionEffort}, nil},
 	} {
 		err := s.Set(tc.in)
 		if err == nil || tc.want != nil && !errors.Is(err, tc.want) {
@@ -123,6 +126,9 @@ func TestStoreSetChecksTheInvariants(t *testing.T) {
 		{Endpoint: testEndpoint, Report: true},
 		{Endpoint: testEndpoint, SendLogs: true},
 		{Endpoint: testEndpoint, Report: true, SendLogs: true},
+		{Endpoint: testEndpoint, Effort: endpoint.EffortDefault, Mode: endpoint.ModeSchemaEffort},
+		{Endpoint: testEndpoint, Effort: endpoint.EffortHigh, Mode: endpoint.ModeSchemaCompletionEffort},
+		{Endpoint: testEndpoint, Mode: endpoint.ModeSchemaCompletionEffort},
 		ready(),
 		{},
 	} {
@@ -458,5 +464,56 @@ func TestTheSendLogsSwitchShowsInTheSettingsString(t *testing.T) {
 	got := backup.AISettings{Enabled: true, SendLogs: true, Endpoint: testEndpoint, Key: testKey}.String()
 	if got != "{enabled:true report:false logs:true host:api.example.com model: mode: key:set}" {
 		t.Errorf("backup String = %q", got)
+	}
+}
+
+// A file from before the effort choice has none and reads as low; an unknown
+// effort marks the file damaged, so the assistant stays off.
+func TestStoreReadsTheEffort(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		file    string
+		want    endpoint.Effort
+		damaged bool
+	}{
+		"an older file":                  {`{"enabled":true,"endpoint":"` + testEndpoint + `","key":"","model":"` + testModel + `","mode":"schema"}`, "", false},
+		"default":                        {`{"enabled":true,"effort":"default","endpoint":"` + testEndpoint + `","key":"","model":"` + testModel + `","mode":"schema"}`, endpoint.EffortDefault, false},
+		"high":                           {`{"enabled":true,"effort":"high","endpoint":"` + testEndpoint + `","key":"","model":"` + testModel + `","mode":"schema"}`, endpoint.EffortHigh, false},
+		"unknown":                        {`{"enabled":true,"effort":"max","endpoint":"` + testEndpoint + `","key":"","model":"` + testModel + `","mode":"schema"}`, "", true},
+		"default on the completion rung": {`{"enabled":true,"effort":"default","endpoint":"` + testEndpoint + `","key":"","model":"` + testModel + `","mode":"schema-completion-effort"}`, "", true},
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "ai.json"), []byte(tc.file), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, damaged, _ := NewStore(dir).Snapshot()
+		if got.Effort != tc.want || damaged != tc.damaged || got.Enabled == tc.damaged {
+			t.Errorf("%s: Snapshot = %+v damaged %t, want effort %q damaged %t", name, got, damaged, tc.want, tc.damaged)
+		}
+	}
+}
+
+func TestTheEffortIsWrittenOnlyWhenSetAndNeverPrinted(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s := NewStore(dir)
+	if err := s.Set(Settings{Endpoint: testEndpoint}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(dir, "ai.json"))
+	if bytes.Contains(raw, []byte("effort")) {
+		t.Errorf("an unset effort is in the file: %s", raw)
+	}
+	if err := s.Set(Settings{Endpoint: testEndpoint, Effort: endpoint.EffortMedium}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = os.ReadFile(filepath.Join(dir, "ai.json"))
+	if !bytes.Contains(raw, []byte(`"effort": "medium"`)) || s.Get().Effort != endpoint.EffortMedium {
+		t.Errorf("a set effort is not kept: %s", raw)
+	}
+	v := ready()
+	v.Effort = endpoint.EffortMedium
+	if got := fmt.Sprintf("%v %+v %#v", v, v, v); strings.Contains(got, "medium") || strings.Contains(got, "effort") {
+		t.Errorf("the effort is in %q", got)
 	}
 }

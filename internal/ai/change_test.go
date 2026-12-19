@@ -198,3 +198,45 @@ func TestChangeCarriesTheSendLogsSwitch(t *testing.T) {
 		t.Errorf("changing the endpoint left %v", next)
 	}
 }
+
+// The effort is kept unless set, dropped with a new endpoint, and the probed
+// mode goes only when the effective effort moves.
+func TestChangeCarriesTheEffort(t *testing.T) {
+	t.Parallel()
+	eff := func(e endpoint.Effort) *endpoint.Effort { return &e }
+	high := ready()
+	high.Effort = endpoint.EffortHigh
+	same := ChangeRequest{Enabled: true, Endpoint: testEndpoint, Model: testModel}
+	with := func(f func(*ChangeRequest)) ChangeRequest {
+		r := same
+		f(&r)
+		return r
+	}
+	for name, tc := range map[string]struct {
+		cur    Settings
+		req    ChangeRequest
+		effort endpoint.Effort
+		mode   endpoint.Mode
+	}{
+		"nil keeps it":                      {high, same, endpoint.EffortHigh, endpoint.ModeSchema},
+		"nil keeps a legacy file":           {ready(), same, "", endpoint.ModeSchema},
+		"low over a legacy file keeps mode": {ready(), with(func(r *ChangeRequest) { r.Effort = eff(endpoint.EffortLow) }), endpoint.EffortLow, endpoint.ModeSchema},
+		"the same effort keeps the mode":    {high, with(func(r *ChangeRequest) { r.Effort = eff(endpoint.EffortHigh) }), endpoint.EffortHigh, endpoint.ModeSchema},
+		"another effort drops the mode":     {high, with(func(r *ChangeRequest) { r.Effort = eff(endpoint.EffortDefault) }), endpoint.EffortDefault, ""},
+		"medium over a legacy file":         {ready(), with(func(r *ChangeRequest) { r.Effort = eff(endpoint.EffortMedium) }), endpoint.EffortMedium, ""},
+		"remove the key keeps it":           {high, with(func(r *ChangeRequest) { r.ClearKey = true }), endpoint.EffortHigh, ""},
+		"another model keeps it":            {high, with(func(r *ChangeRequest) { r.Model = "example-org/model-2" }), endpoint.EffortHigh, ""},
+		"a new endpoint resets it":          {high, with(func(r *ChangeRequest) { r.Endpoint = "https://llm.example.org/v1"; r.Key = "typed-key-2" }), "", ""},
+		"a new endpoint takes a set one": {high, with(func(r *ChangeRequest) {
+			r.Endpoint = "https://llm.example.org/v1"
+			r.Effort = eff(endpoint.EffortMedium)
+		}), endpoint.EffortMedium, ""},
+		"a first save takes a set one": {Settings{}, ChangeRequest{Endpoint: testEndpoint, Effort: eff(endpoint.EffortDefault)}, endpoint.EffortDefault, ""},
+		"an empty endpoint drops it":   {high, ChangeRequest{Effort: eff(endpoint.EffortHigh)}, "", ""},
+	} {
+		next, _ := Change(tc.cur, tc.req)
+		if next.Effort != tc.effort || next.Mode != tc.mode {
+			t.Errorf("%s: effort %q mode %q, want %q %q", name, next.Effort, next.Mode, tc.effort, tc.mode)
+		}
+	}
+}

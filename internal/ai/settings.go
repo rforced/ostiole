@@ -43,6 +43,9 @@ type Settings struct {
 	// the endpoint changes.
 	Key   string `json:"key"`
 	Model string `json:"model"`
+	// Effort is the reasoning effort asked for; empty is low, as before the
+	// choice existed, so an untouched file keeps its bytes.
+	Effort endpoint.Effort `json:"effort,omitempty"`
 	// Mode is the request shape the endpoint accepted when it was probed.
 	Mode endpoint.Mode `json:"mode"`
 	// Updated is the stamp of the last write. The store keeps it strictly
@@ -76,12 +79,12 @@ func (s Settings) String() string {
 func (s Settings) GoString() string { return s.String() }
 
 // check is the invariants of a stored file: the endpoint is a normal form or
-// empty, a key, a model, a mode, the report switch or the log lines switch
-// needs an endpoint, the shapes hold, and the feature is not on without a
-// model and a mode. The error never holds a value.
+// empty, a key, a model, an effort, a mode, the report switch or the log lines
+// switch needs an endpoint, the shapes hold, and the feature is not on without
+// a model and a mode. The error never holds a value.
 func (s Settings) check() error {
 	if s.Endpoint == "" {
-		if s.Key != "" || s.Model != "" || s.Mode != "" || s.Enabled || s.Report || s.SendLogs {
+		if s.Key != "" || s.Model != "" || s.Effort != "" || s.Mode != "" || s.Enabled || s.Report || s.SendLogs {
 			return errors.New("settings without an endpoint")
 		}
 		return nil
@@ -99,8 +102,15 @@ func (s Settings) check() error {
 			return err
 		}
 	}
+	if s.Effort != "" && !s.Effort.Valid() {
+		return errors.New("an unknown reasoning effort")
+	}
 	if s.Mode != "" && !s.Mode.Valid() {
 		return errors.New("an unknown request mode")
+	}
+	// The probe never tries that rung without an effort to send.
+	if s.Mode == endpoint.ModeSchemaCompletionEffort && s.Effort == endpoint.EffortDefault {
+		return errors.New("an invalid mode for endpoint default effort")
 	}
 	if s.Enabled && (s.Model == "" || s.Mode == "") {
 		return errors.New("the assistant is on without a model or a probed mode")
@@ -259,6 +269,9 @@ type ChangeRequest struct {
 	Key string
 	// ClearKey removes the key and turns the assistant off.
 	ClearKey bool
+	// Effort sets the reasoning effort; nil keeps the saved one, or none
+	// when the endpoint changes.
+	Effort *endpoint.Effort
 }
 
 // Change builds the settings a save leaves, and is the one place the key is
@@ -269,7 +282,7 @@ type ChangeRequest struct {
 // leaves the assistant off, whatever it asked: the model and the request
 // format are the new endpoint's to prove, and turning it on probes. With the
 // same endpoint the stored key stays unless one is typed, and the mode stays
-// only while the key and the model do. ClearKey empties the key and turns the
+// only while the key, the model and the effective effort do. ClearKey empties the key and turns the
 // assistant off. An empty endpoint is not set up: nothing is kept.
 //
 // The report and log lines switches are carried as they were unless Report or
@@ -289,7 +302,7 @@ func Change(cur Settings, req ChangeRequest) (next Settings, keyCleared bool) {
 		next.SendLogs = *req.SendLogs
 	}
 	if req.Endpoint == cur.Endpoint {
-		next.Mode = cur.Mode
+		next.Mode, next.Effort = cur.Mode, cur.Effort
 		if req.Key == "" {
 			next.Key = cur.Key
 		}
@@ -297,10 +310,13 @@ func Change(cur Settings, req ChangeRequest) (next Settings, keyCleared bool) {
 		keyCleared = cur.Key != "" && req.Key == ""
 		next.Enabled, next.Report, next.SendLogs = false, false, false
 	}
+	if req.Effort != nil {
+		next.Effort = *req.Effort
+	}
 	if req.ClearKey {
 		next.Key, next.Enabled, next.Report, next.SendLogs, keyCleared = "", false, false, false, false
 	}
-	if next.Key != cur.Key || next.Model != cur.Model {
+	if next.Key != cur.Key || next.Model != cur.Model || next.Effort.Effective() != cur.Effort.Effective() {
 		next.Mode = ""
 	}
 	return next, keyCleared
