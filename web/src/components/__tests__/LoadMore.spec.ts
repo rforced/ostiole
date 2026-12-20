@@ -14,15 +14,19 @@ const observer = () => {
 class FakeObserver {
   callback: (entries: { isIntersecting: boolean }[]) => void
   observed: number
+  unobserved: number
   constructor(callback: FakeObserver['callback']) {
     this.callback = callback
     this.observed = 0
+    this.unobserved = 0
     observers.push(this)
   }
   observe() {
     this.observed++
   }
-  unobserve() {}
+  unobserve() {
+    this.unobserved++
+  }
   disconnect() {}
   inView(yes = true) {
     this.callback([{ isIntersecting: yes }])
@@ -67,5 +71,19 @@ describe('LoadMore', () => {
     expect(observer().observed).toBe(2)
     observer().inView(false)
     expect(w.emitted('load')).toHaveLength(1)
+  })
+
+  // Before the first page lands the table is empty and the foot sits at the
+  // top of the screen; observing it then can fire after the rows arrive and
+  // pull a second page before anyone scrolls.
+  it('waits until more is true before observing the foot', async () => {
+    vi.stubGlobal('IntersectionObserver', FakeObserver)
+    const w = mount(LoadMore, { props: { more: false, rows: 0 } })
+    expect(observer().observed).toBe(0)
+    await w.setProps({ more: true, rows: 200 })
+    await nextTick()
+    expect(observer().observed).toBe(1)
+    await w.setProps({ more: false, rows: 1 })
+    expect(observer().unobserved).toBeGreaterThan(0)
   })
 })
