@@ -129,6 +129,7 @@ const KINDS = [
       { value: 'gateway-lossy', label: 'A gateway is losing packets' },
       { value: 'interface-missing', label: 'An interface goes missing' },
       { value: 'forwarding-off', label: 'IP forwarding is off' },
+      { value: 'foreign-network-units', label: 'Other networkd files match links' },
     ],
   },
   {

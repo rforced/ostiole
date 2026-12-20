@@ -19,6 +19,7 @@ import (
 	"ostiole/internal/install"
 	"ostiole/internal/iptables"
 	"ostiole/internal/kernel"
+	"ostiole/internal/network"
 	"ostiole/internal/sysupdate"
 )
 
@@ -112,6 +113,9 @@ type NetworkState struct {
 	// Switching is whether the switch to networkd is still running. The
 	// addresses are changing hands, and a confirm has to wait for it to end.
 	Switching bool `json:"switching,omitempty"`
+	// ForeignUnits lists non-Ostiole systemd-networkd units that are active
+	// or shadowed in /etc/systemd/network.
+	ForeignUnits []network.ForeignUnit `json:"foreignUnits,omitempty"`
 }
 
 // Report is what this router has to say about itself.
@@ -287,5 +291,10 @@ func networkState(ctx context.Context, d Deps) NetworkState {
 		st.Managers = install.NetworkTakeoverTargets(ctx, d.Units)
 	}
 	st.Pending = armed && !reverting && !switching
+	if d.Backend != "none" && (d.FSRoot != "" || d.Backend != "") {
+		if foreign, err := network.InspectForeignUnits(d.FSRoot); err == nil && len(foreign) > 0 {
+			st.ForeignUnits = foreign
+		}
+	}
 	return st
 }

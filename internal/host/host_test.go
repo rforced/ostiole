@@ -222,3 +222,30 @@ func TestFlushNeedsRoot(t *testing.T) {
 		t.Errorf("flush = %v, want ErrNotRoot", err)
 	}
 }
+
+func TestStatusReportsForeignNetworkdUnitsUnlessBackendNone(t *testing.T) {
+	t.Parallel()
+	d := testDeps(t, &fakeUnits{
+		enabled: map[string]string{install.NetworkdUnit: "enabled"},
+		active:  map[string]string{install.NetworkdUnit: "active"},
+	})
+	d.Backend = "networkd"
+	etcDir := filepath.Join(d.FSRoot, "etc/systemd/network")
+	if err := os.MkdirAll(etcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(etcDir, "05-eth1.network"), []byte("[Match]\nName=eth1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rep := Status(context.Background(), d)
+	if len(rep.Network.ForeignUnits) != 1 || rep.Network.ForeignUnits[0].Name != "05-eth1.network" || rep.Network.ForeignUnits[0].Severity != "shadowed" {
+		t.Errorf("ForeignUnits = %+v, want shadowed 05-eth1.network", rep.Network.ForeignUnits)
+	}
+
+	d.Backend = "none"
+	repNone := Status(context.Background(), d)
+	if len(repNone.Network.ForeignUnits) != 0 {
+		t.Errorf("ForeignUnits with backend=none = %+v, want empty", repNone.Network.ForeignUnits)
+	}
+}

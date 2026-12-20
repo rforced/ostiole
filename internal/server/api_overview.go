@@ -936,6 +936,13 @@ func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status,
 			}
 		}
 	}
+	if a.host.Backend != "none" && (a.host.FSRoot != "" || a.host.Backend != "") {
+		if units, err := network.InspectForeignUnits(a.host.FSRoot); err == nil {
+			if w, ok := foreignNetworkUnitWarning(units); ok {
+				out = append(out, w)
+			}
+		}
+	}
 	var names []string
 	for _, c := range install.CompetitorsIn(units) {
 		if c.Conflicts() {
@@ -1518,6 +1525,43 @@ func routes(cfg *model.Config) bool {
 		}
 	}
 	return len(zones) > 1
+}
+
+// foreignNetworkUnitWarning returns a dashboard warning when active or
+// shadowed non-Ostiole systemd-networkd units exist on the host.
+func foreignNetworkUnitWarning(units []network.ForeignUnit) (Warning, bool) {
+	var active, shadowed []string
+	for _, u := range units {
+		switch u.Severity {
+		case "active":
+			item := u.Path
+			if len(u.Links) > 0 {
+				item += " (" + strings.Join(u.Links, ", ") + ")"
+			}
+			active = append(active, item)
+		case "shadowed":
+			shadowed = append(shadowed, u.Path)
+		}
+	}
+	if len(active) > 0 {
+		return Warning{
+			Kind:  "foreign-network-units",
+			Level: "warn",
+			Title: "Other networkd files match links",
+			Detail: "These systemd-networkd files are not managed by Ostiole and can still configure links: " +
+				strings.Join(active, ", ") + ". Remove them or turn off the host network helper.",
+		}, true
+	}
+	if len(shadowed) > 0 {
+		return Warning{
+			Kind:  "foreign-network-units",
+			Level: "info",
+			Title: "Blocked networkd files are present",
+			Detail: "Ostiole blocks these files with " + network.NetworkdCatchAll + ": " +
+				strings.Join(shadowed, ", ") + ". Turn off any cloud network helper that rewrites them at boot.",
+		}, true
+	}
+	return Warning{}, false
 }
 
 func forwardingOn() bool {

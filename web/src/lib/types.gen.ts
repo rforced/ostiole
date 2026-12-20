@@ -2215,6 +2215,17 @@ export interface NetworkState {
   pending: boolean
   reverting?: boolean
   switching?: boolean
+  foreignUnits?: ForeignUnit[]
+}
+
+export interface ForeignUnit {
+  name: string
+  path: string
+  kind: string
+  scope: string
+  severity: string
+  links?: string[]
+  precedes?: boolean
 }
 
 export interface IptablesReport {

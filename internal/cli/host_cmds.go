@@ -112,6 +112,13 @@ func printHost(cmd *cobra.Command, rep host.Report) {
 	if rep.Network.Switching {
 		fmt.Fprintln(out, "            the switch is still running: once it ends, ostiole host says whether a handover is waiting")
 	}
+	if len(rep.Network.ForeignUnits) > 0 {
+		items := make([]string, 0, len(rep.Network.ForeignUnits))
+		for _, u := range rep.Network.ForeignUnits {
+			items = append(items, formatForeignUnit(u))
+		}
+		fmt.Fprintf(out, "            foreign units: %s\n", strings.Join(items, ", "))
+	}
 	if len(rep.Legacy.Tables) > 0 {
 		fmt.Fprintln(out, "\nLEFTOVER RULESET       RULES  CHAINS")
 		for _, t := range rep.Legacy.Tables {

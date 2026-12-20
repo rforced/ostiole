@@ -29,6 +29,7 @@ import (
 	"ostiole/internal/gateway"
 	"ostiole/internal/install"
 	"ostiole/internal/model"
+	"ostiole/internal/network"
 	"ostiole/internal/nft"
 	"ostiole/internal/policy"
 	"ostiole/internal/server"
@@ -750,6 +751,9 @@ func addressingKept(cfg *model.Config, in model.Interface) string {
 	return fmt.Sprintf("kept on %s: IPv4 %s; IPv6 %s\n", in.Name, v4, v6)
 }
 
+// checkFSRoot overrides the root filesystem path for foreign networkd checks in tests.
+var checkFSRoot string
+
 func newCheckCmd(g *globals) *cobra.Command {
 	src := &configSource{}
 	cmd := &cobra.Command{
@@ -771,11 +775,26 @@ func newCheckCmd(g *globals) *cobra.Command {
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "ok: %d zones, %d interfaces, %d rules, %d bytes of nftables, %d network units\n",
 				len(cfg.Zones), len(cfg.Interfaces), len(cfg.Rules), len(plan.Ruleset), len(plan.Network))
+			if g.netBackend != "none" {
+				if foreign, err := network.InspectForeignUnits(checkFSRoot); err == nil {
+					for _, u := range foreign {
+						fmt.Fprintf(cmd.ErrOrStderr(), "warning: foreign networkd unit %s\n", formatForeignUnit(u))
+					}
+				}
+			}
 			return nil
 		},
 	}
 	src.addFlags(cmd)
 	return cmd
+}
+
+func formatForeignUnit(u network.ForeignUnit) string {
+	detail := u.Severity
+	if len(u.Links) > 0 {
+		detail += ", links: " + strings.Join(u.Links, ", ")
+	}
+	return fmt.Sprintf("%s (%s)", u.Path, detail)
 }
 
 func newRenderCmd(g *globals) *cobra.Command {
@@ -1127,6 +1146,15 @@ func newStatusCmd(g *globals) *cobra.Command {
 					}
 				}
 				fmt.Fprintf(w, "conflicting services\t%s\n", strings.Join(names, ", "))
+			}
+			if g.netBackend != "none" {
+				if foreign, err := network.InspectForeignUnits(checkFSRoot); err == nil && len(foreign) > 0 {
+					items := make([]string, 0, len(foreign))
+					for _, u := range foreign {
+						items = append(items, formatForeignUnit(u))
+					}
+					fmt.Fprintf(w, "foreign networkd units\t%s\n", strings.Join(items, ", "))
+				}
 			}
 			if err := w.Flush(); err != nil {
 				return err

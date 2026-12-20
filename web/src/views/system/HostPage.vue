@@ -28,6 +28,7 @@ const refresh = useAsync(
 const root = computed(() => report.value?.root === true)
 const units = computed(() => report.value?.units ?? [])
 const network = computed(() => report.value?.network)
+const foreignUnits = computed(() => network.value?.foreignUnits ?? [])
 // A handover networkd holds until it is confirmed is not Ostiole's yet, and the
 // managers listed are the ones it replaced. Once the revert runs they are the
 // ones coming back. A revert timer armed while networkd is stopped has nothing
@@ -93,6 +94,20 @@ function unitClass(u: UnitState) {
         <dt>Addresses</dt>
         <dd>
           {{ owner }}
+        </dd>
+        <dt v-if="foreignUnits.length">Other networkd files</dt>
+        <dd v-if="foreignUnits.length">
+          <ul class="space-y-1">
+            <li v-for="u in foreignUnits" :key="u.path" class="flex flex-wrap items-center gap-2">
+              <span :class="u.severity === 'active' ? 'badge badge-warn' : 'badge'">{{
+                u.severity === 'active' ? 'active' : 'blocked'
+              }}</span>
+              <code class="font-mono text-code">{{ u.path }}</code>
+              <span v-if="u.links?.length" class="text-ink-muted">
+                ({{ u.links.join(', ') }})
+              </span>
+            </li>
+          </ul>
         </dd>
         <dt>Bluetooth</dt>
         <dd>

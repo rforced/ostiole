@@ -1735,3 +1735,33 @@ func TestOverviewAndServicesFollowEffectiveWhileStoreUnapplied(t *testing.T) {
 		t.Errorf("systemctl called for unapplied service: %q", calls)
 	}
 }
+
+func TestForeignNetworkUnitWarningSeverityAndNotifications(t *testing.T) {
+	t.Parallel()
+	if _, ok := foreignNetworkUnitWarning(nil); ok {
+		t.Error("empty units produced a warning")
+	}
+
+	shadowed := []network.ForeignUnit{
+		{Name: "05-eth0.network", Path: "/etc/systemd/network/05-eth0.network", Kind: "network", Scope: "etc", Severity: "shadowed"},
+	}
+	w, ok := foreignNetworkUnitWarning(shadowed)
+	if !ok || w.Kind != "foreign-network-units" || w.Level != "info" || !strings.Contains(w.Detail, "05-eth0.network") {
+		t.Fatalf("shadowed warning = (%+v, %v), want info foreign-network-units", w, ok)
+	}
+	if conds := warningConditions([]Warning{w}); len(conds) != 0 {
+		t.Errorf("shadowed info warning triggered notifications: %+v", conds)
+	}
+
+	active := []network.ForeignUnit{
+		{Name: "05-eth1.network", Path: "/etc/systemd/network/05-eth1.network", Kind: "network", Scope: "etc", Severity: "active", Links: []string{"eth1"}},
+		shadowed[0],
+	}
+	w, ok = foreignNetworkUnitWarning(active)
+	if !ok || w.Kind != "foreign-network-units" || w.Level != "warn" || !strings.Contains(w.Detail, "eth1") {
+		t.Fatalf("active warning = (%+v, %v), want warn foreign-network-units mentioning eth1", w, ok)
+	}
+	if conds := warningConditions([]Warning{w}); len(conds) != 1 || conds[0].Kind != "foreign-network-units" {
+		t.Errorf("active warn did not feed warningConditions: %+v", conds)
+	}
+}
