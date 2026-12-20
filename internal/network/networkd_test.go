@@ -1175,3 +1175,174 @@ func TestADHCPv6LinkPutsItsGatewayMetricOnTheAdvertisedRoute(t *testing.T) {
 		t.Errorf("wan2 [IPv6AcceptRA] = %q, want no metric for a gateway with an address", got)
 	}
 }
+
+func TestCatchAllUnitOwnershipOrderingAndLinks(t *testing.T) {
+	t.Parallel()
+	if "00-ostiole-zzzz.network" >= NetworkdCatchAll || NetworkdCatchAll >= "05-eth1.network" {
+		t.Fatalf("unexpected lexical ordering for %q", NetworkdCatchAll)
+	}
+	if !IsOwnedUnit(NetworkdCatchAll) || !IsOwnedUnit("00-ostiole-eth0.network") {
+		t.Error("IsOwnedUnit rejected owned unit")
+	}
+	for _, bad := range []string{"05-eth1.network", "../01-ostiole-unmanaged.network", "00-ostiole-/x.network"} {
+		if IsOwnedUnit(bad) {
+			t.Errorf("IsOwnedUnit(%q) = true, want false", bad)
+		}
+	}
+
+	dir := t.TempDir()
+	// Foreign unit stays untouched by Write and hidden from Snapshot.
+	if err := os.WriteFile(filepath.Join(dir, "05-eth1.network"), []byte("[Match]\nName=eth1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	n := &Networkd{Dir: dir, LinkExists: func(string) bool { return true }}
+	files := Files{
+		"00-ostiole-eth0.network": "[Match]\nName=eth0\n",
+		NetworkdCatchAll:          renderCatchAll(),
+	}
+	if changed, err := n.Write(files); err != nil || !changed {
+		t.Fatalf("Write = %v, %v", changed, err)
+	}
+	snap, err := n.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap) != 2 || snap[NetworkdCatchAll] == "" || snap["00-ostiole-eth0.network"] == "" {
+		t.Errorf("Snapshot = %v", snap.Names())
+	}
+	if links := n.ExistingLinks(files); !slices.Equal(links, []string{"eth0"}) {
+		t.Errorf("ExistingLinks = %v, want [eth0] (catch-all must not be reconfigured)", links)
+	}
+	if _, err := n.Write(Files{"05-eth1.network": "nope"}); err == nil {
+		t.Error("Write accepted a foreign filename")
+	}
+}
+
+func TestApplyFlushesVanishedPhysicalLinkAndKeepsPPPoEIPv4(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cmd := &fakeCmd{}
+	var deletedAddrs []string
+	var deletedLinks []string
+	var queried []string
+	n := &Networkd{
+		Dir:        dir,
+		Cmd:        cmd,
+		LinkExists: func(string) bool { return true },
+		GlobalAddrs: func(name string, ipv6Only bool) ([]netip.Prefix, error) {
+			if ipv6Only {
+				queried = append(queried, name+":v6")
+				return []netip.Prefix{netip.MustParsePrefix("2001:db8:1::10/64")}, nil
+			}
+			queried = append(queried, name+":all")
+			return []netip.Prefix{
+				netip.MustParsePrefix("198.51.100.10/24"),
+				netip.MustParsePrefix("2001:db8:2::10/64"),
+			}, nil
+		},
+		DelAddr: func(name string, p netip.Prefix) error {
+			deletedAddrs = append(deletedAddrs, name+":"+p.String())
+			return nil
+		},
+		DelLink: func(name string) error {
+			deletedLinks = append(deletedLinks, name)
+			return nil
+		},
+	}
+
+	before := Files{
+		"00-ostiole-eth0.network":    "[Match]\nName=eth0\n",
+		"00-ostiole-eth1.network":    "[Match]\nName=eth1\n",
+		"00-ostiole-ppp0.network":    "[Match]\nName=ppp0\n\n[Network]\nKeepConfiguration=yes\nIPv6AcceptRA=yes\n",
+		"00-ostiole-eth0.10.netdev":  "[NetDev]\nName=eth0.10\nKind=vlan\n",
+		"00-ostiole-eth0.10.network": "[Match]\nName=eth0.10\n",
+		NetworkdCatchAll:             renderCatchAll(),
+	}
+	if _, err := n.Write(before); err != nil {
+		t.Fatal(err)
+	}
+	// Drop eth1 (physical), ppp0 (KeepConfiguration IPv6 unit), and eth0.10 (virtual netdev).
+	after := Files{
+		"00-ostiole-eth0.network": "[Match]\nName=eth0\n",
+		NetworkdCatchAll:          renderCatchAll(),
+	}
+	if err := n.Apply(context.Background(), after); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if !slices.Equal(queried, []string{"eth1:all", "ppp0:v6"}) {
+		t.Errorf("GlobalAddrs queried = %v, want [eth1:all ppp0:v6]", queried)
+	}
+	wantDelAddrs := []string{"eth1:198.51.100.10/24", "eth1:2001:db8:2::10/64", "ppp0:2001:db8:1::10/64"}
+	if !slices.Equal(deletedAddrs, wantDelAddrs) {
+		t.Errorf("DelAddr = %v, want %v", deletedAddrs, wantDelAddrs)
+	}
+	if !slices.Equal(deletedLinks, []string{"eth0.10"}) {
+		t.Errorf("DelLink = %v, want [eth0.10] (physical eth1 and ppp0 must not be deleted)", deletedLinks)
+	}
+}
+
+func TestApplyFlushesVanishedPhysicalLinkInKernel(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	dummy0 := netnstest.Dummy(t, "dummy0", "192.0.2.10/24", "2001:db8:1::10/64")
+	dummy1 := netnstest.Dummy(t, "dummy1", "198.51.100.10/24", "2001:db8:2::10/64")
+	ifb0 := netnstest.Dummy(t, "ifb0", "203.0.113.10/24")
+	ppp0 := netnstest.Dummy(t, "ppp0", "198.51.100.20/24", "2001:db8:3::20/64")
+
+	dir := t.TempDir()
+	n := &Networkd{Dir: dir, Cmd: &fakeCmd{}}
+	before := Files{
+		"00-ostiole-dummy0.network": "[Match]\nName=dummy0\n",
+		"00-ostiole-dummy1.network": "[Match]\nName=dummy1\n",
+		"00-ostiole-ppp0.network":   "[Match]\nName=ppp0\n\n[Network]\nKeepConfiguration=yes\nIPv6AcceptRA=yes\n",
+		NetworkdCatchAll:            renderCatchAll(),
+	}
+	if _, err := n.Write(before); err != nil {
+		t.Fatal(err)
+	}
+	after := Files{
+		"00-ostiole-dummy0.network": "[Match]\nName=dummy0\n",
+		NetworkdCatchAll:            renderCatchAll(),
+	}
+	if err := n.Apply(context.Background(), after); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	globalOf := func(idx int) []string {
+		var out []string
+		for _, fam := range []int{unix.AF_INET, unix.AF_INET6} {
+			addrs, err := netlink.Addrs(fam)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, a := range addrs {
+				if a.LinkIndex != idx || a.IPNet == nil {
+					continue
+				}
+				ip, ok := netip.AddrFromSlice(a.IPNet.IP)
+				if ok && ip.Unmap().IsGlobalUnicast() {
+					out = append(out, a.IPNet.String())
+				}
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+
+	if got := globalOf(dummy1.Index); len(got) != 0 {
+		t.Errorf("dummy1 global addrs after removal = %v, want empty", got)
+	}
+	if _, err := netlink.LinkByName("dummy1"); err != nil {
+		t.Errorf("dummy1 link disappeared: %v", err)
+	}
+	if got := globalOf(dummy0.Index); len(got) != 2 {
+		t.Errorf("dummy0 global addrs = %v, want 2 kept", got)
+	}
+	if got := globalOf(ifb0.Index); !slices.Equal(got, []string{"203.0.113.10/24"}) {
+		t.Errorf("unmanaged ifb0 addrs = %v, want kept", got)
+	}
+	if got := globalOf(ppp0.Index); !slices.Equal(got, []string{"198.51.100.20/24"}) {
+		t.Errorf("ppp0 global addrs after KeepConfiguration unit removal = %v, want IPv4 kept and IPv6 flushed", got)
+	}
+}

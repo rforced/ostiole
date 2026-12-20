@@ -2326,3 +2326,20 @@ func TestUnmaskPurgedManagers(t *testing.T) {
 		}
 	})
 }
+
+func TestRemoveOwnedNetworkdUnitsRemovesBothPrefixAndCatchAll(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for _, f := range []string{"00-ostiole-eth0.network", network.NetworkdCatchAll, "05-eth1.network"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := RemoveOwnedNetworkdUnits(dir)
+	if err != nil || n != 2 {
+		t.Fatalf("RemoveOwnedNetworkdUnits = (%d, %v), want (2, nil)", n, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "05-eth1.network")); err != nil {
+		t.Errorf("foreign unit removed: %v", err)
+	}
+}

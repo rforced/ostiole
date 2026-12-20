@@ -60,6 +60,8 @@ type Layout struct {
 	// NetworkdConfDir takes the drop-in that keeps networkd off the policy
 	// routing rules; empty writes none.
 	NetworkdConfDir string
+	// NetworkdDir overrides NetworkdUnitDir in tests.
+	NetworkdDir string
 	// Registry lists the repositories the install script added. The script
 	// writes it under this literal path whatever the configuration
 	// directory is, so a purge removes it on its own; empty leaves it.
@@ -856,11 +858,10 @@ func purge(ctx context.Context, sc Systemctl, run Runner, lay Layout, log *slog.
 			log.Warn("resolv.conf points at the removed dnsmasq; enable a resolver, systemd-resolved for example", "path", left.Resolv)
 		}
 	}
-	if owned, _ := filepath.Glob(filepath.Join(NetworkdUnitDir, network.NetworkdPrefix+"*")); len(owned) > 0 {
-		for _, f := range owned {
-			_ = os.Remove(f)
-		}
-		log.Info("removed Ostiole networkd units", "count", len(owned))
+	if removed, err := RemoveOwnedNetworkdUnits(cmp.Or(lay.NetworkdDir, NetworkdUnitDir)); err != nil {
+		return err
+	} else if removed > 0 {
+		log.Info("removed Ostiole networkd units", "count", removed)
 	}
 	if lay.NetworkdConfDir != "" {
 		if err := os.Remove(filepath.Join(lay.NetworkdConfDir, NetworkdConfFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -1647,6 +1648,30 @@ type TakeoverRecord struct {
 	// handover could still bring it back: the old managers' packages,
 	// which go once a handover is confirmed.
 	Remove []string `json:"remove,omitempty"`
+}
+
+// RemoveOwnedNetworkdUnits removes every Ostiole-owned unit file (00-ostiole-*
+// and 01-ostiole-unmanaged.network) from networkdDir and returns how many were
+// removed.
+func RemoveOwnedNetworkdUnits(networkdDir string) (int, error) {
+	entries, err := os.ReadDir(networkdDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, e := range entries {
+		if e.IsDir() || !network.IsOwnedUnit(e.Name()) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(networkdDir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return removed, err
+		}
+		removed++
+	}
+	return removed, nil
 }
 
 // FinishUnit is the transient unit that removes them.
