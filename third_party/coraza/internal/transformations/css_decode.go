@@ -80,7 +80,6 @@ func cssDecodeInplace(input string, pos int) string {
 
 					/* We must ignore a single whitespace after a hex escape */
 					if (i+j < inputLen) && isspace(input[i+j]) {
-						// Changed by Ostiole: treat CR, CRLF and FF as CSS newlines (upstream PR #1677).
 						if input[i+j] == '\r' && i+j+1 < inputLen && input[i+j+1] == '\n' {
 							j++
 						}

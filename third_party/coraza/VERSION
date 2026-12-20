@@ -1,4 +1,4 @@
-# Coraza v3.8.2 from the Go module proxy, h1:jISYVquCh+r1jYXFyx2C64OQJBQPahPHRdBl1YZ+J/U=,
+# Coraza v3.8.3-0.20261219124258-b33ede109274 from the Go module proxy, h1:nsiAW0D0gmbmz19FFo68hwJyuhF/s419jNHff33Yu+8=,
 # without its tests, testdata, testing/ and http/e2e/ packages, docs, agent
 # guides, or dev and CI files. scripts/update-coraza.sh copies a release or
 # a commit on main the same way each time and applies scripts/coraza/*.patch
@@ -14,12 +14,7 @@
 #   body into REQUEST_BODY and also parsing it into garbage ARGS_POST /
 #   ARGS_POST_NAMES, which amplified CRS memory and CPU by ~10-100x.
 #   Default to RAW so REQUEST_BODY is populated without bogus form args.
-#   Upstream: issues #1628 and #1856, open at 0c28fb7.
-# - internal/transformations/css_decode.go: cssDecode only folded LF
-#   after a backslash, leaving CR, CRLF and FF as literal characters so
-#   payloads like aler\<CRLF>t(1) slipped past CRS 941xxx XSS rules.
-#   Fold CR, CRLF and FF as CSS newlines and consume CRLF after hex escapes.
-#   Upstream: PR #1677 (2026-08-02), approved and open at 0c28fb7.
+#   Upstream: issues #1628 and #1856, open at b33ede1.
 # - internal/corazawaf/rule.go, transaction.go and waf.go: RULE:msg and
 #   RULE:logdata were macro-expanded for every evaluated rule as well as on
 #   each match, chain-child loggers allocated with debug logging off, and
@@ -29,24 +24,19 @@
 #   operator reads RULE:msg now sees the last matched rule's text; no CRS or
 #   Ostiole rule does. The PR's GetField part is left out: upstream now
 #   lowercases keys only when a rule has exceptions, once per key.
-#   Upstream: PR #1750 (2026-10-12), open at 0c28fb7.
+#   Upstream: PR #1750 (2026-10-12), open at b33ede1.
 # - internal/corazawaf/body_buffer.go: BodyBuffer.Reset drops buffers
 #   larger than 64 KiB instead of pinning them in txPool, and the unused
 #   BodyBuffer.WriteTo, which drained the buffer, is gone. The PR's
 #   bodyBufferReader.WriteTo is left out: upstream now locks the reader
 #   against a concurrent Close, so it would hold that lock through a write
 #   to the backend.
-#   Upstream: PR #1751 (2026-10-12), open at 0c28fb7.
-# - internal/collections/named.go: NamedCollectionNames.FindString looked
-#   up keys without lowercasing, so ARGS_NAMES:Key with uppercase letters
-#   silently never matched. Lowercase the key when the collection is
-#   case-insensitive, matching Map.FindString.
-#   Upstream: PR #1757 (2026-10-14), open at 0c28fb7.
+#   Upstream: PR #1751 (2026-10-12), open at b33ede1.
 # - internal/corazawaf/transaction.go: RESPONSE_CONTENT_TYPE took the
 #   last Content-Type header, while clients honour the first. Keep the
 #   first, trimmed. Upstream now matches SecResponseBodyMimeType
 #   case-insensitively itself.
-#   Upstream: PR #1765 (2026-10-15), open at 0c28fb7.
+#   Upstream: PR #1765 (2026-10-15), open at b33ede1.
 # - internal/collections, internal/bodyprocessors, internal/cookies,
 #   internal/corazawaf and http: JSON body arguments, cookies, multipart
 #   part headers, argument aliases (PHP names), repeated header lines and
@@ -59,12 +49,12 @@
 #   repeated lines now do too, and part and http headers are added by
 #   sorted name. coraza-caddy feeds headers itself, from a map, so header
 #   order under it is still unsorted.
-#   Upstream: issue #1815 and PR #1834 (2026-10-26), open at 0c28fb7.
+#   Upstream: issue #1815 and PR #1834 (2026-10-26), open at b33ede1.
 # - internal/collections/map.go: Map.Reset kept the key list's capacity,
 #   and the previous request's keys with it, in txPool. Zero it, and drop
 #   it past 128 keys as upstream already does for the table (PR #1751
 #   adapted to upstream's ordered Map).
-#   Upstream: PR #1751 (2026-10-12), open at 0c28fb7.
+#   Upstream: PR #1751 (2026-10-12), open at b33ede1.
 # - internal/actions/ctl.go, internal/corazawaf/rulegroup.go, transaction.go
 #   and waf.go, internal/seclang/directives.go: ctl:ruleRemoveTargetById,
 #   ByTag and ByMsg, and ctl:ruleRemoveByTag and ByMsg, walked every rule by
@@ -74,7 +64,7 @@
 #   at 0c28fb7. A ctl caches the IDs it selects per version of the rule
 #   group, which every added, removed or in-place edited rule changes, and
 #   the removals share one capped slice: 30 us and 116 allocations.
-#   Upstream: issue #1848 and PR #1849 (2026-11-08), open at 0c28fb7.
+#   Upstream: issue #1848 and PR #1849 (2026-11-08), open at b33ede1.
 # - internal/operators/validate_schema.go, validate_schema_bound.go and
 #   validate_schema_numbers.go are removed, so nothing in the copy imports
 #   kaptinlin/jsonschema. Ostiole renders no @validateSchema rule and CRS
@@ -85,4 +75,4 @@
 #   load as an unknown operator. Upstream PR #1886, which moves the
 #   operator to santhosh-tekuri/jsonschema/v6, is the way back.
 #   Upstream: none.
-v3.8.2
+v3.8.3-0.20261219124258-b33ede109274

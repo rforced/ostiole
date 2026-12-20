@@ -7,7 +7,7 @@
 #   operator reads RULE:msg now sees the last matched rule's text; no CRS or
 #   Ostiole rule does. The PR's GetField part is left out: upstream now
 #   lowercases keys only when a rule has exceptions, once per key.
-#   Upstream: PR #1750 (2026-10-12), open at 0c28fb7.
+#   Upstream: PR #1750 (2026-10-12), open at b33ede1.
 diff --git a/internal/corazawaf/rule.go b/internal/corazawaf/rule.go
 index 647302fa..bfac6d09 100644
 --- a/internal/corazawaf/rule.go
@@ -52,7 +52,7 @@ index 647302fa..bfac6d09 100644
  			if a.Function.Type() == plugintypes.ActionTypeNondisruptive {
  				tx.DebugLogger().Debug().Str("action", a.Name).Msg("Evaluating action")
 diff --git a/internal/corazawaf/transaction.go b/internal/corazawaf/transaction.go
-index 7d71689f..9e3f167f 100644
+index 46fa5f67..585c45d9 100644
 --- a/internal/corazawaf/transaction.go
 +++ b/internal/corazawaf/transaction.go
 @@ -125,8 +125,10 @@ type Transaction struct {
@@ -69,7 +69,7 @@ index 7d71689f..9e3f167f 100644
  	// Contains a WAF instance for the current transaction
  	WAF *WAF
 diff --git a/internal/corazawaf/waf.go b/internal/corazawaf/waf.go
-index 2e3690be..fc09f6c7 100644
+index 85cfbb29..2d79f769 100644
 --- a/internal/corazawaf/waf.go
 +++ b/internal/corazawaf/waf.go
 @@ -255,7 +255,8 @@ func (w *WAF) newTransaction(opts Options) *Transaction {

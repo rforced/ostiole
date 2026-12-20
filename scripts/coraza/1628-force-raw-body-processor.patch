@@ -4,12 +4,12 @@
 #   body into REQUEST_BODY and also parsing it into garbage ARGS_POST /
 #   ARGS_POST_NAMES, which amplified CRS memory and CPU by ~10-100x.
 #   Default to RAW so REQUEST_BODY is populated without bogus form args.
-#   Upstream: issues #1628 and #1856, open at 0c28fb7.
+#   Upstream: issues #1628 and #1856, open at b33ede1.
 diff --git a/internal/corazawaf/transaction.go b/internal/corazawaf/transaction.go
-index 4d2a5a74..7d71689f 100644
+index 26b920a1..46fa5f67 100644
 --- a/internal/corazawaf/transaction.go
 +++ b/internal/corazawaf/transaction.go
-@@ -1378,13 +1378,11 @@ func (tx *Transaction) ProcessRequestBody() (*types.Interruption, error) {
+@@ -1380,13 +1380,11 @@ func (tx *Transaction) ProcessRequestBody() (*types.Interruption, error) {
  	// Default variables.ReqbodyProcessor values
  	// XML and JSON must be forced with ctl:requestBodyProcessor=JSON
  	if tx.ForceRequestBodyVariable {

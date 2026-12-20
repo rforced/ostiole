@@ -4,7 +4,7 @@
 #   bodyBufferReader.WriteTo is left out: upstream now locks the reader
 #   against a concurrent Close, so it would hold that lock through a write
 #   to the backend.
-#   Upstream: PR #1751 (2026-10-12), open at 0c28fb7.
+#   Upstream: PR #1751 (2026-10-12), open at b33ede1.
 diff --git a/internal/corazawaf/body_buffer.go b/internal/corazawaf/body_buffer.go
 index 483e363f..322283c1 100644
 --- a/internal/corazawaf/body_buffer.go

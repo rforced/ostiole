@@ -10,7 +10,7 @@
 #   repeated lines now do too, and part and http headers are added by
 #   sorted name. coraza-caddy feeds headers itself, from a map, so header
 #   order under it is still unsorted.
-#   Upstream: issue #1815 and PR #1834 (2026-10-26), open at 0c28fb7.
+#   Upstream: issue #1815 and PR #1834 (2026-10-26), open at b33ede1.
 diff --git a/http/interceptor.go b/http/interceptor.go
 index 44abbc71..19d16e9d 100644
 --- a/http/interceptor.go
@@ -299,7 +299,7 @@ index 4719438e..e071826e 100644
  
  // Format updates the passed strings.Builder with the formatted map key/values.
 diff --git a/internal/collections/named.go b/internal/collections/named.go
-index bc9b47e8..90826c10 100644
+index a885afe9..fe9b9933 100644
 --- a/internal/collections/named.go
 +++ b/internal/collections/named.go
 @@ -117,7 +117,9 @@ func (c *NamedCollectionNames) FindRegex(key *regexp.Regexp) []types.MatchData {
@@ -313,7 +313,7 @@ index bc9b47e8..90826c10 100644
  		if utils.MatchKeyRegex(key, k) {
  			n += len(data)
  			matched = append(matched, data)
-@@ -204,8 +206,8 @@ func (c *NamedCollectionNames) FindAll() []types.MatchData {
+@@ -197,8 +199,8 @@ func (c *NamedCollectionNames) FindAll() []types.MatchData {
  	for _, data := range c.collection.data {
  		n += len(data)
  	}
@@ -324,7 +324,7 @@ index bc9b47e8..90826c10 100644
  	}
  	if n == 0 {
  		return nil
-@@ -224,8 +226,8 @@ func (c *NamedCollectionNames) FindAll() []types.MatchData {
+@@ -217,8 +219,8 @@ func (c *NamedCollectionNames) FindAll() []types.MatchData {
  			i++
  		}
  	}
@@ -336,10 +336,10 @@ index bc9b47e8..90826c10 100644
  				Variable_: c.variable,
  				Key_:      d.key,
 diff --git a/internal/cookies/cookies.go b/internal/cookies/cookies.go
-index b466891c..31e65e58 100644
+index 9db70a85..8c5943e1 100644
 --- a/internal/cookies/cookies.go
 +++ b/internal/cookies/cookies.go
-@@ -13,13 +13,30 @@ import (
+@@ -15,13 +15,30 @@ import (
  // Loosely based in the stdlib src/net/http/cookie.go
  func ParseCookies(rawCookies string) map[string][]string {
  	cookies := make(map[string][]string)
@@ -371,7 +371,7 @@ index b466891c..31e65e58 100644
  	var part string
  	for len(rawCookies) > 0 { // continue since we have rest
  		part, rawCookies, _ = strings.Cut(rawCookies, ";")
-@@ -39,15 +56,15 @@ func ParseCookies(rawCookies string) map[string][]string {
+@@ -41,15 +58,15 @@ func ParseCookies(rawCookies string) map[string][]string {
  		if name == "" && val == "" {
  			continue
  		}
@@ -388,10 +388,22 @@ index b466891c..31e65e58 100644
 -			cookies[name] = append(cookies[name], rawVal)
 +			cookies = append(cookies, Cookie{Name: name, Value: rawVal})
  		}
+ 		// Python/Django backends strip Unicode whitespace (e.g. U+00A0, U+0085,
+ 		// U+3000) via str.strip() while Go net/http and PHP keep those bytes.
+@@ -58,9 +75,9 @@ func ParseCookies(rawCookies string) map[string][]string {
+ 		uName := trimUnicodeSpaceAndCTL(name)
+ 		uVal := trimUnicodeSpaceAndCTL(val)
+ 		if (uName != name || uVal != val) && (uName != "" || uVal != "") {
+-			cookies[uName] = append(cookies[uName], uVal)
++			cookies = append(cookies, Cookie{Name: uName, Value: uVal})
+ 			if !found && uName != "" && uName != name {
+-				cookies[""] = append(cookies[""], uName)
++				cookies = append(cookies, Cookie{Name: "", Value: uName})
+ 			}
+ 		}
  	}
- 	return cookies
 diff --git a/internal/corazawaf/transaction.go b/internal/corazawaf/transaction.go
-index c9bf1389..cc2ee43b 100644
+index b21f779e..ca8f417f 100644
 --- a/internal/corazawaf/transaction.go
 +++ b/internal/corazawaf/transaction.go
 @@ -499,11 +499,9 @@ func (tx *Transaction) AddRequestHeader(key string, value string) {

@@ -7,7 +7,7 @@
 #   at 0c28fb7. A ctl caches the IDs it selects per version of the rule
 #   group, which every added, removed or in-place edited rule changes, and
 #   the removals share one capped slice: 30 us and 116 allocations.
-#   Upstream: issue #1848 and PR #1849 (2026-11-08), open at 0c28fb7.
+#   Upstream: issue #1848 and PR #1849 (2026-11-08), open at b33ede1.
 diff --git a/internal/actions/ctl.go b/internal/actions/ctl.go
 index 89a5577a..7a482db0 100644
 --- a/internal/actions/ctl.go
@@ -233,7 +233,7 @@ index 5af39c0b..c484f53f 100644
  
  // Count returns the count of rules
 diff --git a/internal/corazawaf/transaction.go b/internal/corazawaf/transaction.go
-index cc2ee43b..31e70028 100644
+index ca8f417f..6bf79fc2 100644
 --- a/internal/corazawaf/transaction.go
 +++ b/internal/corazawaf/transaction.go
 @@ -837,8 +837,12 @@ func exceptionKey(key string, foldCase bool) string {
@@ -280,7 +280,7 @@ index cc2ee43b..31e70028 100644
  
  // addRuleRemoveTarget stores the exclusion unless the rule already has an identical one,
 diff --git a/internal/corazawaf/waf.go b/internal/corazawaf/waf.go
-index fc09f6c7..29c4fd94 100644
+index 2d79f769..86f9b67b 100644
 --- a/internal/corazawaf/waf.go
 +++ b/internal/corazawaf/waf.go
 @@ -251,7 +251,8 @@ func (w *WAF) newTransaction(opts Options) *Transaction {
@@ -294,7 +294,7 @@ index fc09f6c7..29c4fd94 100644
  	tx.AllowType = 0
  	tx.Capture = false
 diff --git a/internal/seclang/directives.go b/internal/seclang/directives.go
-index 69728aed..1daeb4e3 100644
+index db802aa0..42321131 100644
 --- a/internal/seclang/directives.go
 +++ b/internal/seclang/directives.go
 @@ -1530,6 +1530,8 @@ func directiveSecRuleUpdateTargetByID(options *DirectiveOptions) error {
@@ -306,7 +306,7 @@ index 69728aed..1daeb4e3 100644
  	// The last element is expected to be the variable(s)
  	variables := idsOrRanges[length-1]
  	for _, idOrRange := range idsOrRanges[:length-1] {
-@@ -1650,6 +1652,7 @@ func directiveSecRuleUpdateActionByID(options *DirectiveOptions) error {
+@@ -1655,6 +1657,7 @@ func directiveSecRuleUpdateActionByID(options *DirectiveOptions) error {
  	if len(idsOrRanges) < 1 || actions == "" {
  		return errors.New("syntax error: SecRuleUpdateActionById id \"ACTION1,ACTION2,...\"")
  	}
@@ -314,7 +314,7 @@ index 69728aed..1daeb4e3 100644
  	for _, idOrRange := range idsOrRanges {
  		if idx := strings.Index(idOrRange, "-"); idx == -1 {
  			id, err := strconv.Atoi(idOrRange)
-@@ -1830,6 +1833,7 @@ func directiveSecRuleUpdateTargetByTag(options *DirectiveOptions) error {
+@@ -1835,6 +1838,7 @@ func directiveSecRuleUpdateTargetByTag(options *DirectiveOptions) error {
  	if len(tagAndvars) != 2 {
  		return errors.New("syntax error: SecRuleUpdateTargetByTag tag \"VARIABLES\"")
  	}
@@ -322,7 +322,7 @@ index 69728aed..1daeb4e3 100644
  
  	// Indexed, not ranged: see the note in directiveSecRuleUpdateTargetByID.
  	rules := options.WAF.Rules.GetRules()
-@@ -1877,6 +1881,7 @@ func directiveSecRuleUpdateTargetByMsg(options *DirectiveOptions) error {
+@@ -1882,6 +1886,7 @@ func directiveSecRuleUpdateTargetByMsg(options *DirectiveOptions) error {
  		return errors.New(syntaxErr)
  	}
  
