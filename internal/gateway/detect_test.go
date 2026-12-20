@@ -377,7 +377,7 @@ func TestDetectReadsDeviceOnlyPPPoERoute(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("blackhole default route: %v", err)
 	}
-	addDefault(t, ppp, "fe80::1", 10, unix.RTPROT_RA)
+	addDefault(t, ppp, "fe80::1", 1024, unix.RTPROT_RA)
 
 	cfg := detectConfig()
 	cfg.Interfaces = []model.Interface{

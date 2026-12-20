@@ -128,6 +128,9 @@ type Status struct {
 	// skipV4 and skipV6 are the families the router leaves alone: ones the
 	// gateway carries no default route in.
 	skipV4, skipV6 bool
+	// pppoe marks a gateway on a PPPoE interface, where learned IPv6 routes
+	// from kernel RA or pppd may arrive outside the gateway's metric.
+	pppoe bool
 }
 
 // FamilyStatus is a gateway as the probes of one family find it.
@@ -233,6 +236,8 @@ type state struct {
 	off []string
 	// v4 and v6 are the families the gateway carries the default route in.
 	v4, v6 bool
+	// pppoe marks a gateway on a PPPoE interface.
+	pppoe bool
 	// hop is the next hop the router found in each family at the last probe.
 	hop [2]string
 	// demoted is the monitor's decision to keep the gateway's default route
@@ -488,9 +493,11 @@ func (m *Monitor) Configure(cfg *model.Config) {
 		if !g.Enabled {
 			continue
 		}
-		if in, ok := cfg.Interface(g.Interface); ok && !in.Enabled {
+		in, hasIf := cfg.Interface(g.Interface)
+		if hasIf && !in.Enabled {
 			continue
 		}
+		pppoe := hasIf && in.PPPoE != nil
 		g.Address = model.FormatIP(g.Address)
 		g.Monitor = model.FormatIP(g.Monitor)
 		tunnel := cfg.TunnelGateway(g)
@@ -520,7 +527,7 @@ func (m *Monitor) Configure(cfg *model.Config) {
 			}
 			st.gw = g
 		}
-		st.v4, st.v6 = v4, v6
+		st.v4, st.v6, st.pppoe = v4, v6, pppoe
 		for i, serves := range [2]bool{v4, v6} {
 			if serves || st.tunnel {
 				continue
@@ -827,7 +834,7 @@ func familyOf(address string) string {
 // its interface switched the family off.
 func (m *Monitor) targets(st *state, exitIP string) (model.Gateway, []target, string, [2]string) {
 	m.mu.Lock()
-	gw, tunnel, off, serves4, serves6 := st.gw, st.tunnel, st.off, st.v4, st.v6
+	gw, tunnel, off, serves4, serves6, pppoe := st.gw, st.tunnel, st.off, st.v4, st.v6, st.pppoe
 	var have []string
 	for _, l := range st.legs {
 		have = append(have, l.family)
@@ -841,7 +848,7 @@ func (m *Monitor) targets(st *state, exitIP string) (model.Gateway, []target, st
 	}
 	v4, v6 := m.Router.Resolve(Status{
 		Name: gw.Name, Interface: gw.Interface, Address: gw.Address, Metric: gw.GatewayMetric(), learned: gw.Address == "",
-		skipV4: !serves4, skipV6: !serves6,
+		skipV4: !serves4, skipV6: !serves6, pppoe: pppoe,
 	})
 	if !serves4 {
 		v4 = ""
@@ -1408,6 +1415,7 @@ func (m *Monitor) status(st *state, _ bool) Status {
 		explicitMonitor: st.gw.Monitor != "",
 		skipV4:          !st.v4,
 		skipV6:          !st.v6,
+		pppoe:           st.pppoe,
 	}
 	if s.Address == "" {
 		s.Address = st.gw.Address

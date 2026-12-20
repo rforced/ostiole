@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -199,9 +200,12 @@ func isMultipathDefault(r netlink.Route) bool {
 // has one of its own. A gateway that learns its next hop from the network
 // has every IPv4 default route on its interface, and the IPv6 ones carrying
 // its metric, which is how networkd marks the routes it learned for that
-// gateway. A family the gateway is skipped in has none of its routes: on a
-// link with a static IPv4 gateway beside a learning one, the IPv4 routes
-// are the static gateway's.
+// gateway. On a PPPoE link, learned IPv6 routes from router advertisements
+// or pppd (RTPROT_RA, RTPROT_BOOT) are matched at any metric as well, so a
+// kernel RA route at 1024 is still followed while static IPv6 gateways on
+// the same link stay untouched. A family the gateway is skipped in has none
+// of its routes: on a link with a static IPv4 gateway beside a learning one,
+// the IPv4 routes are the static gateway's.
 func (r *NetlinkRouter) defaultRoutes(g Status, family string) ([]netlink.Route, error) {
 	want := net.ParseIP(g.Address)
 	var families []int
@@ -230,7 +234,8 @@ func (r *NetlinkRouter) defaultRoutes(g Status, family string) ([]netlink.Route,
 			}
 			switch {
 			case family == unix.AF_INET6 && g.learned:
-				if route.Priority%DemoteMetric != g.Metric {
+				pppoeLearned := g.pppoe && (route.Protocol == unix.RTPROT_RA || route.Protocol == unix.RTPROT_BOOT)
+				if route.Priority%DemoteMetric != g.Metric && !pppoeLearned {
 					continue
 				}
 			case want != nil && (!g.learned || route.Gw != nil):
@@ -241,6 +246,9 @@ func (r *NetlinkRouter) defaultRoutes(g Status, family string) ([]netlink.Route,
 			out = append(out, route)
 		}
 	}
+	slices.SortStableFunc(out, func(a, b netlink.Route) int {
+		return cmp.Compare(a.Priority, b.Priority)
+	})
 	return out, nil
 }
 

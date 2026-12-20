@@ -208,7 +208,7 @@ func metricsOn(t *testing.T, link netlink.Link, family int) []int {
 	}
 	var out []int
 	for _, r := range routes {
-		if r.Gw != nil && (r.Dst == nil || isDefault(r.Dst)) {
+		if isUnicastDefault(r) {
 			out = append(out, r.Priority)
 		}
 	}
@@ -864,5 +864,167 @@ func TestPPPoEDeviceRouteResolvesCarriesFailsOverAndForgets(t *testing.T) {
 	}
 	if v4, _ := r.Resolve(Status{Name: "dsl", Interface: "ppp0", Metric: 10, learned: true, skipV6: true}); v4 != "198.51.100.2" {
 		t.Errorf("Resolve with route.Src = %q, want peer 198.51.100.2", v4)
+	}
+}
+
+// On a dual-stack PPPoE link, a kernel IPv6 RA route at metric 1024 (or a
+// networkd RA route at g.Metric, or both) is resolved, carried, demoted,
+// restored, and forgotten by NetlinkRouter without touching a static IPv6
+// gateway on the same link. Non-PPPoE interfaces keep strict metric matching.
+func TestDualStackPPPoEIPv6RoutesResolveCarryFailOverAndForget(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	noDAD(t)
+	ppp0 := netnstest.Dummy(t, "ppp0")
+	if err := netlink.AddPeerAddr(ppp0.Index, netip.MustParseAddr("198.51.100.10"), netip.MustParsePrefix("198.51.100.1/32")); err != nil {
+		t.Fatalf("peer addr: %v", err)
+	}
+	netnstest.AddAddr(t, ppp0.Index, netip.MustParsePrefix("fe80::10/64"))
+	netnstest.AddAddr(t, ppp0.Index, netip.MustParsePrefix("2001:db8:1::10/64"))
+	if err := netlink.AddRoute(netlink.Route{
+		Family:    unix.AF_INET,
+		LinkIndex: ppp0.Index,
+		Priority:  10,
+		Protocol:  unix.RTPROT_BOOT,
+		Scope:     unix.RT_SCOPE_LINK,
+	}); err != nil {
+		t.Fatalf("pppoe v4 default: %v", err)
+	}
+	// Kernel RA default route at 1024 alongside a static IPv6 sibling at 30.
+	addDefault(t, ppp0, "fe80::1", 1024, unix.RTPROT_RA)
+	addDefault(t, ppp0, "fe80::9", 30, unix.RTPROT_STATIC)
+
+	// Non-PPPoE Ethernet link with a non-matching RA metric is still skipped when metric is 10.
+	eth0 := netnstest.Dummy(t, "eth0", "2001:db8:2::2/64")
+	netnstest.AddAddr(t, eth0.Index, netip.MustParsePrefix("fe80::2/64"))
+	addDefault(t, eth0, "fe80::20", 1025, unix.RTPROT_RA)
+
+	r := NewNetlinkRouter()
+	if _, v6 := r.Resolve(Status{Name: "eth", Interface: "eth0", Metric: 10, learned: true, skipV4: true}); v6 != "" {
+		t.Fatalf("non-PPPoE Resolve matched metric-1024 RA route: %q", v6)
+	}
+
+	prober := &fakeProber{fail: map[string]bool{}}
+	m := New(prober, r, slog.New(slog.DiscardHandler))
+	m.Configure(&model.Config{
+		Interfaces: []model.Interface{
+			{
+				Name: "ppp0", Zone: "wan", Enabled: true,
+				IPv4:  model.IPv4{Mode: model.AddrPPP},
+				IPv6:  model.IPv6{Mode: model.AddrPPP},
+				PPPoE: &model.PPPoE{Parent: "eth9", Username: "u", Password: "p", IPv6: true},
+			},
+			{
+				Name: "eth0", Zone: "wan", Enabled: true,
+				IPv4: model.IPv4{Mode: model.AddrNone},
+				IPv6: model.IPv6{Mode: model.AddrStatic, Address: "2001:db8:2::2/64"},
+			},
+		},
+		Gateways: []model.Gateway{
+			{Name: "dsl", Enabled: true, Interface: "ppp0", Priority: 0},
+			{Name: "backup6", Enabled: true, Interface: "eth0", Address: "fe80::20", Priority: 2},
+		},
+	})
+	tick(m, RiseAfter)
+	statuses := m.Statuses()
+	if len(statuses) != 2 || statuses[0].Name != "dsl" || !statuses[0].Online {
+		t.Fatalf("statuses = %+v, want dsl online", statuses)
+	}
+	var saw4, saw6 bool
+	for _, f := range statuses[0].Families {
+		if f.Family == FamilyIPv4 && f.Address == "198.51.100.1" && f.Online {
+			saw4 = true
+		}
+		if f.Family == FamilyIPv6 && f.Address == "fe80::1" && f.Online {
+			saw6 = true
+		}
+	}
+	if !saw4 || !saw6 {
+		t.Fatalf("dsl families = %+v, want both IPv4 198.51.100.1 and IPv6 fe80::1 online", statuses[0].Families)
+	}
+
+	// Demoting dsl IPv6 shifts metric 1024 -> DemoteMetric+1024 while leaving
+	// static fe80::9 (metric 30) and IPv4 untouched.
+	prober.setFail("fe80::1", true)
+	tick(m, FailAfter)
+	if got := metricsOn(t, ppp0, unix.AF_INET6); !slices.Equal(got, []int{30, DemoteMetric + 1024}) {
+		t.Errorf("ppp0 IPv6 metrics after demote = %v, want [30 %d]", got, DemoteMetric+1024)
+	}
+	if got := metricsOn(t, ppp0, unix.AF_INET); !slices.Equal(got, []int{10}) {
+		t.Errorf("ppp0 IPv4 metrics after IPv6 demote = %v, want [10]", got)
+	}
+
+	// Recovery restores metric 1024.
+	prober.setFail("fe80::1", false)
+	tick(m, RiseAfter)
+	if got := metricsOn(t, ppp0, unix.AF_INET6); !slices.Equal(got, []int{30, 1024}) {
+		t.Errorf("ppp0 IPv6 metrics after restore = %v, want [30 1024]", got)
+	}
+
+	// When both a networkd RA route (metric 10) and a kernel RA route (1024)
+	// exist on ppp0, Resolve prefers metric 10, Carriers names dsl over a
+	// metric-20 backup, and Demote shifts both routes so backup takes over.
+	addDefault(t, ppp0, "fe80::11", 10, unix.RTPROT_RA)
+	addDefault(t, eth0, "fe80::20", 20, unix.RTPROT_STATIC)
+	dslStatus := Status{
+		Name: "dsl", Interface: "ppp0", Metric: 10, learned: true, pppoe: true,
+		Families: []FamilyStatus{{Family: FamilyIPv6, Address: "fe80::11"}},
+	}
+	if _, v6 := r.Resolve(dslStatus); v6 != "fe80::11" {
+		t.Fatalf("Resolve with both metric 10 and 1024 = %q, want fe80::11", v6)
+	}
+	backupStatus := Status{Name: "backup6", Interface: "eth0", Address: "fe80::20", Metric: 20}
+	if got, err := r.Carriers([]Status{dslStatus, backupStatus}); err != nil || !slices.Equal(got, []string{"dsl"}) {
+		t.Errorf("Carriers with metric-10 ppp0 = %v, %v, want [dsl]", got, err)
+	}
+	if moved, err := r.Demote(dslStatus, FamilyIPv6); err != nil || !moved {
+		t.Fatalf("Demote both RA routes = %v, %v", moved, err)
+	}
+	if got := metricsOn(t, ppp0, unix.AF_INET6); !slices.Equal(got, []int{30, DemoteMetric + 10, DemoteMetric + 1024}) {
+		t.Errorf("ppp0 IPv6 metrics after demoting both RA routes = %v", got)
+	}
+	if got := nextHop(t, "2606:4700::1111"); got != "fe80::20" {
+		t.Errorf("IPv6 next hop with dsl demoted = %s, want backup fe80::20", got)
+	}
+	if err := r.Forget(dslStatus); err != nil {
+		t.Fatalf("Forget dsl: %v", err)
+	}
+	if got := metricsOn(t, ppp0, unix.AF_INET6); !slices.Equal(got, []int{30}) {
+		t.Errorf("ppp0 IPv6 metrics after Forget = %v, want only static [30]", got)
+	}
+
+	// Device-only IPv6 RTPROT_BOOT route (Gw == nil, metric 1024) resolves peer via linkPeerIP.
+	ppp1 := netnstest.Dummy(t, "ppp1")
+	if err := netlink.AddPeerAddr(ppp1.Index, netip.MustParseAddr("fe80::100"), netip.MustParsePrefix("fe80::200/128")); err != nil {
+		t.Fatalf("v6 peer addr: %v", err)
+	}
+	if err := netlink.AddRoute(netlink.Route{
+		Family:    unix.AF_INET6,
+		LinkIndex: ppp1.Index,
+		Priority:  1024,
+		Protocol:  unix.RTPROT_BOOT,
+		Scope:     unix.RT_SCOPE_LINK,
+	}); err != nil {
+		t.Fatalf("v6 boot route: %v", err)
+	}
+	dslBoot := Status{
+		Name: "dsl6", Interface: "ppp1", Metric: 10, learned: true, skipV4: true, pppoe: true,
+		Families: []FamilyStatus{{Family: FamilyIPv6, Address: "fe80::200"}},
+	}
+	if v4, v6 := r.Resolve(dslBoot); v4 != "" || v6 != "fe80::200" {
+		t.Fatalf("Resolve(device-only v6 boot) = %q, %q, want fe80::200", v4, v6)
+	}
+	if moved, err := r.Demote(dslBoot, FamilyIPv6); err != nil || !moved {
+		t.Fatalf("Demote(device-only v6 boot) = %v, %v", moved, err)
+	}
+	if got := metricsOn(t, ppp1, unix.AF_INET6); !slices.Equal(got, []int{DemoteMetric + 1024}) {
+		t.Errorf("ppp1 metrics after demote = %v, want [%d]", got, DemoteMetric+1024)
+	}
+	if moved, err := r.Restore(dslBoot, FamilyIPv6); err != nil || !moved {
+		t.Fatalf("Restore(device-only v6 boot) = %v, %v", moved, err)
+	}
+	if got := metricsOn(t, ppp1, unix.AF_INET6); !slices.Equal(got, []int{1024}) {
+		t.Errorf("ppp1 metrics after restore = %v, want [1024]", got)
 	}
 }
