@@ -126,10 +126,20 @@ func (n *Networkd) Render(cfg *model.Config) (Files, error) {
 
 	for _, in := range cfg.Interfaces {
 		switch in.Kind() {
-		case model.KindPPPoE, model.KindTailscale, model.KindOpenVPN:
-			// pppd, tailscaled and openvpn create the interface and put the
-			// address on it, so networkd is told to keep its hands off rather
-			// than given a unit that would strip what the daemon just configured.
+		case model.KindTailscale, model.KindOpenVPN:
+			// tailscaled and openvpn create the interface and put the address
+			// on it, so networkd is told to keep its hands off rather than
+			// given a unit that would strip what the daemon just configured.
+			continue
+		case model.KindPPPoE:
+			// pppd owns IPv4 and IPv6CP on ppp interfaces. When IPv6 is
+			// enabled, a narrow KeepConfiguration=yes unit lets networkd
+			// accept router advertisements at the gateway's metric (even
+			// while forwarding is on) without disturbing pppd's IPv4 peer
+			// address or boot route.
+			if in.Enabled && in.IPv6.Mode == model.AddrPPP {
+				files[n.networkFile(in.Name)] = renderPPPoEIPv6(in, gatewaysFor(cfg, in.Name))
+			}
 			continue
 		}
 		// A link that carries a bridge, a bond, or a dialled session is a
@@ -337,6 +347,46 @@ func gatewaysFor(cfg *model.Config, iface string) []model.Gateway {
 		}
 	}
 	return out
+}
+
+// learnedGatewayMetric returns the lowest route metric among address-less
+// gateways in the slice, or 0 when none learns a route.
+func learnedGatewayMetric(gateways []model.Gateway) int {
+	best := 0
+	for _, g := range gateways {
+		if model.FormatIP(g.Address) != "" {
+			continue
+		}
+		m := g.GatewayMetric()
+		if best == 0 || m < best {
+			best = m
+		}
+	}
+	return best
+}
+
+// renderPPPoEIPv6 writes a narrow unit for an enabled IPv6 PPPoE link so
+// networkd runs userspace router advertisements at the learned gateway's
+// metric while KeepConfiguration=yes preserves pppd's IPv4 peer address,
+// RTPROT_BOOT default route, and IPv6CP link-local address.
+func renderPPPoEIPv6(in model.Interface, gateways []model.Gateway) string {
+	var b strings.Builder
+	b.WriteString(fileHeader)
+	fmt.Fprintf(&b, "[Match]\nName=%s\n\n[Network]\n", in.Name)
+	if in.Description != "" {
+		fmt.Fprintf(&b, "Description=%s\n", sanitizeValue(in.Description))
+	}
+	b.WriteString("KeepConfiguration=yes\n")
+	b.WriteString("DHCP=no\n")
+	b.WriteString("LLMNR=no\nMulticastDNS=no\nLLDP=no\nEmitLLDP=no\n")
+	b.WriteString("IPv6AcceptRA=yes\n")
+	if in.IPv6.TemporaryAddresses {
+		b.WriteString("IPv6PrivacyExtensions=yes\n")
+	}
+	if m := learnedGatewayMetric(gateways); m > 0 {
+		fmt.Fprintf(&b, "\n[IPv6AcceptRA]\nRouteMetric=%d\n", m)
+	}
+	return b.String()
 }
 
 func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRoute, gateways []model.Gateway, port bool, attach string) string {

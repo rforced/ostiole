@@ -663,8 +663,10 @@ func TestRenderVendorClass(t *testing.T) {
 	}
 }
 
-// A dialled session's interface belongs to pppd; the Ethernet under it is
-// brought up and left bare.
+// An IPv4-only dialled session's interface belongs to pppd alone; the Ethernet
+// under it is brought up and left bare. An enabled IPv6 PPPoE session gets a
+// narrow KeepConfiguration=yes unit so networkd accepts router advertisements
+// at the learned gateway's metric without disturbing pppd's IPv4 route.
 func TestRenderLeavesPPPoEToPppd(t *testing.T) {
 	t.Parallel()
 	cfg := loadConfig(t, "testdata/delegated.json")
@@ -679,7 +681,7 @@ func TestRenderLeavesPPPoEToPppd(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, ok := files["00-ostiole-ppp0.network"]; ok {
-		t.Error("networkd was given a unit for an interface pppd owns")
+		t.Error("networkd was given a unit for an IPv4-only PPPoE interface")
 	}
 	parent := files["00-ostiole-eth9.network"]
 	if !strings.Contains(parent, "LinkLocalAddressing=no") || !strings.Contains(parent, "PPPoE session ppp0") {
@@ -687,6 +689,85 @@ func TestRenderLeavesPPPoEToPppd(t *testing.T) {
 	}
 	if strings.Contains(parent, "Address=") || strings.Contains(parent, "DHCP=") {
 		t.Errorf("the link under the session carries addressing:\n%s", parent)
+	}
+}
+
+func TestRenderPPPoEIPv6Unit(t *testing.T) {
+	t.Parallel()
+	cfg := loadConfig(t, "testdata/delegated.json")
+	cfg.Interfaces = append(cfg.Interfaces,
+		model.Interface{
+			Name: "ppp0", Zone: "wan", Description: "Dual-stack DSL", Enabled: true,
+			IPv4:  model.IPv4{Mode: model.AddrPPP},
+			IPv6:  model.IPv6{Mode: model.AddrPPP, TemporaryAddresses: true},
+			PPPoE: &model.PPPoE{Parent: "eth8", Username: "u", Password: "p", IPv6: true},
+		},
+		model.Interface{
+			Name: "ppp1", Zone: "wan", Enabled: true,
+			IPv4:  model.IPv4{Mode: model.AddrNone},
+			IPv6:  model.IPv6{Mode: model.AddrPPP},
+			PPPoE: &model.PPPoE{Parent: "eth9", Username: "u2", Password: "p2", IPv6: true},
+		},
+		model.Interface{
+			Name: "ppp2", Zone: "wan", Enabled: false,
+			IPv4:  model.IPv4{Mode: model.AddrPPP},
+			IPv6:  model.IPv6{Mode: model.AddrPPP},
+			PPPoE: &model.PPPoE{Parent: "eth10", Username: "u3", Password: "p3", IPv6: true},
+		},
+	)
+	cfg.Gateways = append(cfg.Gateways,
+		model.Gateway{Name: "dsl_static", Enabled: true, Interface: "ppp0", Address: "fe80::9", Priority: 0},
+		model.Gateway{Name: "dsl_off", Enabled: false, Interface: "ppp0", Priority: 0},
+		model.Gateway{Name: "dsl_slow", Enabled: true, Interface: "ppp0", Priority: 2},
+		model.Gateway{Name: "dsl_fast", Enabled: true, Interface: "ppp0", Priority: 1},
+	)
+	files, err := (&Networkd{}).Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit, ok := files["00-ostiole-ppp0.network"]
+	if !ok {
+		t.Fatal("missing 00-ostiole-ppp0.network for enabled IPv6 PPPoE")
+	}
+	for _, want := range []string{
+		"[Match]\nName=ppp0\n",
+		"Description=Dual-stack DSL\n",
+		"KeepConfiguration=yes\n",
+		"DHCP=no\n",
+		"LLMNR=no\n",
+		"MulticastDNS=no\n",
+		"LLDP=no\n",
+		"EmitLLDP=no\n",
+		"IPv6AcceptRA=yes\n",
+		"IPv6PrivacyExtensions=yes\n",
+		"\n[IPv6AcceptRA]\nRouteMetric=20\n",
+	} {
+		if !strings.Contains(unit, want) {
+			t.Errorf("00-ostiole-ppp0.network missing %q:\n%s", want, unit)
+		}
+	}
+	if strings.Contains(unit, "RouteMetric=10") || strings.Contains(unit, "RouteMetric=30") {
+		t.Errorf("00-ostiole-ppp0.network picked wrong gateway metric:\n%s", unit)
+	}
+	if strings.Contains(unit, "LinkLocalAddressing=no") || strings.Contains(unit, "MTUBytes=") {
+		t.Errorf("00-ostiole-ppp0.network must not disable link-local or set MTU:\n%s", unit)
+	}
+
+	// IPv6-only PPPoE with no learned gateway still renders IPv6AcceptRA=yes without RouteMetric=.
+	unit1, ok := files["00-ostiole-ppp1.network"]
+	if !ok {
+		t.Fatal("missing 00-ostiole-ppp1.network for IPv6-only PPPoE")
+	}
+	if !strings.Contains(unit1, "KeepConfiguration=yes\n") || !strings.Contains(unit1, "IPv6AcceptRA=yes\n") {
+		t.Errorf("00-ostiole-ppp1.network:\n%s", unit1)
+	}
+	if strings.Contains(unit1, "[IPv6AcceptRA]") || strings.Contains(unit1, "RouteMetric=") {
+		t.Errorf("00-ostiole-ppp1.network has RouteMetric without a learned gateway:\n%s", unit1)
+	}
+
+	// Disabled PPPoE emits no unit.
+	if _, ok := files["00-ostiole-ppp2.network"]; ok {
+		t.Error("disabled PPPoE rendered a networkd unit")
 	}
 }
 
