@@ -2,8 +2,10 @@ package auth
 
 import (
 	"container/list"
+	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -13,15 +15,18 @@ import (
 	"time"
 
 	"ostiole/internal/atomicfile"
+	"ostiole/internal/logging"
 )
 
 // Login rate limiting: after MaxFailures failed attempts from one address
 // within FailureWindow, that address is refused until the window passes.
 // An IPv6 client is its /64, which is what one host can pick addresses
-// from. Once MaxFailuresAll attempts have failed within the window from
-// anywhere, an address may try only the names that signed in from it within
-// TrustedFor. A sign-in forgives the address only the failures typed against
-// the account that signed in. Holding one account buys no extra guesses at
+// from. A global cap never shuts out an address on its own: once
+// MaxFailuresAll attempts have failed within the window from anywhere,
+// flood mode logs a warning once per window and reserves one of the two
+// Argon2 slots for (address, name) pairs that signed in within TrustedFor.
+// A sign-in forgives the address only the failures typed against the
+// account that signed in. Holding one account buys no extra guesses at
 // another, from one address or from many.
 const (
 	MaxFailures       = 5
@@ -34,8 +39,8 @@ const (
 )
 
 // SignInsFile keeps when each name last signed in from each address, so a
-// restart in the middle of a flood of failed logins does not shut the owner
-// out with everybody else.
+// restart in the middle of a flood of failed logins keeps the owner's
+// address trusted for the reserved hashing slot.
 const SignInsFile = "signins.json"
 
 var errReservationSettled = errors.New("reservation already settled")
@@ -59,6 +64,8 @@ type limiter struct {
 	trustedSwept      time.Time
 	maxTrustedPerName int
 	now               func() time.Time
+	// onFlood is a test seam replacing the default flood warning log.
+	onFlood func(count int)
 	// path keeps trusted across a restart; empty keeps it in memory.
 	path      string
 	persistMu sync.Mutex
@@ -91,7 +98,6 @@ type reservation struct {
 	b        *bucket
 	hitStart time.Time
 	allStart time.Time
-	flood    bool
 	active   bool
 }
 
@@ -263,67 +269,28 @@ func limitKey(remote string) string {
 	return p.String()
 }
 
-// blocked reports whether remote may not try any name now.
+// blocked reports whether remote has reached its per-address failure limit.
 func (l *limiter) blocked(remote string) bool {
 	key := limitKey(remote)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.blockedAnyLocked(key)
+	return l.bucketFullLocked(key)
 }
 
-func (l *limiter) blockedAnyLocked(key string) bool {
-	if l.bucketFullLocked(key) {
-		return true
-	}
-	if !l.floodLocked() {
-		return false
-	}
-	return !l.trustedAnyLocked(key, l.now())
+// blockedFor reports whether remote has reached its per-address failure limit.
+func (l *limiter) blockedFor(remote, _ string) bool {
+	return l.blocked(remote)
 }
 
-// blockedFor reports whether remote may not try username now.
-func (l *limiter) blockedFor(remote, username string) bool {
+// confirmedBlockedFor reports whether confirmed failures shut remote out.
+func (l *limiter) confirmedBlockedFor(remote, _ string) bool {
 	key := limitKey(remote)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.blockedLocked(key, username)
+	return l.confirmedBlockedLocked(key)
 }
 
-func (l *limiter) blockedLocked(key, username string) bool {
-	if l.bucketFullLocked(key) {
-		return true
-	}
-	if !l.floodLocked() {
-		return false
-	}
-	return !l.trustedForLocked(key, username, l.now())
-}
-
-// confirmedBlockedFor reports whether confirmed failures shut remote out of
-// trying username.
-func (l *limiter) confirmedBlockedFor(remote, username string) bool {
-	key := limitKey(remote)
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.confirmedBlockedLocked(key, username)
-}
-
-// blockedForReserved reports whether remote is shut out of trying username,
-// including an in-flight flood recorded when res was reserved via reserveAny.
-func (l *limiter) blockedForReserved(res *reservation, remote, username string) bool {
-	key := limitKey(remote)
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.confirmedBlockedLocked(key, username) {
-		return true
-	}
-	if res != nil && res.active && res.flood {
-		return !l.trustedForLocked(key, username, l.now())
-	}
-	return false
-}
-
-func (l *limiter) confirmedBlockedLocked(key, username string) bool {
+func (l *limiter) confirmedBlockedLocked(key string) bool {
 	now := l.now()
 	if b, ok := l.hits[key]; ok {
 		if now.Sub(b.start) > FailureWindow {
@@ -332,24 +299,30 @@ func (l *limiter) confirmedBlockedLocked(key, username string) bool {
 			return true
 		}
 	}
-	if now.Sub(l.all.start) <= FailureWindow && l.all.failures >= MaxFailuresAll {
-		return !l.trustedForLocked(key, username, now)
-	}
 	return false
+}
+
+// floodAndTrust reports whether the global flood threshold is active and
+// whether remote has signed in as username within TrustedFor.
+func (l *limiter) floodAndTrust(remote, username string) (flood, trusted bool) {
+	key := limitKey(remote)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	return l.floodAtLocked(now), l.trustedForLocked(key, username, now)
+}
+
+// inFlood reports whether global failures and in-flight checks have reached
+// MaxFailuresAll within the current window.
+func (l *limiter) inFlood() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.floodAtLocked(l.now())
 }
 
 func (l *limiter) trustedForLocked(key, username string, now time.Time) bool {
 	last, ok := l.trusted[key][username]
 	return ok && now.Sub(last) <= TrustedFor
-}
-
-func (l *limiter) trustedAnyLocked(key string, now time.Time) bool {
-	for _, last := range l.trusted[key] {
-		if now.Sub(last) <= TrustedFor {
-			return true
-		}
-	}
-	return false
 }
 
 func (l *limiter) bucketFullLocked(key string) bool {
@@ -390,8 +363,8 @@ func (l *limiter) sweepHitsLocked(now time.Time) {
 	}
 }
 
-func (l *limiter) floodLocked() bool {
-	return l.now().Sub(l.all.start) <= FailureWindow && l.all.failures+l.all.inflight >= MaxFailuresAll
+func (l *limiter) floodAtLocked(now time.Time) bool {
+	return now.Sub(l.all.start) <= FailureWindow && l.all.failures+l.all.inflight >= MaxFailuresAll
 }
 
 // ensureBucketLocked returns the live bucket for key, resetting an expired
@@ -437,30 +410,24 @@ func (l *limiter) ensureBucketLocked(key string, now time.Time) *bucket {
 }
 
 // reserve claims one in-flight guess for remote against username, refusing if
-// the address is already at its limit or flood-gated for username.
+// the address is already at its per-address limit.
 func (l *limiter) reserve(remote, username string) (reservation, bool) {
-	return l.reserveLocked(limitKey(remote), username, false)
+	return l.reserveLocked(limitKey(remote), username)
 }
 
 // reserveAny claims one in-flight guess for remote before the account name is
-// known (passwordless passkey), allowing any address trusted for at least one
-// account during a flood and recording the flood state for the later name look.
+// known (passwordless passkey), refusing if the address is at its limit.
 func (l *limiter) reserveAny(remote string) (reservation, bool) {
-	return l.reserveLocked(limitKey(remote), "", true)
+	return l.reserveLocked(limitKey(remote), "")
 }
 
-func (l *limiter) reserveLocked(key, username string, anyName bool) (reservation, bool) {
+func (l *limiter) reserveLocked(key, username string) (reservation, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if anyName {
-		if l.blockedAnyLocked(key) {
-			return reservation{}, false
-		}
-	} else if l.blockedLocked(key, username) {
+	if l.bucketFullLocked(key) {
 		return reservation{}, false
 	}
 	now := l.now()
-	flood := l.floodLocked()
 	if now.Sub(l.all.start) > FailureWindow {
 		l.all = bucket{start: now}
 	}
@@ -469,7 +436,6 @@ func (l *limiter) reserveLocked(key, username string, anyName bool) (reservation
 		key:      key,
 		name:     username,
 		allStart: l.all.start,
-		flood:    flood,
 		active:   true,
 	}
 	if b := l.ensureBucketLocked(key, now); b != nil {
@@ -505,15 +471,17 @@ func (l *limiter) unreserveLocked(res *reservation) {
 	}
 }
 
-func (l *limiter) recordFailureLocked(key, username string, now time.Time) {
+func (l *limiter) recordFailureLocked(key, username string, now time.Time) (logFlood bool, count int) {
 	if now.Sub(l.all.start) > FailureWindow {
 		l.all = bucket{start: now}
 	}
 	l.all.failures++
+	logFlood = l.all.failures == MaxFailuresAll
+	count = l.all.failures
 
 	b := l.ensureBucketLocked(key, now)
 	if b == nil {
-		return
+		return logFlood, count
 	}
 	b.failures++
 	if b.failures >= MaxFailures && b.openElem != nil {
@@ -523,6 +491,16 @@ func (l *limiter) recordFailureLocked(key, username string, now time.Time) {
 	if _, held := b.names[username]; usernameRe.MatchString(username) && (held || len(b.names) < MaxFailures) {
 		b.names[username]++
 	}
+	return logFlood, count
+}
+
+func (l *limiter) warnFlood(count int) {
+	if l.onFlood != nil {
+		l.onFlood(count)
+		return
+	}
+	slog.WarnContext(logging.Always(context.Background()), "many failed sign-ins from many addresses",
+		"count", count, "window", FailureWindow.String())
 }
 
 // isActive reports whether res is still an unsettled reservation.
@@ -543,13 +521,18 @@ func (l *limiter) commit(res *reservation) (shut, committed bool) {
 		return false, false
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if !res.active {
+		l.mu.Unlock()
 		return false, false
 	}
 	l.releaseCountersLocked(res)
-	l.recordFailureLocked(res.key, res.name, l.now())
-	return l.confirmedBlockedLocked(res.key, res.name), true
+	logFlood, count := l.recordFailureLocked(res.key, res.name, l.now())
+	shut = l.confirmedBlockedLocked(res.key)
+	l.mu.Unlock()
+	if logFlood {
+		l.warnFlood(count)
+	}
+	return shut, true
 }
 
 // cancel refunds an active reservation without counting a failure.
@@ -563,13 +546,13 @@ func (l *limiter) cancel(res *reservation) {
 }
 
 // release refunds res without forgiving earlier failures or recording trust,
-// and reports whether remote is still allowed to proceed for username.
-func (l *limiter) release(res *reservation, remote, username string) bool {
+// and reports whether remote is still allowed to proceed.
+func (l *limiter) release(res *reservation, remote, _ string) bool {
 	key := limitKey(remote)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.unreserveLocked(res)
-	return !l.confirmedBlockedLocked(key, username)
+	return !l.confirmedBlockedLocked(key)
 }
 
 // admitMemory records a sign-in by username from an address that is not
@@ -585,7 +568,7 @@ func (l *limiter) admitMemory(res *reservation, remote, username string) (persis
 		return false, errReservationSettled
 	}
 	l.unreserveLocked(res)
-	if l.confirmedBlockedLocked(key, username) {
+	if l.confirmedBlockedLocked(key) {
 		return false, ErrRateLimited
 	}
 	now := l.now()

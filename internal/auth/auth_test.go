@@ -299,9 +299,8 @@ func TestSignInsTakeTurnsToHash(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.hashWait = 20 * time.Millisecond
-	for range cap(s.hashing) {
-		s.hashing <- struct{}{}
-	}
+	s.sharedSlot <- struct{}{}
+	s.reservedSlot <- struct{}{}
 	if _, err := s.Login("admin", goodPassword, "192.0.2.1"); !errors.Is(err, ErrBusy) {
 		t.Errorf("login with every slot taken: %v, want ErrBusy", err)
 	}
@@ -322,13 +321,14 @@ func TestSignInsTakeTurnsToHash(t *testing.T) {
 	for range MaxFailures {
 		s.limiter.failure("192.0.2.2", "admin")
 	}
-	<-s.hashing
+	<-s.sharedSlot
 	if err := <-result; !errors.Is(err, ErrRateLimited) {
 		t.Errorf("login after its address used up its tries: %v, want ErrRateLimited", err)
 	}
 	if _, err := s.Login("admin", goodPassword, "192.0.2.1"); err != nil {
 		t.Errorf("login with a slot free: %v", err)
 	}
+	<-s.reservedSlot
 }
 
 // Setup and a password change end in a session for the account without a
@@ -339,9 +339,8 @@ func TestSignInNeedsNoHash(t *testing.T) {
 	if err := s.Setup("admin", goodPassword); err != nil {
 		t.Fatal(err)
 	}
-	for range cap(s.hashing) {
-		s.hashing <- struct{}{}
-	}
+	s.sharedSlot <- struct{}{}
+	s.reservedSlot <- struct{}{}
 	sess, err := s.SignIn("admin")
 	if err != nil {
 		t.Fatal(err)

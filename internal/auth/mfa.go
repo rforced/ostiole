@@ -587,10 +587,9 @@ func (a *PendingAttempt) Username() string { return a.username }
 // PasswordChecked reports whether the step already passed a password check.
 func (a *PendingAttempt) PasswordChecked() bool { return a.passwordChecked }
 
-// BlockedFor reports whether the address is shut out of trying username,
-// including an in-flight flood observed when a passwordless step began.
+// BlockedFor reports whether confirmed failures shut out the attempt's address.
 func (a *PendingAttempt) BlockedFor(username string) bool {
-	return a.s.limiter.blockedForReserved(&a.res, a.remote, username)
+	return a.s.limiter.confirmedBlockedFor(a.remote, username)
 }
 
 // Cancel refunds the attempt's reservation without counting a failure.
@@ -659,7 +658,7 @@ func (a *PendingAttempt) ResolvePasskey(username, handle, keyID, agent string) (
 		return nil, ErrPendingGone
 	}
 	s.refresh()
-	if s.limiter.blockedForReserved(&a.res, a.remote, username) {
+	if s.limiter.confirmedBlockedFor(a.remote, username) {
 		s.limiter.cancel(&a.res)
 		return nil, ErrRateLimited
 	}

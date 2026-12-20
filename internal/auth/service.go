@@ -68,10 +68,9 @@ func (e *UnsavedError) Unwrap() error { return e.Err }
 // Is matches ErrStoreUnsaved.
 func (e *UnsavedError) Is(target error) bool { return target == ErrStoreUnsaved }
 
-// hashSlots is how many passwords are hashed or checked at once. Each
-// takes 64 MiB, and the limiter only counts a failure once it is done, so
-// a burst of logins from one client would otherwise ask for as much
-// memory as it liked.
+// hashSlots is how many passwords are hashed or checked at once (64 MiB each):
+// sharedSlot is open to everyone, while reservedSlot stays reserved during a
+// flood for trusted (address, name) sign-ins and password writes.
 const hashSlots = 2
 
 // hashWait is how long a sign-in waits for a slot before it is refused.
@@ -118,9 +117,12 @@ type Service struct {
 	limiter  *limiter
 	// setupLimit counts the wrong setup codes.
 	setupLimit *setupLimiter
-	// hashing holds a token for each argon2 computation running.
-	hashing  chan struct{}
-	hashWait time.Duration
+	// sharedSlot and reservedSlot cap concurrent argon2 computations at 2
+	// (128 MiB). Untrusted sign-ins during a flood wait on sharedSlot alone
+	// so trusted sign-ins and authenticated hashes keep reservedSlot.
+	sharedSlot   chan struct{}
+	reservedSlot chan struct{}
+	hashWait     time.Duration
 
 	// SessionLoadError says why the stored sessions could not be read, if
 	// they could not. Everyone logs in again; nothing else breaks.
@@ -173,7 +175,7 @@ func OpenAccounts(dir string) (*Service, error) { return openService(dir, true) 
 func openService(dir string, offline bool) (*Service, error) {
 	s := &Service{
 		path: filepath.Join(dir, UsersFile), now: time.Now, users: map[string]User{},
-		hashing: make(chan struct{}, hashSlots), hashWait: hashWait,
+		sharedSlot: make(chan struct{}, 1), reservedSlot: make(chan struct{}, 1), hashWait: hashWait,
 		mfa: newMFA(),
 	}
 	s.sessions = newSessionStore(dir, func() time.Time { return s.now() })
@@ -549,16 +551,61 @@ func newEpoch() string {
 	return hex.EncodeToString(b)
 }
 
-// turn waits for a hashing slot; the caller gives it back.
-func (s *Service) turn() (func(), error) {
+// turn waits for an argon2 hashing slot; the caller gives it back.
+// When allowReserved is false, only sharedSlot may be taken. Otherwise both
+// slots are eligible, checking the preferred slot first without blocking.
+func (s *Service) turn(preferReserved, allowReserved bool) (func(), error) {
+	shared, reserved := s.sharedSlot, s.reservedSlot
+	if !allowReserved {
+		select {
+		case shared <- struct{}{}:
+			return func() { <-shared }, nil
+		default:
+		}
+		t := time.NewTimer(s.hashWait)
+		defer t.Stop()
+		select {
+		case shared <- struct{}{}:
+			return func() { <-shared }, nil
+		case <-t.C:
+			return nil, ErrBusy
+		}
+	}
+	first, second := shared, reserved
+	if preferReserved {
+		first, second = reserved, shared
+	}
+	select {
+	case first <- struct{}{}:
+		return func() { <-first }, nil
+	default:
+	}
+	select {
+	case second <- struct{}{}:
+		return func() { <-second }, nil
+	default:
+	}
 	t := time.NewTimer(s.hashWait)
 	defer t.Stop()
 	select {
-	case s.hashing <- struct{}{}:
-		return func() { <-s.hashing }, nil
+	case first <- struct{}{}:
+		return func() { <-first }, nil
+	case second <- struct{}{}:
+		return func() { <-second }, nil
 	case <-t.C:
 		return nil, ErrBusy
 	}
+}
+
+// turnFor picks a hashing slot for a sign-in check. During a flood only an
+// address trusted for username may claim reservedSlot.
+func (s *Service) turnFor(remote, username string) (func(), error) {
+	flood, trusted := s.limiter.floodAndTrust(remote, username)
+	return s.turn(flood && trusted, !flood || trusted)
+}
+
+func (s *Service) busySlots() int {
+	return len(s.sharedSlot) + len(s.reservedSlot)
 }
 
 // hash is HashPassword in its turn.
@@ -566,7 +613,7 @@ func (s *Service) hash(password string) (string, error) {
 	if err := checkPassword(password); err != nil {
 		return "", err
 	}
-	done, err := s.turn()
+	done, err := s.turn(true, true)
 	if err != nil {
 		return "", err
 	}
@@ -955,7 +1002,7 @@ func (s *Service) verify(username, password, remote string, afterRefresh func(),
 	if s.limiter.blockedFor(remote, username) {
 		return User{}, ErrRateLimited
 	}
-	done, err := s.turn()
+	done, err := s.turnFor(remote, username)
 	if err != nil {
 		return User{}, err
 	}
@@ -1169,12 +1216,10 @@ func (s *Service) ChangePassword(username, sessionID, current, next string, from
 	return sess, nil
 }
 
-// Blocked reports whether the address is shut out of signing in as any name
-// for now.
+// Blocked reports whether the address has reached its failure limit.
 func (s *Service) Blocked(remote string) bool { return s.limiter.blocked(remote) }
 
-// BlockedFor reports whether the address is shut out of signing in as
-// username for now.
+// BlockedFor reports whether the address has reached its failure limit.
 func (s *Service) BlockedFor(remote, username string) bool {
 	return s.limiter.blockedFor(remote, username)
 }

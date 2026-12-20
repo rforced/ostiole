@@ -83,9 +83,9 @@ func TestABlockedAddressIsTurnedAwayAtTheSecondStep(t *testing.T) {
 	}
 }
 
-// During a flood, an address trusted for one account is turned away at the
-// second step of another, and the step is left for its owner.
-func TestAFloodTurnsAwayTheSecondStepOfANameTheAddressNeverSignedIn(t *testing.T) {
+// During a flood from other addresses, an owner on a new address can still
+// complete every second-step sign-in without being shut out by the global count.
+func TestAFloodDoesNotShutOutAnOwnerAtTheSecondStep(t *testing.T) {
 	t.Parallel()
 	for _, row := range secondStepRows() {
 		t.Run(row.name, func(t *testing.T) {
@@ -106,33 +106,28 @@ func TestAFloodTurnsAwayTheSecondStepOfANameTheAddressNeverSignedIn(t *testing.T
 			credential := key.Assert(options, passkeyOrigin)
 			code := codeAt(t, secret, 0)
 
-			s.expect(t, http.StatusOK, "", http.MethodPost, "/api/v1/auth/login", credentials{Username: "watcher", Password: testPassword})
 			for i := range auth.MaxFailuresAll {
 				_, _ = s.as.Login("watcher", "not the password", fmt.Sprintf("198.51.100.%d", i+1))
 			}
-			if s.as.Blocked("127.0.0.1") || !s.as.BlockedFor("127.0.0.1", "admin") {
-				t.Fatalf("Blocked %v, BlockedFor admin %v: want the address open for watcher only",
+			if s.as.Blocked("127.0.0.1") || s.as.BlockedFor("127.0.0.1", "admin") {
+				t.Fatalf("Blocked %v, BlockedFor admin %v: want local address open during flood",
 					s.as.Blocked("127.0.0.1"), s.as.BlockedFor("127.0.0.1", "admin"))
 			}
 
 			resp, raw := s.call(t, row.host, http.MethodPost, row.path, row.body(step.Token, code, credential))
-			if resp.StatusCode != http.StatusTooManyRequests || sessionCookieOf(resp) != nil {
-				t.Errorf("right answer for admin: %d %s, want 429 and no session", resp.StatusCode, raw)
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("right answer for admin during flood: %d %s, want 200", resp.StatusCode, raw)
 			}
-			if _, _, ok := s.as.PendingUser(step.Token); !ok {
-				t.Error("the refused request spent the pending step")
-			}
-			totp, passkeys := s.as.MFAOf("admin")
-			if totp.LastStep != 0 || len(passkeys) != 1 || passkeys[0].SignCount >= 3 {
-				t.Errorf("the refused request spent the code (step %d) or the passkey (%+v)", totp.LastStep, passkeys)
+			if row.path != "/api/v1/auth/login/passkey/options" && sessionCookieOf(resp) == nil {
+				t.Errorf("right answer for admin during flood returned no session cookie")
 			}
 		})
 	}
 }
 
-// During a flood, a passkey alone that answers for an account the address
-// never signed in as is turned away before its count is spent.
-func TestAFloodTurnsAwayAPasskeyAloneForANameTheAddressNeverSignedIn(t *testing.T) {
+// During a flood from other addresses, a passkey alone still signs the owner in
+// from an address that never signed in as that account.
+func TestAFloodDoesNotShutOutAPasskeyAlone(t *testing.T) {
 	t.Parallel()
 	s := newFactorSite(t)
 	s.enableTOTP(t, "admin")
@@ -142,18 +137,14 @@ func TestAFloodTurnsAwayAPasskeyAloneForANameTheAddressNeverSignedIn(t *testing.
 		t.Fatal(err)
 	}
 	s.signOut(t)
-	s.expect(t, http.StatusOK, "", http.MethodPost, "/api/v1/auth/login", credentials{Username: "watcher", Password: testPassword})
 	for i := range auth.MaxFailuresAll {
 		_, _ = s.as.Login("watcher", "not the password", fmt.Sprintf("198.51.100.%d", i+1))
 	}
 
 	key.SignCount = 3
 	resp, raw := s.passkeyAloneSignIn(t, s.start(t), key)
-	if resp.StatusCode != http.StatusTooManyRequests || sessionCookieOf(resp) != nil {
-		t.Errorf("admin's passkey alone: %d %s, want 429 and no session", resp.StatusCode, raw)
-	}
-	if _, passkeys := s.as.MFAOf("admin"); len(passkeys) != 1 || passkeys[0].SignCount >= 3 {
-		t.Errorf("the refused passkey's count was spent: %+v", passkeys)
+	if resp.StatusCode != http.StatusOK || sessionCookieOf(resp) == nil {
+		t.Errorf("admin's passkey alone during flood: %d %s, want 200 and session", resp.StatusCode, raw)
 	}
 }
 

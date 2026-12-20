@@ -14,13 +14,17 @@ import (
 )
 
 // failure seeds a confirmed failure in tests and reports whether confirmed
-// failures now block remote from trying username.
+// failures now block remote.
 func (l *limiter) failure(remote, username string) bool {
 	key := limitKey(remote)
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.recordFailureLocked(key, username, l.now())
-	return l.confirmedBlockedLocked(key, username)
+	logFlood, count := l.recordFailureLocked(key, username, l.now())
+	shut := l.confirmedBlockedLocked(key)
+	l.mu.Unlock()
+	if logFlood {
+		l.warnFlood(count)
+	}
+	return shut
 }
 
 func admitTest(l *limiter, remote, username string) bool {
@@ -54,36 +58,56 @@ func TestLimiterCountsAnIPv6ClientByItsPrefix(t *testing.T) {
 	}
 }
 
-// Failures from everywhere at once shut out every address from every name that
-// has not signed in from it lately, for the rest of the window.
-func TestLimiterShutsOutStrangersDuringAFlood(t *testing.T) {
+// Failures from many addresses activate flood mode and log once per window,
+// without locking out an owner on a brand-new address.
+func TestLimiterFloodLogsOnceAndDoesNotLockOutNewAddress(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
 	l := newLimiter("", func() time.Time { return now })
+	var warnings []int
+	l.onFlood = func(count int) { warnings = append(warnings, count) }
 	admitTest(l, "192.0.2.1", "admin")
-	for i := range MaxFailuresAll {
+
+	for i := range MaxFailuresAll + 5 {
 		l.failure(fmt.Sprintf("2001:db8:%x::1", i), "admin")
 	}
-	if !l.blocked("198.51.100.1") {
-		t.Error("an address that never signed in may still try")
+	if !l.inFlood() {
+		t.Error("inFlood = false after MaxFailuresAll failures")
 	}
-	if l.blocked("192.0.2.1") || l.blockedFor("192.0.2.1", "admin") {
-		t.Error("the address that signed in is shut out with the rest")
+	if len(warnings) != 1 || warnings[0] != MaxFailuresAll {
+		t.Errorf("flood warnings = %v, want [%d]", warnings, MaxFailuresAll)
 	}
-	if !l.blockedFor("192.0.2.1", "viewer") {
-		t.Error("the address may try a name that never signed in from it")
+	if l.blocked("198.51.100.1") || l.blockedFor("198.51.100.1", "admin") {
+		t.Error("new address was locked out by other addresses' failures")
 	}
-	if admitTest(l, "192.0.2.1", "viewer") {
-		t.Error("admit trusted the address for a name that never signed in from it")
+	if flood, trusted := l.floodAndTrust("192.0.2.1", "admin"); !flood || !trusted {
+		t.Errorf("trusted owner floodAndTrust = (%v, %v), want (true, true)", flood, trusted)
 	}
+	if flood, trusted := l.floodAndTrust("192.0.2.1", "viewer"); !flood || trusted {
+		t.Errorf("untrusted name floodAndTrust = (%v, %v), want (true, false)", flood, trusted)
+	}
+	if flood, trusted := l.floodAndTrust("198.51.100.1", "admin"); !flood || trusted {
+		t.Errorf("new address floodAndTrust = (%v, %v), want (true, false)", flood, trusted)
+	}
+	if !admitTest(l, "198.51.100.1", "admin") {
+		t.Error("admit refused a new address during a flood")
+	}
+
 	now = now.Add(FailureWindow + time.Second)
-	if l.blocked("198.51.100.1") {
-		t.Error("still shut out after the window")
+	if l.inFlood() {
+		t.Error("still in flood after FailureWindow")
+	}
+	for i := range MaxFailuresAll {
+		l.failure(fmt.Sprintf("2001:db8:1:%x::1", i), "admin")
+	}
+	if len(warnings) != 2 || warnings[1] != MaxFailuresAll {
+		t.Errorf("flood warnings across second window = %v, want [%d %d]", warnings, MaxFailuresAll, MaxFailuresAll)
 	}
 }
 
 // The addresses that signed in outlive a restart, so a flood that runs
-// across one, or an update in the middle of one, still lets them in.
+// across one, or an update in the middle of one, still gives them trust for
+// the reserved hash slot.
 func TestLimiterTrustOutlivesARestart(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -98,26 +122,31 @@ func TestLimiterTrustOutlivesARestart(t *testing.T) {
 
 	now = now.Add(time.Hour)
 	l := newLimiter(dir, clock)
+	l.onFlood = func(int) {}
 	for i := range MaxFailuresAll {
 		l.failure(fmt.Sprintf("2001:db8:%x::1", i+100), "admin")
 	}
-	if l.blockedFor("192.0.2.1", "admin") || l.blockedFor("2001:db8:1:2::8", "admin") {
-		t.Error("an address that signed in before the restart is shut out")
+	if flood, trusted := l.floodAndTrust("192.0.2.1", "admin"); !flood || !trusted {
+		t.Errorf("192.0.2.1 after restart = (%v, %v), want (true, true)", flood, trusted)
 	}
-	if !l.blockedFor("192.0.2.1", "viewer") {
+	if flood, trusted := l.floodAndTrust("2001:db8:1:2::8", "admin"); !flood || !trusted {
+		t.Errorf("IPv6 /64 after restart = (%v, %v), want (true, true)", flood, trusted)
+	}
+	if _, trusted := l.floodAndTrust("192.0.2.1", "viewer"); trusted {
 		t.Error("the restart trusted the address for a name that never signed in from it")
 	}
-	if !l.blocked("198.51.100.1") {
-		t.Error("a stranger may still try")
+	if _, trusted := l.floodAndTrust("198.51.100.1", "admin"); trusted {
+		t.Error("a stranger is trusted after restart")
 	}
 
 	// Trust lapses as it would have without the restart.
 	now = now.Add(TrustedFor)
 	l = newLimiter(dir, clock)
+	l.onFlood = func(int) {}
 	for i := range MaxFailuresAll {
 		l.failure(fmt.Sprintf("2001:db8:%x::1", i+200), "admin")
 	}
-	if !l.blocked("192.0.2.1") {
+	if _, trusted := l.floodAndTrust("192.0.2.1", "admin"); trusted {
 		t.Error("trust from more than TrustedFor ago survived a restart")
 	}
 }
@@ -133,10 +162,11 @@ func TestLimiterDropsTheOldSignInsFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := newLimiter(dir, func() time.Time { return now })
+	l.onFlood = func(int) {}
 	for i := range MaxFailuresAll {
 		l.failure(fmt.Sprintf("2001:db8:%x::1", i), "admin")
 	}
-	if !l.blocked("192.0.2.1") {
+	if _, trusted := l.floodAndTrust("192.0.2.1", "admin"); trusted {
 		t.Error("an address from the old file is trusted")
 	}
 }
@@ -437,11 +467,14 @@ func TestABlockDuringTheHashRefusesTheSignIn(t *testing.T) {
 	}
 }
 
-// One account signed in from many addresses buys none of them guesses at
-// another account once the flood gate shuts.
-func TestTrustFromOneAccountOpensNoOtherDuringAFlood(t *testing.T) {
+// During a flood, reservedSlot is open only to trusted (address, name) pairs:
+// holding viewer trust buys no reserved slot for admin, and untrusted callers
+// are held to sharedSlot while an owner on a new address can still sign in once
+// sharedSlot is free.
+func TestFloodReservesAnArgon2SlotForTrustedAccountOnly(t *testing.T) {
 	t.Parallel()
 	s, now := newService(t)
+	s.limiter.onFlood = func(int) {}
 	hash, err := HashPassword(goodPassword)
 	if err != nil {
 		t.Fatal(err)
@@ -453,55 +486,55 @@ func TestTrustFromOneAccountOpensNoOtherDuringAFlood(t *testing.T) {
 	if err := s.Restore(users); err != nil {
 		t.Fatal(err)
 	}
-	const addr = "192.0.2.40"
-	if _, err := s.Login("viewer", goodPassword, addr); err != nil {
+	const trustedAddr = "192.0.2.40"
+	const newAddr = "198.51.100.40"
+	if _, err := s.Login("viewer", goodPassword, trustedAddr); err != nil {
 		t.Fatal(err)
 	}
+
+	// Without a flood, an untrusted sign-in may use reservedSlot while sharedSlot is busy.
+	s.hashWait = 20 * time.Millisecond
+	s.sharedSlot <- struct{}{}
+	if _, err := s.Login("admin", goodPassword, newAddr); err != nil {
+		t.Errorf("untrusted login with no flood and sharedSlot busy: %v", err)
+	}
+	<-s.sharedSlot
+
+	// Start a flood from other addresses.
 	for i := range MaxFailuresAll {
 		s.limiter.failure(fmt.Sprintf("2001:db8:%x::1", i), "admin")
 	}
-	for _, try := range []struct{ name, password string }{
-		{"admin", goodPassword}, {"admin", "wrong guess"}, {"", "wrong guess"},
-	} {
-		if _, err := s.Login(try.name, try.password, addr); !errors.Is(err, ErrRateLimited) {
-			t.Errorf("%q from an address trusted for viewer: %v, want ErrRateLimited", try.name, err)
-		}
+
+	// Hold sharedSlot (simulating an untrusted flood keeping it saturated).
+	s.sharedSlot <- struct{}{}
+	// Untrusted address cannot touch reservedSlot.
+	if _, err := s.Login("admin", goodPassword, "198.51.100.41"); !errors.Is(err, ErrBusy) {
+		t.Errorf("new address while sharedSlot busy in flood: %v, want ErrBusy", err)
 	}
-	step := openPending(t, s, "admin")
-	if _, err := s.BeginPending(step, addr); !errors.Is(err, ErrRateLimited) {
-		t.Errorf("admin's second step: %v, want ErrRateLimited", err)
+	// Address trusted for viewer cannot use reservedSlot for admin.
+	if _, err := s.Login("admin", goodPassword, trustedAddr); !errors.Is(err, ErrBusy) {
+		t.Errorf("viewer-trusted address trying admin while sharedSlot busy in flood: %v, want ErrBusy", err)
 	}
-	if _, _, ok := s.PendingUser(step); !ok {
-		t.Error("the refused second step was spent")
+	// Address trusted for viewer claims reservedSlot immediately.
+	if _, err := s.Login("viewer", goodPassword, trustedAddr); err != nil {
+		t.Errorf("trusted viewer login while sharedSlot busy in flood: %v", err)
 	}
-	if err := s.EnableTOTP("admin", testSecret, s.now()); err != nil {
-		t.Fatal(err)
+	// Authenticated password write also uses reservedSlot immediately.
+	if err := s.SetPassword("viewer", goodPassword+"!"); err != nil {
+		t.Errorf("SetPassword while sharedSlot busy in flood: %v", err)
 	}
-	phone := testPasskey("phone")
-	if err := s.AddPasskey("admin", phone); err != nil {
-		t.Fatal(err)
+	<-s.sharedSlot
+
+	// Once sharedSlot is free, an owner on a brand-new address signs in during the flood.
+	if _, err := s.Login("admin", goodPassword, "198.51.100.42"); err != nil {
+		t.Errorf("owner on new address during flood with sharedSlot free: %v", err)
 	}
-	handle, err := s.UserID("admin")
-	if err != nil {
-		t.Fatal(err)
+	// Per-address cap still applies during the flood.
+	for range MaxFailures {
+		_, _ = s.Login("admin", "wrong password", "198.51.100.43")
 	}
-	alone := startPasskey(s, addr)
-	attempt, _, err := s.BeginPasskey(alone, addr)
-	if err != nil {
-		t.Fatalf("BeginPasskey: %v", err)
-	}
-	defer attempt.Fail()
-	if !attempt.BlockedFor("admin") {
-		t.Error("attempt.BlockedFor(admin) = false during a flood")
-	}
-	if _, err := attempt.ResolvePasskey("admin", handle, phone.ID, ""); !errors.Is(err, ErrRateLimited) {
-		t.Errorf("admin's passkey alone: %v, want ErrRateLimited", err)
-	}
-	if _, _, ok := s.PendingUser(alone); !ok {
-		t.Error("the refused passkey step was spent")
-	}
-	if _, err := s.Login("viewer", goodPassword, addr); err != nil {
-		t.Errorf("viewer from its own address: %v", err)
+	if _, err := s.Login("admin", goodPassword, "198.51.100.43"); !errors.Is(err, ErrRateLimited) {
+		t.Errorf("address over per-IP limit during flood: %v, want ErrRateLimited", err)
 	}
 }
 
@@ -544,14 +577,17 @@ func TestTrustFollowsTheAccountNotTheName(t *testing.T) {
 	if err := s.CreateUser("viewer", goodPassword, RoleViewer); err != nil {
 		t.Fatal(err)
 	}
+	s.limiter.onFlood = func(int) {}
 	for i := range MaxFailuresAll {
 		s.limiter.failure(fmt.Sprintf("2001:db8:%x::1", i), "admin")
 	}
-	if s.BlockedFor(addr, "alice") {
+	if _, trusted := s.limiter.floodAndTrust(addr, "alice"); !trusted {
 		t.Error("the renamed account lost its trust")
 	}
-	if !s.BlockedFor(addr, "admin") || !s.BlockedFor(addr, "viewer") {
-		t.Errorf("trust stayed with a name: admin %v, viewer %v", !s.BlockedFor(addr, "admin"), !s.BlockedFor(addr, "viewer"))
+	_, adminTrusted := s.limiter.floodAndTrust(addr, "admin")
+	_, viewerTrusted := s.limiter.floodAndTrust(addr, "viewer")
+	if adminTrusted || viewerTrusted {
+		t.Errorf("trust stayed with a name: admin %v, viewer %v", adminTrusted, viewerTrusted)
 	}
 	reloaded := newLimiter(filepath.Dir(s.path), s.now)
 	if _, ok := reloaded.trusted[addr]["alice"]; !ok || len(reloaded.trusted[addr]) != 1 {
@@ -603,6 +639,7 @@ func TestLimiterHitsCapAndFloodGuard(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	l := newLimiter("", func() time.Time { return now })
+	l.onFlood = func(int) {}
 	l.maxHits = 8
 
 	for i := range 200 {
@@ -614,8 +651,11 @@ func TestLimiterHitsCapAndFloodGuard(t *testing.T) {
 	if l.hitsOrder.Len() != len(l.hits) || l.open.Len() != len(l.hits) {
 		t.Errorf("list lengths out of sync: hits=%d order=%d open=%d", len(l.hits), l.hitsOrder.Len(), l.open.Len())
 	}
-	if !l.blocked("198.51.100.1") {
-		t.Error("flood guard did not block a stranger after bounded-table flood")
+	if !l.inFlood() {
+		t.Error("flood mode did not engage after bounded-table flood")
+	}
+	if l.blocked("198.51.100.1") {
+		t.Error("bounded-table flood locked out an unrelated address")
 	}
 }
 
@@ -958,15 +998,19 @@ func TestLimiterReserveCommitReleaseCancelAndAdmit(t *testing.T) {
 		}
 	})
 
-	t.Run("reserveAny records in-flight flood for blockedForReserved", func(t *testing.T) {
+	t.Run("in-flight reservations trip flood mode without blocking new addresses", func(t *testing.T) {
 		t.Parallel()
 		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 		l := newLimiter("", func() time.Time { return now })
+		l.onFlood = func(int) {}
 		const trustedAddr = "192.0.2.72"
 		admitTest(l, trustedAddr, "alice")
 
 		for i := range MaxFailuresAll - 1 {
 			l.failure(fmt.Sprintf("2001:db8:b:%x::1", i), "bob")
+		}
+		if l.inFlood() {
+			t.Fatal("inFlood before slot 30")
 		}
 		otherRes, ok := l.reserve("198.51.100.1", "bob")
 		if !ok {
@@ -974,23 +1018,19 @@ func TestLimiterReserveCommitReleaseCancelAndAdmit(t *testing.T) {
 		}
 		defer l.cancel(&otherRes)
 
-		if _, ok := l.reserveAny("198.51.100.99"); ok {
-			t.Error("stranger passed reserveAny during in-flight flood")
+		if !l.inFlood() {
+			t.Error("in-flight reservation 30 did not engage flood mode")
 		}
-		if _, ok := l.reserve(trustedAddr, "bob"); ok {
-			t.Error("trusted address passed reserve for untrusted name during in-flight flood")
-		}
-		res, ok := l.reserveAny(trustedAddr)
+		res, ok := l.reserveAny("198.51.100.99")
 		if !ok {
-			t.Fatal("address trusted for alice was refused reserveAny")
-		}
-		if l.blockedForReserved(&res, trustedAddr, "alice") {
-			t.Error("blockedForReserved refused trusted name alice")
-		}
-		if !l.blockedForReserved(&res, trustedAddr, "bob") {
-			t.Error("blockedForReserved allowed untrusted name bob during in-flight flood")
+			t.Error("new address was refused reserveAny during in-flight flood")
 		}
 		l.cancel(&res)
+		res2, ok := l.reserve(trustedAddr, "bob")
+		if !ok {
+			t.Error("address was refused reserve for another name during in-flight flood")
+		}
+		l.cancel(&res2)
 		if b := l.hits[trustedAddr]; b != nil {
 			t.Errorf("bucket after cancel = %+v, want nil", b)
 		}
@@ -1321,8 +1361,8 @@ func TestLimiterConcurrentPasswordGuessesStopAtMaxFailures(t *testing.T) {
 		if b == nil || b.failures != 1 || b.inflight != 0 {
 			t.Fatalf("bucket after panic = %+v, want failures=1 inflight=0", b)
 		}
-		if len(s.hashing) != 0 {
-			t.Errorf("hash slots still held after panic: %d", len(s.hashing))
+		if got := s.busySlots(); got != 0 {
+			t.Errorf("hash slots still held after panic: %d", got)
 		}
 	})
 
@@ -1335,10 +1375,13 @@ func TestLimiterConcurrentPasswordGuessesStopAtMaxFailures(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.afterHash = func() {
-			unbuf := make(chan struct{})
-			s.hashing = unbuf
+			fullShared := make(chan struct{}, 1)
+			fullShared <- struct{}{}
+			fullReserved := make(chan struct{}, 1)
+			fullReserved <- struct{}{}
+			s.sharedSlot = fullShared
+			s.reservedSlot = fullReserved
 			s.hashWait = 20 * time.Millisecond
-			go func() { unbuf <- struct{}{} }()
 		}
 		if _, err := s.ChangePassword("bob", asker.ID, goodPassword, "a brand new passphrase", Client{Address: addr}); !errors.Is(err, ErrBusy) {
 			t.Fatalf("ChangePassword = %v, want ErrBusy", err)

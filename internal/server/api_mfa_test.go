@@ -1533,7 +1533,7 @@ func TestRightSecretRefundedOnPostCheckErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("passwordless BlockedFor during flood refunded", func(t *testing.T) {
+	t.Run("passwordless sign-in succeeds during flood from other addresses", func(t *testing.T) {
 		s := newFactorSite(t)
 		s.enableTOTP(t, "admin")
 		key := webauthntest.New("es256")
@@ -1542,30 +1542,18 @@ func TestRightSecretRefundedOnPostCheckErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.signOut(t)
-		if resp, raw := s.signIn(t, "", "watcher"); resp.StatusCode != http.StatusOK {
-			t.Fatalf("sign in watcher: %d %s", resp.StatusCode, raw)
-		}
-		s.signOut(t)
 		for i := range auth.MaxFailuresAll {
 			_, _ = s.as.Login("watcher", "not the password", fmt.Sprintf("198.51.100.%d", i+1))
 		}
 
-		for i := range auth.MaxFailures {
-			key.SignCount++
-			resp, raw := s.passkeyAloneSignIn(t, s.start(t), key)
-			if resp.StatusCode != http.StatusTooManyRequests || sessionCookieOf(resp) != nil {
-				t.Fatalf("attempt %d: %d %s, want 429 and no session", i+1, resp.StatusCode, raw)
-			}
-		}
-		if _, keys := s.as.MFAOf("admin"); len(keys) != 1 || keys[0].SignCount != 0 {
-			t.Errorf("admin passkey count moved: %+v", keys)
-		}
-		if resp, raw := s.signIn(t, "", "watcher"); resp.StatusCode != http.StatusOK {
-			t.Errorf("watcher blocked after refunded flood refusals: %d %s", resp.StatusCode, raw)
+		key.SignCount++
+		resp, raw := s.passkeyAloneSignIn(t, s.start(t), key)
+		if resp.StatusCode != http.StatusOK || sessionCookieOf(resp) == nil {
+			t.Fatalf("passwordless during flood: %d %s, want 200 and session", resp.StatusCode, raw)
 		}
 	})
 
-	t.Run("passwordless BlockedFor during in-flight flood refunded", func(t *testing.T) {
+	t.Run("passwordless sign-in succeeds during in-flight flood from other addresses", func(t *testing.T) {
 		s := newFactorSite(t)
 		s.enableTOTP(t, "admin")
 		key := webauthntest.New("es256")
@@ -1575,10 +1563,6 @@ func TestRightSecretRefundedOnPostCheckErrors(t *testing.T) {
 		}
 		s.signOut(t)
 		step := s.asked(t, "")
-		if resp, raw := s.signIn(t, "", "watcher"); resp.StatusCode != http.StatusOK {
-			t.Fatalf("sign in watcher: %d %s", resp.StatusCode, raw)
-		}
-		s.signOut(t)
 		for i := range auth.MaxFailuresAll - 1 {
 			_, _ = s.as.Login("watcher", "not the password", fmt.Sprintf("198.51.100.%d", i+1))
 		}
@@ -1590,14 +1574,8 @@ func TestRightSecretRefundedOnPostCheckErrors(t *testing.T) {
 
 		key.SignCount = 3
 		resp, raw := s.passkeyAloneSignIn(t, s.start(t), key)
-		if resp.StatusCode != http.StatusTooManyRequests || sessionCookieOf(resp) != nil {
-			t.Fatalf("in-flight flood passwordless: %d %s, want 429 and no session", resp.StatusCode, raw)
-		}
-		if _, keys := s.as.MFAOf("admin"); len(keys) != 1 || keys[0].SignCount != 0 {
-			t.Errorf("admin passkey count moved during in-flight flood: %+v", keys)
-		}
-		if resp, raw := s.signIn(t, "", "watcher"); resp.StatusCode != http.StatusOK {
-			t.Errorf("watcher blocked after refunded in-flight flood refusal: %d %s", resp.StatusCode, raw)
+		if resp.StatusCode != http.StatusOK || sessionCookieOf(resp) == nil {
+			t.Fatalf("in-flight flood passwordless: %d %s, want 200 and session", resp.StatusCode, raw)
 		}
 	})
 }
