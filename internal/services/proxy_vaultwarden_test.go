@@ -387,7 +387,8 @@ func TestTheVaultwardenSetKeepsTheAttacks(t *testing.T) {
 // An import or a key rotation sends the whole vault at once, more
 // arguments than the thousand the WAF reads, and passes at every level with
 // the set loaded. That many anywhere else, or without the set, is refused
-// by the WAF's own rule for a body past the limit, 10007.
+// by the WAF's own rule for a body past the limit, 10007. Where the set lifts
+// 10007, a body that also fails to parse is still refused by 10005.
 func TestTheVaultwardenSetLetsAWholeVaultThrough(t *testing.T) {
 	t.Parallel()
 	g := vw{rand.New(rand.NewPCG(9, 9))}
@@ -426,7 +427,7 @@ func TestTheVaultwardenSetLetsAWholeVaultThrough(t *testing.T) {
 			}
 		})
 	}
-	refused := func(t *testing.T, set bool, r vwRequest) {
+	refused := func(t *testing.T, set bool, r vwRequest, rule int) {
 		t.Helper()
 		plain, out := vaultSite(t, 1, set)
 		if status := vwSend(t, plain, r); status != http.StatusForbidden {
@@ -434,7 +435,7 @@ func TestTheVaultwardenSetLetsAWholeVaultThrough(t *testing.T) {
 		}
 		waitFor(t, "the refusal", func() bool {
 			_, ok := findEvent(out, func(ev wafevent.Event) bool {
-				return slices.ContainsFunc(ev.Rules, func(h wafevent.Hit) bool { return h.ID == 10007 })
+				return slices.ContainsFunc(ev.Rules, func(h wafevent.Hit) bool { return h.ID == rule })
 			})
 			return ok
 		})
@@ -442,10 +443,15 @@ func TestTheVaultwardenSetLetsAWholeVaultThrough(t *testing.T) {
 	folder := "/api/folders/" + g.uuid()
 	t.Run("elsewhere", func(t *testing.T) {
 		t.Parallel()
-		refused(t, true, vwRequest{"PUT", folder, js, many, ""})
+		refused(t, true, vwRequest{"PUT", folder, js, many, ""}, 10007)
 	})
 	t.Run("without the set", func(t *testing.T) {
 		t.Parallel()
-		refused(t, false, whole[0])
+		refused(t, false, whole[0], 10007)
+	})
+	t.Run("broken", func(t *testing.T) {
+		t.Parallel()
+		cut := vault[:len(vault)-1] + `,"x":`
+		refused(t, true, vwRequest{"POST", "/api/ciphers/import", js, cut, ""}, 10005)
 	})
 }

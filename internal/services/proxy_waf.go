@@ -193,8 +193,12 @@ func wafDirectives(dir string, w model.WAFProfile, siteID string, redact ...stri
 	} else {
 		fmt.Fprintf(&b, "SecRule INBOUND_DATA_ERROR \"@eq 1\" \"id:%d,phase:2,t:none,log,deny,msg:'Request body larger than the limit',severity:2\"\n", wafRuleBase)
 	}
+	// Coraza also records a body argument past SecArgumentsLimit as a body
+	// error. That one alone is left to the argument limit rule below, which
+	// the vaultwarden and cavu sets lift by its ID where many are expected.
 	id++
-	fmt.Fprintf(&b, "SecRule REQBODY_ERROR \"!@eq 0\" \"id:%d,phase:2,t:none,log,deny,msg:'Failed to parse request body',logdata:'%%{reqbody_error_msg}',severity:2%s\"\n", id, parse)
+	fmt.Fprintf(&b, "SecRule REQBODY_ERROR \"!@eq 0\" \"id:%d,phase:2,t:none,log,deny,msg:'Failed to parse request body',logdata:'%%{reqbody_error_msg}',severity:2,chain\"\n", id)
+	fmt.Fprintf(&b, "SecRule REQBODY_ERROR_MSG \"!@rx \\A(?:[A-Z]+: )?SecArgumentsLimit exceeded\\z\" \"t:none%s\"\n", parse)
 	// Coraza reads the first 1,000 arguments of the query string, of the
 	// path and of the body, each counted on its own, and drops the rest,
 	// where no rule sees them: a thousand harmless ones in front of an

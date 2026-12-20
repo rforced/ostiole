@@ -116,7 +116,8 @@ func TestLargeBodiesAreRefusedUnlessTheProfilePassesThem(t *testing.T) {
 	refuse := wafDirectives("/etc/ostiole/proxy", model.WAFProfile{}, "shop")
 	pass := wafDirectives("/etc/ostiole/proxy", model.WAFProfile{PassLargeBodies: true}, "shop")
 	const oversize = `SecRule INBOUND_DATA_ERROR "@eq 1" "id:10000,phase:2,t:none,log,deny,msg:'Request body larger than the limit',severity:2"`
-	const parse = `SecRule REQBODY_ERROR "!@eq 0" "id:10005,phase:2,t:none,log,deny,msg:'Failed to parse request body',logdata:'%{reqbody_error_msg}',severity:2`
+	const parse = `SecRule REQBODY_ERROR "!@eq 0" "id:10005,phase:2,t:none,log,deny,msg:'Failed to parse request body',logdata:'%{reqbody_error_msg}',severity:2,chain"` + "\n" +
+		`SecRule REQBODY_ERROR_MSG "!@rx \A(?:[A-Z]+: )?SecArgumentsLimit exceeded\z" "t:none`
 	if !strings.Contains(refuse, oversize+"\n") || !strings.Contains(refuse, parse+"\"\n") {
 		t.Errorf("refusing:\n%s", refuse)
 	}
