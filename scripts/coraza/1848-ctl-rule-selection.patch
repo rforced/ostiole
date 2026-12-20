@@ -146,7 +146,7 @@ index 89a5577a..7a482db0 100644
  
  	case ctlResponseBodyAccess:
 diff --git a/internal/corazawaf/rulegroup.go b/internal/corazawaf/rulegroup.go
-index 5af39c0b..c484f53f 100644
+index 5af39c0b..2640eb94 100644
 --- a/internal/corazawaf/rulegroup.go
 +++ b/internal/corazawaf/rulegroup.go
 @@ -5,6 +5,7 @@ package corazawaf
@@ -161,8 +161,8 @@ index 5af39c0b..c484f53f 100644
  type RuleGroup struct {
  	rules    []Rule
  	observer func(rule types.RuleMetadata)
-+	// // Changed by Ostiole: rule selections cached, removals added in bulk (upstream issue #1848).
-+	version  uint64
++	// Changed by Ostiole: rule selections cached, removals added in bulk (upstream issue #1848).
++	version uint64
 +}
 +
 +// ruleGroupVersions hands out every rule group's versions, so two groups
@@ -233,10 +233,10 @@ index 5af39c0b..c484f53f 100644
  
  // Count returns the count of rules
 diff --git a/internal/corazawaf/transaction.go b/internal/corazawaf/transaction.go
-index ca8f417f..6bf79fc2 100644
+index f7fe02ff..cb33cab3 100644
 --- a/internal/corazawaf/transaction.go
 +++ b/internal/corazawaf/transaction.go
-@@ -837,8 +837,12 @@ func exceptionKey(key string, foldCase bool) string {
+@@ -842,8 +842,12 @@ func exceptionKey(key string, foldCase bool) string {
  // key for pattern-based matching (e.g. removing all ARGS matching
  // /^json\.\d+\.field$/ from a given rule).
  func (tx *Transaction) RemoveRuleTargetByID(id int, variable variables.RuleVariable, key string, keyRx *regexp.Regexp) {
@@ -251,7 +251,7 @@ index ca8f417f..6bf79fc2 100644
  		return
  	}
  	c := ruleVariableParams{
-@@ -851,7 +855,26 @@ func (tx *Transaction) RemoveRuleTargetByID(id int, variable variables.RuleVaria
+@@ -856,7 +860,26 @@ func (tx *Transaction) RemoveRuleTargetByID(id int, variable variables.RuleVaria
  	// against a rule's own split variables (ArgsGet/ArgsPost/ArgsPath) is
  	// resolved via ruleVariableParams.writtenVariable() when exceptions are
  	// applied, so no splitting is needed here.
@@ -262,13 +262,13 @@ index ca8f417f..6bf79fc2 100644
 +	// equals its capacity, so a later append for one of them copies instead
 +	// of writing into the others.
 +	cs := []ruleVariableParams{c}
-+	if tx.ruleRemoveTargetByID == nil {
-+		tx.ruleRemoveTargetByID = make(map[int][]ruleVariableParams, len(ids))
-+	}
 +	for _, id := range ids {
 +		// ID 0 names no rule: markers and id-less rules share it.
 +		if id == noID {
 +			continue
++		}
++		if tx.ruleRemoveTargetByID == nil {
++			tx.ruleRemoveTargetByID = make(map[int][]ruleVariableParams, len(ids))
 +		}
 +		if len(tx.ruleRemoveTargetByID[id]) == 0 {
 +			tx.ruleRemoveTargetByID[id] = cs
@@ -280,7 +280,7 @@ index ca8f417f..6bf79fc2 100644
  
  // addRuleRemoveTarget stores the exclusion unless the rule already has an identical one,
 diff --git a/internal/corazawaf/waf.go b/internal/corazawaf/waf.go
-index 2d79f769..86f9b67b 100644
+index cf8b97c7..91651230 100644
 --- a/internal/corazawaf/waf.go
 +++ b/internal/corazawaf/waf.go
 @@ -251,7 +251,8 @@ func (w *WAF) newTransaction(opts Options) *Transaction {

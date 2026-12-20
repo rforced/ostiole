@@ -20,8 +20,8 @@ import (
 type RuleGroup struct {
 	rules    []Rule
 	observer func(rule types.RuleMetadata)
-	// // Changed by Ostiole: rule selections cached, removals added in bulk (upstream issue #1848).
-	version  uint64
+	// Changed by Ostiole: rule selections cached, removals added in bulk (upstream issue #1848).
+	version uint64
 }
 
 // ruleGroupVersions hands out every rule group's versions, so two groups

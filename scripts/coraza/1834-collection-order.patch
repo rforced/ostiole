@@ -403,10 +403,10 @@ index 9db70a85..8c5943e1 100644
  		}
  	}
 diff --git a/internal/corazawaf/transaction.go b/internal/corazawaf/transaction.go
-index b21f779e..ca8f417f 100644
+index d6cf050b..f7fe02ff 100644
 --- a/internal/corazawaf/transaction.go
 +++ b/internal/corazawaf/transaction.go
-@@ -499,11 +499,9 @@ func (tx *Transaction) AddRequestHeader(key string, value string) {
+@@ -503,11 +503,9 @@ func (tx *Transaction) AddRequestHeader(key string, value string) {
  		//   cookie-string = cookie-pair *( ";" SP cookie-pair )
  		//
  		// There is no URL Decode performed no the cookies
