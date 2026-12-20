@@ -121,6 +121,17 @@ func TestDetectionOnlyReadsAsWouldBlock(t *testing.T) {
 	}
 }
 
+func TestTheAnomalyScoreSummaryIsLeftOut(t *testing.T) {
+	t.Parallel()
+	waf, path := wafWriting(t, "On", "AHFKZ",
+		`SecRule ARGS:q "@contains evil" "id:1001,phase:1,deny,log,msg:'Evil query'"`,
+		`SecAction "id:980170,phase:5,pass,t:none,noauditlog,msg:'Anomaly Scores: (Inbound Scores: blocking=5)'"`)
+	ev, ok := wafevent.Parse(get(t, waf, path, "/search?q=evil", http.StatusOK)[0])
+	if !ok || len(ev.Rules) != 1 || ev.Rules[0].ID != 1001 {
+		t.Errorf("event = %+v, %v", ev, ok)
+	}
+}
+
 // A configuration without H, F or K leaves out the site, the site's
 // answer and the rules, and the line is written without them rather than
 // failing.

@@ -24,6 +24,8 @@ func init() {
 
 type auditFormat struct{}
 
+const crsScoreReport = 980170
+
 func (auditFormat) MIME() string { return "text/plain" }
 
 // Format writes one audit log entry as a line. A part the configuration
@@ -79,6 +81,12 @@ func event(al plugintypes.AuditLog) wafevent.Event {
 	if slices.Contains(parts, types.AuditLogPartRulesMatched) {
 		for _, m := range al.Messages() {
 			d := m.Data()
+			// CRS's anomaly score summary marks itself noauditlog, which
+			// Coraza lists anyway since upstream #1824. It detects nothing,
+			// so an exclusion of it would lift nothing.
+			if d.ID() == crsScoreReport {
+				continue
+			}
 			hit := wafevent.Hit{ID: d.ID(), Message: d.Msg(), Data: d.Data()}
 			if s := d.Severity(); s != types.RuleSeverityUnset {
 				hit.Severity = s.String()
