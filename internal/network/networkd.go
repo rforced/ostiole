@@ -882,10 +882,15 @@ type vanishedLink struct {
 }
 
 // stalePhysicalLinks lists links whose 00-ostiole-<iface>.network unit is
-// being removed without a matching .netdev deletion. A KeepConfiguration unit
-// (such as IPv6 PPPoE) flushes only IPv6 global addresses so pppd's live IPv4
-// address stays intact.
+// being removed without a matching .netdev deletion while Ostiole still owns
+// the catch-all unmanaged unit. A revert to an empty file set removes the
+// catch-all too and hands control back, so it must not flush live host
+// addresses. A KeepConfiguration unit (such as IPv6 PPPoE) flushes only IPv6
+// global addresses so pppd's live IPv4 address stays intact.
 func (n *Networkd) stalePhysicalLinks(current, files Files, gone []string) []vanishedLink {
+	if _, ok := files[n.catchAllFile()]; !ok {
+		return nil
+	}
 	var out []vanishedLink
 	for name, unit := range current {
 		if name == n.catchAllFile() || !strings.HasPrefix(name, n.prefix()) || !strings.HasSuffix(name, ".network") {

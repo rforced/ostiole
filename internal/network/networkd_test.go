@@ -136,6 +136,8 @@ func TestRenderRouteNeedsInterface(t *testing.T) {
 // allLinks stands in for netlink where every configured device exists.
 func allLinks(string) bool { return true }
 
+func noGlobalAddrs(string, bool) ([]netip.Prefix, error) { return nil, nil }
+
 type fakeCmd struct {
 	calls    [][]string
 	err      error
@@ -160,7 +162,7 @@ func TestApplyWritesRemovesAndReloads(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	cmd := &fakeCmd{}
-	n := &Networkd{LinkExists: allLinks, Dir: dir, Cmd: cmd}
+	n := &Networkd{LinkExists: allLinks, GlobalAddrs: noGlobalAddrs, Dir: dir, Cmd: cmd}
 
 	// Pre-existing: one stale owned file, one foreign file that must survive.
 	if err := os.WriteFile(filepath.Join(dir, "00-ostiole-old.network"), []byte("stale"), 0o644); err != nil {
@@ -223,7 +225,7 @@ func TestApplyWritesRemovesAndReloads(t *testing.T) {
 func TestApplyDeletesDevicesThatLostTheirNetdev(t *testing.T) {
 	t.Parallel()
 	var deleted []string
-	n := &Networkd{LinkExists: allLinks, Dir: t.TempDir(), Cmd: &fakeCmd{}, DelLink: func(name string) error {
+	n := &Networkd{LinkExists: allLinks, GlobalAddrs: noGlobalAddrs, Dir: t.TempDir(), Cmd: &fakeCmd{}, DelLink: func(name string) error {
 		deleted = append(deleted, name)
 		return nil
 	}}
@@ -312,7 +314,7 @@ func TestApplyTakesOffWhatADelegatedPrefixGave(t *testing.T) {
 	var deleted []string
 	cmd := &reloadHook{reload: func() {}}
 	n := &Networkd{
-		LinkExists: allLinks, Dir: t.TempDir(), Cmd: cmd,
+		LinkExists: allLinks, GlobalAddrs: noGlobalAddrs, Dir: t.TempDir(), Cmd: cmd,
 		HeldAddrs: func(name string) ([]netip.Prefix, error) { return held[name], nil },
 		DelAddr: func(name string, p netip.Prefix) error {
 			deleted = append(deleted, name+" "+p.String())
@@ -457,7 +459,7 @@ func TestAutoBackendFollowsNetworkd(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	cmd := &fakeCmd{networkd: "inactive"}
-	a := &Auto{Networkd: &Networkd{LinkExists: allLinks, Dir: dir, Cmd: cmd}, Log: slog.New(slog.DiscardHandler)}
+	a := &Auto{Networkd: &Networkd{LinkExists: allLinks, GlobalAddrs: noGlobalAddrs, Dir: dir, Cmd: cmd}, Log: slog.New(slog.DiscardHandler)}
 	files, err := a.Render(loadConfig(t, "testdata/minimal.json"))
 	if err != nil || len(files) == 0 {
 		t.Fatalf("render = %v, %v", files, err)
@@ -890,7 +892,7 @@ func TestDiscoverHidesTheRadioItself(t *testing.T) {
 func TestApplyReconfiguresOnlyLinksThatExist(t *testing.T) {
 	t.Parallel()
 	cmd := &fakeCmd{}
-	n := &Networkd{Dir: t.TempDir(), Cmd: cmd, LinkExists: func(name string) bool { return name == "eth0" }}
+	n := &Networkd{Dir: t.TempDir(), Cmd: cmd, LinkExists: func(name string) bool { return name == "eth0" }, GlobalAddrs: noGlobalAddrs}
 	files := Files{
 		"00-ostiole-eth0.network": "[Match]\nName=eth0\n",
 		"00-ostiole-ap0.network":  "[Match]\nName=ap0\n",
@@ -1278,6 +1280,18 @@ func TestApplyFlushesVanishedPhysicalLinkAndKeepsPPPoEIPv4(t *testing.T) {
 	}
 	if !slices.Equal(deletedLinks, []string{"eth0.10"}) {
 		t.Errorf("DelLink = %v, want [eth0.10] (physical eth1 and ppp0 must not be deleted)", deletedLinks)
+	}
+
+	// Reverting to an empty file set removes the catch-all too and hands
+	// control back, so remaining physical links must not have their live
+	// addresses flushed.
+	queried = nil
+	deletedAddrs = nil
+	if err := n.Apply(context.Background(), Files{}); err != nil {
+		t.Fatalf("empty Apply: %v", err)
+	}
+	if len(queried) != 0 || len(deletedAddrs) != 0 {
+		t.Errorf("empty Apply flushed addresses: queried=%v deleted=%v", queried, deletedAddrs)
 	}
 }
 

@@ -40,10 +40,11 @@ func TestARevertWhileNetworkdIsStoppingFailsAndKeepsTheRecord(t *testing.T) {
 	auto := &network.Auto{
 		Networkd: &network.Networkd{
 			Dir: t.TempDir(), Cmd: cmd,
-			LinkExists: func(string) bool { return true },
-			DelLink:    func(string) error { return nil },
-			HeldAddrs:  func(string) ([]netip.Prefix, error) { return nil, nil },
-			DelAddr:    func(string, netip.Prefix) error { return nil },
+			LinkExists:  func(string) bool { return true },
+			DelLink:     func(string) error { return nil },
+			HeldAddrs:   func(string) ([]netip.Prefix, error) { return nil, nil },
+			GlobalAddrs: func(string, bool) ([]netip.Prefix, error) { return nil, nil },
+			DelAddr:     func(string, netip.Prefix) error { return nil },
 		},
 		Log: slog.New(slog.DiscardHandler),
 	}
