@@ -51,12 +51,6 @@ function remote(t: Interface) {
   return `${first.host}:${first.port}${rest.length ? ` +${rest.length}` : ''}`
 }
 
-function traffic(t: Interface) {
-  const l = props.live.get(t.name)
-  if (!l?.running) return '—'
-  return `${formatBytes(l.bytesIn ?? 0)} in / ${formatBytes(l.bytesOut ?? 0)} out`
-}
-
 /** The gateways that send rule traffic into the tunnel, with the monitor's word on each. */
 function gatewaysOf(t: Interface) {
   return config.gateways
@@ -96,7 +90,7 @@ function edit(t: Interface) {
             <th>Zone</th>
             <th>Remote</th>
             <th>Data channel</th>
-            <th>Traffic</th>
+            <th class="num">Traffic</th>
             <th>Gateway</th>
             <th></th>
           </tr>
@@ -123,7 +117,13 @@ function edit(t: Interface) {
               <td class="font-mono text-code" data-label="Zone">{{ t.zone || 'unassigned' }}</td>
               <td class="font-mono text-code" data-label="Remote">{{ remote(t) }}</td>
               <td data-label="Data channel">{{ live.get(t.name)?.dataChannel ?? '' }}</td>
-              <td class="whitespace-nowrap" data-label="Traffic">{{ traffic(t) }}</td>
+              <td class="num text-code" data-label="Traffic">
+                <template v-if="live.get(t.name)?.running">
+                  <div>↓ {{ formatBytes(live.get(t.name)?.bytesIn ?? 0) }}</div>
+                  <div>↑ {{ formatBytes(live.get(t.name)?.bytesOut ?? 0) }}</div>
+                </template>
+                <template v-else>—</template>
+              </td>
               <td data-label="Gateway">
                 <div
                   v-for="g in gatewaysOf(t)"
