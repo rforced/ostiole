@@ -75,10 +75,14 @@
 #   group, which every added, removed or in-place edited rule changes, and
 #   the removals share one capped slice: 30 us and 116 allocations.
 #   Upstream: issue #1848 and PR #1849 (2026-11-08), open at 0c28fb7.
-# - internal/operators/validate_schema.go: Coraza requires
-#   kaptinlin/jsonschema v0.4.6, but Ostiole's module graph resolves
-#   v0.9.14, which renamed Schema.GetUnresolvedReferenceURIs to
-#   UnresolvedReferenceURIs. Call the new name. Ostiole renders no
-#   @validateSchema rule.
-#   Upstream: none; drop once Coraza requires a jsonschema with the new name.
+# - internal/operators/validate_schema.go, validate_schema_bound.go and
+#   validate_schema_numbers.go are removed, so nothing in the copy imports
+#   kaptinlin/jsonschema. Ostiole renders no @validateSchema rule and CRS
+#   uses none. v0.9.14, which Ostiole's module graph resolved, fails
+#   upstream's TestValidateSchemaLargeIntegers and
+#   TestValidateSchemaRemoteRefIsNotShared, and the v0.4.6 Coraza requires
+#   brings four more modules. A rule naming @validateSchema now fails to
+#   load as an unknown operator. Upstream PR #1886, which moves the
+#   operator to santhosh-tekuri/jsonschema/v6, is the way back.
+#   Upstream: none.
 v3.8.2
