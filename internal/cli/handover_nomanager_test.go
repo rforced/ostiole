@@ -16,23 +16,26 @@ func TestTakeoverRevertWindowIsZeroWithoutManagers(t *testing.T) {
 		name     string
 		asked    time.Duration
 		managers []string
+		foreign  []string
 		want     time.Duration
 	}{
-		{"no managers, default window", 3 * time.Minute, nil, 0},
-		{"empty managers, short window", 30 * time.Second, []string{}, 0},
-		{"no managers, zero window", 0, nil, 0},
-		{"cockpit only", 3 * time.Minute, []string{"cockpit.socket"}, 0},
-		{"wait-online only", 3 * time.Minute, []string{"NetworkManager-wait-online"}, 0},
-		{"cockpit and wait-online", 3 * time.Minute, []string{"cockpit.socket", "NetworkManager-wait-online"}, 0},
-		{"one manager, default window", 3 * time.Minute, []string{"NetworkManager"}, 3 * time.Minute},
-		{"manager with cockpit and wait-online", 3 * time.Minute, []string{"cockpit.socket", "NetworkManager-wait-online", "NetworkManager"}, 3 * time.Minute},
-		{"two managers, custom window", time.Minute, []string{"NetworkManager", "dhcpcd"}, time.Minute},
-		{"one manager, zero window", 0, []string{"NetworkManager"}, 0},
+		{"no managers, default window", 3 * time.Minute, nil, nil, 0},
+		{"empty managers, short window", 30 * time.Second, []string{}, nil, 0},
+		{"no managers, zero window", 0, nil, nil, 0},
+		{"no managers with foreign networkd units", 3 * time.Minute, nil, []string{"05-eth0.network"}, 3 * time.Minute},
+		{"cockpit only with foreign networkd units", 3 * time.Minute, []string{"cockpit.socket"}, []string{"05-eth0.network"}, 3 * time.Minute},
+		{"cockpit only", 3 * time.Minute, []string{"cockpit.socket"}, nil, 0},
+		{"wait-online only", 3 * time.Minute, []string{"NetworkManager-wait-online"}, nil, 0},
+		{"cockpit and wait-online", 3 * time.Minute, []string{"cockpit.socket", "NetworkManager-wait-online"}, nil, 0},
+		{"one manager, default window", 3 * time.Minute, []string{"NetworkManager"}, nil, 3 * time.Minute},
+		{"manager with cockpit and wait-online", 3 * time.Minute, []string{"cockpit.socket", "NetworkManager-wait-online", "NetworkManager"}, nil, 3 * time.Minute},
+		{"two managers, custom window", time.Minute, []string{"NetworkManager", "dhcpcd"}, nil, time.Minute},
+		{"one manager, zero window", 0, []string{"NetworkManager"}, nil, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			if got := takeoverRevertWindow(c.asked, c.managers); got != c.want {
-				t.Errorf("takeoverRevertWindow(%s, %v) = %s, want %s", c.asked, c.managers, got, c.want)
+			if got := takeoverRevertWindow(c.asked, c.managers, c.foreign); got != c.want {
+				t.Errorf("takeoverRevertWindow(%s, %v, %v) = %s, want %s", c.asked, c.managers, c.foreign, got, c.want)
 			}
 		})
 	}

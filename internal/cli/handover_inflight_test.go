@@ -407,13 +407,13 @@ func TestTakeoverRevertWindowIfupdown(t *testing.T) {
 	install.Ifupdown2Dir = missingDir
 
 	install.IfupStateFile = filepath.Join(t.TempDir(), "missing-ifstate")
-	if got := takeoverRevertWindow(asked, []string{install.IfupManager}); got != 0 {
+	if got := takeoverRevertWindow(asked, []string{install.IfupManager}, nil); got != 0 {
 		t.Errorf("missing ifstate window = %s, want 0", got)
 	}
 	if reason := noTimerReason([]string{install.IfupManager}); !strings.Contains(reason, install.IfupStateFile) {
 		t.Errorf("reason = %q, want ifstate path", reason)
 	}
-	if got := takeoverRevertWindow(asked, []string{"NetworkManager", install.IfupManager}); got != asked {
+	if got := takeoverRevertWindow(asked, []string{"NetworkManager", install.IfupManager}, nil); got != asked {
 		t.Errorf("mixed managers window = %s, want %s", got, asked)
 	}
 
@@ -422,7 +422,7 @@ func TestTakeoverRevertWindowIfupdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	install.IfupStateFile = loOnly
-	if got := takeoverRevertWindow(asked, []string{install.IfupManager}); got != 0 {
+	if got := takeoverRevertWindow(asked, []string{install.IfupManager}, nil); got != 0 {
 		t.Errorf("lo-only ifstate window = %s, want 0", got)
 	}
 
@@ -431,13 +431,16 @@ func TestTakeoverRevertWindowIfupdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	install.IfupStateFile = withLink
-	if got := takeoverRevertWindow(asked, []string{install.IfupManager}); got != asked {
+	if got := takeoverRevertWindow(asked, []string{install.IfupManager}, nil); got != asked {
 		t.Errorf("plain ifupdown window = %s, want %s", got, asked)
 	}
 
 	install.Ifupdown2Dir = t.TempDir()
-	if got := takeoverRevertWindow(asked, []string{install.IfupManager}); got != 0 {
+	if got := takeoverRevertWindow(asked, []string{install.IfupManager}, nil); got != 0 {
 		t.Errorf("ifupdown2 window = %s, want 0", got)
+	}
+	if got := takeoverRevertWindow(asked, []string{install.IfupManager}, []string{"05-eth0.network"}); got != 0 {
+		t.Errorf("ifupdown2 with foreign unit window = %s, want 0 (manual revert stays manual)", got)
 	}
 	if reason := noTimerReason([]string{install.IfupManager}); !strings.Contains(reason, "ifupdown2") {
 		t.Errorf("reason = %q, want ifupdown2", reason)
@@ -842,7 +845,7 @@ func TestSaveTakeoverRecordCarriesOverMaskedManagers(t *testing.T) {
 	sc := ifupSystemctl{
 		enabled: map[string]string{"networking.service": "masked"},
 	}
-	if err := saveTakeoverRecord(t.Context(), sc, cfgDir, nil, nil); err != nil {
+	if err := saveTakeoverRecord(t.Context(), sc, cfgDir, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := install.LoadTakeoverRecord(cfgDir)

@@ -2327,6 +2327,112 @@ func TestUnmaskPurgedManagers(t *testing.T) {
 	})
 }
 
+type fakeNetworkdCmd struct {
+	calls []string
+}
+
+func (f *fakeNetworkdCmd) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	f.calls = append(f.calls, strings.TrimSpace(name+" "+strings.Join(args, " ")))
+	return nil, nil
+}
+
+func TestQuarantineRestoreAndNetworkRevertForeign(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	netDir := filepath.Join(root, "etc-network")
+	backupDir := filepath.Join(root, "backup")
+	if err := os.MkdirAll(netDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Owned units, dotfile, .link, and /dev/null mask stay untouched.
+	for name, content := range map[string]string{
+		"00-ostiole-eth0.network":      "[Match]\nName=eth0\n",
+		network.NetworkdCatchAll:       "[Match]\nName=*\n\n[Link]\nUnmanaged=yes\n",
+		".05-eth0.network.linode-last": "linode state",
+		"10-rename.link":               "[Match]\n",
+		"05-eth0.network":              "[Match]\nName=eth0\n# original\n",
+		"10-br0.netdev":                "[NetDev]\nName=br0\n",
+	} {
+		if err := os.WriteFile(filepath.Join(netDir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("/dev/null", filepath.Join(netDir, "80-masked.network")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/some/external/unit.network", filepath.Join(netDir, "06-link.network")); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := QuarantineForeignNetworkd(netDir, backupDir, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("QuarantineForeignNetworkd: %v", err)
+	}
+	want := []string{"05-eth0.network", "06-link.network", "10-br0.netdev"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("quarantined = %v, want %v", got, want)
+	}
+	info, err := os.Stat(backupDir)
+	if err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("backupDir mode = %v, err=%v, want 0700", info, err)
+	}
+	// Symlink target preserved verbatim without following.
+	if target, err := os.Readlink(filepath.Join(backupDir, "06-link.network")); err != nil || target != "/some/external/unit.network" {
+		t.Errorf("symlink target in backup = %q, %v", target, err)
+	}
+	// Dotfile, .link, owned units, and /dev/null mask remain in netDir.
+	for _, kept := range []string{"00-ostiole-eth0.network", network.NetworkdCatchAll, ".05-eth0.network.linode-last", "10-rename.link", "80-masked.network"} {
+		if _, err := os.Lstat(filepath.Join(netDir, kept)); err != nil {
+			t.Errorf("expected %s to remain in netDir: %v", kept, err)
+		}
+	}
+
+	// Simulate provider boot helper rewriting 05-eth0.network and re-running quarantine:
+	// the original pre-handover backup must NOT be overwritten.
+	if err := os.WriteFile(filepath.Join(netDir, "05-eth0.network"), []byte("# rewritten at boot\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := QuarantineForeignNetworkd(netDir, backupDir, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatalf("second QuarantineForeignNetworkd: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(netDir, "05-eth0.network")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("rewritten 05-eth0.network still in netDir: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(backupDir, "05-eth0.network"))
+	if err != nil || !strings.Contains(string(raw), "# original") {
+		t.Errorf("backup overwritten on re-takeover: %q, %v", string(raw), err)
+	}
+
+	// NetworkRevertForeign removes owned units, restores foreign units, enables networkd, and reloads.
+	sc := &fakeSystemctl{}
+	cmd := &fakeNetworkdCmd{}
+	nd := &network.Networkd{Dir: netDir, Cmd: cmd}
+	restored, err := NetworkRevertForeign(t.Context(), sc, nd, netDir, backupDir, append(want, "../evil.network"), []string{"eth0", "eth1"}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("NetworkRevertForeign: %v", err)
+	}
+	if !slices.Equal(restored, want) {
+		t.Errorf("restored = %v, want %v", restored, want)
+	}
+	for _, gone := range []string{"00-ostiole-eth0.network", network.NetworkdCatchAll} {
+		if _, err := os.Lstat(filepath.Join(netDir, gone)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("owned unit %s still present after revert: %v", gone, err)
+		}
+	}
+	if raw, err := os.ReadFile(filepath.Join(netDir, "05-eth0.network")); err != nil || !strings.Contains(string(raw), "# original") {
+		t.Errorf("restored 05-eth0.network = %q, %v", string(raw), err)
+	}
+	if _, err := os.Stat(backupDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("empty backupDir was not removed: %v", err)
+	}
+	if !sc.has("enable", "--now", NetworkdSocket, NetworkdUnit) {
+		t.Errorf("systemctl calls = %v, want enable --now networkd", sc.calls)
+	}
+	if !slices.Contains(cmd.calls, "networkctl reload") || !slices.Contains(cmd.calls, "networkctl reconfigure eth0 eth1") {
+		t.Errorf("networkctl calls = %v", cmd.calls)
+	}
+}
+
 func TestRemoveOwnedNetworkdUnitsRemovesBothPrefixAndCatchAll(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

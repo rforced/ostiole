@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"ostiole/internal/atomicfile"
@@ -1639,6 +1640,10 @@ const (
 	RevertNowUnit = "ostiole-network-revert-now"
 )
 
+// NetworkdBackupDir is the directory inside the config directory holding
+// foreign systemd-networkd units quarantined during network takeover.
+const NetworkdBackupDir = "networkd-backup"
+
 // TakeoverRecord remembers what the network takeover replaced so it can
 // be undone. It lives in the config directory.
 type TakeoverRecord struct {
@@ -1648,6 +1653,9 @@ type TakeoverRecord struct {
 	// handover could still bring it back: the old managers' packages,
 	// which go once a handover is confirmed.
 	Remove []string `json:"remove,omitempty"`
+	// ForeignUnits lists foreign systemd-networkd unit basenames moved to
+	// NetworkdBackupDir during takeover so a revert or purge can restore them.
+	ForeignUnits []string `json:"foreignUnits,omitempty"`
 }
 
 // RemoveOwnedNetworkdUnits removes every Ostiole-owned unit file (00-ostiole-*
@@ -1672,6 +1680,179 @@ func RemoveOwnedNetworkdUnits(networkdDir string) (int, error) {
 		removed++
 	}
 	return removed, nil
+}
+
+// QuarantineForeignNetworkd moves foreign .network and .netdev files from
+// networkdDir into backupDir (mode 0700). Existing files in backupDir are
+// preserved so a re-takeover after a provider boot rewrite never clobbers the
+// original pre-handover copy. Returns the sorted basenames quarantined.
+func QuarantineForeignNetworkd(networkdDir, backupDir string, log *slog.Logger) ([]string, error) {
+	names, err := network.ListForeignEtcUnits(networkdDir)
+	if err != nil || len(names) == 0 {
+		return nil, err
+	}
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create networkd backup directory: %w", err)
+	}
+	var freshlyMoved []string
+	rollback := func() {
+		for _, name := range freshlyMoved {
+			_ = moveUnitFile(filepath.Join(backupDir, name), filepath.Join(networkdDir, name))
+		}
+	}
+	for _, name := range names {
+		if !validUnitBasename(name) {
+			continue
+		}
+		src := filepath.Join(networkdDir, name)
+		dst := filepath.Join(backupDir, name)
+		if _, err := os.Lstat(dst); err == nil {
+			// Original backup already exists: drop the rewritten copy without
+			// overwriting the pre-handover original.
+			if err := os.Remove(src); err != nil && !errors.Is(err, os.ErrNotExist) {
+				rollback()
+				return nil, fmt.Errorf("remove rewritten foreign unit %s: %w", name, err)
+			}
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			rollback()
+			return nil, err
+		}
+		if err := moveUnitFile(src, dst); err != nil {
+			rollback()
+			return nil, fmt.Errorf("quarantine foreign unit %s: %w", name, err)
+		}
+		freshlyMoved = append(freshlyMoved, name)
+	}
+	if log != nil && len(names) > 0 {
+		log.Info("quarantined foreign systemd-networkd units", "count", len(names), "units", strings.Join(names, ", "))
+	}
+	return names, nil
+}
+
+// RestoreForeignNetworkd moves backed-up foreign unit files named in names from
+// backupDir back into networkdDir and removes backupDir when empty.
+func RestoreForeignNetworkd(networkdDir, backupDir string, names []string, log *slog.Logger) ([]string, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	if err := os.MkdirAll(networkdDir, 0o755); err != nil { //nolint:gosec // systemd-networkd reads this dir
+		return nil, err
+	}
+	var restored []string
+	var errs []error
+	for _, name := range names {
+		if !validUnitBasename(name) {
+			continue
+		}
+		src := filepath.Join(backupDir, name)
+		if _, err := os.Lstat(src); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		dst := filepath.Join(networkdDir, name)
+		if err := moveUnitFile(src, dst); err != nil {
+			errs = append(errs, fmt.Errorf("restore foreign unit %s: %w", name, err))
+			continue
+		}
+		restored = append(restored, name)
+	}
+	_ = os.Remove(backupDir)
+	if log != nil && len(restored) > 0 {
+		log.Info("restored foreign systemd-networkd units", "count", len(restored), "units", strings.Join(restored, ", "))
+	}
+	return restored, errors.Join(errs...)
+}
+
+// HasBackedUpForeignUnits reports whether backupDir currently holds at least
+// one of the foreign unit basenames in names.
+func HasBackedUpForeignUnits(backupDir string, names []string) bool {
+	for _, name := range names {
+		if !validUnitBasename(name) {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(backupDir, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// NetworkRevertForeign undoes a handover on a host that already used
+// systemd-networkd natively: removes Ostiole's networkd units, puts back the
+// quarantined foreign units, removes the cloud-init drop-in, ensures
+// systemd-networkd is active, and reloads/reconfigures existing links.
+func NetworkRevertForeign(ctx context.Context, sc Systemctl, nd *network.Networkd, networkdDir, backupDir string, names, links []string, log *slog.Logger) ([]string, error) {
+	if err := RestoreCloudInitNetwork(); err != nil && log != nil {
+		log.Warn("could not remove the cloud-init drop-in", "err", err)
+	}
+	if _, err := RemoveOwnedNetworkdUnits(networkdDir); err != nil {
+		return nil, fmt.Errorf("remove Ostiole networkd units: %w", err)
+	}
+	restored, err := RestoreForeignNetworkd(networkdDir, backupDir, names, log)
+	if err != nil {
+		return restored, err
+	}
+	if out, err := sc.Run(ctx, "enable", "--now", NetworkdSocket, NetworkdUnit); err != nil {
+		return restored, fmt.Errorf("enable %s: %w: %s", NetworkdUnit, err, out)
+	}
+	if nd != nil {
+		if err := nd.Reload(ctx, links); err != nil {
+			return restored, err
+		}
+	}
+	return restored, nil
+}
+
+func validUnitBasename(name string) bool {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+		return false
+	}
+	return strings.HasSuffix(name, ".network") || strings.HasSuffix(name, ".netdev")
+}
+
+// moveUnitFile moves src to dst without following symlinks. On EXDEV it
+// recreates symlinks verbatim via Readlink+Symlink, and copies regular files
+// atomically preserving their mode (backupDir itself is 0700 root-only, while
+// restored .network files must keep their original readability for networkd).
+func moveUnitFile(src, dst string) error {
+	if err := os.Rename(src, dst); err == nil {
+		return nil
+	} else if !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(src)
+		if err != nil {
+			return err
+		}
+		_ = os.Remove(dst)
+		if err := os.Symlink(target, dst); err != nil {
+			return err
+		}
+		return os.Remove(src)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to copy non-regular file %s", src)
+	}
+	raw, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	perm := info.Mode().Perm()
+	if perm == 0 {
+		perm = 0o644
+	}
+	if err := atomicfile.Write(dst, raw, perm); err != nil {
+		return err
+	}
+	return os.Remove(src)
 }
 
 // FinishUnit is the transient unit that removes them.
