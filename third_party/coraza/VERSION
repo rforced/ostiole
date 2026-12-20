@@ -32,10 +32,14 @@
 #   against a concurrent Close, so it would hold that lock through a write
 #   to the backend.
 #   Upstream: PR #1751 (2026-10-12), open at b33ede1.
-# - internal/corazawaf/transaction.go: RESPONSE_CONTENT_TYPE took the
-#   last Content-Type header, while clients honour the first. Keep the
-#   first, trimmed. Upstream now matches SecResponseBodyMimeType
-#   case-insensitively itself.
+# - internal/corazawaf/transaction.go and waf.go: RESPONSE_CONTENT_TYPE
+#   was the last Content-Type header cut at ';', untrimmed, and decided
+#   alone whether the response body was inspected. Upstream now matches
+#   SecResponseBodyMimeType case-insensitively itself; the PR trims the
+#   type and keeps the first header. Ostiole's change on top of the PR:
+#   inspect if any Content-Type matches; RESPONSE_CONTENT_TYPE the last
+#   parseable, the one browsers render (Fetch, "extract a MIME type"). A
+#   value sent before or after that one cannot hide the body.
 #   Upstream: PR #1765 (2026-10-15), open at b33ede1.
 # - internal/collections, internal/bodyprocessors, internal/cookies,
 #   internal/corazawaf and http: JSON body arguments, cookies, multipart

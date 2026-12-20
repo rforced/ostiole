@@ -142,6 +142,10 @@ type Transaction struct {
 	// it will write to the audit log
 	audit bool
 
+	// Changed by Ostiole: a Content-Type response header value named a
+	// media type in the SecResponseBodyMimeType list.
+	responseContentTypeListed bool
+
 	variables TransactionVariables
 
 	transformationCache map[transformationKey]transformationValue
@@ -518,14 +522,80 @@ func (tx *Transaction) AddResponseHeader(key string, value string) {
 	value = strings.Trim(value, " \t")
 	tx.variables.responseHeaders.Add(key, value)
 
-	// Changed by Ostiole: keep the first trimmed Content-Type (upstream PR #1765).
-	// RESPONSE_CONTENT_TYPE is the media type of the first Content-Type header,
-	// the one clients honour, without parameters. ModSecurity v2 reads it the
-	// same way (apr_table_get returns the first value).
-	if keyl == "content-type" && tx.variables.responseContentType.Get() == "" {
-		name, _, _ := strings.Cut(value, ";")
-		tx.variables.responseContentType.Set(strings.TrimSpace(name))
+	// Changed by Ostiole: on top of upstream PR #1765, every Content-Type
+	// value counts. The body is inspected when any of them is listed, so a
+	// value placed before or after the one a browser renders cannot hide it.
+	// RESPONSE_CONTENT_TYPE is the last value that parses as a media type,
+	// without parameters, which is the one browsers use (Fetch, "extract a
+	// MIME type").
+	if keyl == "content-type" {
+		tx.addResponseContentType(value)
 	}
+}
+
+// Changed by Ostiole: addResponseContentType and the three helpers after it
+// read a Content-Type header the way AddResponseHeader describes. One header
+// may hold several comma-separated media types.
+func (tx *Transaction) addResponseContentType(value string) {
+	for value != "" {
+		var part string
+		part, value = cutHeaderValue(value)
+		mt, ok := mediaTypeOf(part)
+		if !ok || mt == "*/*" {
+			continue
+		}
+		tx.variables.responseContentType.Set(mt)
+		if !tx.responseContentTypeListed && tx.isResponseBodyMimeType(mt) {
+			tx.responseContentTypeListed = true
+		}
+	}
+}
+
+// cutHeaderValue cuts s at its first comma outside a quoted string.
+func cutHeaderValue(s string) (string, string) {
+	quoted := false
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case quoted && c == '\\':
+			i++
+		case c == '"':
+			quoted = !quoted
+		case !quoted && c == ',':
+			return s[:i], s[i+1:]
+		}
+	}
+	return s, ""
+}
+
+// mediaTypeOf returns the type/subtype of a Content-Type value, and false
+// when it does not parse as a media type (type and subtype must be HTTP
+// tokens). The type ends at the first space, tab, '(' or ';', as Chromium
+// reads it, so "text/html junk" is text/html.
+func mediaTypeOf(v string) (string, bool) {
+	essence := strings.TrimLeft(v, " \t")
+	if i := strings.IndexAny(essence, " \t(;"); i >= 0 {
+		essence = essence[:i]
+	}
+	typ, sub, ok := strings.Cut(essence, "/")
+	if !ok || !isMediaTypeToken(typ) || !isMediaTypeToken(sub) {
+		return "", false
+	}
+	return essence, true
+}
+
+func isMediaTypeToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') ||
+			strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0 {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func (tx *Transaction) Capturing() bool {
@@ -1509,8 +1579,16 @@ func (tx *Transaction) IsResponseBodyProcessable() bool {
 		// we force the response body to be processed because of the ctl:forceResponseBodyVariable
 		return true
 	}
+	// Changed by Ostiole: any listed Content-Type value counts (see AddResponseHeader).
+	if tx.responseContentTypeListed {
+		return true
+	}
 	// Compared as a media type: case-insensitive, whitespace before ';' ignored.
-	ct := strings.TrimSpace(tx.variables.responseContentType.Get())
+	return tx.isResponseBodyMimeType(strings.TrimSpace(tx.variables.responseContentType.Get()))
+}
+
+// Changed by Ostiole: shared by IsResponseBodyProcessable and AddResponseHeader.
+func (tx *Transaction) isResponseBodyMimeType(ct string) bool {
 	mimeTypes := tx.WAF.ResponseBodyMimeTypes
 	if mimeTypes == nil {
 		mimeTypes = defaultResponseBodyMimeTypes

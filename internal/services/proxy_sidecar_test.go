@@ -978,8 +978,9 @@ func TestProxyDecodesCSSLineContinuations(t *testing.T) {
 }
 
 // Response body inspection matches SecResponseBodyMimeType case-insensitively,
-// trims whitespace around the media type, and reads the first Content-Type
-// header (upstream PR #1765). Without it, Text/HTML or trailing spaces before
+// trims whitespace around the media type, and inspects the body when any
+// Content-Type header is listed (upstream PR #1765 and Ostiole's change on
+// top). Without it, Text/HTML or trailing spaces before
 // "; charset=utf-8" skipped phase 4 and leaked backend errors.
 func TestProxyInspectsMixedCaseResponseContentTypes(t *testing.T) {
 	t.Parallel()
@@ -992,7 +993,7 @@ func TestProxyInspectsMixedCaseResponseContentTypes(t *testing.T) {
 		case "/spaced":
 			w.Header().Set("Content-Type", "text/html ; charset=utf-8")
 		case "/multi":
-			w.Header()["Content-Type"] = []string{"text/html", "application/octet-stream"}
+			w.Header()["Content-Type"] = []string{"application/octet-stream", "text/html"}
 		}
 		_, _ = io.WriteString(w, sqlLeak)
 	}))
