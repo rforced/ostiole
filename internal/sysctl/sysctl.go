@@ -184,6 +184,12 @@ var Hardening = map[string]string{
 	// every host on the link to reach one that should not have had it.
 	"net/ipv4/conf/*/drop_unicast_in_l2_multicast": "1",
 	"net/ipv6/conf/*/drop_unicast_in_l2_multicast": "1",
+	// Answer ARP only for addresses on the link the question came in on,
+	// and announce an address of the target's network in outgoing ARP
+	// requests. The kernel uses max(all, interface) for both, so all
+	// covers every interface.
+	"net/ipv4/conf/all/arp_ignore":   "1",
+	"net/ipv4/conf/all/arp_announce": "2",
 	// A process that changed its credentials leaves no core: the
 	// resolvers' would hold the network's DNS names.
 	"fs/suid_dumpable": "0",

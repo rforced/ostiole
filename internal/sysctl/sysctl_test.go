@@ -1,13 +1,21 @@
 package sysctl
 
 import (
+	"bytes"
 	"maps"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
+
+	"ostiole/internal/netlink"
+	"ostiole/internal/netnstest"
 )
 
 func TestProcApplyAndPersist(t *testing.T) {
@@ -59,7 +67,8 @@ func TestProcApplyAndPersist(t *testing.T) {
 	for _, want := range []string{"kernel.kptr_restrict = 2", "kernel.dmesg_restrict = 1",
 		"kernel.unprivileged_bpf_disabled = 1", "-kernel.yama.ptrace_scope = 2", "-net.core.bpf_jit_harden = 2",
 		"-net.mptcp.enabled = 0", "net.ipv4.tcp_migrate_req = 0", "-kernel.kexec_load_disabled = 1",
-		"-kernel.io_uring_disabled = 2", "-kernel.unprivileged_userns_clone = 0", "fs.suid_dumpable = 0"} {
+		"-kernel.io_uring_disabled = 2", "-kernel.unprivileged_userns_clone = 0", "fs.suid_dumpable = 0",
+		"net.ipv4.conf.all.arp_ignore = 1", "net.ipv4.conf.all.arp_announce = 2"} {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("hardening %q missing from persisted content:\n%s", want, raw)
 		}
@@ -499,4 +508,150 @@ func TestHealReadsAPortRangeAsTheKernelShowsIt(t *testing.T) {
 	if raw, _ := os.ReadFile(filepath.Join(root, key)); strings.TrimSpace(string(raw)) != "10000 60999" {
 		t.Errorf("%s = %q", key, raw)
 	}
+}
+
+// With arp_ignore and arp_announce from All() written in the router's
+// namespace, a neighbour on a link with two subnets resolves both of
+// the link's addresses and not an address held on another link; setting
+// arp_ignore back to 0 lets it resolve that third address too.
+func TestARPOnlyAnswersAddressesOnTheAskedLink(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+
+	lan := netnstest.Veth(t, "lan0", "peer0")
+	peer := netnstest.Link(t, "peer0")
+	far := netnstest.NewNS(t)
+	if err := netlink.SetLinkNamespace(peer.Index, int(far.Fd())); err != nil {
+		t.Fatalf("move peer0: %v", err)
+	}
+	if err := netlink.SetLinkUp(lan.Index); err != nil {
+		t.Fatalf("bring lan0 up: %v", err)
+	}
+	netnstest.AddAddr(t, lan.Index, netip.MustParsePrefix("192.0.2.1/25"))
+	netnstest.AddAddr(t, lan.Index, netip.MustParsePrefix("192.0.2.129/25"))
+	netnstest.Dummy(t, "wan0", "198.51.100.1/24")
+
+	all := All()
+	for _, key := range []string{"net/ipv4/conf/all/arp_ignore", "net/ipv4/conf/all/arp_announce"} {
+		val, ok := all[key]
+		if !ok {
+			t.Fatalf("%s missing from All()", key)
+		}
+		if err := os.WriteFile(filepath.Join("/proc/sys", key), []byte(val+"\n"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", key, err)
+		}
+	}
+
+	var peerIdx int
+	netnstest.Do(t, far, func() {
+		p := netnstest.Link(t, "peer0")
+		peerIdx = p.Index
+		if err := netlink.SetLinkUp(p.Index); err != nil {
+			t.Fatalf("bring peer0 up: %v", err)
+		}
+		netnstest.AddAddr(t, p.Index, netip.MustParsePrefix("192.0.2.2/25"))
+		// Keep ARP retries short so an unanswered address fails quickly.
+		for k, v := range map[string]string{"retrans_time_ms": "100", "mcast_solicit": "2"} {
+			if err := os.WriteFile("/proc/sys/net/ipv4/neigh/peer0/"+k, []byte(v+"\n"), 0o600); err != nil {
+				t.Fatalf("write neigh/peer0/%s: %v", k, err)
+			}
+		}
+		for _, cidr := range []string{"192.0.2.128/25", "198.51.100.0/24"} {
+			_, dst, err := net.ParseCIDR(cidr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := netlink.AddRoute(netlink.Route{
+				LinkIndex: p.Index,
+				Dst:       dst,
+				Scope:     unix.RT_SCOPE_LINK,
+			}); err != nil {
+				t.Fatalf("add link route %s: %v", cidr, err)
+			}
+		}
+	})
+
+	probe := func(addr string) {
+		t.Helper()
+		ip := net.ParseIP(addr).To4()
+		if ip == nil {
+			t.Fatalf("invalid IPv4 %q", addr)
+		}
+		netnstest.Do(t, far, func() {
+			c, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: ip, Port: 9})
+			if err != nil {
+				t.Fatalf("dial %s: %v", addr, err)
+			}
+			_, _ = c.Write([]byte{0})
+			_ = c.Close()
+		})
+	}
+	neighOf := func(addr string) (netlink.Neighbour, bool) {
+		t.Helper()
+		want := net.ParseIP(addr)
+		var (
+			entry netlink.Neighbour
+			found bool
+		)
+		netnstest.Do(t, far, func() {
+			neighs, err := netlink.Neighbours(unix.AF_INET)
+			if err != nil {
+				t.Fatalf("list neighbours: %v", err)
+			}
+			for _, n := range neighs {
+				if n.LinkIndex == peerIdx && n.IP.Equal(want) {
+					entry, found = n, true
+					return
+				}
+			}
+		})
+		return entry, found
+	}
+
+	const live = unix.NUD_REACHABLE | unix.NUD_STALE | unix.NUD_DELAY | unix.NUD_PROBE
+	waitResolved := func(addr string) {
+		t.Helper()
+		probe(addr)
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			if n, ok := neighOf(addr); ok && n.State&live != 0 && bytes.Equal(n.HardwareAddr, lan.HardwareAddr) {
+				return
+			}
+			if time.Now().After(deadline) {
+				n, ok := neighOf(addr)
+				t.Fatalf("%s did not resolve on peer0 (found=%v entry=%+v, want MAC %s)", addr, ok, n, lan.HardwareAddr)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitUnresolved := func(addr string) {
+		t.Helper()
+		probe(addr)
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			if n, ok := neighOf(addr); ok {
+				if len(n.HardwareAddr) > 0 || n.State&live != 0 {
+					t.Fatalf("%s resolved on peer0 while arp_ignore=1: %+v", addr, n)
+				}
+				if n.State&unix.NUD_FAILED != 0 {
+					return
+				}
+			}
+			if time.Now().After(deadline) {
+				n, ok := neighOf(addr)
+				t.Fatalf("%s never reached FAILED on peer0 (found=%v entry=%+v)", addr, ok, n)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	waitResolved("192.0.2.1")
+	waitResolved("192.0.2.129")
+	waitUnresolved("198.51.100.1")
+
+	if err := os.WriteFile("/proc/sys/net/ipv4/conf/all/arp_ignore", []byte("0\n"), 0o600); err != nil {
+		t.Fatalf("reset arp_ignore: %v", err)
+	}
+	waitResolved("198.51.100.1")
 }
