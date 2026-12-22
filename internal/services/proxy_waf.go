@@ -101,6 +101,9 @@ func wafDirectives(dir string, w model.WAFProfile, siteID string, redact ...stri
 		limit = model.DefaultBodyLimitMB
 	}
 	fmt.Fprintf(&b, "SecRuleEngine %s\n", engine)
+	// Saves the regexp where the value lacks a literal the pattern needs. Coraza
+	// reads it as each rule loads, so it stands before the first one.
+	b.WriteString("SecRxPreFilter On\n")
 	b.WriteString("SecRequestBodyAccess On\n")
 	fmt.Fprintf(&b, "SecRequestBodyLimit %d\n", limit*1048576)
 	b.WriteString("SecRequestBodyLimitAction ProcessPartial\n")
