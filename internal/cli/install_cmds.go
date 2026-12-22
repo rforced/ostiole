@@ -1555,6 +1555,40 @@ func checkPurgeManualRevert(ctx context.Context, sc install.Systemctl, configDir
 	return errors.New("refusing to purge while networking.service cannot be reverted automatically; run the steps above from the local console first (or revert in the same boot), then re-run `ostiole uninstall --purge`")
 }
 
+// restoreRemovedForeignUnits puts back every valid foreign unit file in
+// <configDir>/networkd-removed that is not already present in networkdDir.
+func restoreRemovedForeignUnits(configDir, networkdDir string) error {
+	removedDir := filepath.Join(configDir, install.NetworkdRemovedDir)
+	entries, err := os.ReadDir(removedDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read removed networkd units: %w", err)
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		dst := filepath.Join(networkdDir, name)
+		if _, err := os.Lstat(dst); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("check %s: %w", dst, err)
+		}
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	if _, err := install.RestoreForeignNetworkd(networkdDir, removedDir, names, slog.Default()); err != nil {
+		return fmt.Errorf("restore removed networkd units: %w", err)
+	}
+	return nil
+}
+
 // purgeRouter undoes a network takeover and removes Ostiole, refusing before
 // any side effect when a masked ifupdown unit requires manual restoration.
 func purgeRouter(ctx context.Context, g *globals, lay install.Layout, opts install.UninstallOptions, out, errOut io.Writer) error {
@@ -1601,6 +1635,9 @@ func purgeRouter(ctx context.Context, g *globals, lay install.Layout, opts insta
 	if err := install.UnmaskPurgedManagers(ctx, handoverSystemctl, recManagers, slog.Default()); err != nil {
 		fmt.Fprintf(errOut, "warning: could not unmask purged network manager units: %v\n", err)
 	}
+	if err := restoreRemovedForeignUnits(g.configDir, handoverNetworkdDir); err != nil {
+		return err
+	}
 	stays := lay.Leftovers.StaysMasked(lay.UnitDir)
 	if err := uninstallHost(ctx, handoverSystemctl, handoverRunner, lay, opts, slog.Default()); err != nil {
 		return err
@@ -1638,8 +1675,9 @@ files, the networkd units, the logs, the state and the backups all stay.
 What only the daemon does stops, and the command lists it. Running the
 install script again offers the kept configuration.
 
-With --purge, reverts the network takeover and stops and removes
-ostiole.service, ostiole-firewall.service and every service unit the
+With --purge, reverts the network takeover, puts back any foreign
+networkd files moved away with "ostiole host remove-unit", and stops and
+removes ostiole.service, ostiole-firewall.service and every service unit the
 daemon writes, with their drop-ins and the configuration they read under
 /etc, the sysctl, modprobe, journald and sysusers drop-ins and the
 networkd units. It clears traffic shaping and policy routing, deletes the

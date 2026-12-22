@@ -222,7 +222,9 @@ The same binary is the command line:
   and the `ostiole-proxy` account, unmasks the distribution's units Ostiole had masked and enables
   a resolver and a clock service. It also removes the Tailscale repository Ostiole added; the
   package stays, and so does the mask on its `tailscaled.service`, which
-  `systemctl unmask tailscaled.service` lifts. The backups in /var/backups/ostiole stay. Packages
+  `systemctl unmask tailscaled.service` lifts. Any foreign systemd-networkd files moved away with
+  `ostiole host remove-unit` or from the web UI are put back in `/etc/systemd/network` unless a
+  file of the same name is already there. The backups in /var/backups/ostiole stay. Packages
   the script removed are not reinstalled.
 
 Over SSH, `ostiole init`, `apply` and `restore --apply` check a change to the management sources
