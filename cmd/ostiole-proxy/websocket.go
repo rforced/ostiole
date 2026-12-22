@@ -1,0 +1,189 @@
+package main
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+)
+
+func init() { caddy.RegisterModule(websocketHandler{}) }
+
+// websocketHandler passes a WebSocket opened over HTTP/2 or HTTP/3 on as the
+// HTTP/1.1 upgrade the backend gets. The CONNECT's body is the open tunnel:
+// the WAF would wait for its end, and Caddy cuts a body whose client has been
+// quiet for a minute.
+type websocketHandler struct{}
+
+// CaddyModule returns the Caddy module information.
+func (websocketHandler) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{
+		ID:  "http.handlers.ostiole_websocket",
+		New: func() caddy.Module { return new(websocketHandler) },
+	}
+}
+
+// ServeHTTP implements caddyhttp.MiddlewareHandler.
+func (websocketHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	if !websocketConnect(r) {
+		return next.ServeHTTP(w, r)
+	}
+	key := make([]byte, 16)
+	_, _ = rand.Read(key) // never fails
+	up := r.WithContext(r.Context())
+	up.Method = http.MethodGet
+	up.Proto = "HTTP/2.0"
+	if r.ProtoMajor == 3 {
+		up.Proto = "HTTP/3.0"
+	}
+	up.Body, up.ContentLength = http.NoBody, 0
+	up.Header = r.Header.Clone()
+	up.Header.Del(":protocol")
+	up.Header.Set("Upgrade", "websocket")
+	up.Header.Set("Connection", "Upgrade")
+	up.Header.Set("Sec-WebSocket-Key", base64.StdEncoding.EncodeToString(key))
+	return next.ServeHTTP(&upgradeWriter{ResponseWriter: w, r: r}, up)
+}
+
+// websocketConnect is the test Caddy's reverse proxy makes: quic-go puts the
+// protocol in r.Proto, net/http in a header.
+func websocketConnect(r *http.Request) bool {
+	if r.Method != http.MethodConnect {
+		return false
+	}
+	return r.ProtoMajor == 2 && r.Header.Get(":protocol") == "websocket" ||
+		r.ProtoMajor == 3 && r.Proto == "websocket"
+}
+
+// upgradeWriter answers the CONNECT r with what was written for the upgrade:
+// a 101 becomes a 200, after which Hijack hands out the stream.
+type upgradeWriter struct {
+	http.ResponseWriter
+	r                            *http.Request
+	answered, switched, hijacked bool
+}
+
+// Unwrap is for http.ResponseController.
+func (w *upgradeWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// WriteHeader implements http.ResponseWriter.
+func (w *upgradeWriter) WriteHeader(code int) {
+	if code == http.StatusSwitchingProtocols && !w.answered {
+		h := w.Header()
+		for name := range h {
+			// Caddy writes Sec-WebSocket-Accept in a casing Del misses.
+			switch strings.ToLower(name) {
+			// A length is wrong on a 101 already, and on a 200 it would end
+			// the tunnel.
+			case "upgrade", "connection", "sec-websocket-accept", "content-length":
+				delete(h, name)
+			}
+		}
+		w.switched = true
+		code = http.StatusOK
+	}
+	w.answered = w.answered || code >= http.StatusOK
+	w.ResponseWriter.WriteHeader(code)
+}
+
+// Write implements http.ResponseWriter.
+func (w *upgradeWriter) Write(p []byte) (int, error) {
+	if w.hijacked {
+		return 0, http.ErrHijacked
+	}
+	w.answered = true
+	return w.ResponseWriter.Write(p)
+}
+
+// Hijack implements http.Hijacker. Without the backend's 101 there is no
+// tunnel: the response is one the WAF has to read to the end.
+func (w *upgradeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	switch {
+	case w.hijacked:
+		return nil, nil, http.ErrHijacked
+	case !w.switched:
+		return nil, nil, errors.New("hijack of a WebSocket the backend did not accept")
+	}
+	rc := http.NewResponseController(w.ResponseWriter)
+	if err := rc.Flush(); err != nil {
+		return nil, nil, err
+	}
+	w.hijacked = true
+	// The body is a tunnel from here on, with no idle limit, as after an
+	// HTTP/1.1 hijack. A timeout of 0 would mean expired.
+	if idle, _ := caddyhttp.IdleTimeoutsFromContext(w.r.Context()); idle != nil {
+		idle.Override(100*365*24*time.Hour, 0)
+	}
+	conn := &streamConn{body: w.r.Body, w: w.ResponseWriter, rc: rc, remote: streamAddr(w.r.RemoteAddr)}
+	conn.local, _ = w.r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	if conn.local == nil {
+		conn.local = streamAddr("")
+	}
+	return conn, bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn)), nil
+}
+
+// streamConn is a CONNECT's stream as a connection. It has no CloseWrite, as
+// Caddy's own has none: a stream's write side ends with the handler, so the
+// backend's end closes the tunnel.
+type streamConn struct {
+	body          io.ReadCloser
+	rc            *http.ResponseController
+	local, remote net.Addr
+	closed        atomic.Bool
+
+	// Caddy writes a close frame on a reload while its copier may be writing.
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (c *streamConn) Read(p []byte) (int, error) { return c.body.Read(p) }
+
+func (c *streamConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	n, err := c.w.Write(p)
+	if err != nil {
+		return n, err
+	}
+	return n, c.rc.Flush()
+}
+
+func (c *streamConn) Close() error {
+	c.closed.Store(true)
+	return c.body.Close()
+}
+
+func (c *streamConn) LocalAddr() net.Addr  { return c.local }
+func (c *streamConn) RemoteAddr() net.Addr { return c.remote }
+
+func (c *streamConn) SetDeadline(t time.Time) error {
+	return errors.Join(c.SetReadDeadline(t), c.SetWriteDeadline(t))
+}
+
+func (c *streamConn) SetReadDeadline(t time.Time) error  { return c.rc.SetReadDeadline(t) }
+func (c *streamConn) SetWriteDeadline(t time.Time) error { return c.rc.SetWriteDeadline(t) }
+
+// streamAddr is the client's address as the server gives it.
+type streamAddr string
+
+func (streamAddr) Network() string  { return "ip" }
+func (a streamAddr) String() string { return string(a) }
+
+var (
+	_ caddyhttp.MiddlewareHandler = websocketHandler{}
+	_ http.Hijacker               = (*upgradeWriter)(nil)
+	_ net.Conn                    = (*streamConn)(nil)
+)

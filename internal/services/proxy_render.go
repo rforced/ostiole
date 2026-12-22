@@ -410,13 +410,18 @@ func (p *Proxy) siteSubroute(cfg *model.Config, site model.ProxySite) jsonMap {
 			Terminal: true,
 		})
 	}
+	// A WebSocket opened over HTTP/2 or HTTP/3 is a request whose body never
+	// ends: the WAF would wait for that end, and Caddy cuts the body once the
+	// client has been quiet for a minute.
+	checks := []jsonMap{{"handler": "ostiole_websocket"}}
 	if profile, ok := pr.Profile(site.WAF); ok {
-		routes = append(routes, httpRoute{Handle: []jsonMap{{
+		checks = append(checks, jsonMap{
 			"handler":        "waf",
 			"load_owasp_crs": true,
 			"directives":     wafDirectives(p.Dir, *profile, site.ID, cfg.Services.Proxy.RedactedPrefixes()...),
-		}}})
+		})
 	}
+	routes = append(routes, httpRoute{Handle: checks})
 	for _, path := range site.Paths {
 		pool, ok := pr.Pool(path.Pool)
 		if !ok {
