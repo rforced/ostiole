@@ -63,6 +63,11 @@ func requestTraits(maxCookies, maxParts, maxDepth, maxLength int) []requestTrait
 		{"length-past-cap-query", 19005, query(long(maxLength + 1))},
 		{"length-past-cap-file", 19005, form(mpFile(long(maxLength + 1)))},
 		{"length-past-cap-cookie", 19005, urlencoded("Cookie", long(maxLength+1)+"=1")},
+		{"filename-in-name", 19011, form(mpField("a; filename=shell.php; ", "1"))},
+		{"extended-filename-in-name", 19011, form(mpField("a; filename*=utf-8''shell.php", "1"))},
+		{"filename-charset", 19012, form(`Content-Disposition: form-data; name="f"; filename="a.txt"; filename*=utf-7''a.txt` + "\r\n\r\nx")},
+		{"filename-in-utf-8", 0, form(`Content-Disposition: form-data; name="f"; filename="cafe.txt"; filename*=UTF-8''caf%C3%A9.txt` + "\r\n\r\nx")},
+		{"filename-as-a-word", 0, form(mpField("filename", "a.txt"))},
 		{"gzip", 19007, urlencoded("Content-Encoding", "gzip")},
 		{"brotli-after-identity", 19007, urlencoded("Content-Encoding", "identity, br")},
 		{"empty-encoding", 19007, urlencoded("Content-Encoding", "")},
@@ -256,8 +261,8 @@ func TestAnExclusionLiftsARequestRule(t *testing.T) {
 		Enabled: true, HTTPPort: freePort(t), HTTPSPort: freePort(t),
 		Pools: []model.ProxyPool{{ID: "app", Upstreams: []model.ProxyUpstream{{Address: answer(t, "ok")}}}},
 		Profiles: []model.WAFProfile{{ID: "p1", Mode: "block", Exclusions: []model.WAFExclusion{
-			{Rule: "19001-19010", Path: "/open"}, {Rule: "19001", Path: "/caf%C3%A9"}, {Rule: "19002"}, {Rule: "920420"}, {Rule: "920450"}, {Rule: "920470"},
-			{Rule: "920620"},
+			{Rule: "19001-19013", Path: "/open"}, {Rule: "19001", Path: "/caf%C3%A9"}, {Rule: "19002"}, {Rule: "920420"}, {Rule: "920450"}, {Rule: "920470"},
+			{Rule: "920620"}, {Rule: "920610"},
 		}}},
 		Sites: []model.ProxySite{{ID: "web", Enabled: true, Hosts: []string{"web.example.com"}, Pool: "app",
 			PlainHTTP: true, WAF: "p1"}},
@@ -307,6 +312,13 @@ func TestAnExclusionLiftsARequestRule(t *testing.T) {
 			"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\nConnection: close\r\n\r\na=1")
 		if got != want {
 			t.Errorf("POST %s: status %s, want %s", target, got, want)
+		}
+	}
+	// A # is not valid in a target. Caddy escapes one in the path, for the WAF
+	// and the site alike, and passes one in the query on.
+	for target, want := range map[string]string{"/shut/a#b": "200", "/shut/a?x=1#b": "403", "/open/a?x=1#b": "200"} {
+		if got := raw("GET " + target + " HTTP/1.1\r\nHost: web.example.com\r\nUser-Agent: test\r\nAccept: */*\r\nConnection: close\r\n\r\n"); got != want {
+			t.Errorf("GET %s: status %s, want %s", target, got, want)
 		}
 	}
 	identity := newRequest(t, "http://web.example.com/shut/identity", "application/x-www-form-urlencoded", "title=Holiday", "Content-Encoding", "Identity")

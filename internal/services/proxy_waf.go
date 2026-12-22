@@ -61,7 +61,7 @@ const cloudflareCookies = `^(?:__cf_bm|__cflb|__cfruid|__cfseq.*|__cfwaitingroom
 
 // The first rule ID Ostiole writes. CRS reserves 10000-99999 for local
 // rules, and everything below is a counter from here, which
-// model.MaxWAFExclusions keeps under the fixed request rules at 19001-19010
+// model.MaxWAFExclusions keeps under the fixed request rules at 19001-19013
 // (wafRequestRules) and the AI crawler rules at 19101-19113
 // (wafCrawlerRules). Ostiole's own exclusion sets take a thousand each from
 // 20000: vaultwarden 20000-20999, jellyfin 21000-21999, tendrils
@@ -298,6 +298,9 @@ func wafRequestRules(b *strings.Builder, w model.WAFProfile) {
 	// CRS then reads any other multipart body as a form: split at every &
 	// and =, with the framing in the names, where a backend reads the parts.
 	b.WriteString(`SecRule REQUEST_HEADERS:Content-Type "@rx ^[\s\v\p{Z}]*multipart/" "id:19009,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=MULTIPART"` + "\n")
+	// Of what Caddy lets through that is a # in the query, where one backend
+	// stops reading and another does not (the recommended rule 200009).
+	b.WriteString(`SecRule URI_PARSE_ERROR "@eq 1" "id:19013,phase:1,t:none,log,deny,msg:'Request target does not parse',severity:2"` + "\n")
 	// Coraza reads the first Content-Type, and backends do not all agree.
 	b.WriteString(`SecRule &REQUEST_HEADERS:Content-Type "@gt 1" "id:19010,phase:1,t:none,log,deny,msg:'More than one Content-Type header',severity:2"` + "\n")
 	b.WriteString(`SecRule REQUEST_HEADERS:Content-Type "@rx ^[\s\v\p{Z}]*(?i:multipart/form-data)" "id:19006,phase:1,t:none,log,deny,msg:'Multipart Content-Type is not plain',logdata:'%{MATCHED_VAR}',severity:2,chain"` + "\n")
@@ -315,6 +318,12 @@ func wafRequestRules(b *strings.Builder, w model.WAFProfile) {
 	b.WriteString(`SecRule MULTIPART_NAME|MULTIPART_PART_HEADERS "@contains php_session_upload_progress" "id:19001,phase:2,t:none,t:lowercase,log,deny,msg:'PHP upload progress field in a multipart body',severity:2"` + "\n")
 	fmt.Fprintf(b, `SecRule &MULTIPART_NAME "@gt %d" "id:%d,phase:2,t:none,log,deny,msg:'Too many multipart parts',logdata:'%%{MATCHED_VAR}',severity:2"`+"\n",
 		limit(w.MaxParts, model.DefaultMaxParts), partsRule)
+	// Parsers that split the header at every ; read a file there, which the
+	// FILES rules never see (the recommended rule 200016).
+	b.WriteString(`SecRule MULTIPART_PART_HEADERS "@rx (?i)\bname\s*=\s*\x22(?:[^\x22\x5c]|\x5c.)*?\x5c?\bfilename\*?\s*=" "id:19011,phase:2,t:none,log,deny,msg:'Filename inside a multipart field name',severity:2"` + "\n")
+	// Coraza reads a filename* in these three alone, and a backend may take a
+	// name in another for a file the FILES rules never saw (200007).
+	b.WriteString(`SecRule MULTIPART_FILENAME_CHARSET "!@rx ^(?:utf-8|iso-8859-1|us-ascii)$" "id:19012,phase:2,t:none,t:lowercase,log,deny,msg:'Multipart filename in an unexpected charset',logdata:'%{MATCHED_VAR_NAME}=%{MATCHED_VAR}',severity:2"` + "\n")
 	const names = "ARGS_NAMES|MULTIPART_NAME|REQUEST_COOKIES_NAMES"
 	fmt.Fprintf(b, `SecRule %s "@rx ^(?:[^\[]*\[){%d}" "id:19004,phase:2,t:none,log,deny,msg:'Argument name nested too deep',severity:2"`+"\n",
 		names, limit(w.MaxNameDepth, model.DefaultMaxNameDepth)+1)
