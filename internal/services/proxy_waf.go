@@ -76,9 +76,10 @@ const partsRule = 19003
 // quote, and Go's mime.ParseMediaType, which Coraza reads it with, find the
 // same boundary: lower-case parameter names, boundary once, charset at
 // most once, nothing else. An unquoted boundary is the RFC 2046 characters
-// Go also takes as a token.
+// Go also takes as a token, without the apostrophe, which other parsers
+// strip (GHSA-j4wj-cxgv-hhv8).
 const (
-	plainBoundary = `(?:[0-9A-Za-z'+_.-]{1,70}|\"[^\"\\]{1,70}\")`
+	plainBoundary = `(?:[0-9A-Za-z+_.-]{1,70}|\"[^\"\\]{1,70}\")`
 	plainCharset  = `[0-9A-Za-z_.-]{1,40}`
 	plainFormData = `^(?i:multipart/form-data);[ \t]*(?:boundary=` + plainBoundary + `(?:;[ \t]*charset=` + plainCharset +
 		`)?|charset=` + plainCharset + `;[ \t]*boundary=` + plainBoundary + `)$`
