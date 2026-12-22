@@ -12,3 +12,6 @@ bbea1d94b1760b0f032a9a0b79c2ab0e4bc19749:internal/nft/testdata/acme-http01.json:
 # fixture values; they were never keys for anything.
 6e063af83e643feee60f695a518cfafdfabd0767:internal/ai/pseudo/private_test.go:generic-api-key:25
 6e063af83e643feee60f695a518cfafdfabd0767:internal/ai/pseudo/private_test.go:generic-api-key:27
+# The Tendrils exclusion set's test sends a made-up card token. It was
+# never a credential for anything.
+877ec6cc770bb616ad894d9ceb9b183ac6c214f8:internal/services/proxy_tendrils_ai_test.go:generic-api-key:223
