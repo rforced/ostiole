@@ -175,7 +175,10 @@ func redactParam(p string) string {
 // evidence is how CRS writes what a rule matched: "Matched Data: <match>
 // found within ARGS:access_token: <value>", or of a variable without
 // names, "... found within REQUEST_URI: <value>".
-var evidence = regexp.MustCompile(`(?s)^(Matched Data: )(.*?)( found within )([A-Z_]+)(?::([^:\s][^:]*))?: (.*)$`)
+var evidence = regexp.MustCompile(`(?s)^(Matched Data: )(.*?)( found within )((?:MATCHED_VARS:)?[A-Z_]+)(?::([^\s:](?:[^:]|:[^ ])*?))?: (.*)$`)
+
+// plain is the other way: "ARGS:access_token=<value>".
+var plain = regexp.MustCompile(`(?s)^([A-Z_]+)(?::([^=]+))?=(.*)$`)
 
 // pairs are the name=value pairs of a URI or body a rule quotes.
 var pairs = regexp.MustCompile(`([^=&?;\s]+)=([^&;\s]*)`)
@@ -187,6 +190,15 @@ var jsonPairs = regexp.MustCompile(`"((?:[^"\\]|\\.){1,64})"(\s*:\s*)"((?:[^"\\]
 func redactData(data string) string {
 	m := evidence.FindStringSubmatch(data)
 	if m == nil {
+		if p := plain.FindStringSubmatch(data); p != nil && secretVariable(p[1], p[2]) {
+			return strings.TrimSuffix(data, p[3]) + Redacted
+		} else if p != nil && p[2] == "" {
+			text, secrets := redactText(p[3])
+			if p[1] == "REQUEST_BODY" && secrets != nil {
+				text = Redacted
+			}
+			return p[1] + "=" + text
+		}
 		text, _ := redactText(data)
 		return text
 	}
@@ -198,6 +210,10 @@ func redactData(data string) string {
 		return prefix + Redacted + within + variable + ": " + Redacted
 	}
 	value, secrets := redactText(value)
+	// Quoted decoded, a password's own & or space reads like its end.
+	if variable == "REQUEST_BODY" && secrets != nil {
+		return prefix + Redacted + within + variable + ": " + Redacted
+	}
 	// What matched may be a piece of a value just hidden, or hold it.
 	if match != "" && slices.ContainsFunc(secrets, func(s string) bool {
 		return strings.Contains(s, match) || strings.Contains(match, s)
@@ -236,7 +252,7 @@ func redactText(s string) (string, []string) {
 // cookie, the parameters and headers named like one, and the text of an
 // XML body, which comes without the names of what it was.
 func secretVariable(variable, name string) bool {
-	switch variable {
+	switch strings.TrimPrefix(variable, "MATCHED_VARS:") {
 	case "REQUEST_COOKIES", "XML":
 		return true
 	case "ARGS", "ARGS_GET", "ARGS_POST", "REQUEST_HEADERS", "MULTIPART_PART_HEADERS":
@@ -251,7 +267,7 @@ func secretVariable(variable, name string) bool {
 var (
 	secretParts = []string{
 		"token", "secret", "pass", "apikey", "signature", "credential",
-		"session", "sessid", "auth", "jwt", "bearer", "cookie",
+		"session", "sessid", "auth", "jwt", "bearer", "cookie", "csrf", "xsrf",
 	}
 	secretEnds = []string{"key", "sig", "pw", "pwd", "pswd", "pin", "otp", "code", "sid", "ticket", "hash"}
 )

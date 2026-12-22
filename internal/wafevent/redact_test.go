@@ -53,9 +53,9 @@ func TestCredentialsAreRedacted(t *testing.T) {
 		{"Matched Data: ' or 1=1 found within ARGS_POST:json.NewPw: x' or 1=1",
 			"Matched Data: REDACTED found within ARGS_POST:json.NewPw: REDACTED"},
 		{`Matched Data: ' or 1=1 found within REQUEST_BODY: {"Username":"alice","Pw":"hunter2' or 1=1--"}`,
-			`Matched Data: REDACTED found within REQUEST_BODY: {"Username":"alice","Pw":"REDACTED"}`},
+			`Matched Data: REDACTED found within REQUEST_BODY: REDACTED`},
 		{`Matched Data: <x found within REQUEST_BODY: {"Comment":"<x onload>", "password": "cut off he`,
-			`Matched Data: <x found within REQUEST_BODY: {"Comment":"<x onload>", "password": "REDACTED`},
+			`Matched Data: REDACTED found within REQUEST_BODY: REDACTED`},
 		{"Matched Data: pa'ss found within XML:/*: pa'ss",
 			"Matched Data: REDACTED found within XML:/*: REDACTED"},
 		{"Matched Data: <script> found within ARGS:q: <script>alert(1)</script>",
@@ -72,6 +72,31 @@ func TestCredentialsAreRedacted(t *testing.T) {
 	} {
 		if got := redactData(c.in); got != c.want {
 			t.Errorf("data %s became %s, want %s", c.in, got, c.want)
+		}
+	}
+}
+
+// The rules that write "VARIABLE:name=<value>", and those that match again in
+// what an earlier link matched.
+func TestAQuotedCredentialIsHiddenWhole(t *testing.T) {
+	for in, want := range map[string]string{
+		"ARGS:password=zq7 mark&x;y":                                       "ARGS:password=REDACTED",
+		"ARGS:loginForm:password=zq7":                                      "ARGS:loginForm:password=REDACTED",
+		"REQUEST_COOKIES:theme=zq7":                                        "REQUEST_COOKIES:theme=REDACTED",
+		"REQUEST_BODY=user=anna&password=zq7 mark&b=2":                     "REQUEST_BODY=REDACTED",
+		"REQUEST_BODY=user=anna&b=2":                                       "REQUEST_BODY=user=anna&b=2",
+		"ARGS:q=it's":                                                      "ARGS:q=it's",
+		"Matched Data: zq found within MATCHED_VARS:ARGS:password: zq7":    "Matched Data: REDACTED found within MATCHED_VARS:ARGS:password: REDACTED",
+		"Matched Data: zq found within ARGS:loginForm:password: zq7: x":    "Matched Data: REDACTED found within ARGS:loginForm:password: REDACTED",
+		"Matched Data: k found within REQUEST_BODY: password=zq7 mark&b=2": "Matched Data: REDACTED found within REQUEST_BODY: REDACTED",
+		"Matched Data: ' found within MATCHED_VARS:ARGS:q: it's":           "Matched Data: ' found within MATCHED_VARS:ARGS:q: it's",
+	} {
+		ev := Event{URI: "/", Rules: []Hit{{ID: 1, Data: in}}}.Redacted()
+		if got := ev.Rules[0].Data; got != want {
+			t.Errorf("%s became %s, want %s", in, got, want)
+		}
+		if again := ev.Redacted(); again.Rules[0].Data != want {
+			t.Errorf("%s: read again, it became %s", in, again.Rules[0].Data)
 		}
 	}
 }
