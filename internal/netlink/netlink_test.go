@@ -300,6 +300,29 @@ func TestALinkReadsItsKindAndCounters(t *testing.T) {
 	}
 }
 
+func TestALinkInAnotherNetnsHasNoLocalParent(t *testing.T) {
+	t.Parallel()
+	for _, netnsFirst := range []bool{false, true} {
+		var e encoder
+		e.ifinfomsg(14, unix.IFF_UP, 0)
+		e.ifname("veth0")
+		if netnsFirst {
+			e.u32(unix.IFLA_LINK_NETNSID, 1)
+			e.u32(unix.IFLA_LINK, 3)
+		} else {
+			e.u32(unix.IFLA_LINK, 3)
+			e.u32(unix.IFLA_LINK_NETNSID, 1)
+		}
+		l, err := parseLink(e.b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.ParentIndex != 0 {
+			t.Errorf("netnsFirst=%v: ParentIndex = %d, want 0", netnsFirst, l.ParentIndex)
+		}
+	}
+}
+
 func TestAVirtualLinkReadsItsShape(t *testing.T) {
 	t.Parallel()
 	link := func(kind string, data func(e *encoder)) Link {

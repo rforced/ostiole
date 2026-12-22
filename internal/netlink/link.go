@@ -149,6 +149,7 @@ func parseLink(b []byte) (Link, error) {
 		return Link{}, err
 	}
 	var stats32, stats64, info []byte
+	var linkInOtherNetns bool
 	for _, a := range as {
 		switch a.typ {
 		case unix.IFLA_IFNAME:
@@ -162,6 +163,9 @@ func parseLink(b []byte) (Link, error) {
 			}
 		case unix.IFLA_LINK:
 			l.ParentIndex = int(u32(a.data))
+		case unix.IFLA_LINK_NETNSID:
+			// IFLA_LINK names an interface in another network namespace, not a local parent.
+			linkInOtherNetns = true
 		case unix.IFLA_MASTER:
 			l.MasterIndex = int(u32(a.data))
 		case unix.IFLA_OPERSTATE:
@@ -175,6 +179,9 @@ func parseLink(b []byte) (Link, error) {
 		case unix.IFLA_LINKINFO:
 			info = a.data
 		}
+	}
+	if linkInOtherNetns {
+		l.ParentIndex = 0
 	}
 	switch {
 	case len(stats64) >= 48:
