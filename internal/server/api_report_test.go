@@ -21,6 +21,7 @@ import (
 	"ostiole/internal/logring"
 	"ostiole/internal/model"
 	"ostiole/internal/notify"
+	"ostiole/internal/policy"
 	"ostiole/internal/report"
 	"ostiole/internal/services"
 	"ostiole/internal/wafevent"
@@ -447,6 +448,8 @@ func TestReportWAF(t *testing.T) {
 type fixedGateways []gateway.Status
 
 func (f fixedGateways) Statuses() []gateway.Status { return f }
+
+func (fixedGateways) PolicyHops(*model.Config) map[string]policy.Hop { return nil }
 
 // The uplinks are the gateways as they are and the events the monitor noted,
 // only the kinds a report reads; the events begin where the memory of them does.

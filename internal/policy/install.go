@@ -295,22 +295,27 @@ func (i *Installer) routeFor(t Target, family int) *netlink.Route {
 		var hops []netlink.Nexthop
 		tunnel := false
 		for _, h := range tier {
-			if !h.Online {
-				continue
-			}
 			if h.Device {
+				if !h.Online {
+					continue
+				}
 				link, err := netlink.LinkByName(h.Interface)
 				if err != nil {
 					continue
 				}
 				tunnel = true
-				if h.carries(v4) {
+				if h.carries(v4) && !slices.ContainsFunc(hops, func(e netlink.Nexthop) bool {
+					return e.LinkIndex == link.Index && e.Gw == nil
+				}) {
 					hops = append(hops, netlink.Nexthop{LinkIndex: link.Index})
 				}
 				continue
 			}
-			ip := net.ParseIP(h.Address)
-			if ip == nil || (ip.To4() != nil) != v4 {
+			if !h.online(v4) {
+				continue
+			}
+			ip := h.address(v4)
+			if ip == nil {
 				continue
 			}
 			link, err := netlink.LinkByName(h.Interface)
@@ -320,6 +325,11 @@ func (i *Installer) routeFor(t Target, family int) *netlink.Route {
 			hop := netlink.Nexthop{LinkIndex: link.Index, Gw: ip}
 			if !linkLocal6(ip) && offNetwork(addrs, link.Index, ip) {
 				hop.Flags = unix.RTNH_F_ONLINK
+			}
+			if slices.ContainsFunc(hops, func(e netlink.Nexthop) bool {
+				return e.LinkIndex == hop.LinkIndex && e.Gw.Equal(hop.Gw)
+			}) {
+				continue
 			}
 			hops = append(hops, hop)
 		}

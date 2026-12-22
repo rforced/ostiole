@@ -1404,29 +1404,35 @@ func policyHops(_ context.Context, cfg *model.Config) map[string]policy.Hop {
 		if in, ok := cfg.Interface(gw.Interface); ok && !in.Enabled {
 			continue
 		}
-		addr := gw.Address
-		if v4, _ := router.Resolve(gateway.Status{Name: gw.Name, Interface: gw.Interface, Address: gw.Address}); v4 != "" {
-			addr = v4
+		if cfg.TunnelGateway(gw) {
+			hops[gw.Name] = policy.NewHop(cfg, gw, "", true)
+			continue
 		}
-		hops[gw.Name] = policy.NewHop(cfg, gw, addr, true)
+		v4, v6 := gateway.Resolve(router, cfg, gw)
+		addr, addr6 := v4, v6
+		if gw.Address != "" {
+			if v4 == "" && v6 == "" {
+				addr, addr6 = "", ""
+			} else {
+				addr, addr6 = model.FormatIP(gw.Address), ""
+			}
+		}
+		hops[gw.Name] = policy.NewFamilyHop(cfg, gw, addr, addr6, true, true)
 	}
 	return hops
 }
 
 func policyNextHop(t policy.Target) string {
-	for _, tier := range t.Tiers {
-		var hops []string
-		for _, h := range tier {
-			switch {
-			case h.Device:
-				hops = append(hops, "dev "+h.Interface)
-			case h.Address != "":
-				hops = append(hops, h.Address+" dev "+h.Interface)
+	if active := t.ActiveHops(); len(active) > 0 {
+		hops := make([]string, 0, len(active))
+		for _, ah := range active {
+			if ah.Address != "" {
+				hops = append(hops, ah.Address+" dev "+ah.Interface)
+			} else {
+				hops = append(hops, "dev "+ah.Interface)
 			}
 		}
-		if len(hops) > 0 {
-			return strings.Join(hops, ", ")
-		}
+		return strings.Join(hops, ", ")
 	}
 	if t.Block && !t.Group {
 		return "blackhole (a tunnel gateway blocks)"

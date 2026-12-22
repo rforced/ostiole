@@ -68,8 +68,8 @@ func TestSyncInstallsAndReconciles(t *testing.T) {
 		},
 	}
 	hops := map[string]Hop{
-		"primary": {Gateway: "primary", Address: "203.0.113.1", Interface: "wan0", Online: true},
-		"backup":  {Gateway: "backup", Address: "198.51.100.1", Interface: "wan1", Online: true},
+		"primary": {Gateway: "primary", Address: "203.0.113.1", Interface: "wan0", Online: true, OnlineV4: true},
+		"backup":  {Gateway: "backup", Address: "198.51.100.1", Interface: "wan1", Online: true, OnlineV4: true},
 	}
 	inst := NewInstaller(slog.New(slog.DiscardHandler))
 
@@ -199,7 +199,7 @@ func TestSyncBlocksWhenEveryMemberIsDown(t *testing.T) {
 	}
 
 	// When the tunnel comes back the blackhole gives way to the real route.
-	hops["vpn"] = Hop{Gateway: "vpn", Address: "203.0.113.1", Interface: "wan0", Online: true}
+	hops["vpn"] = Hop{Gateway: "vpn", Address: "203.0.113.1", Interface: "wan0", Online: true, OnlineV4: true}
 	if err := inst.Sync(Plan(cfg, hops)); err != nil {
 		t.Fatalf("recovery sync: %v", err)
 	}
@@ -320,8 +320,8 @@ func TestAMarkedPacketLeavesThroughItsGatewayWhileLocalTrafficStaysPut(t *testin
 		},
 	}
 	hops := map[string]Hop{
-		"primary": {Gateway: "primary", Address: "203.0.113.1", Interface: "wan0", Online: true},
-		"backup":  {Gateway: "backup", Address: "198.51.100.1", Interface: "wan1", Online: true},
+		"primary": {Gateway: "primary", Address: "203.0.113.1", Interface: "wan0", Online: true, OnlineV4: true},
+		"backup":  {Gateway: "backup", Address: "198.51.100.1", Interface: "wan1", Online: true, OnlineV4: true},
 	}
 	inst := NewInstaller(slog.New(slog.DiscardHandler))
 	targets := Plan(cfg, hops)
@@ -382,8 +382,8 @@ func TestMarkedIPv6LeavesThroughItsGateway(t *testing.T) {
 		},
 	}
 	hops := map[string]Hop{
-		"fibre": {Gateway: "fibre", Address: "2001:db8:1::1", Interface: "wan0", Online: true},
-		"cable": {Gateway: "cable", Address: "fe80::1", Interface: "wan1", Online: true},
+		"fibre": {Gateway: "fibre", Address: "2001:db8:1::1", Interface: "wan0", Online: true, OnlineV6: true},
+		"cable": {Gateway: "cable", Address: "fe80::1", Interface: "wan1", Online: true, OnlineV6: true},
 	}
 	inst := NewInstaller(slog.New(slog.DiscardHandler))
 	targets := Plan(cfg, hops)
@@ -447,7 +447,7 @@ func TestATierOfSeveralGatewaysSharesTheTrafficAndStaysPut(t *testing.T) {
 	}
 	hops := map[string]Hop{}
 	for _, g := range cfg.Gateways {
-		hops[g.Name] = Hop{Gateway: g.Name, Address: g.Address, Interface: g.Interface, Online: true}
+		hops[g.Name] = NewHop(cfg, g, g.Address, true)
 	}
 	inst := NewInstaller(slog.New(slog.DiscardHandler))
 	targets := Plan(cfg, hops)
@@ -984,8 +984,8 @@ func TestBracketKeepsTailscaleTable52FromTakingOver(t *testing.T) {
 		},
 	}
 	hops := map[string]Hop{
-		"backup":  {Gateway: "backup", Address: "198.51.100.1", Interface: "wan1", Online: true},
-		"backup6": {Gateway: "backup6", Address: "2001:db8:2::1", Interface: "wan1", Online: true},
+		"backup":  {Gateway: "backup", Address: "198.51.100.1", Interface: "wan1", Online: true, OnlineV4: true},
+		"backup6": {Gateway: "backup6", Address: "2001:db8:2::1", Interface: "wan1", Online: true, OnlineV6: true},
 	}
 	targets := append(Plan(cfg, hops), Lines(cfg, nil)...)
 	inst := NewInstaller(slog.New(slog.DiscardHandler))
@@ -1107,4 +1107,198 @@ func TestBracketKeepsTailscaleTable52FromTakingOver(t *testing.T) {
 			}
 		}
 	}
+}
+
+func hasUnicastRoute(routes []netlink.Route, match func(netlink.Route) bool) bool {
+	return slices.ContainsFunc(routes, func(r netlink.Route) bool { return routeType(&r) == unix.RTN_UNICAST && match(r) })
+}
+
+// Learned IPv6 link-local next hops work per family across blocking groups,
+// tier failover, IPv6-only gateways, IPv4-only gateways, multipath sharing,
+// and next-hop changes from a new router advertisement.
+func TestLearnedIPv6PerFamilyRoutingAndMultipath(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	wan0 := netnstest.Dummy(t, "wan0", "192.0.2.2/25", "2001:db8:1::2/64")
+	wan1 := netnstest.Dummy(t, "wan1", "198.51.100.2/24", "2001:db8:2::2/64")
+	netnstest.Dummy(t, "lan0", "192.0.2.129/25", "2001:db8:10::1/64")
+	forwarding(t)
+	addRoute(t, wan0, "0.0.0.0/0", "192.0.2.1")
+	addRoute(t, wan0, "::/0", "2001:db8:1::1")
+
+	cfg := &model.Config{
+		Version: model.SchemaVersion,
+		Gateways: []model.Gateway{
+			{Name: "primary", Enabled: true, Interface: "wan0"},
+			{Name: "backup", Enabled: true, Interface: "wan1"},
+			{Name: "v6only", Enabled: true, Interface: "wan1"},
+			{Name: "v4only", Enabled: true, Interface: "wan0", Address: "192.0.2.1"},
+		},
+		GatewayGroups: []model.GatewayGroup{
+			{Name: "strict", Enabled: true, OnDown: model.OnDownBlock, Members: []model.GatewayMember{
+				{Gateway: "primary", Tier: 0},
+			}},
+			{Name: "failover", Enabled: true, Members: []model.GatewayMember{
+				{Gateway: "primary", Tier: 0},
+				{Gateway: "backup", Tier: 1},
+			}},
+			{Name: "shared", Enabled: true, Members: []model.GatewayMember{
+				{Gateway: "primary", Tier: 0},
+				{Gateway: "backup", Tier: 0},
+			}},
+		},
+	}
+
+	hops := map[string]Hop{
+		"primary": NewFamilyHop(cfg, cfg.Gateways[0], "192.0.2.1", "fe80::1", true, true),
+		"backup":  NewFamilyHop(cfg, cfg.Gateways[1], "198.51.100.1", "fe80::2", true, true),
+		"v6only":  NewFamilyHop(cfg, cfg.Gateways[2], "", "fe80::2", false, true),
+		"v4only":  NewFamilyHop(cfg, cfg.Gateways[3], "192.0.2.1", "", true, false),
+	}
+	inst := NewInstaller(slog.New(slog.DiscardHandler))
+	targets := Plan(cfg, hops)
+	if err := inst.Sync(targets); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	strict, _ := targetByName(targets, "strict")
+	failover, _ := targetByName(targets, "failover")
+	shared, _ := targetByName(targets, "shared")
+	v6only, _ := targetByName(targets, "v6only")
+	v4only, _ := targetByName(targets, "v4only")
+
+	// Blocking group with dual-stack learning gateway up: IPv6 is unicast and
+	// the link-local next hop has no RTNH_F_ONLINK.
+	strict6 := familyRoutes(t, unix.AF_INET6, strict.Table)
+	if !hasUnicastRoute(strict6, func(r netlink.Route) bool {
+		return r.Gw.Equal(net.ParseIP("fe80::1")) && r.LinkIndex == wan0.Index && r.Flags&unix.RTNH_F_ONLINK == 0
+	}) {
+		t.Fatalf("strict IPv6 = %+v, want unicast via fe80::1 dev wan0 (no onlink)", strict6)
+	}
+
+	// IPv6-only learning gateway routes marked IPv6 traffic and leaves IPv4 empty.
+	if gw, table := forwardedBy(t, "2001:db8:ff::1", "2001:db8:10::10", v6only.Mark); gw != "fe80::2" || table != v6only.Table {
+		t.Errorf("v6only marked IPv6 = via %q table %d, want fe80::2 table %d", gw, table, v6only.Table)
+	}
+	if r4 := familyRoutes(t, unix.AF_INET, v6only.Table); len(r4) != 0 {
+		t.Errorf("v6only IPv4 table = %+v, want empty", r4)
+	}
+
+	// IPv4-only gateway keeps today's behaviour: IPv6 table empty, falls through to main.
+	if r6 := familyRoutes(t, unix.AF_INET6, v4only.Table); len(r6) != 0 {
+		t.Errorf("v4only IPv6 table = %+v, want empty", r6)
+	}
+	if gw, table := forwardedBy(t, "2001:db8:ff::1", "2001:db8:10::10", v4only.Mark); gw != "2001:db8:1::1" || table != unix.RT_TABLE_MAIN {
+		t.Errorf("v4only marked IPv6 = via %q table %d, want main table", gw, table)
+	}
+
+	// Two learning gateways in one tier share IPv6 by multipath with link-local hops.
+	shared6 := familyRoutes(t, unix.AF_INET6, shared.Table)
+	if len(shared6) != 1 || len(shared6[0].MultiPath) != 2 {
+		t.Fatalf("shared IPv6 = %+v, want 2-hop multipath", shared6)
+	}
+	for _, nh := range shared6[0].MultiPath {
+		if nh.Flags&unix.RTNH_F_ONLINK != 0 {
+			t.Errorf("multipath link-local hop got RTNH_F_ONLINK: %+v", nh)
+		}
+	}
+	used := map[string]int{}
+	for i := range 64 {
+		gw, table := forwardedBy(t, fmt.Sprintf("2001:db8:ee:%x::1", i), "2001:db8:10::10", shared.Mark)
+		if table != shared.Table {
+			t.Fatalf("shared IPv6 table = %d, want %d", table, shared.Table)
+		}
+		used[gw]++
+	}
+	for _, hop := range []string{"fe80::1", "fe80::2"} {
+		if used[hop] == 0 {
+			t.Errorf("multipath IPv6 never used %s: %v", hop, used)
+		}
+	}
+	noChurn(t, inst, targets)
+
+	// IPv6 leg dies on primary while IPv4 stays alive:
+	// - strict (blocking, single tier): IPv6 blackholed, IPv4 stays on primary
+	// - failover (2 tiers): IPv6 moves to backup, IPv4 stays on primary
+	hops["primary"] = NewFamilyHop(cfg, cfg.Gateways[0], "192.0.2.1", "fe80::1", true, false)
+	targets = Plan(cfg, hops)
+	if err := inst.Sync(targets); err != nil {
+		t.Fatalf("sync with primary IPv6 down: %v", err)
+	}
+	if r6 := familyRoutes(t, unix.AF_INET6, strict.Table); len(r6) != 1 || r6[0].Type != unix.RTN_BLACKHOLE {
+		t.Errorf("strict IPv6 with IPv6 down = %+v, want a blackhole", r6)
+	}
+	if r4 := familyRoutes(t, unix.AF_INET, strict.Table); !hasUnicastRoute(r4, func(r netlink.Route) bool { return r.Gw.Equal(net.ParseIP("192.0.2.1")) }) {
+		t.Errorf("strict IPv4 with IPv6 down = %+v, want 192.0.2.1", r4)
+	}
+	if gw, table := forwardedBy(t, "2001:db8:ff::1", "2001:db8:10::10", failover.Mark); gw != "fe80::2" || table != failover.Table {
+		t.Errorf("failover IPv6 = via %q table %d, want backup fe80::2 table %d", gw, table, failover.Table)
+	}
+	if gw, table := forwardedBy(t, "198.18.0.1", "192.0.2.140", failover.Mark); gw != "192.0.2.1" || table != failover.Table {
+		t.Errorf("failover IPv4 = via %q table %d, want primary 192.0.2.1 table %d", gw, table, failover.Table)
+	}
+	noChurn(t, inst, targets)
+
+	// New router advertisement changes backup's link-local next hop: route moves cleanly.
+	hops["backup"] = NewFamilyHop(cfg, cfg.Gateways[1], "198.51.100.1", "fe80::9", true, true)
+	targets = Plan(cfg, hops)
+	if err := inst.Sync(targets); err != nil {
+		t.Fatalf("sync after RA change: %v", err)
+	}
+	if gw, table := forwardedBy(t, "2001:db8:ff::1", "2001:db8:10::10", failover.Mark); gw != "fe80::9" || table != failover.Table {
+		t.Errorf("failover IPv6 after RA change = via %q table %d, want fe80::9 table %d", gw, table, failover.Table)
+	}
+	if r6 := familyRoutes(t, unix.AF_INET6, failover.Table); len(r6) != 1 || r6[0].LinkIndex != wan1.Index {
+		t.Errorf("failover IPv6 route = %+v, want link wan1 (%d)", r6, wan1.Index)
+	}
+	noChurn(t, inst, targets)
+}
+
+// Two gateways on one link that share the same IPv6 next hop in one tier (a
+// learning gateway plus a typed fe80::1 gateway) collapse to one hop instead
+// of installing a duplicate IPv6 multipath route that the kernel refuses.
+func TestDuplicateIPv6NextHopOnOneLinkInOneTier(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	wan0 := netnstest.Dummy(t, "wan0", "192.0.2.2/25", "2001:db8:1::2/64")
+	wan1 := netnstest.Dummy(t, "wan1", "198.51.100.2/24", "2001:db8:2::2/64")
+	netnstest.Dummy(t, "lan0", "192.0.2.129/25", "2001:db8:10::1/64")
+	forwarding(t)
+	addRoute(t, wan1, "0.0.0.0/0", "198.51.100.1")
+	addRoute(t, wan1, "::/0", "fe80::2")
+
+	cfg := &model.Config{
+		Version: model.SchemaVersion,
+		Gateways: []model.Gateway{
+			{Name: "wan", Enabled: true, Interface: "wan0"},
+			{Name: "wan6", Enabled: true, Interface: "wan0", Address: "fe80::1"},
+		},
+		GatewayGroups: []model.GatewayGroup{
+			{Name: "strict", Enabled: true, OnDown: model.OnDownBlock, Members: []model.GatewayMember{
+				{Gateway: "wan", Tier: 0},
+				{Gateway: "wan6", Tier: 0},
+			}},
+		},
+	}
+	hops := map[string]Hop{
+		"wan":  NewFamilyHop(cfg, cfg.Gateways[0], "192.0.2.1", "fe80::1", true, true),
+		"wan6": NewFamilyHop(cfg, cfg.Gateways[1], "fe80::1", "", false, true),
+	}
+	inst := NewInstaller(slog.New(slog.DiscardHandler))
+	targets := Plan(cfg, hops)
+	if err := inst.Sync(targets); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	strict, _ := targetByName(targets, "strict")
+	if gw, table := forwardedBy(t, "2001:db8:ff::1", "2001:db8:10::10", strict.Mark); gw != "fe80::1" || table != strict.Table {
+		t.Errorf("strict IPv6 = via %q table %d, want fe80::1 table %d", gw, table, strict.Table)
+	}
+	strict6 := familyRoutes(t, unix.AF_INET6, strict.Table)
+	if !hasUnicastRoute(strict6, func(r netlink.Route) bool {
+		return len(r.MultiPath) == 0 && r.LinkIndex == wan0.Index && r.Gw.Equal(net.ParseIP("fe80::1"))
+	}) {
+		t.Errorf("strict IPv6 routes = %+v, want single unicast via fe80::1 dev wan0", strict6)
+	}
+	noChurn(t, inst, targets)
 }

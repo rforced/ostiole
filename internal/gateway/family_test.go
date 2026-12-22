@@ -3,14 +3,22 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
+	"net"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"ostiole/internal/model"
+	"ostiole/internal/netlink"
+	"ostiole/internal/netnstest"
+	"ostiole/internal/policy"
 )
 
 func wanLink(name string, v4, v6 model.AddrMode) model.Interface {
@@ -585,5 +593,414 @@ func TestAGatewayOnADisabledInterfaceIsNotAFailoverPartner(t *testing.T) {
 	r.mu.Unlock()
 	if !slices.Contains(forgotten, "wan2") {
 		t.Errorf("forgotten = %v, want wan2 cleaned up when eth1 turned off", forgotten)
+	}
+}
+
+// A learning gateway's link-local IPv6 next hop from a proto ra default route
+// is installed in its policy table, so a marked IPv6 packet leaves through it
+// instead of falling through to the main table's default route.
+func TestLearnedIPv6NextHopCarriesMarkedPolicyTraffic(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	wan0 := netnstest.Dummy(t, "wan0", "192.0.2.2/25", "2001:db8:1::2/64")
+	wan1 := netnstest.Dummy(t, "wan1", "198.51.100.2/24", "2001:db8:2::2/64")
+	lan0 := netnstest.Dummy(t, "lan0", "192.0.2.129/25", "2001:db8:10::1/64")
+	for _, key := range []string{"ipv4/ip_forward", "ipv6/conf/all/forwarding"} {
+		if err := os.WriteFile("/proc/sys/net/"+key, []byte("1"), 0o600); err != nil {
+			t.Fatalf("switch on %s: %v", key, err)
+		}
+	}
+	addDefault(t, wan0, "192.0.2.1", 10, unix.RTPROT_STATIC)
+	addDefault(t, wan0, "2001:db8:1::1", 10, unix.RTPROT_STATIC)
+	addDefault(t, wan1, "198.51.100.1", 20, unix.RTPROT_DHCP)
+	addDefault(t, wan1, "fe80::1", 20, unix.RTPROT_RA)
+
+	cfg := &model.Config{
+		Version: model.SchemaVersion,
+		Interfaces: []model.Interface{
+			wanLink("wan0", model.AddrStatic, model.AddrStatic),
+			wanLink("wan1", model.AddrDHCP, model.AddrSLAAC),
+		},
+		Gateways: []model.Gateway{
+			gw("fibre", "wan0", "192.0.2.1", 0),
+			gw("fibre6", "wan0", "2001:db8:1::1", 0),
+			gw("cable", "wan1", "", 1),
+		},
+	}
+	prober := &fakeProber{fail: map[string]bool{}}
+	m := &Monitor{
+		Prober:         prober,
+		Router:         NewNetlinkRouter(),
+		Policy:         policy.NewInstaller(slog.New(slog.DiscardHandler)),
+		Log:            slog.New(slog.DiscardHandler),
+		Source:         func() *model.Config { return cfg },
+		NeighbourAlive: noNeighbour,
+	}
+	tick(m, RiseAfter)
+
+	var cable policy.Target
+	for _, pt := range policy.Plan(cfg, nil) {
+		if pt.Name == "cable" {
+			cable = pt
+		}
+	}
+	if cable.Mark == 0 {
+		t.Fatal("cable target missing from plan")
+	}
+
+	routes, err := netlink.RouteGet(netlink.RouteQuery{
+		Dst:  net.ParseIP("2001:db8:ff::1"),
+		Src:  net.ParseIP("2001:db8:10::10"),
+		Iif:  lan0.Index,
+		Mark: cable.Mark,
+	})
+	if err != nil {
+		t.Fatalf("RouteGet marked IPv6: %v", err)
+	}
+	if len(routes) != 1 || routes[0].Table != cable.Table || routes[0].LinkIndex != wan1.Index || !routes[0].Gw.Equal(net.ParseIP("fe80::1")) {
+		t.Fatalf("marked IPv6 route = %+v, want via fe80::1 dev wan1 (%d) from table %d", routes, wan1.Index, cable.Table)
+	}
+
+	// Changing the RA default route moves the policy route on the next tick.
+	if err := netlink.DeleteRoute(netlink.Route{LinkIndex: wan1.Index, Gw: net.ParseIP("fe80::1"), Priority: 20, Protocol: unix.RTPROT_RA}); err != nil {
+		t.Fatalf("delete old RA route: %v", err)
+	}
+	addDefault(t, wan1, "fe80::9", 20, unix.RTPROT_RA)
+	tick(m, 1)
+	routes, err = netlink.RouteGet(netlink.RouteQuery{
+		Dst:  net.ParseIP("2001:db8:ff::1"),
+		Src:  net.ParseIP("2001:db8:10::10"),
+		Iif:  lan0.Index,
+		Mark: cable.Mark,
+	})
+	if err != nil {
+		t.Fatalf("RouteGet after RA change: %v", err)
+	}
+	if len(routes) != 1 || routes[0].Table != cable.Table || routes[0].LinkIndex != wan1.Index || !routes[0].Gw.Equal(net.ParseIP("fe80::9")) {
+		t.Fatalf("marked IPv6 route after RA change = %+v, want via fe80::9 dev wan1 (%d) from table %d", routes, wan1.Index, cable.Table)
+	}
+}
+
+// Policy routing agrees with per-family failover: a dead IPv6 leg leaves IPv4
+// in place, an explicit monitor judges both learned families, unserved
+// families emit no hop, and an unknown leg still counts as online.
+func TestSyncPolicyFollowsPerFamilyVerdicts(t *testing.T) {
+	t.Parallel()
+	monitored := gw("mon", "eth2", "", 2)
+	monitored.Monitor = "192.0.2.53"
+	cfg := &model.Config{
+		Version: model.SchemaVersion,
+		Interfaces: []model.Interface{
+			wanLink("eth0", model.AddrDHCP, model.AddrSLAAC),
+			wanLink("eth1", model.AddrNone, model.AddrSLAAC),
+			wanLink("eth2", model.AddrDHCP, model.AddrSLAAC),
+			wanLink("eth3", model.AddrDHCP, model.AddrNone),
+		},
+		Gateways: []model.Gateway{
+			gw("dual", "eth0", "", 0),
+			gw("v6only", "eth1", "", 1),
+			monitored,
+			gw("v4only", "eth3", "", 3),
+		},
+	}
+	r := &fakeRouter{
+		resolveTo: map[string]string{"dual": "192.0.2.1", "mon": "198.51.100.1", "v4only": "192.0.2.10"},
+		resolve6:  map[string]string{"dual": "fe80::1", "v6only": "fe80::2", "mon": "fe80::3", "v4only": "fe80::99"},
+	}
+	p := &fakeProber{fail: map[string]bool{}}
+	pol := &fakePolicy{}
+	m := &Monitor{
+		Prober: p, Router: r, Policy: pol, Log: slog.New(slog.DiscardHandler),
+		Source: func() *model.Config { return cfg }, NeighbourAlive: noNeighbour,
+	}
+
+	tick(m, RiseAfter)
+	plan := pol.last(t)
+	dual := targetOf(t, plan, "dual").Tiers[0][0]
+	if dual.Address != "192.0.2.1" || dual.Address6 != "fe80::1" || !dual.OnlineV4 || !dual.OnlineV6 {
+		t.Fatalf("dual hop = %+v, want both families online", dual)
+	}
+	v6only := targetOf(t, plan, "v6only").Tiers[0][0]
+	if v6only.Address != "" || v6only.Address6 != "fe80::2" || v6only.OnlineV4 || !v6only.OnlineV6 {
+		t.Fatalf("v6only hop = %+v, want IPv6-only online", v6only)
+	}
+	mon := targetOf(t, plan, "mon").Tiers[0][0]
+	if mon.Address != "198.51.100.1" || mon.Address6 != "fe80::3" || !mon.OnlineV4 || !mon.OnlineV6 {
+		t.Fatalf("monitored hop = %+v, want both families judged up by monitor", mon)
+	}
+	v4only := targetOf(t, plan, "v4only").Tiers[0][0]
+	if v4only.Address != "192.0.2.10" || v4only.Address6 != "" || !v4only.OnlineV4 || v4only.OnlineV6 {
+		t.Fatalf("v4only hop = %+v, want no hop in unserved IPv6", v4only)
+	}
+
+	// IPv6 dies on dual while IPv4 stays up; explicit monitor fails on mon.
+	p.setFail("fe80::1", true)
+	p.setFail("192.0.2.53", true)
+	tick(m, FailAfter)
+	plan = pol.last(t)
+	dual = targetOf(t, plan, "dual").Tiers[0][0]
+	if !dual.Online || !dual.OnlineV4 || dual.OnlineV6 {
+		t.Errorf("dual after IPv6 loss = %+v, want IPv4 up and IPv6 down", dual)
+	}
+	mon = targetOf(t, plan, "mon").Tiers[0][0]
+	if mon.Online || mon.OnlineV4 || mon.OnlineV6 {
+		t.Errorf("mon after monitor loss = %+v, want both families down", mon)
+	}
+
+	// A new IPv4 leg that is not judged yet still counts as online while IPv6 is down.
+	r2 := &fakeRouter{resolveTo: map[string]string{}, resolve6: map[string]string{"dual": "fe80::1"}}
+	p2 := &fakeProber{fail: map[string]bool{"fe80::1": true}}
+	pol2 := &fakePolicy{}
+	cfg2 := &model.Config{
+		Version:    model.SchemaVersion,
+		Interfaces: []model.Interface{wanLink("eth0", model.AddrDHCP, model.AddrSLAAC)},
+		Gateways:   []model.Gateway{gw("dual", "eth0", "", 0)},
+	}
+	m2 := &Monitor{
+		Prober: p2, Router: r2, Policy: pol2, Log: slog.New(slog.DiscardHandler),
+		Source: func() *model.Config { return cfg2 }, NeighbourAlive: noNeighbour,
+	}
+	tick(m2, FailAfter)
+	r2.mu.Lock()
+	r2.resolveTo["dual"] = "192.0.2.1"
+	r2.mu.Unlock()
+	p2.setFail("192.0.2.1", true) // 1 failure < FailAfter: IPv4 leg stays unknown
+	tick(m2, 1)
+	dual2 := targetOf(t, pol2.last(t), "dual").Tiers[0][0]
+	if !dual2.Online || !dual2.OnlineV4 || dual2.OnlineV6 {
+		t.Errorf("dual with unknown IPv4 and down IPv6 = %+v, want IPv4 online and IPv6 offline", dual2)
+	}
+}
+
+// An unmonitored gateway's family that has never answered a probe still counts
+// as up for policy routing (and PolicyHops) when the other family answers and
+// the silent family's next hop has a live neighbour entry, while applyRoutes
+// still demotes it as before. A family that answered before and stopped stays
+// dead even with a live neighbour entry.
+func TestPolicyRoutingKeepsSilentFamilyWithLiveNeighbour(t *testing.T) {
+	t.Parallel()
+	cfg := &model.Config{
+		Version: model.SchemaVersion,
+		Interfaces: []model.Interface{
+			wanLink("eth0", model.AddrDHCP, model.AddrSLAAC),
+			wanLink("eth1", model.AddrDHCP, model.AddrSLAAC),
+		},
+		Gateways: []model.Gateway{
+			gw("wan1", "eth0", "", 0),
+			gw("wan2", "eth1", "", 1),
+		},
+	}
+	r := &fakeRouter{
+		resolveTo: map[string]string{"wan1": "192.0.2.1", "wan2": "198.51.100.1"},
+		resolve6:  map[string]string{"wan1": "fe80::1", "wan2": "fe80::2"},
+	}
+	// wan1's IPv4 next hop drops ICMP from the start while IPv6 answers.
+	p := &fakeProber{fail: map[string]bool{"192.0.2.1": true}}
+	pol := &fakePolicy{}
+	neighAlive := true
+	var mu sync.Mutex
+	var m *Monitor
+	m = &Monitor{
+		Prober: p, Router: r, Policy: pol, Log: slog.New(slog.DiscardHandler),
+		Source: func() *model.Config { return cfg },
+		NeighbourAlive: func(iface, addr string) bool {
+			// Verify m.mu is not held during the neighbour lookup.
+			if !m.mu.TryLock() {
+				t.Error("m.mu held during NeighbourAlive")
+			} else {
+				m.mu.Unlock()
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			return neighAlive && iface == "eth0" && addr == "192.0.2.1"
+		},
+	}
+	tick(m, FailAfter)
+
+	// applyRoutes still demotes wan1's IPv4 (main-table failover unchanged).
+	if !r.isDown("wan1", FamilyIPv4) || r.isDown("wan1", FamilyIPv6) {
+		t.Fatalf("main-table moves = %v, want wan1 IPv4 demoted alone", r.moved())
+	}
+	// Policy routing and PolicyHops keep wan1's IPv4 up while its neighbour is alive.
+	hop := targetOf(t, pol.last(t), "wan1").Tiers[0][0]
+	if !hop.Online || !hop.OnlineV4 || !hop.OnlineV6 {
+		t.Fatalf("wan1 policy hop with live neighbour = %+v, want both families up", hop)
+	}
+	if apiHop := m.PolicyHops(cfg)["wan1"]; apiHop != hop {
+		t.Errorf("PolicyHops = %+v, want %+v", apiHop, hop)
+	}
+
+	// Neighbour goes away: policy routing drops IPv4.
+	mu.Lock()
+	neighAlive = false
+	mu.Unlock()
+	m.Resync()
+	hop = targetOf(t, pol.last(t), "wan1").Tiers[0][0]
+	if !hop.Online || hop.OnlineV4 || !hop.OnlineV6 {
+		t.Errorf("wan1 policy hop with dead neighbour = %+v, want IPv4 down and IPv6 up", hop)
+	}
+
+	// Once IPv4 answers and then stops, it is StateDown (not StateNever), so a
+	// live neighbour entry does not revive it.
+	mu.Lock()
+	neighAlive = true
+	mu.Unlock()
+	p.setFail("192.0.2.1", false)
+	tick(m, RiseAfter)
+	p.setFail("192.0.2.1", true)
+	tick(m, FailAfter)
+	hop = targetOf(t, pol.last(t), "wan1").Tiers[0][0]
+	if !hop.Online || hop.OnlineV4 || !hop.OnlineV6 {
+		t.Errorf("wan1 policy hop after IPv4 answered then died = %+v, want IPv4 down", hop)
+	}
+}
+
+// Which of a gateway's families policy routing keeps when IPv4 fails its
+// probes and IPv6 answers.
+func TestPolicyRoutingKeepsAFamilyThatOnlyDropsPings(t *testing.T) {
+	t.Parallel()
+	ppp := wanLink("ppp0", model.AddrPPP, model.AddrPPP)
+	ppp.PPPoE = &model.PPPoE{Parent: "eth5", Username: "u", Password: "p", IPv6: true}
+	for _, tc := range []struct {
+		name      string
+		in        model.Interface
+		err       error
+		answered  bool
+		neighbour bool
+		up, asked bool
+	}{
+		{name: "host unreachable, live neighbour", in: wanLink("eth0", model.AddrDHCP, model.AddrSLAAC), err: unix.EHOSTUNREACH, neighbour: true},
+		{name: "timed out, live neighbour", in: wanLink("eth0", model.AddrDHCP, model.AddrSLAAC), err: errProbeTimeout{}, neighbour: true, up: true, asked: true},
+		{name: "timed out, dead neighbour", in: wanLink("eth0", model.AddrDHCP, model.AddrSLAAC), err: errProbeTimeout{}, asked: true},
+		{name: "answered once, live neighbour", in: wanLink("eth0", model.AddrDHCP, model.AddrSLAAC), err: errProbeTimeout{}, answered: true, neighbour: true},
+		{name: "PPPoE timed out", in: ppp, err: errProbeTimeout{}, up: true},
+		{name: "PPPoE host unreachable", in: ppp, err: errors.New("no route to host")},
+		{name: "PPPoE answered once", in: ppp, err: errProbeTimeout{}, answered: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &model.Config{
+				Version:    model.SchemaVersion,
+				Interfaces: []model.Interface{tc.in, wanLink("eth1", model.AddrDHCP, model.AddrSLAAC)},
+				Gateways:   []model.Gateway{gw("wan", tc.in.Name, "", 0), gw("other", "eth1", "", 1)},
+			}
+			p := &fakeProber{fail: map[string]bool{}, err: map[string]error{}}
+			pol := &fakePolicy{}
+			asked := false
+			m := &Monitor{
+				Prober: p, Policy: pol, Log: slog.New(slog.DiscardHandler),
+				Router: &fakeRouter{
+					resolveTo: map[string]string{"wan": "192.0.2.1", "other": "198.51.100.1"},
+					resolve6:  map[string]string{"wan": "fe80::1", "other": "fe80::2"},
+				},
+				Source: func() *model.Config { return cfg },
+			}
+			if tc.answered {
+				tick(m, RiseAfter)
+			}
+			m.NeighbourAlive = func(string, string) bool { asked = true; return tc.neighbour }
+			p.err["192.0.2.1"] = tc.err
+			tick(m, FailAfter)
+
+			hop := targetOf(t, pol.last(t), "wan").Tiers[0][0]
+			if hop.OnlineV4 != tc.up || !hop.OnlineV6 {
+				t.Errorf("hop = %+v, want IPv4 up %v and IPv6 up", hop, tc.up)
+			}
+			if asked != tc.asked {
+				t.Errorf("neighbour table asked = %v, want %v", asked, tc.asked)
+			}
+		})
+	}
+}
+
+// Between a saved change and the next probe the monitor still holds the old
+// gateway: a new monitor address keeps the learned next hops, not judged yet,
+// and only a gateway that moved to another interface loses them.
+func TestPolicyRoutingKeepsLearnedHopsAcrossANewMonitorAddress(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		start  string
+		down   bool
+		change func(*model.Gateway)
+		want   policy.Hop
+	}{
+		{name: "monitor added", change: func(g *model.Gateway) { g.Monitor = "192.0.2.53" },
+			want: policy.Hop{Address: "192.0.2.1", Address6: "fe80::1", Online: true, OnlineV4: true, OnlineV6: true}},
+		{name: "monitor removed while down", start: "192.0.2.53", down: true, change: func(g *model.Gateway) { g.Monitor = "" },
+			want: policy.Hop{Address: "192.0.2.1", Address6: "fe80::1", Online: true, OnlineV4: true, OnlineV6: true}},
+		{name: "interface changed", change: func(g *model.Gateway) { g.Interface = "eth1" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &model.Config{
+				Version: model.SchemaVersion,
+				Interfaces: []model.Interface{
+					wanLink("eth0", model.AddrDHCP, model.AddrSLAAC), wanLink("eth1", model.AddrDHCP, model.AddrSLAAC),
+				},
+				Gateways: []model.Gateway{gw("wan", "eth0", "", 0)},
+			}
+			cfg.Gateways[0].Monitor = tc.start
+			pol := &fakePolicy{}
+			m := &Monitor{
+				Prober: &fakeProber{fail: map[string]bool{"192.0.2.53": tc.down}},
+				Router: &fakeRouter{
+					resolveTo: map[string]string{"wan": "192.0.2.1"}, resolve6: map[string]string{"wan": "fe80::1"},
+				},
+				Policy: pol, Log: slog.New(slog.DiscardHandler),
+				Source: func() *model.Config { return cfg }, NeighbourAlive: noNeighbour,
+			}
+			tick(m, FailAfter)
+			if hop := m.PolicyHops(cfg)["wan"]; hop.Online == tc.down || hop.Address != "192.0.2.1" {
+				t.Fatalf("hop before the change = %+v", hop)
+			}
+
+			tc.change(&cfg.Gateways[0])
+			m.Resync()
+			tiers := targetOf(t, pol.last(t), "wan").Tiers
+			if tc.want.Address == "" {
+				if len(tiers) != 0 {
+					t.Errorf("tiers = %+v, want none", tiers)
+				}
+				return
+			}
+			tc.want.Gateway, tc.want.Interface = "wan", "eth0"
+			if len(tiers) != 1 || tiers[0][0] != tc.want {
+				t.Errorf("Resync tiers = %+v, want %+v", tiers, tc.want)
+			}
+			if got := m.PolicyHops(cfg)["wan"]; got != tc.want {
+				t.Errorf("PolicyHops = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// The verdict on one exit node says nothing about the next one.
+func TestPolicyRoutingForgetsTheVerdictOfAnotherExitNode(t *testing.T) {
+	t.Parallel()
+	cfg := &model.Config{
+		Version: model.SchemaVersion,
+		Interfaces: []model.Interface{{
+			Name: model.TailscaleDevice, Enabled: true, Tailscale: &model.Tailscale{Port: 41641},
+		}},
+		Gateways: []model.Gateway{{Name: "exit", Enabled: true, Interface: model.TailscaleDevice, ExitNode: "node-a"}},
+	}
+	pol := &fakePolicy{}
+	m := &Monitor{
+		Prober: &fakeProber{fail: map[string]bool{}}, Router: &fakeRouter{}, Policy: pol, ExitNodes: &fakeExitNodes{},
+		Log: slog.New(slog.DiscardHandler), Source: func() *model.Config { return cfg }, NeighbourAlive: noNeighbour,
+	}
+	tick(m, FailAfter)
+	if targetOf(t, pol.last(t), "exit").Online() {
+		t.Fatal("an exit node nothing resolves is online")
+	}
+	cfg.Gateways[0].ExitNode = "node-b"
+	m.Resync()
+	if !targetOf(t, pol.last(t), "exit").Online() {
+		t.Error("Resync kept the old exit node's verdict")
+	}
+	if !m.PolicyHops(cfg)["exit"].Online {
+		t.Error("PolicyHops kept the old exit node's verdict")
 	}
 }

@@ -891,7 +891,14 @@ func TestALostAddressIsNotOneNotYetGiven(t *testing.T) {
 
 type refusingPolicy struct{ err error }
 
-func (f refusingPolicy) Sync([]policy.Target) error { return f.err }
+func (f refusingPolicy) Sync(targets []policy.Target) error {
+	for _, t := range targets {
+		if t.Online() {
+			return f.err
+		}
+	}
+	return nil
+}
 
 // A line that loses its carrier between probes has the kernel refuse the
 // policy route through its old next hop. That is the outage, which the
@@ -937,6 +944,103 @@ func TestAnUnreachableNextHopWithoutAnAddressIsNoWarning(t *testing.T) {
 				t.Errorf("no word of the wait:\n%s", got)
 			}
 		})
+	}
+}
+
+func TestAnUnreachableIPv6NextHopWithoutAnAddressIsNoWarning(t *testing.T) {
+	t.Parallel()
+	linkDown := errors.Join(fmt.Errorf("install route in table 2201: %w: Nexthop device is not up", syscall.ENETDOWN))
+	bothDown := errors.Join(
+		fmt.Errorf("install route in table 2201: %w", syscall.ENETUNREACH),
+		fmt.Errorf("install route in table 2201: %w: Nexthop device is not up", syscall.ENETDOWN),
+	)
+	for _, tc := range []struct {
+		name      string
+		v4Mode    model.AddrMode
+		initialV4 string
+		loseV6    bool
+		err       error
+		warn      bool
+	}{
+		{"v6-only lost with ENETDOWN", model.AddrNone, "", true, linkDown, false},
+		{"v6-only still there with ENETDOWN", model.AddrNone, "", false, linkDown, true},
+		{"dual-stack v6 lost while v4 stays", model.AddrDHCP, "192.0.2.1", true, bothDown, false},
+		{"dual-stack both still there", model.AddrDHCP, "192.0.2.1", false, bothDown, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			cfg := &model.Config{
+				Version: model.SchemaVersion,
+				Interfaces: []model.Interface{{
+					Name: "eth0", Zone: "wan", Enabled: true,
+					IPv4: model.IPv4{Mode: tc.v4Mode},
+					IPv6: model.IPv6{Mode: model.AddrSLAAC},
+				}},
+				Gateways: []model.Gateway{{Name: "wan", Enabled: true, Interface: "eth0"}},
+			}
+			r := &fakeRouter{
+				resolveTo: map[string]string{},
+				resolve6:  map[string]string{"wan": "fe80::1"},
+			}
+			if tc.initialV4 != "" {
+				r.resolveTo["wan"] = tc.initialV4
+			}
+			m := &Monitor{
+				Prober: &fakeProber{fail: map[string]bool{}}, Router: r, Policy: refusingPolicy{tc.err},
+				Log:    slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})),
+				Source: func() *model.Config { return cfg },
+			}
+			tick(m, RiseAfter)
+			buf.Reset()
+			if tc.loseV6 {
+				r.mu.Lock()
+				delete(r.resolve6, "wan")
+				r.mu.Unlock()
+			}
+			m.Resync()
+			got := buf.String()
+			if warned := strings.Contains(got, "level=WARN"); warned != tc.warn {
+				t.Errorf("warned = %v, want %v:\n%s", warned, tc.warn, got)
+			}
+			if !tc.warn && !strings.Contains(got, `msg="policy routing waits for an address" gateway=wan interface=eth0`) {
+				t.Errorf("no word of the wait:\n%s", got)
+			}
+		})
+	}
+}
+
+// An unplugged learning backup that never had a hop is not in the policy plan,
+// so it must not hide a real ENETUNREACH fault on a static gateway.
+func TestAnUnpluggedLearningBackupDoesNotSilenceStaticENETUNREACH(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	cfg := &model.Config{
+		Version: model.SchemaVersion,
+		Interfaces: []model.Interface{
+			{Name: "eth0", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "192.0.2.2/24"}},
+			{Name: "eth1", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrSLAAC}},
+		},
+		Gateways: []model.Gateway{
+			{Name: "static_wan", Enabled: true, Interface: "eth0", Address: "192.0.2.1"},
+			{Name: "unplugged", Enabled: true, Interface: "eth1", Priority: 1},
+		},
+	}
+	refused := errors.Join(fmt.Errorf("install route in table 2201: %w", syscall.ENETUNREACH))
+	m := &Monitor{
+		Prober: &fakeProber{fail: map[string]bool{}},
+		Router: &fakeRouter{resolveTo: map[string]string{}},
+		Policy: refusingPolicy{refused},
+		Log:    slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})),
+		Source: func() *model.Config { return cfg },
+	}
+	tick(m, RiseAfter)
+	got := buf.String()
+	if !strings.Contains(got, `level=WARN msg="could not update policy routing"`) {
+		t.Errorf("unplugged learning backup silenced static ENETUNREACH:\n%s", got)
+	}
+	if strings.Contains(got, `msg="policy routing waits for an address"`) {
+		t.Errorf("unplugged backup blamed for static fault:\n%s", got)
 	}
 }
 

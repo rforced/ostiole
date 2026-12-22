@@ -6,6 +6,7 @@
 package policy
 
 import (
+	"net"
 	"net/netip"
 	"slices"
 	"sort"
@@ -67,9 +68,12 @@ const (
 // Hop is one gateway as the monitor currently sees it.
 type Hop struct {
 	Gateway string
-	// Address is the resolved next hop; a gateway without one cannot carry
-	// traffic yet.
-	Address   string
+	// Address is the resolved next hop (the gateway's typed address of either
+	// family, or its learned IPv4 one); a gateway with neither Address nor
+	// Address6 cannot carry traffic yet.
+	Address string
+	// Address6 is the learned IPv6 next hop of an address-less gateway.
+	Address6  string `json:",omitempty"`
 	Interface string
 	// Device is a tunnel gateway: traffic goes into its interface with no
 	// next hop, in the families V4 and V6 say it carries.
@@ -79,6 +83,10 @@ type Hop struct {
 	// Online is the monitor's verdict. A gateway it has not probed yet
 	// counts as online: a router that just booted should still route.
 	Online bool
+	// OnlineV4 and OnlineV6 are the verdict per family of a hop that is not a
+	// tunnel; Online alone judges a tunnel.
+	OnlineV4 bool `json:",omitempty"`
+	OnlineV6 bool `json:",omitempty"`
 }
 
 // NewHop describes a gateway as a hop: a next hop at address, or for a
@@ -88,13 +96,35 @@ func NewHop(cfg *model.Config, g model.Gateway, address string, online bool) Hop
 	if cfg.TunnelGateway(g) {
 		h.Address, h.Device = "", true
 		h.V4, h.V6 = cfg.TunnelFamilies(g)
+		return h
 	}
+	h.OnlineV4 = h.address(true) != nil && online
+	h.OnlineV6 = h.address(false) != nil && online
+	return h
+}
+
+// NewFamilyHop describes a gateway as a hop with per-family next hops and verdicts.
+func NewFamilyHop(cfg *model.Config, g model.Gateway, address, address6 string, onlineV4, onlineV6 bool) Hop {
+	if cfg.TunnelGateway(g) {
+		return NewHop(cfg, g, "", onlineV4 || onlineV6)
+	}
+	h := Hop{
+		Gateway:   g.Name,
+		Address:   address,
+		Address6:  address6,
+		Interface: g.Interface,
+	}
+	up4 := h.address(true) != nil && onlineV4
+	up6 := h.address(false) != nil && onlineV6
+	h.Online = up4 || up6
+	h.OnlineV4 = up4
+	h.OnlineV6 = up6
 	return h
 }
 
 // usable reports whether the hop has somewhere to send traffic: a next
-// hop, or a tunnel.
-func (h Hop) usable() bool { return h.Address != "" || h.Device }
+// hop in either family, or a tunnel.
+func (h Hop) usable() bool { return h.Address != "" || h.Address6 != "" || h.Device }
 
 // carries reports whether a tunnel hop takes traffic of a family.
 func (h Hop) carries(v4 bool) bool {
@@ -102,6 +132,40 @@ func (h Hop) carries(v4 bool) bool {
 		return h.V4
 	}
 	return h.V6
+}
+
+// online reports whether a hop that is not a tunnel is online in a family.
+func (h Hop) online(v4 bool) bool {
+	if v4 {
+		return h.OnlineV4
+	}
+	return h.OnlineV6
+}
+
+// address returns the hop's next-hop IP in the requested family, or nil.
+func (h Hop) address(v4 bool) net.IP {
+	if v4 {
+		if ip := net.ParseIP(h.Address); ip != nil && ip.To4() != nil {
+			return ip
+		}
+		return nil
+	}
+	if h.Address6 != "" {
+		if ip := net.ParseIP(h.Address6); ip != nil && ip.To4() == nil {
+			return ip
+		}
+		return nil
+	}
+	if ip := net.ParseIP(h.Address); ip != nil && ip.To4() == nil {
+		return ip
+	}
+	return nil
+}
+
+// ActiveHop is one next hop a target currently sends a family's traffic to.
+type ActiveHop struct {
+	Address   string
+	Interface string
 }
 
 // Target is one destination rules can route through: the mark the firewall
@@ -198,12 +262,59 @@ func (t Target) Priorities() (suppress, lookup int) {
 func (t Target) Online() bool {
 	for _, tier := range t.Tiers {
 		for _, h := range tier {
-			if h.Online && h.usable() {
+			if h.Device {
+				if h.Online {
+					return true
+				}
+				continue
+			}
+			if (h.address(true) != nil && h.online(true)) || (h.address(false) != nil && h.online(false)) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// ActiveHops returns the next hops the target currently uses, IPv4 first then IPv6.
+func (t Target) ActiveHops() []ActiveHop {
+	var out []ActiveHop
+	for _, v4 := range []bool{true, false} {
+		for _, tier := range t.Tiers {
+			var found []ActiveHop
+			tunnel := false
+			for _, h := range tier {
+				if h.Device {
+					if !h.Online {
+						continue
+					}
+					tunnel = true
+					if h.carries(v4) {
+						found = append(found, ActiveHop{Interface: h.Interface})
+					}
+					continue
+				}
+				if !h.online(v4) {
+					continue
+				}
+				if ip := h.address(v4); ip != nil {
+					found = append(found, ActiveHop{Address: ip.String(), Interface: h.Interface})
+				}
+			}
+			if len(found) > 0 {
+				for _, ah := range found {
+					if !slices.Contains(out, ah) {
+						out = append(out, ah)
+					}
+				}
+				break
+			}
+			if tunnel {
+				break
+			}
+		}
+	}
+	return out
 }
 
 // Plan pairs the marks the firewall hands out with the gateways behind

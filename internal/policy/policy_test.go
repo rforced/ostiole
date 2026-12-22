@@ -31,8 +31,8 @@ func testConfig() *model.Config {
 
 func liveHops() map[string]Hop {
 	return map[string]Hop{
-		"primary": {Gateway: "primary", Address: "203.0.113.1", Interface: "eth0", Online: true},
-		"backup":  {Gateway: "backup", Address: "198.51.100.1", Interface: "eth1", Online: true},
+		"primary": {Gateway: "primary", Address: "203.0.113.1", Interface: "eth0", Online: true, OnlineV4: true},
+		"backup":  {Gateway: "backup", Address: "198.51.100.1", Interface: "eth1", Online: true, OnlineV4: true},
 	}
 }
 
@@ -137,7 +137,7 @@ func TestPlanSharesOneTier(t *testing.T) {
 func TestPlanSkipsUnresolvedGateways(t *testing.T) {
 	t.Parallel()
 	hops := map[string]Hop{
-		"backup": {Gateway: "backup", Address: "198.51.100.1", Interface: "eth1", Online: true},
+		"backup": {Gateway: "backup", Address: "198.51.100.1", Interface: "eth1", Online: true, OnlineV4: true},
 	}
 	targets := Plan(testConfig(), hops)
 
@@ -339,5 +339,58 @@ func TestLinePrioritiesSitBetweenTheOthers(t *testing.T) {
 		if ownPriority(p) {
 			t.Errorf("priority %d must not be touched by Ostiole", p)
 		}
+	}
+}
+
+func TestIPv6OnlyAndDualStackLearningHopsInPlan(t *testing.T) {
+	t.Parallel()
+	cfg := &model.Config{
+		Version: model.SchemaVersion,
+		Gateways: []model.Gateway{
+			{Name: "dual", Enabled: true, Interface: "wan0"},
+			{Name: "v6only", Enabled: true, Interface: "wan1"},
+			{Name: "v4only", Enabled: true, Interface: "wan2", Address: "192.0.2.1"},
+		},
+		GatewayGroups: []model.GatewayGroup{
+			{Name: "failover", Enabled: true, Members: []model.GatewayMember{
+				{Gateway: "dual", Tier: 0},
+				{Gateway: "v6only", Tier: 1},
+			}},
+		},
+	}
+	hops := map[string]Hop{
+		"dual":   NewFamilyHop(cfg, cfg.Gateways[0], "198.51.100.1", "fe80::1", true, false),
+		"v6only": NewFamilyHop(cfg, cfg.Gateways[1], "", "fe80::2", false, true),
+		"v4only": NewFamilyHop(cfg, cfg.Gateways[2], "192.0.2.1", "", true, false),
+	}
+	targets := Plan(cfg, hops)
+
+	v6only, ok := targetByName(targets, "v6only")
+	if !ok || len(v6only.Tiers) != 1 || !v6only.Online() {
+		t.Fatalf("v6only target = %+v, want usable and online", v6only)
+	}
+	if got := v6only.ActiveHops(); !slices.Equal(got, []ActiveHop{{Address: "fe80::2", Interface: "wan1"}}) {
+		t.Errorf("v6only ActiveHops = %+v", got)
+	}
+
+	// Dual has IPv4 up and IPv6 down: failover routes IPv4 via tier 0 and IPv6 via tier 1.
+	group, ok := targetByName(targets, "failover")
+	if !ok || len(group.Tiers) != 2 || !group.Online() {
+		t.Fatalf("failover target = %+v, want two tiers online", group)
+	}
+	want := []ActiveHop{
+		{Address: "198.51.100.1", Interface: "wan0"},
+		{Address: "fe80::2", Interface: "wan1"},
+	}
+	if got := group.ActiveHops(); !slices.Equal(got, want) {
+		t.Errorf("failover ActiveHops = %+v, want %+v", got, want)
+	}
+
+	// Both families down takes the target offline.
+	hops["dual"] = NewFamilyHop(cfg, cfg.Gateways[0], "198.51.100.1", "fe80::1", false, false)
+	hops["v6only"] = NewFamilyHop(cfg, cfg.Gateways[1], "", "fe80::2", false, false)
+	group, _ = targetByName(Plan(cfg, hops), "failover")
+	if group.Online() || len(group.ActiveHops()) != 0 {
+		t.Errorf("all-down failover = online:%v active:%+v, want offline and empty", group.Online(), group.ActiveHops())
 	}
 }

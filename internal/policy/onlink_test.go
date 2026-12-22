@@ -40,7 +40,7 @@ func TestPolicyRoutesThroughAGatewayOutsideTheNetworkAreOnLink(t *testing.T) {
 	}
 	hops := map[string]Hop{}
 	for _, g := range cfg.Gateways {
-		hops[g.Name] = Hop{Gateway: g.Name, Address: g.Address, Interface: g.Interface, Online: true}
+		hops[g.Name] = NewHop(cfg, g, g.Address, true)
 	}
 	inst := NewInstaller(slog.New(slog.DiscardHandler))
 	targets := Plan(cfg, hops)
@@ -110,7 +110,7 @@ func TestPolicyRoutesThroughAnIPv6GatewayOutsideThePrefixAreOnLink(t *testing.T)
 	}
 	hops := map[string]Hop{}
 	for _, g := range cfg.Gateways {
-		hops[g.Name] = Hop{Gateway: g.Name, Address: g.Address, Interface: g.Interface, Online: true}
+		hops[g.Name] = NewHop(cfg, g, g.Address, true)
 	}
 	targets := Plan(cfg, hops)
 	inst := NewInstaller(slog.New(slog.DiscardHandler))
@@ -163,7 +163,7 @@ func TestPolicyRoutesFollowTheOnLinkMarkWhenTheAddressChangesPrefix(t *testing.T
 	}
 	hops := map[string]Hop{}
 	for _, g := range cfg.Gateways {
-		hops[g.Name] = Hop{Gateway: g.Name, Address: g.Address, Interface: g.Interface, Online: true}
+		hops[g.Name] = NewHop(cfg, g, g.Address, true)
 	}
 	inst := NewInstaller(slog.New(slog.DiscardHandler))
 	targets := Plan(cfg, hops)

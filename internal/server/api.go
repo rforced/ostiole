@@ -252,6 +252,8 @@ type api struct {
 // GatewayStatuser reports what the gateway monitor knows.
 type GatewayStatuser interface {
 	Statuses() []gateway.Status
+	// PolicyHops are cfg's gateways as policy routing uses them, by name.
+	PolicyHops(cfg *model.Config) map[string]policy.Hop
 }
 
 func (a *api) register(mux *router) {
@@ -577,11 +579,7 @@ func (a *api) policyStatus(w http.ResponseWriter, _ *http.Request) error {
 	}
 	hops := map[string]policy.Hop{}
 	if a.gateways != nil {
-		for _, s := range a.gateways.Statuses() {
-			if g, ok := cfg.Gateway(s.Name); ok {
-				hops[s.Name] = policy.NewHop(cfg, *g, s.Address, s.Online || s.Unknown)
-			}
-		}
+		hops = a.gateways.PolicyHops(cfg)
 	}
 	for _, t := range policy.Plan(cfg, hops) {
 		pt := policyTarget{Target: t, NextHops: []string{}}
@@ -590,20 +588,16 @@ func (a *api) policyStatus(w http.ResponseWriter, _ *http.Request) error {
 				pt.Rules++
 			}
 		}
-		for _, tier := range t.Tiers {
-			for _, h := range tier {
-				switch {
-				case !h.Online:
-				case h.Device:
-					// No next hop: the traffic goes into the tunnel.
-					pt.NextHops = append(pt.NextHops, h.Interface)
-				case h.Address != "":
-					pt.NextHops = append(pt.NextHops, h.Address)
-				}
+		for _, ah := range t.ActiveHops() {
+			if ah.Address == "" {
+				pt.NextHops = append(pt.NextHops, ah.Interface)
+				continue
 			}
-			if len(pt.NextHops) > 0 {
-				break
+			addr := ah.Address
+			if ip, err := netip.ParseAddr(addr); err == nil && ip.Is6() && ip.IsLinkLocalUnicast() && ah.Interface != "" {
+				addr += "%" + ah.Interface
 			}
+			pt.NextHops = append(pt.NextHops, addr)
 		}
 		out = append(out, pt)
 	}

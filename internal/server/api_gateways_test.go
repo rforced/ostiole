@@ -5,18 +5,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"ostiole/internal/gateway"
 	"ostiole/internal/model"
+	"ostiole/internal/policy"
 )
 
 type fakeStatuses []gateway.Status
 
 func (f fakeStatuses) Statuses() []gateway.Status { return f }
+
+func (fakeStatuses) PolicyHops(*model.Config) map[string]policy.Hop { return nil }
 
 func gatewayHistoryAt(now time.Time) *gateway.History {
 	h := gateway.NewHistory()
@@ -405,5 +410,124 @@ func TestADownGatewaySaysWhereItsTrafficGoes(t *testing.T) {
 		if got := failsOverTo(c.cfg, c.status); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
+	}
+}
+
+type stubPolicyProber struct{ fail map[string]bool }
+
+func (p stubPolicyProber) Probe(_ context.Context, addr, iface string, _ time.Duration) (time.Duration, error) {
+	if p.fail[iface+"/"+addr] || p.fail[addr] {
+		return 0, os.ErrDeadlineExceeded
+	}
+	return time.Millisecond, nil
+}
+
+type stubPolicyRouter struct {
+	v4, v6 map[string]string
+}
+
+func (r stubPolicyRouter) Demote(gateway.Status, string) (bool, error)  { return false, nil }
+func (r stubPolicyRouter) Restore(gateway.Status, string) (bool, error) { return false, nil }
+func (r stubPolicyRouter) Forget(gateway.Status) error                  { return nil }
+func (r stubPolicyRouter) Carriers([]gateway.Status) ([]string, error)  { return nil, nil }
+func (r stubPolicyRouter) Resolve(g gateway.Status) (string, string) {
+	return r.v4[g.Name], r.v6[g.Name]
+}
+
+func TestPolicyStatusListsBothFamiliesAndPerFamilyFailover(t *testing.T) {
+	t.Parallel()
+	cfg := starter()
+	cfg.Interfaces = append(cfg.Interfaces,
+		model.Interface{Name: "eth2", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrDHCP}, IPv6: model.IPv6{Mode: model.AddrSLAAC}},
+		model.Interface{Name: "eth3", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrSLAAC}},
+		model.Interface{Name: "eth4", Zone: "wan", Enabled: true, IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: model.IPv6{Mode: model.AddrStatic, Address: "2001:db8:4::2/64"}},
+	)
+	cfg.Interfaces[0].IPv4 = model.IPv4{Mode: model.AddrDHCP}
+	cfg.Interfaces[0].IPv6 = model.IPv6{Mode: model.AddrSLAAC}
+	cfg.Gateways = []model.Gateway{
+		{Name: "primary", Enabled: true, Interface: cfg.Interfaces[0].Name, Priority: 0},
+		{Name: "backup", Enabled: true, Interface: "eth2", Monitor: "192.0.2.53", Priority: 1},
+		{Name: "v6only", Enabled: true, Interface: "eth3", Priority: 2},
+		{Name: "global6", Enabled: true, Interface: "eth4", Address: "2001:db8:4::1", Priority: 3},
+	}
+	cfg.GatewayGroups = []model.GatewayGroup{
+		{Name: "failover", Enabled: true, Members: []model.GatewayMember{
+			{Gateway: "primary", Tier: 0},
+			{Gateway: "backup", Tier: 1},
+		}},
+		{Name: "shared", Enabled: true, Members: []model.GatewayMember{
+			{Gateway: "backup", Tier: 0},
+			{Gateway: "v6only", Tier: 0},
+		}},
+	}
+
+	prober := stubPolicyProber{fail: map[string]bool{cfg.Interfaces[0].Name + "/fe80::1": true}}
+	router := stubPolicyRouter{
+		v4: map[string]string{"primary": "192.0.2.1", "backup": "198.51.100.1"},
+		v6: map[string]string{"primary": "fe80::1", "backup": "fe80::1", "v6only": "fe80::1", "global6": "2001:db8:4::1"},
+	}
+	mon := gateway.New(prober, router, slog.New(slog.DiscardHandler))
+	mon.NeighbourAlive = func(string, string) bool { return false }
+	mon.Configure(cfg)
+	for range gateway.FailAfter {
+		mon.Tick(context.Background())
+	}
+
+	srv, _ := filesServer(t, cfg, func(d *Deps) { d.Gateways = mon })
+	resp, raw := do(t, srv, http.MethodGet, "/api/v1/policy", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/policy: %d %s", resp.StatusCode, raw)
+	}
+	var targets []policyTarget
+	if err := json.Unmarshal(raw, &targets); err != nil {
+		t.Fatalf("decode policy: %v", err)
+	}
+	byName := map[string]policyTarget{}
+	for _, pt := range targets {
+		byName[pt.Name] = pt
+	}
+
+	// Backup has an explicit IPv4 monitor; link-local IPv6 carries %iface, IPv4 stays bare.
+	if got, want := byName["backup"].NextHops, []string{"198.51.100.1", "fe80::1%eth2"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("backup nextHops = %v, want %v", got, want)
+	}
+	// Primary's IPv6 leg died while IPv4 answered: primary lists IPv4 alone.
+	if got, want := byName["primary"].NextHops, []string{"192.0.2.1"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("primary nextHops = %v, want %v", got, want)
+	}
+	// Failover group takes IPv4 from primary (tier 0) and IPv6 from backup (tier 1), IPv4 first.
+	if got, want := byName["failover"].NextHops, []string{"192.0.2.1", "fe80::1%eth2"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("failover nextHops = %v, want %v", got, want)
+	}
+	// Shared tier with same link-local on two links distinguishes each by %iface.
+	if got, want := byName["shared"].NextHops, []string{"198.51.100.1", "fe80::1%eth2", "fe80::1%eth3"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("shared nextHops = %v, want %v", got, want)
+	}
+	// Global IPv6 address stays bare (no %iface).
+	if got, want := byName["global6"].NextHops, []string{"2001:db8:4::1"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("global6 nextHops = %v, want %v", got, want)
+	}
+	// Additive JSON check: existing hop fields keep names, Address6/OnlineV4/OnlineV6 are present.
+	if !strings.Contains(string(raw), `"Address":"198.51.100.1"`) || !strings.Contains(string(raw), `"Address6":"fe80::1"`) ||
+		!strings.Contains(string(raw), `"OnlineV4":true`) || !strings.Contains(string(raw), `"OnlineV6":true`) {
+		t.Errorf("policy JSON missing expected hop fields:\n%s", raw)
+	}
+
+	// When primary's silent IPv6 next hop has a live neighbour entry, the page
+	// reflects Monitor.PolicyHops and keeps primary's IPv6 up.
+	mon.NeighbourAlive = func(iface, addr string) bool { return iface == cfg.Interfaces[0].Name && addr == "fe80::1" }
+	resp, raw = do(t, srv, http.MethodGet, "/api/v1/policy", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/policy with live neighbour: %d %s", resp.StatusCode, raw)
+	}
+	if err := json.Unmarshal(raw, &targets); err != nil {
+		t.Fatalf("decode policy: %v", err)
+	}
+	for _, pt := range targets {
+		byName[pt.Name] = pt
+	}
+	wantPrimary := []string{"192.0.2.1", "fe80::1%" + cfg.Interfaces[0].Name}
+	if got := byName["primary"].NextHops; strings.Join(got, ",") != strings.Join(wantPrimary, ",") {
+		t.Errorf("primary nextHops with live neighbour = %v, want %v", got, wantPrimary)
 	}
 }

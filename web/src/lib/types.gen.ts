@@ -1269,11 +1269,14 @@ export interface PolicyTarget {
 export interface PolicyHop {
   Gateway: string
   Address: string
+  Address6?: string
   Interface: string
   Device: boolean
   V4: boolean
   V6: boolean
   Online: boolean
+  OnlineV4?: boolean
+  OnlineV6?: boolean
 }
 
 export interface Reply {

@@ -362,7 +362,7 @@ func TestABlockingGroupHoldsItsTrafficBeforeItIsRoutedInKernel(t *testing.T) {
 	}
 
 	hops := map[string]policy.Hop{
-		"backup": {Gateway: "backup", Address: "198.51.100.1", Interface: "eth1", Online: true},
+		"backup": {Gateway: "backup", Address: "198.51.100.1", Interface: "eth1", Online: true, OnlineV4: true},
 	}
 	if err := policy.NewInstaller(slog.New(slog.DiscardHandler)).Sync(policy.Plan(cfg, hops)); err != nil {
 		t.Fatal(err)
@@ -431,7 +431,7 @@ func TestAPortForwardAnswersByTheWANItCameInOnInKernel(t *testing.T) {
 		t.Fatal(err)
 	}
 	hops := map[string]policy.Hop{
-		"backup": {Gateway: "backup", Address: "203.0.113.1", Interface: "eth2", Online: true},
+		"backup": {Gateway: "backup", Address: "203.0.113.1", Interface: "eth2", Online: true, OnlineV4: true},
 	}
 	if err := policy.NewInstaller(slog.New(slog.DiscardHandler)).Sync(policy.Plan(cfg, hops)); err != nil {
 		t.Fatal(err)

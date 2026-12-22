@@ -133,6 +133,35 @@ type Status struct {
 	pppoe bool
 }
 
+// Resolve finds g's next hops in the families g serves according to cfg.
+func Resolve(r Router, cfg *model.Config, g model.Gateway) (v4, v6 string) {
+	if cfg.TunnelGateway(g) {
+		return "", ""
+	}
+	v4ok, v6ok := cfg.DefaultRouteFamilies(g)
+	if !v4ok && !v6ok {
+		return "", ""
+	}
+	in, hasIf := cfg.Interface(g.Interface)
+	v4, v6 = r.Resolve(Status{
+		Name:      g.Name,
+		Interface: g.Interface,
+		Address:   model.FormatIP(g.Address),
+		Metric:    g.GatewayMetric(),
+		learned:   g.Address == "",
+		skipV4:    !v4ok,
+		skipV6:    !v6ok,
+		pppoe:     hasIf && in.PPPoE != nil,
+	})
+	if !v4ok {
+		v4 = ""
+	}
+	if !v6ok {
+		v6 = ""
+	}
+	return v4, v6
+}
+
 // FamilyStatus is a gateway as the probes of one family find it.
 type FamilyStatus struct {
 	Family        string  `json:"family"`
@@ -217,8 +246,8 @@ type state struct {
 	// tunnel is fixed for the state's life: a gateway that stops or starts
 	// being a tunnel gateway gets a new one.
 	tunnel bool
-	// address is the next hop policy routing uses: the gateway's own, or
-	// the IPv4 one it learned.
+	// address is the display address for Status.Address: the gateway's typed
+	// address, its learned IPv4 next hop, or its Tailscale exit-node IP.
 	address string
 	// next is when the gateway is probed next; zero is now.
 	next      time.Time
@@ -258,6 +287,51 @@ func (st *state) serves(family string) bool {
 		return st.v6
 	}
 	return false
+}
+
+// familyHop returns the gateway's next hop in families[i], empty if unserved
+// or not yet learned.
+func (st *state) familyHop(i int) string {
+	if !st.serves(families[i]) {
+		return ""
+	}
+	if st.hop[i] != "" {
+		return st.hop[i]
+	}
+	if st.gw.Address != "" {
+		return st.gw.Address
+	}
+	return ""
+}
+
+// judgeFamily reports a non-tunnel gateway's standing in families[i]: up means
+// it can carry traffic or serve as a failover partner (online or not judged
+// yet), dead means it has failed, and recovered means it is up after probes.
+func (st *state) judgeFamily(i int) (up, dead, recovered bool) {
+	family := families[i]
+	if !st.serves(family) {
+		return false, false, false
+	}
+	if l := st.leg(family); l != nil {
+		return l.online || l.unknown, !l.online && !l.unknown, l.online
+	}
+	// A monitor of its own judges the gateway in a family it is not probed in,
+	// and a typed gateway not probed yet counts as online, only where the
+	// gateway has a next hop (or a demoted route to keep down).
+	hop := st.familyHop(i)
+	if st.gw.Monitor != "" || (st.gw.Address != "" && st.unknown) {
+		return (st.online || st.unknown) && hop != "",
+			!st.online && !st.unknown && (hop != "" || st.demoted[i]),
+			st.online
+	}
+	return false, false, false
+}
+
+// ignoresPings reports whether family has only ever timed out while the other
+// one answers: its next hop may carry traffic and drop ICMP.
+func (st *state) ignoresPings(family string) bool {
+	l := st.leg(family)
+	return st.gw.Monitor == "" && st.online && l != nil && l.state() == StateNever && l.timedOut
 }
 
 // offFamilies are the families a learning gateway does not learn a default
@@ -741,6 +815,79 @@ func (m *Monitor) syncShaping(cfg *model.Config) {
 	}
 }
 
+// PolicyHops are cfg's gateways as policy routing uses them, by name. One the
+// monitor has not judged as cfg has it, a gateway with a new monitor address
+// or exit node, counts as up.
+func (m *Monitor) PolicyHops(cfg *model.Config) map[string]policy.Hop {
+	hops := map[string]policy.Hop{}
+	if cfg == nil {
+		return hops
+	}
+	type found struct {
+		gw    model.Gateway
+		addrs [2]string
+		up    [2]bool
+		// ask is a family that is up while its next hop is a live neighbour.
+		ask [2]bool
+	}
+	var all []found
+	m.mu.Lock()
+	for _, g := range cfg.Gateways {
+		if !g.Enabled {
+			continue
+		}
+		if in, ok := cfg.Interface(g.Interface); ok && !in.Enabled {
+			continue
+		}
+		g.Address, g.Monitor = model.FormatIP(g.Address), model.FormatIP(g.Monitor)
+		tunnel := cfg.TunnelGateway(g)
+		v4, v6 := cfg.DefaultRouteFamilies(g)
+		serves := [2]bool{v4, v6}
+		st := m.states[g.Name]
+		same := st != nil && st.gw.Interface == g.Interface && st.gw.Address == g.Address && st.tunnel == tunnel
+		judged := same && st.gw.Monitor == g.Monitor && st.gw.ExitNode == g.ExitNode
+
+		f := found{gw: g, up: serves}
+		switch {
+		case tunnel:
+			up := !judged || st.online || st.unknown
+			f.up = [2]bool{up, up}
+		case g.Address != "" && (v4 || v6):
+			f.addrs[0] = g.Address
+		case g.Address == "" && same:
+			for i := range families {
+				if serves[i] {
+					f.addrs[i] = st.hop[i]
+				}
+			}
+		}
+		if judged && !tunnel {
+			for i, family := range families {
+				if !serves[i] {
+					continue
+				}
+				f.up[i], _, _ = st.judgeFamily(i)
+				if st.ignoresPings(family) {
+					// A PPPoE peer has no neighbour entry to ask for.
+					f.up[i], f.ask[i] = st.pppoe, !st.pppoe
+				}
+			}
+		}
+		all = append(all, f)
+	}
+	m.mu.Unlock()
+
+	for _, f := range all {
+		for i, ask := range f.ask {
+			if ask {
+				f.up[i] = m.isNeighbourAlive(f.gw.Interface, f.addrs[i])
+			}
+		}
+		hops[f.gw.Name] = policy.NewFamilyHop(cfg, f.gw, f.addrs[0], f.addrs[1], f.up[0], f.up[1])
+	}
+	return hops
+}
+
 // syncPolicy hands the policy routing installer the gateways as the probes
 // have just found them. A gateway the monitor has no verdict on yet counts
 // as usable: a router that has only just booted should still route.
@@ -748,22 +895,14 @@ func (m *Monitor) syncPolicy(cfg *model.Config, states []*state) {
 	if m.Policy == nil || cfg == nil {
 		return
 	}
-	hops := make(map[string]policy.Hop, len(states))
-	// A line is up while a gateway on it answers, or while nothing watches
-	// it.
 	up, watched := map[string]bool{}, map[string]bool{}
 	m.mu.Lock()
 	for _, st := range states {
-		address := st.address
-		if address == "" {
-			address = st.gw.Address
-		}
-		hops[st.gw.Name] = policy.NewHop(cfg, st.gw, address, st.online || st.unknown)
 		watched[st.gw.Interface] = true
 		up[st.gw.Interface] = up[st.gw.Interface] || st.online || st.unknown
 	}
 	m.mu.Unlock()
-	targets := append(policy.Plan(cfg, hops), policy.Translations(cfg)...)
+	targets := append(policy.Plan(cfg, m.PolicyHops(cfg)), policy.Translations(cfg)...)
 	targets = append(targets, policy.Lines(cfg, func(iface string) bool { return up[iface] || !watched[iface] })...)
 	err := m.Policy.Sync(targets)
 	if err == nil {
@@ -781,34 +920,63 @@ func (m *Monitor) syncPolicy(cfg *model.Config, states []*state) {
 	m.Log.Warn("could not update policy routing", "err", err)
 }
 
-// addressless are the gateways that learn their next hop and have none in
-// the kernel now.
+// addressless are the gateways that learn their next hop and have lost a
+// learned next hop they held at the last probe.
 func (m *Monitor) addressless(states []*state) []model.Gateway {
 	if m.Router == nil {
 		return nil
 	}
-	var gws []model.Gateway
+	type check struct {
+		gw         model.Gateway
+		v4, v6     bool
+		pppoe      bool
+		had4, had6 bool
+	}
+	var checks []check
 	m.mu.Lock()
 	for _, st := range states {
-		if !st.tunnel && st.gw.Address == "" && st.v4 {
-			gws = append(gws, st.gw)
+		if !st.tunnel && st.gw.Address == "" && ((st.v4 && st.hop[0] != "") || (st.v6 && st.hop[1] != "")) {
+			checks = append(checks, check{
+				gw: st.gw, v4: st.v4, v6: st.v6, pppoe: st.pppoe,
+				had4: st.hop[0] != "", had6: st.hop[1] != "",
+			})
 		}
 	}
 	m.mu.Unlock()
-	return slices.DeleteFunc(gws, func(gw model.Gateway) bool {
-		v4, _ := m.Router.Resolve(Status{Name: gw.Name, Interface: gw.Interface, Metric: gw.GatewayMetric(), learned: true, skipV6: true})
-		return v4 != ""
-	})
+	var waiting []model.Gateway
+	for _, c := range checks {
+		v4, v6 := m.Router.Resolve(Status{
+			Name:      c.gw.Name,
+			Interface: c.gw.Interface,
+			Metric:    c.gw.GatewayMetric(),
+			learned:   true,
+			skipV4:    !c.v4,
+			skipV6:    !c.v6,
+			pppoe:     c.pppoe,
+		})
+		if !c.v4 {
+			v4 = ""
+		}
+		if !c.v6 {
+			v6 = ""
+		}
+		if (c.v4 && c.had4 && v4 == "") || (c.v6 && c.had6 && v6 == "") {
+			waiting = append(waiting, c.gw)
+		}
+	}
+	return waiting
 }
 
 // unreachable reports whether every error in err is the kernel refusing a
-// next hop it has no route to.
+// next hop it has no route to or whose device is down.
 func unreachable(err error) bool {
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
 		errs := joined.Unwrap()
 		return len(errs) > 0 && !slices.ContainsFunc(errs, func(e error) bool { return !unreachable(e) })
 	}
-	return errors.Is(err, syscall.ENETUNREACH) || strings.Contains(err.Error(), "network is unreachable")
+	return errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.ENETDOWN) ||
+		strings.Contains(err.Error(), "network is unreachable") ||
+		strings.Contains(err.Error(), "network is down")
 }
 
 // target is an address a gateway is probed at, in a family; an empty
@@ -1252,17 +1420,7 @@ func (m *Monitor) applyRoutes(states []*state) {
 				continue
 			}
 			j.serves[i] = true
-			switch l := st.leg(family); {
-			case l != nil:
-				j.partner[i], j.dead[i], j.recovered[i] = l.online || l.unknown, !l.online && !l.unknown, l.online
-			case st.gw.Monitor != "":
-				// A monitor of its own judges the gateway in a family it is
-				// not probed in, but only where the gateway has a route: one
-				// with no IPv6 route is no IPv6 partner, and has none to move.
-				j.partner[i] = (st.online || st.unknown) && st.hop[i] != ""
-				j.dead[i] = !st.online && !st.unknown && (st.hop[i] != "" || st.demoted[i])
-				j.recovered[i] = st.online
-			}
+			j.partner[i], j.dead[i], j.recovered[i] = st.judgeFamily(i)
 			anyUp[i] = anyUp[i] || j.partner[i]
 		}
 		all = append(all, j)
