@@ -73,21 +73,24 @@ changelog:
   use: git
   sort: asc
   abbrev: 8
+  # The pattern sees the commit's subject alone, without its hash. A commit
+  # goes in the first group that matches, and the last takes the rest.
   groups:
-    - title: Added
-      regexp: '(?i)^[0-9a-f]+ (add|introduce|implement|serve|watch|show|support)'
+    - title: "🔒 Security"
+      regexp: '^security: '
       order: 0
-    - title: Fixed
-      regexp: '(?i)^[0-9a-f]+ (fix|correct|stop|prevent|repair|restore|keep|refuse|guard)'
+    - title: "✨ Features"
+      regexp: '^feat: '
       order: 1
-    - title: Other changes
+    - title: "🐛 Bugs"
+      regexp: '^fix: '
       order: 2
+    - title: "🧹 Maintenance"
+      order: 3
   filters:
     exclude:
-      - "^docs:"
-      - "^test:"
-      - '(?i)^[0-9a-f]+ (chore|typo|wip|bump|merge|revert)'
-      - "^Merge "
+      - '^(docs|test): '
+      - '^Merge '
 
 release:
   github:
@@ -99,10 +102,11 @@ release:
   prerelease: auto
   extra_files:
     - glob: internal/install/install.sh
-  # The annotated tag's message becomes the top of the release notes, so a
-  # tag carrying "Security-Release: yes" tells every router on the security
-  # update mode to install this one without being asked. Nothing else
-  # depends on the header, and a lightweight tag leaves it empty.
+  # The annotated tag's message after its first line becomes the top of the
+  # release notes, so a tag carrying "Security-Release: yes" there tells
+  # every router on the security update mode to install this one without
+  # being asked. Nothing else depends on the header, and a lightweight tag
+  # leaves it empty.
   header: |
     {{ .TagBody }}
   footer: |

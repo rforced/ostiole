@@ -52,13 +52,18 @@ A router on **Automatic (Security)** installs a release unattended only when its
 Security-Release: yes
 ```
 
-The release workflow lifts the annotated tag's message into the notes, so this is enough:
+The release workflow lifts the annotated tag's message into the notes, without its first line, so
+the line goes below a title:
 
 ```sh
-git tag -a v0.4.1 -m "Security-Release: yes
+git tag -a v0.4.1 --cleanup=whitespace -m "Ostiole 0.4.1
+
+Security-Release: yes
 
 Fixes an authentication bypass in the token middleware."
 ```
+
+`--cleanup=whitespace` keeps Markdown headings, which Git otherwise drops as comments.
 
 Editing the release body on GitHub afterwards works too; routers read the notes at check time.
 Without the line a release still reaches **Automatic (All)** and anyone who presses the button.
