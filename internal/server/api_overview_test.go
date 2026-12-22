@@ -93,6 +93,9 @@ func newOverviewServer(t *testing.T) *httptest.Server {
 	fake := &nfttest.Fake{TableJSON: `{"nftables":[
 		{"rule":{"chain":"zone_lan","comment":"id:allow-lan","expr":[{"counter":{"packets":10,"bytes":1000}}]}},
 		{"rule":{"chain":"filter_input","comment":"default-drop","expr":[{"counter":{"packets":7,"bytes":700}}]}},
+		{"rule":{"chain":"filter_input","comment":"default-drop:logged","expr":[{"counter":{"packets":4,"bytes":400}}]}},
+		{"rule":{"chain":"filter_forward","comment":"default-drop:quiet","expr":[{"counter":{"packets":2,"bytes":200}}]}},
+		{"rule":{"chain":"filter_input","comment":"log:default-drop","expr":[{"counter":{"packets":99,"bytes":9900}}]}},
 		{"rule":{"chain":"zone_wan","comment":"zone-default","expr":[{"counter":{"packets":3,"bytes":300}}]}}]}`}
 	eng := engine.New(store.New(dir), fake, nil, slog.New(slog.DiscardHandler))
 	as, err := auth.NewService(dir)
@@ -385,7 +388,7 @@ func TestOverviewAfterApply(t *testing.T) {
 	if len(ov.TopRules) != 1 || ov.TopRules[0].ID != "allow-lan" || ov.TopRules[0].Packets != 10 {
 		t.Errorf("topRules = %+v", ov.TopRules)
 	}
-	if ov.Blocked.Packets != 10 || ov.Blocked.Bytes != 1000 {
+	if ov.Blocked.Packets != 16 || ov.Blocked.Bytes != 1600 {
 		t.Errorf("blocked = %+v, want the default-drop and zone-default sums", ov.Blocked)
 	}
 	// Which default routes this host has is its own business, but the

@@ -437,7 +437,8 @@ func withErrors(links []LinkSummary, errs map[string]traffic.Errors) {
 func topRules(cfg *model.Config, counters nft.Counters, limit int) ([]RuleCounter, nft.Counter) {
 	var blocked nft.Counter
 	for key, c := range counters {
-		if strings.HasSuffix(key, "/default-drop") || strings.HasSuffix(key, "/zone-default") {
+		_, comment, ok := strings.Cut(key, "/")
+		if ok && (comment == "zone-default" || comment == "default-drop" || strings.HasPrefix(comment, "default-drop:")) {
 			blocked.Packets += c.Packets
 			blocked.Bytes += c.Bytes
 		}
