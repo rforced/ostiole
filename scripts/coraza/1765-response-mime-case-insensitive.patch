@@ -3,61 +3,57 @@
 #   alone whether the response body was inspected. Upstream now matches
 #   SecResponseBodyMimeType case-insensitively itself; the PR trims the
 #   type and keeps the first header. Ostiole's change on top of the PR:
-#   inspect if any Content-Type matches; RESPONSE_CONTENT_TYPE the last
-#   parseable, the one browsers render (Fetch, "extract a MIME type"). A
-#   value sent before or after that one cannot hide the body.
+#   browsers disagree on repeated and comma-joined values, quotes and
+#   backslashes, so a second line that differs from the first, or a comma
+#   or a backslash anywhere, always has the body inspected. One plain type
+#   is inspected when listed, or when browsers sniff it: missing,
+#   unparseable, */*, unknown/unknown, application/unknown and Firefox's
+#   application/x-unknown-content-type. A cleared list inspects nothing.
+#   RESPONSE_CONTENT_TYPE is the last value that parses, each line read on
+#   its own.
 #   Upstream: PR #1765 (2026-10-15), open at v3.9.0.
 diff --git a/internal/corazawaf/transaction.go b/internal/corazawaf/transaction.go
-index 019643b4..13f2b4e7 100644
+index 019643b..84a807d 100644
 --- a/internal/corazawaf/transaction.go
 +++ b/internal/corazawaf/transaction.go
 @@ -144,6 +144,10 @@ type Transaction struct {
  	// it will write to the audit log
  	audit bool
  
-+	// Changed by Ostiole: a Content-Type response header value named a
-+	// media type in the SecResponseBodyMimeType list.
-+	responseContentTypeListed bool
++	// Changed by Ostiole: browsers may disagree on the response's
++	// Content-Type (see AddResponseHeader).
++	responseContentTypeAmbiguous bool
 +
  	variables TransactionVariables
  
  	transformationCache map[transformationKey]transformationValue
-@@ -524,13 +528,82 @@ func (tx *Transaction) AddResponseHeader(key string, value string) {
+@@ -524,11 +528,71 @@ func (tx *Transaction) AddResponseHeader(key string, value string) {
  	value = strings.Trim(value, " \t")
  	tx.variables.responseHeaders.Add(key, value)
  
 -	// Most headers can be managed like that
-+	// Changed by Ostiole: on top of upstream PR #1765, every Content-Type
-+	// value counts. The body is inspected when any of them is listed, so a
-+	// value placed before or after the one a browser renders cannot hide it.
-+	// RESPONSE_CONTENT_TYPE is the last value that parses as a media type,
-+	// without parameters, which is the one browsers use (Fetch, "extract a
-+	// MIME type").
++	// Changed by Ostiole: on top of upstream PR #1765, a Content-Type that
++	// browsers read in different ways is ambiguous and its body is always
++	// inspected: a line that differs from the first, or a comma or a
++	// backslash anywhere. RESPONSE_CONTENT_TYPE is the last value that parses
++	// as a media type, without parameters, each line read on its own.
  	if keyl == "content-type" {
 -		name, _, _ := strings.Cut(value, ";")
 -		tx.variables.responseContentType.Set(name)
-+		tx.addResponseContentType(value)
++		if first, _ := tx.variables.responseHeaders.GetFirst(keyl); first != value || strings.ContainsAny(value, `,\`) {
++			tx.responseContentTypeAmbiguous = true
++		}
++		for value != "" {
++			var part string
++			part, value = cutHeaderValue(value)
++			if mt, ok := mediaTypeOf(part); ok && mt != "*/*" {
++				tx.variables.responseContentType.Set(mt)
++			}
++		}
 +	}
 +}
 +
-+// Changed by Ostiole: addResponseContentType and the three helpers after it
-+// read a Content-Type header the way AddResponseHeader describes. One header
-+// may hold several comma-separated media types.
-+func (tx *Transaction) addResponseContentType(value string) {
-+	for value != "" {
-+		var part string
-+		part, value = cutHeaderValue(value)
-+		mt, ok := mediaTypeOf(part)
-+		if !ok || mt == "*/*" {
-+			continue
-+		}
-+		tx.variables.responseContentType.Set(mt)
-+		if !tx.responseContentTypeListed && tx.isResponseBodyMimeType(mt) {
-+			tx.responseContentTypeListed = true
-+		}
- 	}
- }
- 
++// Changed by Ostiole: this and the two helpers after it read a Content-Type.
 +// cutHeaderValue cuts s at its first comma outside a quoted string.
 +func cutHeaderValue(s string) (string, string) {
 +	quoted := false
@@ -70,7 +66,7 @@ index 019643b4..13f2b4e7 100644
 +		case !quoted && c == ',':
 +			return s[:i], s[i+1:]
 +		}
-+	}
+ 	}
 +	return s, ""
 +}
 +
@@ -103,38 +99,47 @@ index 019643b4..13f2b4e7 100644
 +		return false
 +	}
 +	return true
-+}
-+
- func (tx *Transaction) Capturing() bool {
- 	return tx.Capture
  }
-@@ -1511,8 +1584,16 @@ func (tx *Transaction) IsResponseBodyProcessable() bool {
- 		// we force the response body to be processed because of the ctl:forceResponseBodyVariable
- 		return true
- 	}
-+	// Changed by Ostiole: any listed Content-Type value counts (see AddResponseHeader).
-+	if tx.responseContentTypeListed {
-+		return true
-+	}
- 	// Compared as a media type: case-insensitive, whitespace before ';' ignored.
--	ct := strings.TrimSpace(tx.variables.responseContentType.Get())
-+	return tx.isResponseBodyMimeType(strings.TrimSpace(tx.variables.responseContentType.Get()))
-+}
-+
-+// Changed by Ostiole: shared by IsResponseBodyProcessable and AddResponseHeader.
-+func (tx *Transaction) isResponseBodyMimeType(ct string) bool {
- 	mimeTypes := tx.WAF.ResponseBodyMimeTypes
+ 
+ func (tx *Transaction) Capturing() bool {
+@@ -1517,6 +1581,11 @@ func (tx *Transaction) IsResponseBodyProcessable() bool {
  	if mimeTypes == nil {
  		mimeTypes = defaultResponseBodyMimeTypes
+ 	}
++	// Changed by Ostiole: an ambiguous or unknown type is inspected, unless
++	// the list was cleared.
++	if tx.responseContentTypeAmbiguous || isUnknownResponseContentType(ct) {
++		return len(mimeTypes) > 0
++	}
+ 	for _, mimeType := range mimeTypes {
+ 		if strings.EqualFold(ct, mimeType) {
+ 			return true
+@@ -1525,6 +1594,16 @@ func (tx *Transaction) IsResponseBodyProcessable() bool {
+ 	return false
+ }
+ 
++// Changed by Ostiole: the types browsers sniff. Empty is a missing or
++// unparseable type or */*; Firefox sniffs its internal name for no type,
++// application/x-unknown-content-type.
++func isUnknownResponseContentType(ct string) bool {
++	return ct == "" ||
++		strings.EqualFold(ct, "unknown/unknown") ||
++		strings.EqualFold(ct, "application/unknown") ||
++		strings.EqualFold(ct, "application/x-unknown-content-type")
++}
++
+ // WriteResponseBody writes bytes from a slice of bytes into the response body,
+ // it returns an interruption if the writing bytes go beyond the response body limit.
+ // It won't copy the bytes if the body access isn't accessible.
 diff --git a/internal/corazawaf/waf.go b/internal/corazawaf/waf.go
-index f0ab2701..73433ef1 100644
+index f0ab270..368ce96 100644
 --- a/internal/corazawaf/waf.go
 +++ b/internal/corazawaf/waf.go
 @@ -262,6 +262,7 @@ func (w *WAF) newTransaction(opts Options) *Transaction {
  	tx.debugLogger = w.Logger.With(debuglog.Str("tx_id", tx.id))
  	tx.Timestamp = time.Now().UnixNano()
  	tx.audit = false
-+	tx.responseContentTypeListed = false // Changed by Ostiole: upstream PR #1765.
++	tx.responseContentTypeAmbiguous = false // Changed by Ostiole: on top of upstream PR #1765.
  
  	// Always non-nil if buffers / collections were already initialized, so we don't do any of them
  	// based on the presence of RequestBodyBuffer.

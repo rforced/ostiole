@@ -144,9 +144,9 @@ type Transaction struct {
 	// it will write to the audit log
 	audit bool
 
-	// Changed by Ostiole: a Content-Type response header value named a
-	// media type in the SecResponseBodyMimeType list.
-	responseContentTypeListed bool
+	// Changed by Ostiole: browsers may disagree on the response's
+	// Content-Type (see AddResponseHeader).
+	responseContentTypeAmbiguous bool
 
 	variables TransactionVariables
 
@@ -526,35 +526,26 @@ func (tx *Transaction) AddResponseHeader(key string, value string) {
 	value = strings.Trim(value, " \t")
 	tx.variables.responseHeaders.Add(key, value)
 
-	// Changed by Ostiole: on top of upstream PR #1765, every Content-Type
-	// value counts. The body is inspected when any of them is listed, so a
-	// value placed before or after the one a browser renders cannot hide it.
-	// RESPONSE_CONTENT_TYPE is the last value that parses as a media type,
-	// without parameters, which is the one browsers use (Fetch, "extract a
-	// MIME type").
+	// Changed by Ostiole: on top of upstream PR #1765, a Content-Type that
+	// browsers read in different ways is ambiguous and its body is always
+	// inspected: a line that differs from the first, or a comma or a
+	// backslash anywhere. RESPONSE_CONTENT_TYPE is the last value that parses
+	// as a media type, without parameters, each line read on its own.
 	if keyl == "content-type" {
-		tx.addResponseContentType(value)
-	}
-}
-
-// Changed by Ostiole: addResponseContentType and the three helpers after it
-// read a Content-Type header the way AddResponseHeader describes. One header
-// may hold several comma-separated media types.
-func (tx *Transaction) addResponseContentType(value string) {
-	for value != "" {
-		var part string
-		part, value = cutHeaderValue(value)
-		mt, ok := mediaTypeOf(part)
-		if !ok || mt == "*/*" {
-			continue
+		if first, _ := tx.variables.responseHeaders.GetFirst(keyl); first != value || strings.ContainsAny(value, `,\`) {
+			tx.responseContentTypeAmbiguous = true
 		}
-		tx.variables.responseContentType.Set(mt)
-		if !tx.responseContentTypeListed && tx.isResponseBodyMimeType(mt) {
-			tx.responseContentTypeListed = true
+		for value != "" {
+			var part string
+			part, value = cutHeaderValue(value)
+			if mt, ok := mediaTypeOf(part); ok && mt != "*/*" {
+				tx.variables.responseContentType.Set(mt)
+			}
 		}
 	}
 }
 
+// Changed by Ostiole: this and the two helpers after it read a Content-Type.
 // cutHeaderValue cuts s at its first comma outside a quoted string.
 func cutHeaderValue(s string) (string, string) {
 	quoted := false
@@ -1605,19 +1596,16 @@ func (tx *Transaction) IsResponseBodyProcessable() bool {
 		// we force the response body to be processed because of the ctl:forceResponseBodyVariable
 		return true
 	}
-	// Changed by Ostiole: any listed Content-Type value counts (see AddResponseHeader).
-	if tx.responseContentTypeListed {
-		return true
-	}
 	// Compared as a media type: case-insensitive, whitespace before ';' ignored.
-	return tx.isResponseBodyMimeType(strings.TrimSpace(tx.variables.responseContentType.Get()))
-}
-
-// Changed by Ostiole: shared by IsResponseBodyProcessable and AddResponseHeader.
-func (tx *Transaction) isResponseBodyMimeType(ct string) bool {
+	ct := strings.TrimSpace(tx.variables.responseContentType.Get())
 	mimeTypes := tx.WAF.ResponseBodyMimeTypes
 	if mimeTypes == nil {
 		mimeTypes = defaultResponseBodyMimeTypes
+	}
+	// Changed by Ostiole: an ambiguous or unknown type is inspected, unless
+	// the list was cleared.
+	if tx.responseContentTypeAmbiguous || isUnknownResponseContentType(ct) {
+		return len(mimeTypes) > 0
 	}
 	for _, mimeType := range mimeTypes {
 		if strings.EqualFold(ct, mimeType) {
@@ -1625,6 +1613,16 @@ func (tx *Transaction) isResponseBodyMimeType(ct string) bool {
 		}
 	}
 	return false
+}
+
+// Changed by Ostiole: the types browsers sniff. Empty is a missing or
+// unparseable type or */*; Firefox sniffs its internal name for no type,
+// application/x-unknown-content-type.
+func isUnknownResponseContentType(ct string) bool {
+	return ct == "" ||
+		strings.EqualFold(ct, "unknown/unknown") ||
+		strings.EqualFold(ct, "application/unknown") ||
+		strings.EqualFold(ct, "application/x-unknown-content-type")
 }
 
 // WriteResponseBody writes bytes from a slice of bytes into the response body,

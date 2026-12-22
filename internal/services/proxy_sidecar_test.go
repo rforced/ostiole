@@ -1034,6 +1034,166 @@ func TestProxyInspectsMixedCaseResponseContentTypes(t *testing.T) {
 	}
 }
 
+// A response with no Content-Type (or an unknown/unparseable one) is
+// sniffed by browsers, and differing Content-Type lines are read differently
+// by each browser, so phase 4 inspects them too, while a real unlisted type,
+// also when repeated, passes untouched and harmless bodies with no Content-Type arrive
+// byte for byte even past the 512 KiB response limit.
+func TestProxyInspectsSniffedResponseContentTypes(t *testing.T) {
+	t.Parallel()
+	bin := sidecar(t)
+	const htmlLeak = "<html><body>You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version</body></html>"
+	const smallBody = "<html><body>harmless response body</body></html>"
+	largeBody := "<html><body>" + strings.Repeat("0123456789abcdef", 40000) + "</body></html>"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/leak-none":
+			w.Header()["Content-Type"] = nil
+			_, _ = io.WriteString(w, htmlLeak)
+		case "/leak-unknown":
+			w.Header().Set("Content-Type", "unknown/unknown")
+			_, _ = io.WriteString(w, htmlLeak)
+		case "/quote-split-html":
+			w.Header()["Content-Type"] = []string{`application/octet-stream; a="`, `", text/html`}
+			_, _ = io.WriteString(w, htmlLeak)
+		case "/quote-split-unknown":
+			w.Header()["Content-Type"] = []string{`application/octet-stream; a="`, `", unknown/unknown`}
+			_, _ = io.WriteString(w, htmlLeak)
+		case "/open-quote-html":
+			w.Header()["Content-Type"] = []string{`application/octet-stream; a="`, "text/html"}
+			_, _ = io.WriteString(w, htmlLeak)
+		case "/quote-split-unlisted":
+			w.Header()["Content-Type"] = []string{`application/octet-stream; a="`, `", image/png`}
+			_, _ = io.WriteString(w, htmlLeak)
+		case "/unknown-then-octet":
+			w.Header()["Content-Type"] = []string{"unknown/unknown", "application/octet-stream"}
+			_, _ = io.WriteString(w, htmlLeak)
+		case "/escaped-quote-html":
+			w.Header()["Content-Type"] = []string{`application/octet-stream; a="`, `x\", text/html`}
+			_, _ = io.WriteString(w, htmlLeak)
+		case "/repeated-unlisted":
+			w.Header()["Content-Type"] = []string{"application/octet-stream", "application/octet-stream"}
+			_, _ = io.WriteString(w, htmlLeak)
+		case "/leak-octet":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, htmlLeak)
+		case "/ok-small":
+			w.Header()["Content-Type"] = nil
+			_, _ = io.WriteString(w, smallBody)
+		case "/ok-large":
+			w.Header()["Content-Type"] = nil
+			_, _ = io.WriteString(w, largeBody)
+		case "/no-content":
+			w.Header()["Content-Type"] = nil
+			w.WriteHeader(http.StatusNoContent)
+		case "/not-modified":
+			w.Header()["Content-Type"] = nil
+			w.WriteHeader(http.StatusNotModified)
+		case "/redirect":
+			w.Header()["Content-Type"] = nil
+			w.Header().Set("Location", "/ok-small")
+			w.WriteHeader(http.StatusFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := &model.Config{}
+	cfg.Services.Proxy = model.Proxy{
+		Enabled: true, HTTPPort: freePort(t), HTTPSPort: freePort(t),
+		Pools:    []model.ProxyPool{{ID: "app", Upstreams: []model.ProxyUpstream{{Address: srv.Listener.Addr().String()}}}},
+		Profiles: []model.WAFProfile{{ID: "p1", Mode: "block", Paranoia: 1, InspectResponses: true}},
+		Sites: []model.ProxySite{{ID: "web", Enabled: true, Hosts: []string{"web.example.com"}, Pool: "app",
+			PlainHTTP: true, WAF: "p1"}},
+	}
+	plain, _, _ := runSidecar(t, bin, cfg, "", map[string][]string{model.SelfCertificate: {"127.0.0.1"}})
+
+	for range 5 {
+		for _, path := range []string{"/leak-none", "/leak-unknown", "/quote-split-html", "/quote-split-unknown", "/open-quote-html",
+			"/quote-split-unlisted", "/unknown-then-octet", "/escaped-quote-html"} {
+			if got, _ := fetch(t, plain, "", "http://web.example.com"+path); got != http.StatusForbidden {
+				t.Errorf("%s: status %d, want 403", path, got)
+			}
+		}
+		for _, tc := range []struct {
+			path   string
+			status int
+			body   string
+		}{
+			{"/leak-octet", http.StatusOK, htmlLeak},
+			{"/repeated-unlisted", http.StatusOK, htmlLeak},
+			{"/ok-small", http.StatusOK, smallBody},
+		} {
+			gotStatus, gotBody := fetch(t, plain, "", "http://web.example.com"+tc.path)
+			if gotStatus != tc.status {
+				t.Errorf("%s: status %d, want %d", tc.path, gotStatus, tc.status)
+			}
+			if gotBody != tc.body {
+				t.Errorf("%s: body len %d != want len %d", tc.path, len(gotBody), len(tc.body))
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		path   string
+		status int
+		body   string
+	}{
+		{"/ok-large", http.StatusOK, largeBody},
+		{"/no-content", http.StatusNoContent, ""},
+		{"/not-modified", http.StatusNotModified, ""},
+	} {
+		gotStatus, gotBody := fetch(t, plain, "", "http://web.example.com"+tc.path)
+		if gotStatus != tc.status {
+			t.Errorf("%s: status %d, want %d", tc.path, gotStatus, tc.status)
+		}
+		if gotBody != tc.body {
+			t.Errorf("%s: body len %d != want len %d", tc.path, len(gotBody), len(tc.body))
+		}
+	}
+
+	tr := &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, plain)
+	}}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Transport:     tr,
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+
+	resp, err := client.Get("http://web.example.com/redirect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	redirBody, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusFound || len(redirBody) != 0 || resp.Header.Get("Location") != "/ok-small" {
+		t.Errorf("/redirect: status %d body %q Location %q, want 302 empty /ok-small", resp.StatusCode, redirBody, resp.Header.Get("Location"))
+	}
+
+	headReq, err := http.NewRequestWithContext(t.Context(), http.MethodHead, "http://web.example.com/ok-small", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headResp, err := client.Do(headReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headBody, err := io.ReadAll(headResp.Body)
+	_ = headResp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if headResp.StatusCode != http.StatusOK || len(headBody) != 0 || headResp.Header.Get("Content-Type") != "" {
+		t.Errorf("HEAD /ok-small: status %d body %q Content-Type %q, want 200 empty none", headResp.StatusCode, headBody, headResp.Header.Get("Content-Type"))
+	}
+}
+
 // Unknown and binary Content-Types forced by CRS 901340 use the RAW body
 // processor rather than URLENCODED (upstream issues #1628 and #1856): the
 // bytes populate REQUEST_BODY for inspection, without being split into

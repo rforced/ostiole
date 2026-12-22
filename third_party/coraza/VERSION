@@ -37,9 +37,14 @@
 #   alone whether the response body was inspected. Upstream now matches
 #   SecResponseBodyMimeType case-insensitively itself; the PR trims the
 #   type and keeps the first header. Ostiole's change on top of the PR:
-#   inspect if any Content-Type matches; RESPONSE_CONTENT_TYPE the last
-#   parseable, the one browsers render (Fetch, "extract a MIME type"). A
-#   value sent before or after that one cannot hide the body.
+#   browsers disagree on repeated and comma-joined values, quotes and
+#   backslashes, so a second line that differs from the first, or a comma
+#   or a backslash anywhere, always has the body inspected. One plain type
+#   is inspected when listed, or when browsers sniff it: missing,
+#   unparseable, */*, unknown/unknown, application/unknown and Firefox's
+#   application/x-unknown-content-type. A cleared list inspects nothing.
+#   RESPONSE_CONTENT_TYPE is the last value that parses, each line read on
+#   its own.
 #   Upstream: PR #1765 (2026-10-15), open at v3.9.0.
 # - internal/collections, internal/bodyprocessors, internal/cookies,
 #   internal/corazawaf and http: JSON body arguments, cookies, multipart
