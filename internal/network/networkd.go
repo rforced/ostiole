@@ -188,9 +188,10 @@ func (n *Networkd) Render(cfg *model.Config) (Files, error) {
 	// A VLAN parent that is not itself configured still needs a unit so
 	// networkd brings the trunk up and attaches the VLANs.
 	for parent, vlans := range vlansByParent {
-		if _, ok := cfg.Interface(parent); !ok {
-			files[n.networkFile(parent)] = renderTrunk(parent, vlans)
+		if _, ok := cfg.Interface(parent); ok || masters[parent] != "" || dialled[parent] != "" {
+			continue
 		}
+		files[n.networkFile(parent)] = renderTrunk(parent, vlans)
 	}
 	// Same for a bridge or bond member that is not configured in its own
 	// right, which is the usual case: it is a port, not an interface.
@@ -198,7 +199,7 @@ func (n *Networkd) Render(cfg *model.Config) (Files, error) {
 		if _, ok := cfg.Interface(member); ok {
 			continue
 		}
-		files[n.networkFile(member)] = renderPort(member, "Port on "+master, enslavement(cfg, master))
+		files[n.networkFile(member)] = renderPort(member, "Port on "+master, enslavement(cfg, master), vlansByParent[member])
 	}
 	// The link under a dialled session needs a unit only so networkd
 	// brings it up; pppd does the rest over it.
@@ -206,13 +207,13 @@ func (n *Networkd) Render(cfg *model.Config) (Files, error) {
 		if _, ok := cfg.Interface(parent); ok {
 			continue
 		}
-		files[n.networkFile(parent)] = renderPort(parent, "Carries the PPPoE session "+session, "")
+		files[n.networkFile(parent)] = renderPort(parent, "Carries the PPPoE session "+session, "", vlansByParent[parent])
 	}
 	// A radio's own interface carries nothing. It stays up because a card
 	// that forgets its country when the firmware restarts only learns it
 	// again by scanning on a live interface (ADR-0015).
 	for _, r := range cfg.ActiveRadios() {
-		files[n.networkFile(r.Name)] = renderPort(r.Name, "Radio; its networks are interfaces of their own", "")
+		files[n.networkFile(r.Name)] = renderPort(r.Name, "Radio; its networks are interfaces of their own", "", nil)
 	}
 	files[n.catchAllFile()] = renderCatchAll()
 	return files, nil
@@ -290,8 +291,9 @@ func renderBondNetdev(in model.Interface) string {
 
 // renderPort is the unit for a link that carries someone else's traffic:
 // a bridge or bond port, or the Ethernet under a dialled session. It gets
-// no addressing of its own, only whatever attaches it to its owner.
-func renderPort(name, description, attach string) string {
+// no addressing of its own, only whatever attaches it to its owner and any
+// VLANs on it.
+func renderPort(name, description, attach string, vlans []string) string {
 	var b strings.Builder
 	b.WriteString(fileHeader)
 	fmt.Fprintf(&b, "[Match]\nName=%s\n\n[Network]\nDescription=%s (managed by ostiole)\n",
@@ -300,7 +302,19 @@ func renderPort(name, description, attach string) string {
 	if attach != "" {
 		b.WriteString(attach + "\n")
 	}
+	writeVLANs(&b, vlans)
 	return b.String()
+}
+
+func writeVLANs(b *strings.Builder, vlans []string) {
+	if len(vlans) == 0 {
+		return
+	}
+	sorted := slices.Clone(vlans)
+	slices.Sort(sorted)
+	for _, v := range sorted {
+		fmt.Fprintf(b, "VLAN=%s\n", v)
+	}
 }
 
 func yesNo(b bool) string {
@@ -368,10 +382,7 @@ func renderTrunk(name string, vlans []string) string {
 	var b strings.Builder
 	b.WriteString(fileHeader)
 	fmt.Fprintf(&b, "[Match]\nName=%s\n\n[Network]\nDescription=VLAN trunk (managed by ostiole)\nLinkLocalAddressing=no\n", name)
-	sort.Strings(vlans)
-	for _, v := range vlans {
-		fmt.Fprintf(&b, "VLAN=%s\n", v)
-	}
+	writeVLANs(&b, vlans)
 	return b.String()
 }
 
@@ -467,6 +478,7 @@ func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRout
 		if attach != "" {
 			b.WriteString(attach + "\n")
 		}
+		writeVLANs(&b, vlans)
 		return b.String()
 	}
 	if in.Kind() == model.KindBridge || in.Kind() == model.KindBond {
@@ -552,10 +564,7 @@ func renderNetwork(in model.Interface, vlans []string, routes []model.StaticRout
 	}
 	// Every plain key belongs to [Network], so the VLANs have to be written
 	// before the first sub-section opens.
-	sort.Strings(vlans)
-	for _, v := range vlans {
-		fmt.Fprintf(&b, "VLAN=%s\n", v)
-	}
+	writeVLANs(&b, vlans)
 	b.WriteString(delegationSections(in, gateways))
 	if own4OnLink {
 		fmt.Fprintf(&b, "\n[Route]\nGateway=%s\nGatewayOnLink=yes\n", own4)

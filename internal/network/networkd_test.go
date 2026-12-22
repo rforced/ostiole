@@ -584,6 +584,145 @@ func TestRenderEnslavesMembers(t *testing.T) {
 	}
 }
 
+func TestRenderPortVLANs(t *testing.T) {
+	t.Parallel()
+	none4 := model.IPv4{Mode: model.AddrNone}
+	none6 := model.IPv6{Mode: model.AddrNone}
+	vlan := func(name, parent string, id uint16, addr string) model.Interface {
+		return model.Interface{
+			Name: name, Zone: "lan", Enabled: true,
+			IPv4: model.IPv4{Mode: model.AddrStatic, Address: addr},
+			IPv6: none6,
+			VLAN: &model.VLAN{Parent: parent, ID: id},
+		}
+	}
+	br := model.Interface{
+		Name: "br0", Zone: "lan", Enabled: true,
+		IPv4:   model.IPv4{Mode: model.AddrStatic, Address: "192.0.2.1/24"},
+		IPv6:   none6,
+		Bridge: &model.Bridge{Members: []string{"eth2"}},
+	}
+	bond := model.Interface{
+		Name: "bond0", Zone: "lan", Enabled: true,
+		IPv4: model.IPv4{Mode: model.AddrStatic, Address: "192.0.2.1/24"},
+		IPv6: none6,
+		Bond: &model.Bond{Members: []string{"eth2"}, Mode: model.BondActiveBackup},
+	}
+	pppoe := model.Interface{
+		Name: "ppp0", Zone: "wan", Enabled: true,
+		IPv4:  model.IPv4{Mode: model.AddrPPP},
+		IPv6:  none6,
+		PPPoE: &model.PPPoE{Parent: "eth2", Username: "user@example.com", Password: "secret"},
+	}
+
+	cases := []struct {
+		name  string
+		extra []model.Interface
+		want  string
+	}{
+		{
+			name: "bridge port configured",
+			extra: []model.Interface{
+				br,
+				{Name: "eth2", Description: "Switch port", Enabled: true, IPv4: none4, IPv6: none6},
+				vlan("eth2.10", "eth2", 10, "198.51.100.1/25"),
+			},
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Network]\nDescription=Switch port\nLinkLocalAddressing=no\nBridge=br0\nVLAN=eth2.10\n",
+		},
+		{
+			name: "bridge port unconfigured",
+			extra: []model.Interface{
+				br,
+				vlan("eth2.10", "eth2", 10, "198.51.100.1/25"),
+			},
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Network]\nDescription=Port on br0 (managed by ostiole)\nLinkLocalAddressing=no\nBridge=br0\nVLAN=eth2.10\n",
+		},
+		{
+			name: "bond port",
+			extra: []model.Interface{
+				bond,
+				vlan("eth2.10", "eth2", 10, "198.51.100.1/25"),
+			},
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Network]\nDescription=Port on bond0 (managed by ostiole)\nLinkLocalAddressing=no\nBond=bond0\nVLAN=eth2.10\n",
+		},
+		{
+			name: "PPPoE parent configured",
+			extra: []model.Interface{
+				pppoe,
+				{Name: "eth2", Description: "DSL wire", Enabled: true, IPv4: none4, IPv6: none6},
+				vlan("eth2.10", "eth2", 10, "198.51.100.1/25"),
+			},
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Network]\nDescription=DSL wire\nLinkLocalAddressing=no\nVLAN=eth2.10\n",
+		},
+		{
+			name: "PPPoE parent unconfigured",
+			extra: []model.Interface{
+				pppoe,
+				vlan("eth2.10", "eth2", 10, "198.51.100.1/25"),
+			},
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Network]\nDescription=Carries the PPPoE session ppp0 (managed by ostiole)\nLinkLocalAddressing=no\nVLAN=eth2.10\n",
+		},
+		{
+			name: "two VLANs on one port sorted",
+			extra: []model.Interface{
+				bond,
+				{Name: "eth2", Description: "Bond trunk", Enabled: true, IPv4: none4, IPv6: none6},
+				vlan("eth2.20", "eth2", 20, "198.51.100.129/25"),
+				vlan("eth2.10", "eth2", 10, "198.51.100.1/25"),
+			},
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Network]\nDescription=Bond trunk\nLinkLocalAddressing=no\nBond=bond0\nVLAN=eth2.10\nVLAN=eth2.20\n",
+		},
+		{
+			name: "disabled port",
+			extra: []model.Interface{
+				br,
+				{Name: "eth2", Description: "Parked port", Enabled: false, IPv4: none4, IPv6: none6},
+				vlan("eth2.10", "eth2", 10, "198.51.100.1/25"),
+			},
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Link]\nActivationPolicy=down\n\n" +
+				"[Network]\nDescription=Parked port\nLinkLocalAddressing=no\n",
+		},
+		{
+			name: "port with no VLAN unchanged",
+			extra: []model.Interface{
+				br,
+			},
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Network]\nDescription=Port on br0 (managed by ostiole)\nLinkLocalAddressing=no\nBridge=br0\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := loadConfig(t, "testdata/minimal.json")
+			cfg.Interfaces = append(cfg.Interfaces, tc.extra...)
+			files, err := (&Networkd{}).Render(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := files["00-ostiole-eth2.network"]; got != tc.want {
+				t.Errorf("00-ostiole-eth2.network mismatch\n--- got ---\n%s--- want ---\n%s", got, tc.want)
+			}
+		})
+	}
+}
+
 // Every plain key in a .network file belongs to the section above it, so
 // a VLAN written after [DHCPv6] opens would be read as a DHCP setting and
 // rejected. This caught exactly that.

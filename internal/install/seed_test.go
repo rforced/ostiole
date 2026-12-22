@@ -647,7 +647,7 @@ func TestSeedRefusesAShapeItCannotKeep(t *testing.T) {
 		{"a VLAN on a bridge port", []network.Link{
 			eth("eth0", "br9"), {Name: "br9", Kind: "bridge"},
 			{Name: "bond0", Kind: "vlan", Parent: "eth0", VLANID: 7, Addresses: addr}},
-			"a port of br9, which networkd cannot give a VLAN"},
+			"a port of br9, which Ostiole does not take over"},
 		{"an ovpn device in a bridge", []network.Link{
 			eth("eth0", "bond0"), {Name: "ovpn0", Kind: "ovpn", Master: "bond0"}, {Name: "bond0", Kind: "bridge", Addresses: addr}},
 			"is a link of kind ovpn"},

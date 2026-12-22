@@ -196,7 +196,7 @@ func seedShape(l network.Link, in *model.Interface, byName map[string]network.Li
 		case l.VLANProtocol == "802.1ad":
 			return fmt.Errorf("%s is an 802.1ad VLAN, which Ostiole cannot seed: it makes 802.1Q VLANs only", l.Name)
 		case parent.Master != "":
-			return fmt.Errorf("%s is a VLAN on %s, a port of %s, which networkd cannot give a VLAN", l.Name, l.Parent, parent.Master)
+			return fmt.Errorf("%s is a VLAN on %s, a port of %s, which Ostiole does not take over", l.Name, l.Parent, parent.Master)
 		}
 		in.VLAN = &model.VLAN{Parent: l.Parent, ID: uint16(l.VLANID)}
 	case "bridge":
