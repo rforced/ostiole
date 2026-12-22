@@ -1644,6 +1644,10 @@ const (
 // foreign systemd-networkd units quarantined during network takeover.
 const NetworkdBackupDir = "networkd-backup"
 
+// NetworkdRemovedDir is the directory inside the config directory holding
+// foreign systemd-networkd units removed by the operator.
+const NetworkdRemovedDir = "networkd-removed"
+
 // TakeoverRecord remembers what the network takeover replaced so it can
 // be undone. It lives in the config directory.
 type TakeoverRecord struct {
@@ -1780,6 +1784,26 @@ func HasBackedUpForeignUnits(backupDir string, names []string) bool {
 	return false
 }
 
+// RemoveForeignNetworkd moves a foreign systemd-networkd unit named name from
+// networkdDir into removedDir, replacing any older copy of that name.
+func RemoveForeignNetworkd(networkdDir, removedDir, name string) error {
+	if !validUnitBasename(name) {
+		return fmt.Errorf("invalid networkd unit name %q", name)
+	}
+	src := filepath.Join(networkdDir, name)
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("refusing to move directory %s", src)
+	}
+	if err := os.MkdirAll(removedDir, 0o700); err != nil {
+		return fmt.Errorf("create removed networkd directory: %w", err)
+	}
+	return moveUnitFile(src, filepath.Join(removedDir, name))
+}
+
 // NetworkRevertForeign undoes a handover on a host that already used
 // systemd-networkd natively: removes Ostiole's networkd units, puts back the
 // quarantined foreign units, removes the cloud-init drop-in, ensures
@@ -1807,7 +1831,7 @@ func NetworkRevertForeign(ctx context.Context, sc Systemctl, nd *network.Network
 }
 
 func validUnitBasename(name string) bool {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+	if name == "" || strings.HasPrefix(name, ".") || strings.ContainsAny(name, "/\\") || network.IsOwnedUnit(name) {
 		return false
 	}
 	return strings.HasSuffix(name, ".network") || strings.HasSuffix(name, ".netdev")

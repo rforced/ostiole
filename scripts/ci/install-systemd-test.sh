@@ -503,9 +503,11 @@ step "setup is refused without the code, and takes it once"
 # CSRF check's and not the code's.
 setup_url=https://127.0.0.1:9443/api/v1/setup
 setup_post() {
-	curl -sk -o /tmp/setup-reply.json -w '%{http_code}' \
+	setup_code=$1
+	shift
+	curl -sk -o /tmp/setup-reply.json -w '%{http_code}' "$@" \
 		-H 'Content-Type: application/json' -H 'X-Requested-With: ostiole' \
-		-d "{\"username\":\"admin\",\"password\":\"a long passphrase for the test router\",\"code\":\"$1\"}" \
+		-d "{\"username\":\"admin\",\"password\":\"a long passphrase for the test router\",\"code\":\"$setup_code\"}" \
 		"$setup_url"
 }
 needed() { curl -fsSk "$setup_url" | grep -Eq "\"needed\": ?$1"; }
@@ -516,7 +518,7 @@ for attempt in "" AAAA-AAAA-AAAA; do
 	! grep -qi 'x-requested-with' /tmp/setup-reply.json || fail "the 403 for '$attempt' is the CSRF check's, not the code's"
 done
 needed true || fail "a refused setup made an account"
-status=$(setup_post "$code")
+status=$(setup_post "$code" -c /tmp/ostiole-cookies.txt)
 [ "$status" = 201 ] || { cat /tmp/setup-reply.json; fail "setup with the code answered $status, want 201"; }
 needed false || fail "an account was made and setup is still needed"
 [ ! -e /etc/ostiole/setup-code.json ] || fail "the setup code is still on file after it was used"
@@ -1327,5 +1329,136 @@ assert_proxy "plain repair"
 
 step "what the router says about itself"
 ostiole host || true
+
+step "removing foreign networkd files inside the daemon sandbox and from the CLI"
+# Without udev every link stays pending on minimal Debian images. Trigger only
+# net devices: an unfiltered trigger reaches the host runner's devices.
+if ! command -v udevadm >/dev/null 2>&1 || ! systemctl cat systemd-udevd.service >/dev/null 2>&1; then
+	case "$(manager)" in
+	apt-get) pkg_install udev ;;
+	dnf) pkg_install systemd-udev ;;
+	esac
+	systemctl daemon-reload
+fi
+systemctl start systemd-udevd.service
+udevadm trigger --subsystem-match=net
+udevadm settle --timeout=10 || true
+systemctl restart systemd-networkd.service
+links_settled() {
+	[ -d /run/systemd/netif/links ] || return 1
+	found=0
+	for ifidx in /sys/class/net/*/ifindex; do
+		[ -f "$ifidx" ] || continue
+		found=1
+		idx=$(cat "$ifidx")
+		f="/run/systemd/netif/links/$idx"
+		[ -f "$f" ] || return 1
+		grep -q '^ADMIN_STATE=.' "$f" || return 1
+		if grep -q '^ADMIN_STATE=pending$' "$f"; then
+			return 1
+		fi
+		if grep -q '^ADMIN_STATE=initialized$' "$f" && ! grep -q '^NETWORK_FILE=.' "$f"; then
+			return 1
+		fi
+	done
+	[ "$found" = 1 ]
+}
+wait_links_settled() {
+	for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+		if links_settled; then
+			return 0
+		fi
+		sleep 1
+	done
+	return 1
+}
+wait_links_settled || {
+	networkctl --no-pager list || true
+	fail "links stayed pending after starting udev and restarting systemd-networkd"
+}
+
+# The repair above restarted the daemon.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+	curl -fsSk https://127.0.0.1:9443/api/v1/health >/dev/null 2>&1 && break
+	sleep 1
+done
+
+# Plant a shadowed .network with 0640 root:systemd-network and remove it via
+# the signed-in daemon route, verifying that the copy out of the sandbox keeps its owner and mode.
+printf '[Match]\nName=nonexistent0\n' >/etc/systemd/network/05-test.network
+chown root:systemd-network /etc/systemd/network/05-test.network
+chmod 0640 /etc/systemd/network/05-test.network
+status=$(curl -sk -b /tmp/ostiole-cookies.txt -o /tmp/remove-unit.json -w '%{http_code}' \
+	-H 'Content-Type: application/json' -H 'X-Requested-With: ostiole' \
+	-d '{"name":"05-test.network"}' \
+	https://127.0.0.1:9443/api/v1/host/networkd/remove)
+[ "$status" = 200 ] || {
+	cat /tmp/remove-unit.json
+	journalctl -u ostiole.service --no-pager -n 20 || true
+	fail "POST /api/v1/host/networkd/remove answered $status, want 200"
+}
+[ ! -e /etc/systemd/network/05-test.network ] || fail "05-test.network is still in /etc/systemd/network"
+[ -f /etc/ostiole/networkd-removed/05-test.network ] || fail "05-test.network was not moved to /etc/ostiole/networkd-removed"
+got_stat=$(stat -c '%a %U:%G' /etc/ostiole/networkd-removed/05-test.network)
+[ "$got_stat" = "640 root:systemd-network" ] ||
+	fail "moved 05-test.network has $got_stat, want 640 root:systemd-network"
+
+# Plant a dummy .netdev, let networkd create cidummy0, remove the .netdev via
+# the CLI and verify the live device remains listed by networkctl.
+printf '[NetDev]\nName=cidummy0\nKind=dummy\n' >/etc/systemd/network/10-ci-dummy0.netdev
+networkctl reload
+udevadm trigger --subsystem-match=net
+udevadm settle --timeout=10 || true
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+	if [ -f /sys/class/net/cidummy0/ifindex ] && links_settled; then
+		break
+	fi
+	sleep 1
+done
+if [ ! -f /sys/class/net/cidummy0/ifindex ] || ! links_settled; then
+	networkctl --no-pager list || true
+	fail "cidummy0 did not settle after creating 10-ci-dummy0.netdev"
+fi
+ostiole host remove-unit --yes 10-ci-dummy0.netdev >/tmp/remove-netdev.log 2>&1 ||
+	{ cat /tmp/remove-netdev.log; fail "ostiole host remove-unit failed on 10-ci-dummy0.netdev"; }
+[ ! -e /etc/systemd/network/10-ci-dummy0.netdev ] || fail "10-ci-dummy0.netdev is still in /etc/systemd/network"
+[ -f /etc/ostiole/networkd-removed/10-ci-dummy0.netdev ] || fail "10-ci-dummy0.netdev was not moved to /etc/ostiole/networkd-removed"
+grep -qF 'cidummy0 stays until the next restart.' /tmp/remove-netdev.log ||
+	{ cat /tmp/remove-netdev.log; fail "remove-unit did not report that cidummy0 stays until restart"; }
+networkctl --no-pager list | grep -qw cidummy0 ||
+	{ networkctl --no-pager list || true; fail "networkctl no longer lists cidummy0 after removing its .netdev"; }
+
+# Plant a second dummy managed by an early .network: its link state carries
+# NETWORK_FILE= and removing that .network must be refused.
+printf '[NetDev]\nName=cidummy1\nKind=dummy\n' >/etc/systemd/network/10-ci-dummy1.netdev
+printf '[Match]\nName=cidummy1\n\n[Network]\nAddress=198.51.100.10/32\n' >/etc/systemd/network/00-ci-dummy1.network
+networkctl reload
+udevadm trigger --subsystem-match=net
+udevadm settle --timeout=10 || true
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+	if [ -f /sys/class/net/cidummy1/ifindex ] && links_settled; then
+		idx=$(cat /sys/class/net/cidummy1/ifindex)
+		if grep -q '^NETWORK_FILE=/etc/systemd/network/00-ci-dummy1\.network$' "/run/systemd/netif/links/$idx"; then
+			break
+		fi
+	fi
+	sleep 1
+done
+if [ ! -f /sys/class/net/cidummy1/ifindex ] || ! links_settled; then
+	networkctl --no-pager list || true
+	fail "cidummy1 did not settle after creating 10-ci-dummy1.netdev"
+fi
+idx=$(cat /sys/class/net/cidummy1/ifindex)
+grep -q '^NETWORK_FILE=/etc/systemd/network/00-ci-dummy1\.network$' "/run/systemd/netif/links/$idx" || {
+	cat "/run/systemd/netif/links/$idx" || true
+	fail "cidummy1 link state does not carry NETWORK_FILE=/etc/systemd/network/00-ci-dummy1.network"
+}
+if ostiole host remove-unit --yes 00-ci-dummy1.network >/tmp/remove-inuse.log 2>&1; then
+	cat /tmp/remove-inuse.log
+	fail "ostiole host remove-unit removed 00-ci-dummy1.network while cidummy1 followed it"
+fi
+[ -f /etc/systemd/network/00-ci-dummy1.network ] || fail "refused removal removed 00-ci-dummy1.network anyway"
+grep -qF 'cidummy1 follows 00-ci-dummy1.network' /tmp/remove-inuse.log ||
+	{ cat /tmp/remove-inuse.log; fail "refusal did not explain that cidummy1 follows 00-ci-dummy1.network"; }
 
 printf '\nthe install did what it said it would\n'

@@ -3,10 +3,10 @@
 // present, who owns its addresses, and what an older firewall left in the
 // kernel.
 //
-// It reports, and it does two things: clear those leftovers, and settle a
-// network handover. Packages and units belong to the install script and
-// to `ostiole repair`, which run outside the daemon's sandbox, where
-// writing a unit file is possible at all.
+// It reports, clears those leftovers, settles a network handover, and moves
+// foreign systemd-networkd files away. Packages and units belong to the
+// install script and to `ostiole repair`, which run outside the daemon's
+// sandbox, where writing a unit file is possible at all.
 package host
 
 import (
@@ -64,7 +64,10 @@ type Deps struct {
 	// kernel's release and Bluetooth's state are read from; empty means /,
 	// and a test points it at a directory of its own for the same reason.
 	FSRoot string
-	Log    *slog.Logger
+	// DeviceState reports whether a kernel device exists and is in use;
+	// nil uses network.DeviceState.
+	DeviceState func(name string) (exists, inUse bool, err error)
+	Log         *slog.Logger
 }
 
 // legacy is the iptables side of these dependencies.

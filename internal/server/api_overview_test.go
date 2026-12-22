@@ -1749,7 +1749,8 @@ func TestForeignNetworkUnitWarningSeverityAndNotifications(t *testing.T) {
 		{Name: "05-eth0.network", Path: "/etc/systemd/network/05-eth0.network", Kind: "network", Scope: "etc", Severity: "shadowed"},
 	}
 	w, ok := foreignNetworkUnitWarning(shadowed)
-	if !ok || w.Kind != "foreign-network-units" || w.Level != "info" || !strings.Contains(w.Detail, "05-eth0.network") {
+	if !ok || w.Kind != "foreign-network-units" || w.Level != "info" || !strings.Contains(w.Detail, "05-eth0.network") ||
+		!strings.HasSuffix(w.Detail, "Remove them under System › Operating System. A cloud network helper can write them back at boot.") {
 		t.Fatalf("shadowed warning = (%+v, %v), want info foreign-network-units", w, ok)
 	}
 	if conds := warningConditions([]Warning{w}); len(conds) != 0 {
@@ -1761,7 +1762,8 @@ func TestForeignNetworkUnitWarningSeverityAndNotifications(t *testing.T) {
 		shadowed[0],
 	}
 	w, ok = foreignNetworkUnitWarning(active)
-	if !ok || w.Kind != "foreign-network-units" || w.Level != "warn" || !strings.Contains(w.Detail, "eth1") {
+	if !ok || w.Kind != "foreign-network-units" || w.Level != "warn" || !strings.Contains(w.Detail, "eth1") ||
+		!strings.HasSuffix(w.Detail, "See System › Operating System, which can remove the ones in /etc that no link uses, or turn off the network helper that writes them.") {
 		t.Fatalf("active warning = (%+v, %v), want warn foreign-network-units mentioning eth1", w, ok)
 	}
 	if conds := warningConditions([]Warning{w}); len(conds) != 1 || conds[0].Kind != "foreign-network-units" {

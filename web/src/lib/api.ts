@@ -130,6 +130,7 @@ import type {
   RemoteDeleteAllRequest,
   RemoteDeleteRequest,
   RemoteRestoreRequest,
+  RemoveUnitRequest,
   Removed,
   RenamePasskeyRequest,
   RenameUserRequest,
@@ -1024,6 +1025,8 @@ export const api = {
      */
     flushLegacy: (tables: string[] = []) =>
       post<HostResult>('/host/legacy/flush', { tables } satisfies FlushLegacyRequest),
+    removeUnit: (name: string) =>
+      post<HostResult>('/host/networkd/remove', { name } satisfies RemoveUnitRequest),
   },
   systemUpdates: {
     /** What the distro package manager has waiting, and the mode in force. */

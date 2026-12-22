@@ -356,6 +356,7 @@ func TestAIEventsNeverCarryAKey(t *testing.T) {
 		{Event{Action: AIExplain, Target: "r-1", Detail: "rule"}, "Asked the AI assistant to explain part of the configuration"},
 		{Event{Action: AIExplainLog}, "Asked the AI assistant to explain a firewall log entry"},
 		{Event{Action: AIExplainLog, Target: "42", Detail: "log"}, "Asked the AI assistant to explain a firewall log entry"},
+		{Event{Action: NetworkdRemove, Target: "05-eth0.network"}, "Removed the networkd file 05-eth0.network"},
 	} {
 		if got := c.ev.Sentence(); got != c.want {
 			t.Errorf("%s: %q, want %q", c.ev.Action, got, c.want)

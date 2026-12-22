@@ -14,6 +14,7 @@ import (
 	"ostiole/internal/host"
 	"ostiole/internal/install"
 	"ostiole/internal/iptables"
+	"ostiole/internal/network"
 	"ostiole/internal/nft"
 )
 
@@ -56,7 +57,7 @@ put them back.`,
 			return nil
 		},
 	}
-	cmd.AddCommand(newHostFlushCmd(g))
+	cmd.AddCommand(newHostFlushCmd(g), newHostRemoveUnitCmd(g))
 	return cmd
 }
 
@@ -114,10 +115,18 @@ func printHost(cmd *cobra.Command, rep host.Report) {
 	}
 	if len(rep.Network.ForeignUnits) > 0 {
 		items := make([]string, 0, len(rep.Network.ForeignUnits))
+		hasEtc := false
 		for _, u := range rep.Network.ForeignUnits {
 			items = append(items, formatForeignUnit(u))
+			if u.Path == install.NetworkdUnitDir+"/"+u.Name {
+				hasEtc = true
+			}
 		}
-		fmt.Fprintf(out, "            foreign units: %s\n", strings.Join(items, ", "))
+		hint := ""
+		if rep.Network.Owned && hasEtc {
+			hint = "; remove one with ostiole host remove-unit <file>"
+		}
+		fmt.Fprintf(out, "            foreign units: %s%s\n", strings.Join(items, ", "), hint)
 	}
 	if len(rep.Legacy.Tables) > 0 {
 		fmt.Fprintln(out, "\nLEFTOVER RULESET       RULES  CHAINS")
@@ -226,4 +235,102 @@ it would break whatever is using it.`,
 	}
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "do not ask for confirmation")
 	return cmd
+}
+
+func newHostRemoveUnitCmd(g *globals) *cobra.Command {
+	var yes bool
+	cmd := &cobra.Command{
+		Use:   "remove-unit <file>...",
+		Short: "Move foreign systemd-networkd files out of /etc/systemd/network",
+		Long: `Moves one or more non-Ostiole .network or .netdev files out of
+/etc/systemd/network into the configuration directory (networkd-removed).
+Files outside /etc/systemd/network, Ostiole's own files, and files in use
+by a link or device are refused. systemd-networkd is not reloaded.`,
+		Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requireRoot(); err != nil {
+				return err
+			}
+			eng, err := g.engine()
+			if err != nil {
+				return err
+			}
+			return runHostRemoveUnit(cmd, g, g.hostDeps(), eng, args, yes, confirmPrompt)
+		},
+	}
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "do not ask for confirmation")
+	return cmd
+}
+
+func parseRemoveUnitArg(arg string) (string, error) {
+	if arg == "" {
+		return "", fmt.Errorf("only files in %s can be removed: %q", install.NetworkdUnitDir, arg)
+	}
+	prefix := install.NetworkdUnitDir + "/"
+	if rest, ok := strings.CutPrefix(arg, prefix); ok {
+		if rest == "" || rest == "." || rest == ".." || strings.ContainsAny(rest, "/\\") {
+			return "", fmt.Errorf("only files in %s can be removed: %s", install.NetworkdUnitDir, arg)
+		}
+		return rest, nil
+	}
+	if arg == "." || arg == ".." || strings.ContainsAny(arg, "/\\") {
+		return "", fmt.Errorf("only files in %s can be removed: %s", install.NetworkdUnitDir, arg)
+	}
+	return arg, nil
+}
+
+func runHostRemoveUnit(cmd *cobra.Command, g *globals, d host.Deps, eng host.Idler, args []string, yes bool, confirm func(*cobra.Command, string) error) error {
+	names := make([]string, 0, len(args))
+	for _, arg := range args {
+		name, err := parseRemoveUnitArg(arg)
+		if err != nil {
+			return err
+		}
+		names = append(names, name)
+	}
+
+	out := cmd.OutOrStdout()
+	errOut := cmd.ErrOrStderr()
+	rep := host.Status(cmd.Context(), d)
+	byName := make(map[string]network.ForeignUnit, len(rep.Network.ForeignUnits))
+	for _, u := range rep.Network.ForeignUnits {
+		if _, ok := byName[u.Name]; !ok || u.Path == install.NetworkdUnitDir+"/"+u.Name {
+			byName[u.Name] = u
+		}
+	}
+	for _, name := range names {
+		if u, ok := byName[name]; ok {
+			fmt.Fprintln(out, formatForeignUnit(u))
+		} else {
+			fmt.Fprintf(out, "%s (not listed)\n", name)
+		}
+	}
+	if !yes {
+		if err := confirm(cmd, "proceed?"); err != nil {
+			return err
+		}
+	}
+
+	var failed int
+	var lastErr error
+	for _, name := range names {
+		said, err := host.RemoveForeignUnit(cmd.Context(), d, eng, name)
+		if err != nil {
+			if len(names) > 1 {
+				fmt.Fprintf(errOut, "%s: %v\n", name, err)
+			}
+			failed++
+			lastErr = err
+			continue
+		}
+		fmt.Fprintln(out, said)
+		g.audit().Add(audit.Event{Action: audit.NetworkdRemove, By: audit.ShellActor(), Target: name})
+	}
+	if failed > 0 {
+		if len(names) == 1 {
+			return lastErr
+		}
+		return fmt.Errorf("%d of %d unit(s) could not be removed", failed, len(names))
+	}
+	return nil
 }

@@ -56,6 +56,7 @@ var accountAPITypes = []reflect.Type{
 	reflect.TypeFor[host.Report](),
 	reflect.TypeFor[hostResult](),
 	reflect.TypeFor[flushLegacyRequest](),
+	reflect.TypeFor[removeUnitRequest](),
 	reflect.TypeFor[fwLogPage](),
 	reflect.TypeFor[fwlog.Entry](),
 	reflect.TypeFor[logfile.Status](),

@@ -2,12 +2,21 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
 
+	"ostiole/internal/audit"
+	"ostiole/internal/engine"
 	"ostiole/internal/host"
+	"ostiole/internal/install"
+	"ostiole/internal/network"
 )
 
 // While the revert timer is armed networkd has the addresses and the old
@@ -131,5 +140,197 @@ func TestAddressOwnerWordsLikeThePage(t *testing.T) {
 		if got := addressOwner(c.net); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
+	}
+}
+
+func TestPrintHostForeignUnitsMentionsRemoveUnit(t *testing.T) {
+	t.Parallel()
+	render := func(net host.NetworkState) string {
+		var out bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetOut(&out)
+		printHost(cmd, host.Report{Network: net})
+		return out.String()
+	}
+
+	etcUnit := network.ForeignUnit{Name: "05-eth0.network", Path: "/etc/systemd/network/05-eth0.network", Kind: "network", Scope: "etc", Severity: "shadowed"}
+	runUnit := network.ForeignUnit{Name: "10-br0.netdev", Path: "/run/systemd/network/10-br0.netdev", Kind: "netdev", Scope: "run", Severity: "active"}
+	otherEtcUnit := network.ForeignUnit{Name: "05-other.network", Path: "/etc/other/05-other.network", Kind: "network", Scope: "etc", Severity: "active"}
+
+	got := render(host.NetworkState{Networkd: "active", Backend: "networkd", Owned: true, ForeignUnits: []network.ForeignUnit{etcUnit}})
+	if !strings.Contains(got, "foreign units: /etc/systemd/network/05-eth0.network (shadowed); remove one with ostiole host remove-unit <file>") {
+		t.Errorf("owned + /etc unit missing remove-unit hint:\n%s", got)
+	}
+
+	for _, tc := range []struct {
+		name string
+		net  host.NetworkState
+	}{
+		{"not owned", host.NetworkState{Networkd: "active", Backend: "networkd", Owned: false, ForeignUnits: []network.ForeignUnit{etcUnit}}},
+		{"only /run unit", host.NetworkState{Networkd: "active", Backend: "networkd", Owned: true, ForeignUnits: []network.ForeignUnit{runUnit}}},
+		{"outside /etc/systemd/network", host.NetworkState{Networkd: "active", Backend: "networkd", Owned: true, ForeignUnits: []network.ForeignUnit{otherEtcUnit}}},
+	} {
+		out := render(tc.net)
+		if strings.Contains(out, "remove-unit") {
+			t.Errorf("%s printed remove-unit hint unexpectedly:\n%s", tc.name, out)
+		}
+	}
+}
+
+type noopIdler struct{}
+
+func (noopIdler) WhileIdle(fn func() error) (engine.Idle, error) { return engine.IdleRan, fn() }
+
+type cliUnits struct{}
+
+func (cliUnits) Run(_ context.Context, args ...string) (string, error) {
+	if len(args) < 2 {
+		return "", nil
+	}
+	if args[0] == "is-active" && len(args) > 2 {
+		lines := make([]string, 0, len(args)-1)
+		for _, u := range args[1:] {
+			if u == install.NetworkdUnit {
+				lines = append(lines, "active")
+			} else {
+				lines = append(lines, "inactive")
+			}
+		}
+		return strings.Join(lines, "\n"), nil
+	}
+	unit := args[len(args)-1]
+	switch args[0] {
+	case "is-active":
+		if unit == install.NetworkdUnit {
+			return "active", nil
+		}
+		return "inactive", errors.New("inactive")
+	case "is-enabled":
+		if unit == install.NetworkdUnit {
+			return "enabled", nil
+		}
+		return "not-found", errors.New("not found")
+	case "cat":
+		if unit == install.NetworkdUnit {
+			return "[Unit]", nil
+		}
+		return "", errors.New("not found")
+	}
+	return "", nil
+}
+
+func TestHostRemoveUnitCLI(t *testing.T) {
+	t.Parallel()
+	cfgDir := t.TempDir()
+	fsRoot := t.TempDir()
+	write := func(rel, body string) {
+		t.Helper()
+		p := filepath.Join(fsRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("etc/systemd/network/"+network.NetworkdCatchAll, "[Match]\nName=*\n\n[Link]\nUnmanaged=yes\n")
+	write("etc/systemd/network/05-a.network", "[Match]\nName=eth8\n")
+	write("etc/systemd/network/05-b.network", "[Match]\nName=eth9\n")
+	write("sys/class/net/lo/ifindex", "1\n")
+	write("run/systemd/netif/links/1", "ADMIN_STATE=unmanaged\n")
+	if err := install.SaveTakeoverRecord(cfgDir, install.TakeoverRecord{Managers: []string{"NetworkManager"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	g := &globals{configDir: cfgDir, netBackend: "networkd"}
+	d := host.Deps{
+		Root:        true,
+		Units:       cliUnits{},
+		Backend:     "networkd",
+		Dir:         cfgDir,
+		FSRoot:      fsRoot,
+		Proc:        t.TempDir(),
+		Locate:      func(string) string { return "" },
+		DeviceState: func(string) (bool, bool, error) { return false, false, nil },
+		Log:         slog.New(slog.DiscardHandler),
+	}
+
+	// Refuses paths outside /etc/systemd/network.
+	for _, bad := range []string{"/run/systemd/network/10-br0.netdev", "../05-a.network", "/etc/systemd/network/sub/05-a.network"} {
+		cmd := &cobra.Command{}
+		cmd.SetContext(t.Context())
+		if err := runHostRemoveUnit(cmd, g, d, noopIdler{}, []string{bad}, true, nil); err == nil {
+			t.Errorf("expected refusal for %q", bad)
+		}
+	}
+
+	// Prompt declined leaves files untouched.
+	cmdDecline := &cobra.Command{}
+	cmdDecline.SetContext(t.Context())
+	var out, errOut bytes.Buffer
+	cmdDecline.SetOut(&out)
+	cmdDecline.SetErr(&errOut)
+	asked := false
+	decline := func(_ *cobra.Command, _ string) error {
+		asked = true
+		return errors.New("aborted")
+	}
+	if err := runHostRemoveUnit(cmdDecline, g, d, noopIdler{}, []string{"05-a.network"}, false, decline); err == nil || !asked {
+		t.Fatalf("declined prompt = %v, asked=%v", err, asked)
+	}
+	if _, err := os.Lstat(filepath.Join(fsRoot, "etc/systemd/network/05-a.network")); err != nil {
+		t.Errorf("file removed after declining prompt: %v", err)
+	}
+
+	// The prompt shows the file that would move, not a namesake elsewhere.
+	write("etc/systemd/network/05-c.network", "[Match]\nName=eth7\n")
+	write("sys/class/net/eth7/ifindex", "7\n")
+	write("run/systemd/netif/links/7", "ADMIN_STATE=configured\nNETWORK_FILE=/etc/other/05-c.network\n")
+	out.Reset()
+	if err := runHostRemoveUnit(cmdDecline, g, d, noopIdler{}, []string{"05-c.network"}, false, decline); err == nil ||
+		!strings.Contains(out.String(), "/etc/systemd/network/05-c.network") || strings.Contains(out.String(), "/etc/other") {
+		t.Errorf("prompt for a name in two directories = %v, %q", err, out.String())
+	}
+
+	// Multiple arguments: full /etc/systemd/network path, an unlisted file (refused),
+	// and a bare name (removed after continuing past the refusal).
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	out.Reset()
+	errOut.Reset()
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	err := runHostRemoveUnit(cmd, g, d, noopIdler{}, []string{
+		"/etc/systemd/network/05-a.network",
+		"99-missing.network",
+		"05-b.network",
+	}, true, func(_ *cobra.Command, _ string) error {
+		t.Fatal("confirm must not be called with --yes")
+		return nil
+	})
+	if err == nil {
+		t.Fatal("expected non-zero error when one of the arguments was refused")
+	}
+	if !strings.Contains(out.String(), "/etc/systemd/network/05-a.network (shadowed)") ||
+		!strings.Contains(out.String(), "99-missing.network (not listed)") ||
+		!strings.Contains(out.String(), "Moved 05-a.network to ") ||
+		!strings.Contains(out.String(), "Moved 05-b.network to ") {
+		t.Errorf("unexpected stdout:\n%s", out.String())
+	}
+	if !strings.Contains(errOut.String(), "99-missing.network:") {
+		t.Errorf("unexpected stderr:\n%s", errOut.String())
+	}
+	evs, err := g.audit().Events()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var targets []string
+	for _, ev := range evs {
+		if ev.Action == audit.NetworkdRemove {
+			targets = append(targets, ev.Target)
+		}
+	}
+	if strings.Join(targets, ",") != "05-a.network,05-b.network" {
+		t.Errorf("audit targets = %v, want [05-a.network 05-b.network]", targets)
 	}
 }

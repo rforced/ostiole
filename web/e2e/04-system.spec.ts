@@ -344,6 +344,7 @@ test('the host and its leftover rules are reported, and nothing changes without 
   await expect(router).toContainText(
     'This daemon is not running as root, so it reports what it found and changes nothing.',
   )
+  await expect(router.getByRole('button', { name: 'Remove' })).toHaveCount(0)
   await page.screenshot({ path: shot('43-operating-system'), fullPage: true })
 
   // The stand-in nft reports an iptables nat table beside Ostiole's own.

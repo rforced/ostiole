@@ -2259,6 +2259,8 @@ export interface FlushLegacyRequest {
   tables: string[] | null
 }
 
+export type RemoveUnitRequest = RenamePasskeyRequest
+
 export interface FwLogPage {
   entries: FwlogEntry[] | null
   next?: number

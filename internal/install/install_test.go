@@ -2538,3 +2538,60 @@ func TestCopyRegularUnitFilePreservesModeOwnerAndRefusesSymlink(t *testing.T) {
 		t.Errorf("refused fifo source removed: %v", err)
 	}
 }
+
+func TestRemoveForeignNetworkd(t *testing.T) {
+	t.Parallel()
+	netDir := t.TempDir()
+	removedDir := filepath.Join(t.TempDir(), NetworkdRemovedDir)
+
+	// Missing source returns os.ErrNotExist without creating removedDir.
+	if err := RemoveForeignNetworkd(netDir, removedDir, "05-missing.network"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing source err = %v, want os.ErrNotExist", err)
+	}
+	if _, err := os.Lstat(removedDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("removedDir created for missing source: %v", err)
+	}
+
+	// Invalid names, dotfiles and Ostiole's own units are refused.
+	for _, bad := range []string{
+		"", ".", "..", "../05-a.network", "sub/05-a.network", `sub\05-a.network`,
+		".05-dot.network", "00-ostiole-eth0.network", network.NetworkdCatchAll, "10-nic.link",
+	} {
+		if err := RemoveForeignNetworkd(netDir, removedDir, bad); err == nil {
+			t.Errorf("RemoveForeignNetworkd(%q) = nil, want error", bad)
+		}
+	}
+
+	// Regular file moves to 0700 removedDir and a newer copy replaces an older one.
+	if err := os.WriteFile(filepath.Join(netDir, "05-eth0.network"), []byte("first"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveForeignNetworkd(netDir, removedDir, "05-eth0.network"); err != nil {
+		t.Fatalf("first RemoveForeignNetworkd: %v", err)
+	}
+	dirInfo, err := os.Stat(removedDir)
+	if err != nil || dirInfo.Mode().Perm() != 0o700 {
+		t.Errorf("removedDir mode = %v, %v, want 0700", dirInfo, err)
+	}
+	if err := os.WriteFile(filepath.Join(netDir, "05-eth0.network"), []byte("second"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveForeignNetworkd(netDir, removedDir, "05-eth0.network"); err != nil {
+		t.Fatalf("second RemoveForeignNetworkd: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(removedDir, "05-eth0.network"))
+	if err != nil || string(raw) != "second" {
+		t.Errorf("replaced copy = %q, %v, want second", string(raw), err)
+	}
+
+	// Symlink moves as a symlink without following.
+	if err := os.Symlink("/some/target.network", filepath.Join(netDir, "06-link.network")); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveForeignNetworkd(netDir, removedDir, "06-link.network"); err != nil {
+		t.Fatalf("symlink RemoveForeignNetworkd: %v", err)
+	}
+	if target, err := os.Readlink(filepath.Join(removedDir, "06-link.network")); err != nil || target != "/some/target.network" {
+		t.Errorf("moved symlink target = %q, %v", target, err)
+	}
+}

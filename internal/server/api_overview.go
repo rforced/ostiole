@@ -1550,7 +1550,7 @@ func foreignNetworkUnitWarning(units []network.ForeignUnit) (Warning, bool) {
 			Level: "warn",
 			Title: "Other networkd files match links",
 			Detail: "These systemd-networkd files are not managed by Ostiole and can still configure links: " +
-				strings.Join(active, ", ") + ". Remove them or turn off the host network helper.",
+				strings.Join(active, ", ") + ". See System › Operating System, which can remove the ones in /etc that no link uses, or turn off the network helper that writes them.",
 		}, true
 	}
 	if len(shadowed) > 0 {
@@ -1559,7 +1559,7 @@ func foreignNetworkUnitWarning(units []network.ForeignUnit) (Warning, bool) {
 			Level: "info",
 			Title: "Blocked networkd files are present",
 			Detail: "Ostiole blocks these files with " + network.NetworkdCatchAll + ": " +
-				strings.Join(shadowed, ", ") + ". Turn off any cloud network helper that rewrites them at boot.",
+				strings.Join(shadowed, ", ") + ". Remove them under System › Operating System. A cloud network helper can write them back at boot.",
 		}, true
 	}
 	return Warning{}, false

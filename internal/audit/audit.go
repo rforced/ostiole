@@ -101,20 +101,21 @@ const (
 	Capture           = "capture"         // Target: the interface
 	TailscaleLogin    = "tailscale-login" // Detail: empty once signed in, or "error: " and why not; a login that needs a browser is recorded when it ends
 	TailscaleLogout   = "tailscale-logout"
-	TailscaleInstall  = "tailscale-install"  // Actor: the router; Target: who made the apply that ordered it; Detail: "ok", or "error: " and why not
-	TailscaleRemove   = "tailscale-remove"   // Actor: the router; Target: as above; Detail: the logout's word ("ok", "skipped", "not attempted", "failed: " and why), or "error: " and why the removal failed
-	TailscaleRetry    = "tailscale-retry"    // Actor: the administrator who pressed the button; Detail: "install" when it ordered the install of a package that went missing
-	CronRun           = "cron-run"           // Target: the job
-	ServiceRestart    = "service-restart"    // Target: the service; Detail: "failed" when it did not come back
-	ServiceStart      = "service-start"      // Target: the service; Detail: "failed" when it did not start
-	CertificateExport = "certificate-export" // Target: the certificate
-	LeftoversClear    = "leftovers-clear"    // Detail: the tables
-	BlocklistImport   = "blocklist-import"   // Target: the list
-	AISettings        = "ai.settings"        // Detail: AIDetail, never the key
-	AIAsk             = "ai.ask"             // the actor and the time, nothing of the question or the answer
-	ReportSummary     = "report.summary"     // the actor and the time, nothing of the digest or the reply
-	AIExplain         = "ai.explain"         // the actor and the time, no target: nothing of the rule, the draft or the reply
-	AIExplainLog      = "ai.explain.log"     // the actor and the time, no target: nothing of the log entry or the reply
+	TailscaleInstall  = "tailscale-install"    // Actor: the router; Target: who made the apply that ordered it; Detail: "ok", or "error: " and why not
+	TailscaleRemove   = "tailscale-remove"     // Actor: the router; Target: as above; Detail: the logout's word ("ok", "skipped", "not attempted", "failed: " and why), or "error: " and why the removal failed
+	TailscaleRetry    = "tailscale-retry"      // Actor: the administrator who pressed the button; Detail: "install" when it ordered the install of a package that went missing
+	CronRun           = "cron-run"             // Target: the job
+	ServiceRestart    = "service-restart"      // Target: the service; Detail: "failed" when it did not come back
+	ServiceStart      = "service-start"        // Target: the service; Detail: "failed" when it did not start
+	CertificateExport = "certificate-export"   // Target: the certificate
+	LeftoversClear    = "leftovers-clear"      // Detail: the tables
+	NetworkdRemove    = "networkd-unit-remove" // Target: the file name
+	BlocklistImport   = "blocklist-import"     // Target: the list
+	AISettings        = "ai.settings"          // Detail: AIDetail, never the key
+	AIAsk             = "ai.ask"               // the actor and the time, nothing of the question or the answer
+	ReportSummary     = "report.summary"       // the actor and the time, nothing of the digest or the reply
+	AIExplain         = "ai.explain"           // the actor and the time, no target: nothing of the rule, the draft or the reply
+	AIExplainLog      = "ai.explain.log"       // the actor and the time, no target: nothing of the log entry or the reply
 
 	MFATOTP         = "mfa-totp"
 	MFAClear        = "mfa-clear"
@@ -353,6 +354,8 @@ func (e *Event) Sentence() string {
 			return "Cleared leftover rules"
 		}
 		return "Cleared leftover rules: " + d
+	case NetworkdRemove:
+		return "Removed the networkd file " + t
 	case BlocklistImport:
 		return "Imported the blocklist " + t
 	case AISettings:

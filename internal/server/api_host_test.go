@@ -14,9 +14,12 @@ import (
 	"sync"
 	"testing"
 
+	"ostiole/internal/audit"
 	"ostiole/internal/auth"
 	"ostiole/internal/engine"
 	"ostiole/internal/host"
+	"ostiole/internal/install"
+	"ostiole/internal/network"
 	"ostiole/internal/nft"
 	"ostiole/internal/nft/nfttest"
 	"ostiole/internal/store"
@@ -319,5 +322,214 @@ func TestClearingLeftoversNeedsARootDaemon(t *testing.T) {
 	}
 	if got := legacy.changes(); len(got) != 0 {
 		t.Errorf("changed the legacy tables: %v", got)
+	}
+}
+
+type staticUnits struct {
+	active  map[string]string
+	enabled map[string]string
+}
+
+func (u *staticUnits) Run(_ context.Context, args ...string) (string, error) {
+	if len(args) < 2 {
+		return "", nil
+	}
+	if args[0] == "is-active" && len(args) > 2 {
+		lines := make([]string, 0, len(args)-1)
+		for _, unit := range args[1:] {
+			if st, ok := u.active[unit]; ok {
+				lines = append(lines, st)
+			} else {
+				lines = append(lines, "inactive")
+			}
+		}
+		return strings.Join(lines, "\n"), nil
+	}
+	unit := args[len(args)-1]
+	switch args[0] {
+	case "is-active":
+		if st, ok := u.active[unit]; ok {
+			return st, nil
+		}
+		return "inactive", os.ErrNotExist
+	case "is-enabled":
+		if st, ok := u.enabled[unit]; ok {
+			return st, nil
+		}
+		return "not-found", os.ErrNotExist
+	case "cat":
+		if unit == install.NetworkdUnit {
+			return "[Unit]", nil
+		}
+		return "", os.ErrNotExist
+	}
+	return "", nil
+}
+
+func writeHostFS(t *testing.T, root, rel, content string) {
+	t.Helper()
+	p := filepath.Join(root, rel)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHostRemoveUnitRoute(t *testing.T) {
+	t.Parallel()
+
+	setupRouter := func(t *testing.T, root, withEngine bool) (*httptest.Server, *audit.Log, *auth.Service) {
+		t.Helper()
+		dir := t.TempDir()
+		fsRoot := t.TempDir()
+		writeHostFS(t, fsRoot, "etc/systemd/network/"+network.NetworkdCatchAll, "[Match]\nName=*\n\n[Link]\nUnmanaged=yes\n")
+		writeHostFS(t, fsRoot, "etc/systemd/network/05-eth0.network", "[Match]\nName=eth0\n")
+		writeHostFS(t, fsRoot, "etc/systemd/network/05-inuse.network", "[Match]\nName=eth1\n")
+		writeHostFS(t, fsRoot, "sys/class/net/lo/ifindex", "1\n")
+		writeHostFS(t, fsRoot, "sys/class/net/eth1/ifindex", "3\n")
+		writeHostFS(t, fsRoot, "run/systemd/netif/links/1", "ADMIN_STATE=unmanaged\n")
+		writeHostFS(t, fsRoot, "run/systemd/netif/links/3", "ADMIN_STATE=configured\nNETWORK_FILE=/etc/systemd/network/05-inuse.network\n")
+		if err := install.SaveTakeoverRecord(dir, install.TakeoverRecord{Managers: []string{"NetworkManager"}}); err != nil {
+			t.Fatal(err)
+		}
+		aud := audit.Open(dir)
+		as, err := auth.NewService(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var eng *engine.Engine
+		if withEngine {
+			eng = engine.New(store.New(dir), &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
+		}
+		h := host.Deps{
+			Root:    root,
+			Backend: "networkd",
+			Dir:     dir,
+			FSRoot:  fsRoot,
+			Units: &staticUnits{
+				active:  map[string]string{install.NetworkdUnit: "active"},
+				enabled: map[string]string{install.NetworkdUnit: "enabled"},
+			},
+			Run:         quietRunner{},
+			Proc:        t.TempDir(),
+			Locate:      func(string) string { return "" },
+			DeviceState: func(string) (bool, bool, error) { return false, false, nil },
+		}
+		srv := httptest.NewServer(Handler(Deps{Engine: eng, Auth: as, Audit: aud, Host: h}))
+		jar, _ := cookiejar.New(nil)
+		srv.Client().Jar = jar
+		t.Cleanup(srv.Close)
+		if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir)); resp.StatusCode != http.StatusCreated {
+			t.Fatalf("setup: %d %s", resp.StatusCode, raw)
+		}
+		return srv, aud, as
+	}
+
+	auditRemoveEvents := func(t *testing.T, aud *audit.Log) []audit.Event {
+		t.Helper()
+		all, err := aud.Events()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []audit.Event
+		for _, ev := range all {
+			if ev.Action == audit.NetworkdRemove {
+				out = append(out, ev)
+			}
+		}
+		return out
+	}
+
+	// 200 with fresh report and one audit event; 404 on second click or missing unit;
+	// 409 for in-use unit; 400 for empty body / empty name; no audit event on refusal.
+	srv, aud, as := setupRouter(t, true, true)
+
+	// Empty body -> 400.
+	resp, raw := do(t, srv, http.MethodPost, "/api/v1/host/networkd/remove", nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("empty body: %d %s, want 400", resp.StatusCode, raw)
+	}
+	// Empty name -> 400.
+	resp, raw = do(t, srv, http.MethodPost, "/api/v1/host/networkd/remove", removeUnitRequest{})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("empty name: %d %s, want 400", resp.StatusCode, raw)
+	}
+	// Missing file -> 404.
+	resp, raw = do(t, srv, http.MethodPost, "/api/v1/host/networkd/remove", removeUnitRequest{Name: "99-missing.network"})
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("missing: %d %s, want 404", resp.StatusCode, raw)
+	}
+	// In-use file -> 409.
+	resp, raw = do(t, srv, http.MethodPost, "/api/v1/host/networkd/remove", removeUnitRequest{Name: "05-inuse.network"})
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("in use: %d %s, want 409", resp.StatusCode, raw)
+	}
+	if evs := auditRemoveEvents(t, aud); len(evs) != 0 {
+		t.Errorf("refusals wrote audit events: %+v", evs)
+	}
+
+	// Viewer and operator -> 403.
+	for _, tc := range []struct {
+		name string
+		role auth.Role
+	}{
+		{"viewer", auth.RoleViewer},
+		{"operator", auth.RoleOperator},
+	} {
+		cookie := signedInAs(t, as, tc.name, tc.role)
+		rResp, rRaw := doAs(t, srv, cookie, http.MethodPost, "/api/v1/host/networkd/remove", removeUnitRequest{Name: "05-eth0.network"})
+		if rResp.StatusCode != http.StatusForbidden {
+			t.Errorf("%s status = %d %s, want 403", tc.name, rResp.StatusCode, rRaw)
+		}
+	}
+
+	// Valid removal -> 200 with fresh report (05-eth0.network gone) and one audit event.
+	resp, raw = do(t, srv, http.MethodPost, "/api/v1/host/networkd/remove", removeUnitRequest{Name: "05-eth0.network"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("remove: %d %s, want 200", resp.StatusCode, raw)
+	}
+	var res hostResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Output, "Moved 05-eth0.network to ") {
+		t.Errorf("output = %q", res.Output)
+	}
+	for _, u := range res.Status.Network.ForeignUnits {
+		if u.Name == "05-eth0.network" {
+			t.Errorf("fresh status still lists removed unit: %+v", res.Status.Network.ForeignUnits)
+		}
+	}
+	evs := auditRemoveEvents(t, aud)
+	if len(evs) != 1 || evs[0].Target != "05-eth0.network" || evs[0].Detail != "" {
+		t.Errorf("audit events = %+v, want one event targeting 05-eth0.network", evs)
+	}
+
+	// Second click -> 404 and no extra audit event.
+	resp, raw = do(t, srv, http.MethodPost, "/api/v1/host/networkd/remove", removeUnitRequest{Name: "05-eth0.network"})
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("second click: %d %s, want 404", resp.StatusCode, raw)
+	}
+	if evs := auditRemoveEvents(t, aud); len(evs) != 1 {
+		t.Errorf("second click wrote audit event: %+v", evs)
+	}
+
+	// Non-root daemon -> 400.
+	srvNoRoot, audNoRoot, _ := setupRouter(t, false, true)
+	resp, raw = do(t, srvNoRoot, http.MethodPost, "/api/v1/host/networkd/remove", removeUnitRequest{Name: "05-eth0.network"})
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "needs root") {
+		t.Errorf("non-root: %d %s, want 400", resp.StatusCode, raw)
+	}
+	if evs := auditRemoveEvents(t, audNoRoot); len(evs) != 0 {
+		t.Errorf("non-root wrote audit event: %+v", evs)
+	}
+
+	// Without engine -> 503.
+	srvNoEng, _, _ := setupRouter(t, true, false)
+	resp, raw = do(t, srvNoEng, http.MethodPost, "/api/v1/host/networkd/remove", removeUnitRequest{Name: "05-eth0.network"})
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("no engine: %d %s, want 503", resp.StatusCode, raw)
 	}
 }
