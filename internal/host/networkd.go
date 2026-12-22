@@ -48,12 +48,12 @@ type Idler interface {
 // RemoveForeignUnit moves a foreign systemd-networkd unit out of
 // /etc/systemd/network into <configDir>/networkd-removed after checking that
 // removing it is safe.
-func RemoveForeignUnit(ctx context.Context, d Deps, eng Idler, name string) (string, error) {
+func RemoveForeignUnit(ctx context.Context, d Deps, eng Idler, requested string) (string, error) {
 	if !d.Root {
 		return "", ErrNotRoot
 	}
 	if d.Backend == "none" {
-		return "", unitNotFoundError{name: name}
+		return "", unitNotFoundError{name: requested}
 	}
 
 	var output string
@@ -86,19 +86,21 @@ func RemoveForeignUnit(ctx context.Context, d Deps, eng Idler, name string) (str
 		if err != nil {
 			return err
 		}
-		wantPath := install.NetworkdUnitDir + "/" + name
+		wantPath := install.NetworkdUnitDir + "/" + requested
 		var unit network.ForeignUnit
 		found := false
 		for _, u := range units {
-			if u.Name == name && u.Path == wantPath {
+			if u.Name == requested && u.Path == wantPath {
 				unit = u
 				found = true
 				break
 			}
 		}
 		if !found {
-			return unitNotFoundError{name: name}
+			return unitNotFoundError{name: requested}
 		}
+		// The name from the directory listing, never the caller's, builds the paths.
+		name := unit.Name
 
 		unitDiskPath := filepath.Join(etcDir, name)
 		if _, err := os.Lstat(unitDiskPath); errors.Is(err, os.ErrNotExist) {
