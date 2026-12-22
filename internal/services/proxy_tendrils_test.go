@@ -70,7 +70,8 @@ var tdTitles = []string{"Eat potato’s", "Call the plumber about the sink", "Re
 	"Set a time to find my keys", "Watch the retrieval logs", "Watch this, then nice work", "Share one event with a non-user (.ics download)",
 	"Attach the file (PDF) to the claim", "Install the app on the old router for Sam /personal #", "Ask about the shared shelf toggle #",
 	"Check the deploy against the old schema (item 43)", "Migrate the database (v2) first", `Move the readers into pkg\storage (item 8)`,
-	`Back up C:\Users\sam\Documents`, "HTTP/3 on the proxy"}
+	`Back up C:\Users\sam\Documents`, "HTTP/3 on the proxy",
+	"Fix cursor.execute() before get_user(id)", "Select a lead, then test create_user(name)"}
 
 // tdProse is what goes in notes, comments and the journal: Markdown with
 // lists, links, emphasis and code, and plain sentences.
