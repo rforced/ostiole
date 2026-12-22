@@ -80,6 +80,10 @@
 #   escaped backslash and quoted text are now stepped over. No CRS rule is
 #   affected.
 #   Upstream: none.
+# - internal/operators/rxprefilter.go: with SecRxPreFilter on, (^Upload$) was
+#   compared without the regexp, which stored TX:0 but not TX:1. A pattern
+#   with a capture group no longer takes that way. No CRS rule is affected.
+#   Upstream: none.
 # - internal/operators/rx_fold.go: asciiFold wrote a (?i) class's folded
 #   ranges behind all its members, where a closing literal - became a range
 #   operator: (?i)[^Z-] did not match "a" and (?i)[a-z0-] not "M". Each range

@@ -124,3 +124,36 @@ func TestCorazaTellsAByteEscapeFromText(t *testing.T) {
 		}
 	}
 }
+
+// With SecRxPreFilter on, Coraza compares ^literal$ without the regexp and
+// stores TX:0 alone, so a pattern with a group is not one for it.
+// scripts/coraza/rx-exact-match-groups.patch.
+func TestCorazaPreFilterKeepsTheGroups(t *testing.T) {
+	patterns := []string{
+		`(^Upload$)`, `((^Upload$))`, `(?P<name>^Upload$)`, `(?i)(^Upload$)`, `(?i:(^upload$))`, `(\AUpload\z)`,
+		`^(Upload)$`, `(^)Upload$`, `^Upload($)`, `^Upload$`, `(?i)^UPLOAD$`, `(^Up)(load$)`, `(Up|Down)(load)?`, `^(?:(Up)|(Down))load`,
+	}
+	values := []string{"Upload", "UPLOAD", "Upload\n", "a\nUpload", "Up", "Download", "\u00dcpload", ""}
+	run := func(preFilter string) []string {
+		rules := "SecRxPreFilter " + preFilter + "\n"
+		for i, p := range patterns {
+			for n := range values {
+				rules += fmt.Sprintf("SecRule ARGS_GET:%d \"@rx %s\" \"id:%d,phase:1,pass,capture,log,logdata:'0=%%{TX.0} 1=%%{TX.1} 2=%%{TX.2} 3=%%{TX.3}'\"\n", n, p, 1+i*len(values)+n)
+			}
+		}
+		out := make([]string, len(patterns)*len(values))
+		for _, mr := range corazaMatches(t, rules, values...) {
+			out[mr.Rule().ID()-1] = mr.MatchedDatas()[0].Data()
+		}
+		return out
+	}
+	on, off := run("On"), run("Off")
+	if off[0] != "0=Upload 1=Upload 2= 3=" {
+		t.Fatalf("%s sets %q", patterns[0], off[0])
+	}
+	for i := range on {
+		if on[i] != off[i] {
+			t.Errorf("%s on %q: %q with the pre-filter, %q without", patterns[i/len(values)], values[i%len(values)], on[i], off[i])
+		}
+	}
+}
