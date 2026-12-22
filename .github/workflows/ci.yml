@@ -349,6 +349,14 @@ jobs:
           # anything if there is something behind this address.
           curl -fsS "http://127.0.0.1:$PORT/install.sh" >/dev/null
 
+      - name: Put slow Ubuntu mirrors last
+        if: startsWith(matrix.image, 'ubuntu')
+        run: |
+          read -ra mirrors <<<"$UBUNTU_MIRROR"
+          ordered=$(scripts/ci/order-mirrors.sh "${mirrors[@]}")
+          echo "$ordered"
+          echo "UBUNTU_MIRROR=$ordered" >> "$GITHUB_ENV"
+
       - name: The install script
         run: |
           docker run --rm --add-host=host.test:host-gateway --cap-add=NET_ADMIN \
