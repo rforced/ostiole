@@ -3,6 +3,7 @@ package model
 import (
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -243,6 +244,20 @@ type WAFExclusion struct {
 	Description string `json:"description,omitempty"`
 }
 
+// Covers says whether the exclusion is of a rule, by its ID or in a range.
+func (e WAFExclusion) Covers(rule int) bool {
+	from, to, ranged := strings.Cut(e.Rule, "-")
+	first, err := strconv.Atoi(from)
+	if err != nil {
+		return false
+	}
+	if !ranged {
+		return first == rule
+	}
+	last, err := strconv.Atoi(to)
+	return err == nil && first <= rule && rule <= last
+}
+
 // The ports a proxy listens on when it names none.
 const (
 	ProxyHTTPPort  = 80
@@ -284,6 +299,7 @@ const (
 const (
 	DefaultMaxCookies    = 200
 	DefaultMaxParts      = 200
+	MaxWAFParts          = 10000
 	DefaultMaxNameDepth  = 16
 	DefaultMaxNameLength = 256
 	// MaxWAFExclusions keeps a profile's numbered rules below 19001, where

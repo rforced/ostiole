@@ -10,7 +10,7 @@
 #   repeated lines now do too, and part and http headers are added by
 #   sorted name. coraza-caddy feeds headers itself, from a map, so header
 #   order under it is still unsorted.
-#   Upstream: issue #1815 and PR #1834 (2026-10-26), open at b33ede1.
+#   Upstream: issue #1815 and PR #1834 (2026-10-26), open at v3.9.0.
 diff --git a/http/interceptor.go b/http/interceptor.go
 index 44abbc71..19d16e9d 100644
 --- a/http/interceptor.go
@@ -30,7 +30,7 @@ index 44abbc71..19d16e9d 100644
  		}
  	}
 diff --git a/http/middleware.go b/http/middleware.go
-index c1695c7a..1035ca71 100644
+index c59e00cc..46b252dc 100644
 --- a/http/middleware.go
 +++ b/http/middleware.go
 @@ -13,6 +13,7 @@ import (
@@ -61,9 +61,9 @@ index c1695c7a..1035ca71 100644
  // processRequest fills all transaction variables from an http.Request object
  // Most implementations of Coraza will probably use http.Request objects
  // so this will implement all phase 0, 1 and 2 variables
-@@ -57,7 +71,9 @@ func processRequest(tx types.Transaction, req *http.Request) (*types.Interruptio
- 	tx.ProcessConnection(client, cport, server, sport)
- 	tx.ProcessURI(requestURI(req.URL), req.Method, req.Proto)
+@@ -63,7 +77,9 @@ func processRequest(tx types.Transaction, req *http.Request) (*types.Interruptio
+ 	}
+ 	tx.ProcessURI(uri, req.Method, req.Proto)
  	sawHostHeader := false
 -	for k, vr := range req.Header {
 +	var keysBuf [32]string
@@ -73,7 +73,7 @@ index c1695c7a..1035ca71 100644
  		// Over HTTP/2 a host field can stay in the map next to req.Host, which is added below.
  		// The handler still sees the map, so values that differ from req.Host are inspected too.
 diff --git a/internal/bodyprocessors/json.go b/internal/bodyprocessors/json.go
-index 1ae9ab32..83c208dd 100644
+index cf760283..3f739ea7 100644
 --- a/internal/bodyprocessors/json.go
 +++ b/internal/bodyprocessors/json.go
 @@ -31,7 +31,8 @@ func (js *jsonBodyProcessor) ProcessRequest(reader io.Reader, v plugintypes.Tran
@@ -120,7 +120,7 @@ index 1ae9ab32..83c208dd 100644
  	}
  	if truncated {
  		v.ArgumentsLimitReached().(*collections.Single).Set("1")
-@@ -133,8 +133,23 @@ var errFlattenBudget = errors.New("flattened json exceeds its byte budget")
+@@ -137,8 +137,23 @@ var errFlattenBudget = errors.New("flattened json exceeds its byte budget")
  // Array-length entries have their own cap of argumentLimit. truncated reports
  // either cap; outgrowing the byte budget is an error, since raising
  // SecArgumentsLimit does not help with it.
@@ -146,7 +146,7 @@ index 1ae9ab32..83c208dd 100644
  	key := []byte("json")
  
  	byteBudget := max(len(s)*flattenBytesFactor, flattenBytesFloor)
-@@ -160,7 +175,7 @@ func readJSON(s string, maxRecursion int, argumentLimit int) (res map[string][]s
+@@ -164,7 +179,7 @@ func readJSON(s string, maxRecursion int, argumentLimit int) (res map[string][]s
  	// lenCount counts array-length entries apart from argCount, so they do
  	// not use up SecArgumentsLimit.
  	lenCount := 0
@@ -155,7 +155,7 @@ index 1ae9ab32..83c208dd 100644
  	if errors.Is(err, errFlattenBudget) {
  		return res, truncated, fmt.Errorf("flattened form exceeds the %d byte budget for a %d byte body", byteBudget, len(s))
  	}
-@@ -243,7 +258,7 @@ func jsonNestingExceedsLimit(s string, limit int) bool {
+@@ -247,7 +262,7 @@ func jsonNestingExceedsLimit(s string, limit int) bool {
  // non-colliding case.
  // readItems walks json with a single forward pass and an explicit stack of
  // open containers, so no call stack frame is spent per nesting level.
@@ -164,7 +164,7 @@ index 1ae9ab32..83c208dd 100644
  	limitHit := func() bool { return argumentLimit > 0 && *argCount >= argumentLimit }
  	if limitHit() {
  		return true, nil
-@@ -277,11 +292,11 @@ func readItems(json gjson.Result, objKey []byte, maxRecursion int, argumentLimit
+@@ -281,11 +296,11 @@ func readItems(json gjson.Result, objKey []byte, maxRecursion int, argumentLimit
  			// The flattened form has outgrown its budget; see flattenBytesFactor.
  			return errFlattenBudget
  		}
@@ -178,7 +178,7 @@ index 1ae9ab32..83c208dd 100644
  			*usedBytes += len(fk) + len(val)
  			*argCount++
  		}
-@@ -304,11 +319,11 @@ func readItems(json gjson.Result, objKey []byte, maxRecursion int, argumentLimit
+@@ -308,11 +323,11 @@ func readItems(json gjson.Result, objKey []byte, maxRecursion int, argumentLimit
  		if byteBudget > 0 && *usedBytes+cost > byteBudget {
  			return false, errFlattenBudget
  		}
@@ -193,7 +193,7 @@ index 1ae9ab32..83c208dd 100644
  			*lenCount++
  		}
 diff --git a/internal/bodyprocessors/multipart.go b/internal/bodyprocessors/multipart.go
-index 1c4d846c..54ae58d8 100644
+index 7348f549..1e21cafb 100644
 --- a/internal/bodyprocessors/multipart.go
 +++ b/internal/bodyprocessors/multipart.go
 @@ -13,6 +13,7 @@ import (
@@ -202,9 +202,9 @@ index 1c4d846c..54ae58d8 100644
  	"os"
 +	"slices"
  	"strings"
+ 	"unicode"
  
- 	"github.com/corazawaf/coraza/v3/collection"
-@@ -121,7 +122,17 @@ func (mbp *multipartBodyProcessor) ProcessRequest(reader io.Reader, v plugintype
+@@ -137,7 +138,17 @@ func (mbp *multipartBodyProcessor) ProcessRequest(reader io.Reader, v plugintype
  		duplicateHeader := false
  		invalidHeaderName := false
  		nestedMultipart := false
@@ -403,10 +403,10 @@ index 9db70a85..8c5943e1 100644
  		}
  	}
 diff --git a/internal/corazawaf/transaction.go b/internal/corazawaf/transaction.go
-index d6cf050b..f7fe02ff 100644
+index 13f2b4e7..fc3fa8a8 100644
 --- a/internal/corazawaf/transaction.go
 +++ b/internal/corazawaf/transaction.go
-@@ -503,11 +503,9 @@ func (tx *Transaction) AddRequestHeader(key string, value string) {
+@@ -507,11 +507,9 @@ func (tx *Transaction) AddRequestHeader(key string, value string) {
  		//   cookie-string = cookie-pair *( ";" SP cookie-pair )
  		//
  		// There is no URL Decode performed no the cookies

@@ -1,5 +1,5 @@
 #!/bin/sh
-#   scripts/update-coraza.sh v3.8.2
+#   scripts/update-coraza.sh v3.9.0
 #   scripts/update-coraza.sh 08aa5114730064b86e62d15bbc1fa7e6fdf94f57
 #
 # Copies a Coraza release or a commit on main into third_party/coraza and
@@ -8,7 +8,7 @@
 # file it touches (Apache-2.0 wants changed files marked).
 set -eu
 
-rev=${1:?usage: scripts/update-coraza.sh <tag or commit>, e.g. v3.8.2}
+rev=${1:?usage: scripts/update-coraza.sh <tag or commit>, e.g. v3.9.0}
 module=github.com/corazawaf/coraza/v3
 root=$(cd "$(dirname "$0")/.." && pwd)
 dest=$root/third_party/coraza

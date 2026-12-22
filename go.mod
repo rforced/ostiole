@@ -7,7 +7,7 @@ require (
 	github.com/caddyserver/caddy/v2 v2.11.9
 	github.com/corazawaf/coraza-caddy/v2 v2.7.0
 	github.com/corazawaf/coraza-coreruleset/crs/v4 v4.31.0
-	github.com/corazawaf/coraza/v3 v3.8.2
+	github.com/corazawaf/coraza/v3 v3.9.0
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/crypto v0.62.0
 	golang.org/x/mod v0.44.0

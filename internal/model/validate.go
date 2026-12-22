@@ -1675,7 +1675,7 @@ func (v *validator) wafProfile(path string, w WAFProfile, ids map[string]string)
 	for _, c := range []struct {
 		path     string
 		n, limit int
-	}{{"maxCookies", w.MaxCookies, 10000}, {"maxParts", w.MaxParts, 10000}, {"maxNameDepth", w.MaxNameDepth, 64}} {
+	}{{"maxCookies", w.MaxCookies, 10000}, {"maxParts", w.MaxParts, MaxWAFParts}, {"maxNameDepth", w.MaxNameDepth, 64}} {
 		if c.n < 0 || c.n > c.limit {
 			v.add(path+"."+c.path, "%d must be 0-%d", c.n, c.limit)
 		}

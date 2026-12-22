@@ -196,3 +196,29 @@ func TestAPathUnderAHiddenPrefixIsWrittenWithoutItsTail(t *testing.T) {
 		t.Errorf("a second request reads %q", ev.URI)
 	}
 }
+
+// A target in absolute form reads as its path, and what is hidden of the
+// path stays hidden where a rule quotes REQUEST_URI decoded.
+func TestAnAbsoluteOrEscapedTargetIsHiddenToo(t *testing.T) {
+	t.Parallel()
+	rule := `SecRule REQUEST_URI "@rx ^" ` +
+		`"id:1004,phase:1,pass,log,msg:'Any',logdata:'Matched Data: / found within %{MATCHED_VAR_NAME}: %{MATCHED_VAR}'"`
+	sign := `SecComponentSignature "` + wafevent.RedactSignature + `/s/"`
+	for _, c := range []struct{ uri, want, data string }{
+		{"http://shop.example.com/s/tok42?a=1", "/s/REDACTED?a=1", "/s/REDACTED?a=1"},
+		{"http:/s/tok42?a=1", "/s/REDACTED?a=1", "/s/REDACTED?a=1"},
+		{"http://shop.example.com", "/", "/"},
+		{"http://shop.example.com?a=1", "/?a=1", "/?a=1"},
+		{"/s/to%6B42%3Fy", "/s/REDACTED", "/s/REDACTED"},
+		{"/go?to=http://example.com/", "/go?to=http://example.com/", "/go?to=http://example.com/"},
+	} {
+		waf, path := wafWriting(t, "DetectionOnly", "AHFKZ", sign, rule)
+		ev, ok := wafevent.Parse(get(t, waf, path, c.uri, http.StatusOK)[0])
+		if !ok || len(ev.Rules) != 1 {
+			t.Fatalf("%s: event = %+v, %v", c.uri, ev, ok)
+		}
+		if want := "Matched Data: / found within REQUEST_URI: " + c.data; ev.URI != c.want || ev.Rules[0].Data != want {
+			t.Errorf("%s: reads %q and quotes %q, want %q and %q", c.uri, ev.URI, ev.Rules[0].Data, c.want, want)
+		}
+	}
+}

@@ -2,7 +2,7 @@
 #   and the previous request's keys with it, in txPool. Zero it, and drop
 #   it past 128 keys as upstream already does for the table (PR #1751
 #   adapted to upstream's ordered Map).
-#   Upstream: PR #1751 (2026-10-12), open at b33ede1.
+#   Upstream: PR #1751 (2026-10-12), open at v3.9.0.
 diff --git a/internal/collections/map.go b/internal/collections/map.go
 index e071826e..4cb9cebe 100644
 --- a/internal/collections/map.go

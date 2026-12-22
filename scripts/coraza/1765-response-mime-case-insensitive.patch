@@ -6,12 +6,12 @@
 #   inspect if any Content-Type matches; RESPONSE_CONTENT_TYPE the last
 #   parseable, the one browsers render (Fetch, "extract a MIME type"). A
 #   value sent before or after that one cannot hide the body.
-#   Upstream: PR #1765 (2026-10-15), open at b33ede1.
+#   Upstream: PR #1765 (2026-10-15), open at v3.9.0.
 diff --git a/internal/corazawaf/transaction.go b/internal/corazawaf/transaction.go
-index 585c45d9..ec33d196 100644
+index 019643b4..13f2b4e7 100644
 --- a/internal/corazawaf/transaction.go
 +++ b/internal/corazawaf/transaction.go
-@@ -142,6 +142,10 @@ type Transaction struct {
+@@ -144,6 +144,10 @@ type Transaction struct {
  	// it will write to the audit log
  	audit bool
  
@@ -22,7 +22,7 @@ index 585c45d9..ec33d196 100644
  	variables TransactionVariables
  
  	transformationCache map[transformationKey]transformationValue
-@@ -520,11 +524,80 @@ func (tx *Transaction) AddResponseHeader(key string, value string) {
+@@ -524,13 +528,82 @@ func (tx *Transaction) AddResponseHeader(key string, value string) {
  	value = strings.Trim(value, " \t")
  	tx.variables.responseHeaders.Add(key, value)
  
@@ -55,9 +55,9 @@ index 585c45d9..ec33d196 100644
 +		if !tx.responseContentTypeListed && tx.isResponseBodyMimeType(mt) {
 +			tx.responseContentTypeListed = true
 +		}
-+	}
-+}
-+
+ 	}
+ }
+ 
 +// cutHeaderValue cuts s at its first comma outside a quoted string.
 +func cutHeaderValue(s string) (string, string) {
 +	quoted := false
@@ -86,7 +86,7 @@ index 585c45d9..ec33d196 100644
 +	typ, sub, ok := strings.Cut(essence, "/")
 +	if !ok || !isMediaTypeToken(typ) || !isMediaTypeToken(sub) {
 +		return "", false
- 	}
++	}
 +	return essence, true
 +}
 +
@@ -103,10 +103,12 @@ index 585c45d9..ec33d196 100644
 +		return false
 +	}
 +	return true
- }
- 
++}
++
  func (tx *Transaction) Capturing() bool {
-@@ -1485,8 +1558,16 @@ func (tx *Transaction) IsResponseBodyProcessable() bool {
+ 	return tx.Capture
+ }
+@@ -1511,8 +1584,16 @@ func (tx *Transaction) IsResponseBodyProcessable() bool {
  		// we force the response body to be processed because of the ctl:forceResponseBodyVariable
  		return true
  	}
@@ -125,10 +127,10 @@ index 585c45d9..ec33d196 100644
  	if mimeTypes == nil {
  		mimeTypes = defaultResponseBodyMimeTypes
 diff --git a/internal/corazawaf/waf.go b/internal/corazawaf/waf.go
-index 2d79f769..d2cf4f27 100644
+index f0ab2701..73433ef1 100644
 --- a/internal/corazawaf/waf.go
 +++ b/internal/corazawaf/waf.go
-@@ -261,6 +261,7 @@ func (w *WAF) newTransaction(opts Options) *Transaction {
+@@ -262,6 +262,7 @@ func (w *WAF) newTransaction(opts Options) *Transaction {
  	tx.debugLogger = w.Logger.With(debuglog.Str("tx_id", tx.id))
  	tx.Timestamp = time.Now().UnixNano()
  	tx.audit = false

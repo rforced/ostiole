@@ -3,6 +3,7 @@ package services
 import (
 	"bufio"
 	"context"
+	"io"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -255,7 +256,7 @@ func TestAnExclusionLiftsARequestRule(t *testing.T) {
 		Enabled: true, HTTPPort: freePort(t), HTTPSPort: freePort(t),
 		Pools: []model.ProxyPool{{ID: "app", Upstreams: []model.ProxyUpstream{{Address: answer(t, "ok")}}}},
 		Profiles: []model.WAFProfile{{ID: "p1", Mode: "block", Exclusions: []model.WAFExclusion{
-			{Rule: "19001-19010", Path: "/open"}, {Rule: "19002"}, {Rule: "920420"}, {Rule: "920450"}, {Rule: "920470"},
+			{Rule: "19001-19010", Path: "/open"}, {Rule: "19001", Path: "/caf%C3%A9"}, {Rule: "19002"}, {Rule: "920420"}, {Rule: "920450"}, {Rule: "920470"},
 			{Rule: "920620"},
 		}}},
 		Sites: []model.ProxySite{{ID: "web", Enabled: true, Hosts: []string{"web.example.com"}, Pool: "app",
@@ -277,6 +278,35 @@ func TestAnExclusionLiftsARequestRule(t *testing.T) {
 		}
 		if got := send(t, plain, tr.req(t, "http://web.example.com/shut/"+tr.name)); got != want {
 			t.Errorf("%s elsewhere: status %d, want %d", tr.name, got, want)
+		}
+	}
+	// The Events tab gives an exclusion the path as it was sent.
+	escaped := newRequest(t, "http://web.example.com/caf%C3%A9/menu", "multipart/form-data; boundary=XyZ",
+		mpBody("XyZ", mpField("PHP_SESSION_UPLOAD_PROGRESS", "x")))
+	if got := send(t, plain, escaped); got != http.StatusOK {
+		t.Errorf("on an escaped path: status %d", got)
+	}
+	raw := func(request string) string {
+		t.Helper()
+		conn, err := net.Dial("tcp", plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(time.Minute))
+		_, _ = conn.Write([]byte(request))
+		_, status, _ := strings.Cut(firstLine(conn), " ")
+		return status[:min(3, len(status))]
+	}
+	for target, want := range map[string]string{
+		"http://web.example.com/open/a":          "200",
+		"http://web.example.com/shut/a?x=/open/": "403",
+		"http://web.example.com/shut//open/a":    "403",
+	} {
+		got := raw("POST " + target + " HTTP/1.1\r\nHost: web.example.com\r\nUser-Agent: test\r\nAccept: */*\r\nContent-Encoding: gzip\r\n" +
+			"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\nConnection: close\r\n\r\na=1")
+		if got != want {
+			t.Errorf("POST %s: status %s, want %s", target, got, want)
 		}
 	}
 	identity := newRequest(t, "http://web.example.com/shut/identity", "application/x-www-form-urlencoded", "title=Holiday", "Content-Encoding", "Identity")
@@ -428,7 +458,37 @@ func mpField(name, value string) string {
 	return `Content-Disposition: form-data; name="` + name + "\"\r\n\r\n" + value
 }
 
+func firstLine(r io.Reader) string {
+	line, _ := bufio.NewReader(r).ReadString('\n')
+	return line
+}
+
 // mpFile is an empty file part, as the php2shell write-up sends hundreds of.
 func mpFile(name string) string {
 	return `Content-Disposition: form-data; name="` + name + `"; filename="a.txt"` + "\r\nContent-Type: text/plain\r\n\r\n"
+}
+
+// Coraza writes a file for each file part before a rule counts them, so it
+// stops just past the profile's cap, unless an exclusion lifts the cap.
+func TestTheUploadLimitFollowsTheProfilesCap(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		parts        int
+		rule, target string
+		want         string
+	}{
+		{0, "19002", "", "SecUploadFileLimit 201\n"},
+		{3, "19004-19013", "", "SecUploadFileLimit 4\n"},
+		{3, "19003", "", "SecUploadFileLimit 10000\n"},
+		{0, "19001-19013", "", "SecUploadFileLimit 10000\n"},
+		// The cap counts all parts, so lifting it for one field lifts nothing.
+		{3, "19003", "ARGS:photo", "SecUploadFileLimit 4\n"},
+		{model.MaxWAFParts, "19002", "", "SecUploadFileLimit 10000\n"},
+	} {
+		got := wafDirectives("/x", model.WAFProfile{MaxParts: c.parts,
+			Exclusions: []model.WAFExclusion{{Rule: c.rule, Path: "/up", Target: c.target}}}, "s")
+		if !strings.Contains(got, c.want) {
+			t.Errorf("%d parts, %s lifted for %q: no %q", c.parts, c.rule, c.target, c.want)
+		}
+	}
 }

@@ -1,11 +1,14 @@
 package services
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"embed"
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 
 	"ostiole/internal/model"
@@ -65,6 +68,9 @@ const cloudflareCookies = `^(?:__cf_bm|__cflb|__cfruid|__cfseq.*|__cfwaitingroom
 // 22000-22999, cavu 23000-23999.
 const wafRuleBase = 10000
 
+// partsRule refuses more multipart parts than the profile allows.
+const partsRule = 19003
+
 // A multipart/form-data Content-Type is plain when PHP, which takes the
 // first "boundary" in the header up to the next , or ; or the closing
 // quote, and Go's mime.ParseMediaType, which Coraza reads it with, find the
@@ -106,6 +112,16 @@ func wafDirectives(dir string, w model.WAFProfile, siteID string, redact ...stri
 	b.WriteString("SecResponseBodyLimit 524288\n")
 	b.WriteString("SecResponseBodyLimitAction ProcessPartial\n")
 	b.WriteString("SecArgumentsLimit 1000\n")
+	// Coraza writes a temporary file for each file part before any rule
+	// counts them, 100 at most by its own default, and calls a body with
+	// more malformed. One past the profile's own cap leaves that cap's rule
+	// to say why, and where an exclusion lifts it, the most a profile can
+	// allow goes through.
+	files := min(cmp.Or(w.MaxParts, model.DefaultMaxParts)+1, model.MaxWAFParts)
+	if slices.ContainsFunc(w.Exclusions, func(e model.WAFExclusion) bool { return e.Target == "" && e.Covers(partsRule) }) {
+		files = model.MaxWAFParts
+	}
+	fmt.Fprintf(&b, "SecUploadFileLimit %d\n", files)
 	// Not @coraza.conf-recommended: it sets SecAuditLogRelevantStatus, and
 	// with that unset an entry is written exactly when a rule that logs
 	// matched, which is every request that scored, in both modes.
@@ -217,7 +233,7 @@ func wafDirectives(dir string, w model.WAFProfile, siteID string, redact ...stri
 	// off mid-part, is refused above for what it is, or let through where
 	// the profile passes larger bodies.
 	id++
-	fmt.Fprintf(&b, "SecRule MULTIPART_STRICT_ERROR \"!@eq 0\" \"id:%d,phase:2,t:none,log,deny,msg:'Multipart request body failed strict validation',logdata:'MULTIPART_DUPLICATE_PART_HEADER=%%{MULTIPART_DUPLICATE_PART_HEADER}, MULTIPART_INVALID_QUOTING=%%{MULTIPART_INVALID_QUOTING}',severity:2,chain\"\n", id)
+	fmt.Fprintf(&b, "SecRule MULTIPART_STRICT_ERROR \"!@eq 0\" \"id:%d,phase:2,t:none,log,deny,msg:'Multipart request body failed strict validation',logdata:'MULTIPART_DUPLICATE_PART_HEADER=%%{MULTIPART_DUPLICATE_PART_HEADER}, MULTIPART_INVALID_QUOTING=%%{MULTIPART_INVALID_QUOTING}, MULTIPART_FILE_LIMIT_EXCEEDED=%%{MULTIPART_FILE_LIMIT_EXCEEDED}',severity:2,chain\"\n", id)
 	b.WriteString("SecRule INBOUND_DATA_ERROR \"@eq 0\" \"t:none\"\n")
 
 	for _, app := range w.Applications {
@@ -234,7 +250,10 @@ func wafDirectives(dir string, w model.WAFProfile, siteID string, redact ...stri
 		if e.Target != "" {
 			ctl = fmt.Sprintf("ctl:ruleRemoveTargetById=%s;%s", e.Rule, e.Target)
 		}
-		fmt.Fprintf(&b, "SecRule REQUEST_URI \"@beginsWith %s\" \"id:%d,phase:1,pass,nolog,%s\"\n", e.Path, id, ctl)
+		// Raw, since an exclusion's path is the one an event shows, escapes
+		// and all; REQUEST_URI is decoded. A target can name its host too.
+		fmt.Fprintf(&b, "SecRule REQUEST_URI_RAW \"@rx ^(?:[A-Za-z][A-Za-z0-9+.-]*:(?://[^/?]*)?)?%s\" \"id:%d,phase:1,t:none,pass,nolog,%s\"\n",
+			regexp.QuoteMeta(e.Path), id, ctl)
 	}
 	wafRequestRules(&b, w)
 	wafCrawlerRules(&b, w)
@@ -292,8 +311,8 @@ func wafRequestRules(b *strings.Builder, w model.WAFProfile) {
 	// PHP keeps per-request state for upload progress that the php2shell
 	// bugs reach; no app needs the field sent through a WAF it trusts.
 	b.WriteString(`SecRule MULTIPART_NAME|MULTIPART_PART_HEADERS "@contains php_session_upload_progress" "id:19001,phase:2,t:none,t:lowercase,log,deny,msg:'PHP upload progress field in a multipart body',severity:2"` + "\n")
-	fmt.Fprintf(b, `SecRule &MULTIPART_NAME "@gt %d" "id:19003,phase:2,t:none,log,deny,msg:'Too many multipart parts',logdata:'%%{MATCHED_VAR}',severity:2"`+"\n",
-		limit(w.MaxParts, model.DefaultMaxParts))
+	fmt.Fprintf(b, `SecRule &MULTIPART_NAME "@gt %d" "id:%d,phase:2,t:none,log,deny,msg:'Too many multipart parts',logdata:'%%{MATCHED_VAR}',severity:2"`+"\n",
+		limit(w.MaxParts, model.DefaultMaxParts), partsRule)
 	const names = "ARGS_NAMES|MULTIPART_NAME|REQUEST_COOKIES_NAMES"
 	fmt.Fprintf(b, `SecRule %s "@rx ^(?:[^\[]*\[){%d}" "id:19004,phase:2,t:none,log,deny,msg:'Argument name nested too deep',severity:2"`+"\n",
 		names, limit(w.MaxNameDepth, model.DefaultMaxNameDepth)+1)

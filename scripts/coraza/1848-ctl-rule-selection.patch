@@ -7,7 +7,7 @@
 #   at 0c28fb7. A ctl caches the IDs it selects per version of the rule
 #   group, which every added, removed or in-place edited rule changes, and
 #   the removals share one capped slice: 30 us and 116 allocations.
-#   Upstream: issue #1848 and PR #1849 (2026-11-08), open at b33ede1.
+#   Upstream: issue #1848 and PR #1849 (2026-11-08), open at v3.9.0.
 diff --git a/internal/actions/ctl.go b/internal/actions/ctl.go
 index 89a5577a..7a482db0 100644
 --- a/internal/actions/ctl.go
@@ -146,18 +146,18 @@ index 89a5577a..7a482db0 100644
  
  	case ctlResponseBodyAccess:
 diff --git a/internal/corazawaf/rulegroup.go b/internal/corazawaf/rulegroup.go
-index 5af39c0b..2640eb94 100644
+index e92c1232..3ea21f81 100644
 --- a/internal/corazawaf/rulegroup.go
 +++ b/internal/corazawaf/rulegroup.go
-@@ -5,6 +5,7 @@ package corazawaf
- 
+@@ -6,6 +6,7 @@ package corazawaf
  import (
  	"fmt"
+ 	"strconv"
 +	"sync/atomic"
  	"time"
  
  	"github.com/corazawaf/coraza/v3/internal/corazatypes"
-@@ -19,6 +20,26 @@ import (
+@@ -20,6 +21,26 @@ import (
  type RuleGroup struct {
  	rules    []Rule
  	observer func(rule types.RuleMetadata)
@@ -184,7 +184,7 @@ index 5af39c0b..2640eb94 100644
  }
  
  // Add a rule to the collection
-@@ -50,6 +71,7 @@ func (rg *RuleGroup) Add(rule *Rule) error {
+@@ -51,6 +72,7 @@ func (rg *RuleGroup) Add(rule *Rule) error {
  	rule.set(rule.Phase_)
  
  	rg.rules = append(rg.rules, *rule)
@@ -192,7 +192,7 @@ index 5af39c0b..2640eb94 100644
  
  	if rg.observer != nil {
  		rg.observer(rule)
-@@ -93,6 +115,7 @@ func (rg *RuleGroup) DiscardPendingChain() {
+@@ -95,6 +117,7 @@ func (rg *RuleGroup) DiscardPendingChain() {
  	}
  	if tail.HasChain {
  		rg.rules = rg.rules[:last]
@@ -200,43 +200,19 @@ index 5af39c0b..2640eb94 100644
  	}
  }
  
-@@ -101,6 +124,7 @@ func (rg *RuleGroup) DeleteByID(id int) {
- 	for i, r := range rg.rules {
- 		if r.ID_ == id && r.SecMark_ == "" {
- 			rg.rules = append(rg.rules[:i], rg.rules[i+1:]...)
-+			rg.MarkChanged()
- 			return
- 		}
- 	}
-@@ -115,6 +139,7 @@ func (rg *RuleGroup) DeleteByRange(start, end int) {
+@@ -147,6 +170,7 @@ func (rg *RuleGroup) remove(selected func(r *Rule) bool) {
  		}
  	}
  	rg.rules = kept
 +	rg.MarkChanged()
  }
  
- // DeleteByMsg deletes rules with the given message.
-@@ -127,6 +152,7 @@ func (rg *RuleGroup) DeleteByMsg(msg string) {
- 		}
- 	}
- 	rg.rules = kept
-+	rg.MarkChanged()
- }
- 
- // DeleteByTag deletes rules with the given tag.
-@@ -138,6 +164,7 @@ func (rg *RuleGroup) DeleteByTag(tag string) {
- 		}
- 	}
- 	rg.rules = kept
-+	rg.MarkChanged()
- }
- 
- // Count returns the count of rules
+ // removedRulePhase is the phase of a landing point. No phase is evaluated with it,
 diff --git a/internal/corazawaf/transaction.go b/internal/corazawaf/transaction.go
-index f7fe02ff..cb33cab3 100644
+index fc3fa8a8..68e43f99 100644
 --- a/internal/corazawaf/transaction.go
 +++ b/internal/corazawaf/transaction.go
-@@ -842,8 +842,12 @@ func exceptionKey(key string, foldCase bool) string {
+@@ -911,8 +911,12 @@ func exceptionKey(key string, foldCase bool) string {
  // key for pattern-based matching (e.g. removing all ARGS matching
  // /^json\.\d+\.field$/ from a given rule).
  func (tx *Transaction) RemoveRuleTargetByID(id int, variable variables.RuleVariable, key string, keyRx *regexp.Regexp) {
@@ -251,7 +227,7 @@ index f7fe02ff..cb33cab3 100644
  		return
  	}
  	c := ruleVariableParams{
-@@ -856,7 +860,26 @@ func (tx *Transaction) RemoveRuleTargetByID(id int, variable variables.RuleVaria
+@@ -925,7 +929,26 @@ func (tx *Transaction) RemoveRuleTargetByID(id int, variable variables.RuleVaria
  	// against a rule's own split variables (ArgsGet/ArgsPost/ArgsPath) is
  	// resolved via ruleVariableParams.writtenVariable() when exceptions are
  	// applied, so no splitting is needed here.
@@ -280,10 +256,10 @@ index f7fe02ff..cb33cab3 100644
  
  // addRuleRemoveTarget stores the exclusion unless the rule already has an identical one,
 diff --git a/internal/corazawaf/waf.go b/internal/corazawaf/waf.go
-index cf8b97c7..91651230 100644
+index 73433ef1..a9e32728 100644
 --- a/internal/corazawaf/waf.go
 +++ b/internal/corazawaf/waf.go
-@@ -251,7 +251,8 @@ func (w *WAF) newTransaction(opts Options) *Transaction {
+@@ -252,7 +252,8 @@ func (w *WAF) newTransaction(opts Options) *Transaction {
  	tx.ruleRemoveByID = nil
  	tx.ruleRemoveByIDRanges = nil
  	tx.multiphaseMissed = nil
@@ -294,27 +270,27 @@ index cf8b97c7..91651230 100644
  	tx.AllowType = 0
  	tx.Capture = false
 diff --git a/internal/seclang/directives.go b/internal/seclang/directives.go
-index db802aa0..42321131 100644
+index 252fcc32..7760871d 100644
 --- a/internal/seclang/directives.go
 +++ b/internal/seclang/directives.go
-@@ -1530,6 +1530,8 @@ func directiveSecRuleUpdateTargetByID(options *DirectiveOptions) error {
- 	if length < 2 {
+@@ -1552,6 +1552,8 @@ func directiveSecRuleUpdateTargetByID(options *DirectiveOptions) error {
+ 	if len(idsOrRanges) == 0 {
  		return errors.New("syntax error: SecRuleUpdateTargetById id \"VARIABLES\"")
  	}
 +	// Changed by Ostiole: rule selections cached, removals added in bulk (upstream issue #1848).
 +	defer options.WAF.Rules.MarkChanged()
- 	// The last element is expected to be the variable(s)
- 	variables := idsOrRanges[length-1]
- 	for _, idOrRange := range idsOrRanges[:length-1] {
-@@ -1655,6 +1657,7 @@ func directiveSecRuleUpdateActionByID(options *DirectiveOptions) error {
+ 	// A rule matched by several ids or ranges of the list is updated once.
+ 	updated := map[*corazawaf.Rule]bool{}
+ 	for _, idOrRange := range idsOrRanges {
+@@ -1758,6 +1760,7 @@ func directiveSecRuleUpdateActionByID(options *DirectiveOptions) error {
  	if len(idsOrRanges) < 1 || actions == "" {
  		return errors.New("syntax error: SecRuleUpdateActionById id \"ACTION1,ACTION2,...\"")
  	}
 +	defer options.WAF.Rules.MarkChanged()
- 	for _, idOrRange := range idsOrRanges {
- 		if idx := strings.Index(idOrRange, "-"); idx == -1 {
- 			id, err := strconv.Atoi(idOrRange)
-@@ -1835,6 +1838,7 @@ func directiveSecRuleUpdateTargetByTag(options *DirectiveOptions) error {
+ 	// The id of a rule cannot be updated: an id action would give every listed rule the
+ 	// same id. Reject it before any rule is changed.
+ 	listed, err := parseActions(options.WAF.Logger, strings.Trim(actions, "\""))
+@@ -1990,6 +1993,7 @@ func directiveSecRuleUpdateTargetByTag(options *DirectiveOptions) error {
  	if len(tagAndvars) != 2 {
  		return errors.New("syntax error: SecRuleUpdateTargetByTag tag \"VARIABLES\"")
  	}
@@ -322,7 +298,7 @@ index db802aa0..42321131 100644
  
  	// Indexed, not ranged: see the note in directiveSecRuleUpdateTargetByID.
  	rules := options.WAF.Rules.GetRules()
-@@ -1882,6 +1886,7 @@ func directiveSecRuleUpdateTargetByMsg(options *DirectiveOptions) error {
+@@ -2037,6 +2041,7 @@ func directiveSecRuleUpdateTargetByMsg(options *DirectiveOptions) error {
  		return errors.New(syntaxErr)
  	}
  

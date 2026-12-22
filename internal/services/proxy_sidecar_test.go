@@ -703,6 +703,9 @@ func TestProxyRefusesMalformedMultipartBodies(t *testing.T) {
 		// beside the extended filename.
 		{"/continued", part(`form-data; name="f"; filename="photo.jpg"; filename*=utf-8''photo.png; filename*0*=utf-8''photo.php`, photo) + end, http.StatusForbidden},
 		{"/unclosed", part(`form-data; name="f"; filename="photo.jpg"`, photo), http.StatusForbidden},
+		// PHP reads a field here and Go a file.
+		{"/extended-only", part(`form-data; name="f"; filename*=utf-8''photo.php`, photo) + end, http.StatusForbidden},
+		{"/escaped-name", part(`form-data; name="f\d"`, "Holiday") + end, http.StatusForbidden},
 	} {
 		if got := post(t, plain, site+c.path, "multipart/form-data; boundary=XyZ", c.body); got != c.status {
 			t.Errorf("%s: status %d, want %d", c.path, got, c.status)
@@ -717,7 +720,7 @@ func TestProxyRefusesMalformedMultipartBodies(t *testing.T) {
 	if got := post(t, plain, site+"/padded", "application/json", padded); got != http.StatusForbidden {
 		t.Errorf("/padded: status %d, want 403", got)
 	}
-	refused := []string{"/two-names", "/two-headers", "/quoted", "/continued", "/unclosed", "/long", "/padded"}
+	refused := []string{"/two-names", "/two-headers", "/quoted", "/continued", "/unclosed", "/extended-only", "/escaped-name", "/long", "/padded"}
 	waitFor(t, "the events", func() bool {
 		for _, path := range refused {
 			if _, ok := event(path)(); !ok {
@@ -727,11 +730,13 @@ func TestProxyRefusesMalformedMultipartBodies(t *testing.T) {
 		return true
 	})
 	for path, data := range map[string]string{
-		"/two-names":   "MULTIPART_DUPLICATE_PART_HEADER=1",
-		"/two-headers": "MULTIPART_DUPLICATE_PART_HEADER=1",
-		"/quoted":      "MULTIPART_INVALID_QUOTING=1",
-		"/continued":   "MULTIPART_DUPLICATE_PART_HEADER=0, MULTIPART_INVALID_QUOTING=0",
-		"/unclosed":    "MULTIPART_DUPLICATE_PART_HEADER=0, MULTIPART_INVALID_QUOTING=0",
+		"/two-names":     "MULTIPART_DUPLICATE_PART_HEADER=1",
+		"/two-headers":   "MULTIPART_DUPLICATE_PART_HEADER=1",
+		"/quoted":        "MULTIPART_INVALID_QUOTING=1",
+		"/continued":     "MULTIPART_DUPLICATE_PART_HEADER=0, MULTIPART_INVALID_QUOTING=0",
+		"/unclosed":      "MULTIPART_DUPLICATE_PART_HEADER=0, MULTIPART_INVALID_QUOTING=0",
+		"/extended-only": "MULTIPART_DUPLICATE_PART_HEADER=0, MULTIPART_INVALID_QUOTING=0",
+		"/escaped-name":  "MULTIPART_INVALID_QUOTING=1",
 	} {
 		if ev, _ := event(path)(); !slices.ContainsFunc(ev.Rules, func(h wafevent.Hit) bool {
 			return h.Message == "Multipart request body failed strict validation" && strings.Contains(h.Data, data)

@@ -1076,6 +1076,8 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 		// An object the client may send empty holds nothing else.
 		{3, tdBody("POST", api+"/mcp", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": "a-b-c-d-e-f-g-h-i-j-k-l-m"})},
 		{3, tdBody("POST", api+"/mcp", map[string]any{"jsonrpc": "2.0", "id": 1, "result": "a-b-c-d-e-f-g-h-i-j-k-l-m"})},
+		// A backslash in the path, where the lift for a search does not reach.
+		{4, tdGet(api + "/tasks/%5Cd")},
 		{4, tdGet(api + "/tasks" + tdQuery("space", space, "parent", "a);(b", "completed", "recent"))},
 		{4, tdGet(api + "/views/counts" + tdQuery("tz", "Etc/GMT+5;(x)"))},
 		{1, tdGet(api + "/views/horizon" + tdQuery("from", "2026-10-13' AND SLEEP(5)--", "tz", "UTC"))},

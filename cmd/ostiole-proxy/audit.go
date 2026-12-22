@@ -53,7 +53,7 @@ func event(al plugintypes.AuditLog) wafevent.Event {
 		Rules:  []wafevent.Hit{},
 	}
 	if tx.HasRequest() {
-		ev.Method, ev.URI = tx.Request().Method(), tx.Request().URI()
+		ev.Method, ev.URI = tx.Request().Method(), originForm(tx.Request().URI())
 	}
 	// Coraza records what the site answered, which a blocked client never
 	// got. The anomaly-score rules deny without a status, and coraza-caddy
@@ -96,4 +96,26 @@ func event(al plugintypes.AuditLog) wafevent.Event {
 	}
 	ev.Verdict = wafevent.Verdict(tx.IsInterrupted(), ev.Rules)
 	return ev.HidingPaths(hide)
+}
+
+// originForm is a request target that names a scheme, "http://host/path" or
+// "http:/path", as its path and query, which the hidden prefixes and an
+// exclusion's path are compared with, and any other target as it was sent.
+func originForm(uri string) string {
+	scheme, rest, ok := strings.Cut(uri, ":/")
+	if !ok || strings.ContainsAny(scheme, "/?") {
+		return uri
+	}
+	rest, authority := strings.CutPrefix(rest, "/")
+	if !authority {
+		return "/" + rest
+	}
+	i := strings.IndexAny(rest, "/?")
+	if i < 0 {
+		return "/"
+	}
+	if rest[i] == '?' {
+		return "/" + rest[i:]
+	}
+	return rest[i:]
 }
