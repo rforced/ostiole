@@ -195,6 +195,7 @@
                               "policy": "least_conn"
                             }
                           },
+                          "stream_close_delay": "1s",
                           "transport": {
                             "dial_timeout": "10s",
                             "protocol": "http"
@@ -421,6 +422,7 @@
                               }
                             }
                           },
+                          "stream_close_delay": "1s",
                           "transport": {
                             "dial_timeout": "10s",
                             "protocol": "http",
@@ -471,6 +473,7 @@
                               "policy": "least_conn"
                             }
                           },
+                          "stream_close_delay": "1s",
                           "transport": {
                             "dial_timeout": "10s",
                             "protocol": "http"
@@ -540,6 +543,7 @@
                               "policy": "least_conn"
                             }
                           },
+                          "stream_close_delay": "1s",
                           "transport": {
                             "dial_timeout": "10s",
                             "protocol": "http"

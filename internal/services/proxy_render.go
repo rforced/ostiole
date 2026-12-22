@@ -132,6 +132,11 @@ const (
 // connections. A reload does not wait: a stream outlives an apply.
 const proxyGracePeriod = "5s"
 
+// proxyStreamCloseDelay is how long the tunnels of a replaced configuration
+// stay open. Without a delay Caddy says goodbye to each one inside the reload,
+// which waits for as long as one client does not read.
+const proxyStreamCloseDelay = "1s"
+
 // render returns the files an enabled proxy needs: the configuration, the
 // list of certificates an apply has to place, and the CA of any pool that
 // speaks TLS to a private issuer.
@@ -445,7 +450,7 @@ func (p *Proxy) reverseProxy(pool model.ProxyPool, site model.ProxySite) jsonMap
 	for _, u := range pool.Upstreams {
 		ups = append(ups, jsonMap{"dial": u.Address})
 	}
-	h := jsonMap{"handler": "reverse_proxy", "upstreams": ups}
+	h := jsonMap{"handler": "reverse_proxy", "upstreams": ups, "stream_close_delay": proxyStreamCloseDelay}
 	if pool.Policy != "" {
 		h["load_balancing"] = jsonMap{"selection_policy": jsonMap{"policy": pool.Policy}}
 	}
