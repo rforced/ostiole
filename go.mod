@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	filippo.io/age v1.4.0
 	github.com/caddyserver/caddy/v2 v2.11.9
-	github.com/corazawaf/coraza-caddy/v2 v2.7.0
+	github.com/corazawaf/coraza-caddy/v2 v2.7.1
 	github.com/corazawaf/coraza-coreruleset/crs/v4 v4.31.0
 	github.com/corazawaf/coraza/v3 v3.9.0
 	github.com/spf13/cobra v1.10.2
