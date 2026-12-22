@@ -134,6 +134,11 @@ func (g td) mcpRequests(legacy bool) []tdRequest {
 		g.mcp(legacy, "server/discover", nil),
 		g.mcp(legacy, "notifications/initialized", nil),
 		g.mcp(legacy, "tools/list", nil),
+		// An object sent empty is a name of its own.
+		tdBody("POST", "/api/v1/mcp", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": map[string]any{}}),
+		tdBody("POST", "/api/v1/mcp", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": map[string]any{"_meta": map[string]any{}}}),
+		tdBody("POST", "/api/v1/mcp", map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{}}),
+		tdBody("POST", "/api/v1/mcp", map[string]any{"jsonrpc": "2.0", "id": 2, "result": map[string]any{"roots": []any{}}}),
 		g.mcp(legacy, "ping", nil),
 		g.tool(legacy, "list_spaces", map[string]any{}),
 		g.tool(legacy, "search_tasks", map[string]any{"query": g.pick(tdSearches...), "kinds": []string{"task", "goal", "list"}, "limit": 10}),
