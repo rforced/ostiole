@@ -4,4 +4,4 @@
 # writes those, and writes version.go. crs.go, wrapfs.go and LICENSE were
 # copied unchanged from coraza-coreruleset crs/v4.31.0; compare them with
 # upstream's crs/v4 tag of each new release.
-v4.31.0 70e8c32ea5b57962a9081c74b738a498dcd299b1fc32099de6444b8ca5cdd8f5
+v4.32.0 becbc0aee4c02ef34916127292805b6cc0fcb3f6335dbf1cfa82dbf8e0576f9c

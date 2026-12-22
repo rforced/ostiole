@@ -1,6 +1,8 @@
 package services
 
 import (
+	"encoding/hex"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -68,6 +70,57 @@ func TestNoEventHoldsAUsualCredential(t *testing.T) {
 	}
 	if events != 9 || !shown {
 		t.Errorf("%d events, and a plain argument is shown: %v", events, shown)
+	}
+}
+
+// CRS 4.32 writes some matches from a TX variable or as a list of words, and
+// a path in hex. They hide what the older forms hid.
+func TestNoEventHoldsAUsualCredentialInCRS432Forms(t *testing.T) {
+	t.Parallel()
+	bin := sidecar(t)
+	cfg := &model.Config{}
+	cfg.Services.Proxy = model.Proxy{
+		Enabled: true, HTTPPort: freePort(t), HTTPSPort: freePort(t),
+		Pools:    []model.ProxyPool{{ID: "app", Upstreams: []model.ProxyUpstream{{Address: answer(t, "ok")}}}},
+		Profiles: []model.WAFProfile{{ID: "p1", Paranoia: 2}},
+		Sites: []model.ProxySite{{ID: "web", Enabled: true, Hosts: []string{"web.example.com"}, Pool: "app",
+			PlainHTTP: true, WAF: "p1", RedactPaths: []string{"/s/"}}},
+	}
+	plain, _, out := runSidecar(t, bin, cfg, "", map[string][]string{model.SelfCertificate: {"127.0.0.1"}})
+
+	const form = "application/x-www-form-urlencoded"
+	fired := map[int]bool{942133: false, 942134: false, 942570: false, 921290: false}
+	hexed := hex.EncodeToString([]byte("zq7mark"))
+	for _, s := range []string{"x' or zq7mark=zq7mark", "x' or zq7mark<>zq7marb", "exec zq7mark ;xp_cmdshell zq7mark"} {
+		for _, req := range []*http.Request{
+			newRequest(t, "http://web.example.com/", form, "user=anna&password="+url.QueryEscape(s)),
+			newRequest(t, "http://web.example.com/?access_token="+url.QueryEscape(s), "", ""),
+			newRequest(t, "http://web.example.com/", "", "", "Cookie", "theme="+strings.ReplaceAll(s, ";", "%3B")),
+		} {
+			send(t, plain, req)
+		}
+	}
+	send(t, plain, newRequest(t, "http://web.example.com/s/zq7mark%E2%80%A8", "", ""))
+	send(t, plain, newRequest(t, "http://web.example.com/?q="+url.QueryEscape("x' or word=word"), "", ""))
+	waitFor(t, "the last event", func() bool { return strings.Contains(out.String(), "ARGS:q word/word") })
+	for line := range strings.Lines(out.String()) {
+		ev, ok := wafevent.Parse(line)
+		if !ok {
+			continue
+		}
+		if low := strings.ToLower(line); strings.Contains(low, "zq7mar") || strings.Contains(low, hexed) {
+			t.Errorf("shown: %s", line)
+		}
+		for _, h := range ev.Rules {
+			if _, ok := fired[h.ID]; ok {
+				fired[h.ID] = true
+			}
+		}
+	}
+	for id, ok := range fired {
+		if !ok {
+			t.Errorf("rule %d did not fire", id)
+		}
 	}
 }
 
