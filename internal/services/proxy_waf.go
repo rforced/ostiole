@@ -248,14 +248,18 @@ func wafDirectives(dir string, w model.WAFProfile, siteID string, redact ...stri
 			continue
 		}
 		id++
-		ctl := fmt.Sprintf("ctl:ruleRemoveById=%s", e.Rule)
-		if e.Target != "" {
-			ctl = fmt.Sprintf("ctl:ruleRemoveTargetById=%s;%s", e.Rule, e.Target)
+		var ctls []string
+		for _, rule := range excludedRules(e) {
+			if e.Target != "" {
+				ctls = append(ctls, fmt.Sprintf("ctl:ruleRemoveTargetById=%s;%s", rule, e.Target))
+			} else {
+				ctls = append(ctls, "ctl:ruleRemoveById="+rule)
+			}
 		}
 		// Raw, since an exclusion's path is the one an event shows, escapes
 		// and all; REQUEST_URI is decoded. A target can name its host too.
 		fmt.Fprintf(&b, "SecRule REQUEST_URI_RAW \"@rx ^(?:[A-Za-z][A-Za-z0-9+.-]*:(?://[^/?]*)?)?%s\" \"id:%d,phase:1,t:none,pass,nolog,%s\"\n",
-			regexp.QuoteMeta(e.Path), id, ctl)
+			regexp.QuoteMeta(e.Path), id, strings.Join(ctls, ","))
 	}
 	wafRequestRules(&b, w)
 	wafCrawlerRules(&b, w)
@@ -274,13 +278,30 @@ func wafDirectives(dir string, w model.WAFProfile, siteID string, redact ...stri
 		if e.Path != "" {
 			continue
 		}
-		if e.Target != "" {
-			fmt.Fprintf(&b, "SecRuleUpdateTargetById %s %q\n", e.Rule, "!"+e.Target)
-			continue
+		for _, rule := range excludedRules(e) {
+			if e.Target != "" {
+				fmt.Fprintf(&b, "SecRuleUpdateTargetById %s %q\n", rule, "!"+e.Target)
+			} else {
+				fmt.Fprintf(&b, "SecRuleRemoveById %s\n", rule)
+			}
 		}
-		fmt.Fprintf(&b, "SecRuleRemoveById %s\n", e.Rule)
 	}
 	return b.String()
+}
+
+// excludedRules are the rules an exclusion lifts: its own, 942570 with
+// 942190, which it was part of until CRS 4.32, and for a target of 942133
+// or 942134 the rule that reads the arguments for it.
+func excludedRules(e model.WAFExclusion) []string {
+	switch {
+	case e.Covers(942190) && !e.Covers(942570):
+		return []string{e.Rule, "942570"}
+	case e.Rule == "942133" && e.Target != "":
+		return []string{e.Rule, "942130"}
+	case e.Rule == "942134" && e.Target != "":
+		return []string{e.Rule, "942131"}
+	}
+	return []string{e.Rule}
 }
 
 // wafRequestRules refuses requests shaped to break a backend's own request

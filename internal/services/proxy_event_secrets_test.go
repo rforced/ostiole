@@ -70,3 +70,50 @@ func TestNoEventHoldsAUsualCredential(t *testing.T) {
 		t.Errorf("%d events, and a plain argument is shown: %v", events, shown)
 	}
 }
+
+// An exclusion still lifts what it did before CRS 4.32 split 942190, and one
+// of an argument works under the rule number an event names.
+func TestAnExclusionOutlivesARuleSplit(t *testing.T) {
+	t.Parallel()
+	bin := sidecar(t)
+	cfg := &model.Config{}
+	cfg.Services.Proxy = model.Proxy{
+		Enabled: true, HTTPPort: freePort(t), HTTPSPort: freePort(t),
+		Pools: []model.ProxyPool{{ID: "app", Upstreams: []model.ProxyUpstream{{Address: answer(t, "ok")}}}},
+		Profiles: []model.WAFProfile{
+			{ID: "paths", Mode: "block", Paranoia: 2, Exclusions: []model.WAFExclusion{
+				{Rule: "942190", Path: "/rule"}, {Rule: "942100-942199", Path: "/range"}, {Rule: "942190", Path: "/arg", Target: "ARGS:q"},
+				{Rule: "942133", Path: "/pair", Target: "ARGS:q"},
+			}},
+			{ID: "global", Mode: "block", Paranoia: 2, Exclusions: []model.WAFExclusion{
+				{Rule: "942190", Target: "ARGS:q"}, {Rule: "942134", Target: "ARGS:q"}}},
+		},
+		Sites: []model.ProxySite{
+			{ID: "paths", Enabled: true, Hosts: []string{"paths.example.com"}, Pool: "app", PlainHTTP: true, WAF: "paths"},
+			{ID: "global", Enabled: true, Hosts: []string{"global.example.com"}, Pool: "app", PlainHTTP: true, WAF: "global"},
+		},
+	}
+	plain, _, _ := runSidecar(t, bin, cfg, "", map[string][]string{model.SelfCertificate: {"127.0.0.1"}})
+	const split, same, differ = "Select a lead, then test create_user(name)", "a=a", "a<b"
+	for _, c := range []struct {
+		target, value string
+		want          int
+	}{
+		{"paths.example.com/other?q=", split, 403},
+		{"paths.example.com/rule?q=", split, 200},
+		{"paths.example.com/range?q=", split, 200},
+		{"paths.example.com/arg?q=", split, 200},
+		{"paths.example.com/arg?z=", split, 403},
+		{"paths.example.com/other?q=", same, 403},
+		{"paths.example.com/pair?q=", same, 200},
+		{"paths.example.com/pair?z=", same, 403},
+		{"global.example.com/?q=", split, 200},
+		{"global.example.com/?z=", split, 403},
+		{"global.example.com/?q=", differ, 200},
+		{"global.example.com/?z=", differ, 403},
+	} {
+		if got := send(t, plain, newRequest(t, "http://"+c.target+url.QueryEscape(c.value), "", "")); got != c.want {
+			t.Errorf("%s%s: status %d, want %d", c.target, c.value, got, c.want)
+		}
+	}
+}

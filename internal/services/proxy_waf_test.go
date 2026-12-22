@@ -122,3 +122,25 @@ func TestOnlyTheDenyRulesReadAsBlocking(t *testing.T) {
 		t.Errorf("read %d rules that deny and %d that do not", deny, other)
 	}
 }
+
+func TestExcludedRulesFollowASplit(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		rule, target string
+		want         []string
+	}{
+		{"942190", "", []string{"942190", "942570"}},
+		{"942190", "ARGS:q", []string{"942190", "942570"}},
+		{"942100-942199", "", []string{"942100-942199", "942570"}},
+		{"942100-942999", "", []string{"942100-942999"}},
+		{"942133", "", []string{"942133"}},
+		{"942133", "ARGS:q", []string{"942133", "942130"}},
+		{"942134", "ARGS:q", []string{"942134", "942131"}},
+		{"942132-942140", "ARGS:q", []string{"942132-942140"}},
+		{"942100", "ARGS:q", []string{"942100"}},
+	} {
+		if got := excludedRules(model.WAFExclusion{Rule: c.rule, Target: c.target}); !slices.Equal(got, c.want) {
+			t.Errorf("%s %s: %v, want %v", c.rule, c.target, got, c.want)
+		}
+	}
+}
