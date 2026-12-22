@@ -549,6 +549,11 @@ func TestProxyReadsXMLBodiesAsXML(t *testing.T) {
 		{"/xss", "application/xml", `<note><body><![CDATA[<script>alert(1)</script>]]></body></note>`, http.StatusForbidden},
 		{"/link", "application/xml", `<note><link href="javascript:alert(1)">Tea</link></note>`, http.StatusForbidden},
 		{"/broken", "application/xml", `<<order>`, http.StatusForbidden},
+		// One tag of millions of attributes took a gigabyte to read
+		// (GHSA-3v33-7v5w-rmcf).
+		{"/attributes", "application/xml", "<r" + strings.Repeat(" a", 100_000) + "></r>", http.StatusForbidden},
+		{"/elements", "application/xml", "<r>" + strings.Repeat("<b>x</b>", 1001) + "</r>", http.StatusForbidden},
+		{"/elements-at-cap", "application/xml", "<r>" + strings.Repeat("<b>x</b>", 1000) + "</r>", http.StatusOK},
 	} {
 		if got := post(t, plain, site+c.path, c.contentType, c.body); got != c.status {
 			t.Errorf("%s: status %d, want %d", c.path, got, c.status)
@@ -563,8 +568,17 @@ func TestProxyReadsXMLBodiesAsXML(t *testing.T) {
 		_, xss := event("/xss")()
 		_, link := event("/link")()
 		_, broken := event("/broken")()
-		return xss && link && broken
+		_, attributes := event("/attributes")()
+		_, elements := event("/elements")()
+		return xss && link && broken && attributes && elements
 	})
+	for _, path := range []string{"/attributes", "/elements"} {
+		if ev, _ := event(path)(); !slices.ContainsFunc(ev.Rules, func(h wafevent.Hit) bool {
+			return h.Message == "Argument limit reached (request body)"
+		}) {
+			t.Errorf("%s was refused by %+v", path, ev.Rules)
+		}
+	}
 	if ev, _ := event("/xss")(); !slices.ContainsFunc(ev.Rules, func(h wafevent.Hit) bool {
 		return h.ID == 941100 && strings.Contains(h.Data, "found within XML:/*:")
 	}) {
@@ -580,7 +594,7 @@ func TestProxyReadsXMLBodiesAsXML(t *testing.T) {
 	}) {
 		t.Errorf("the broken body was refused with %d by %+v", ev.Status, ev.Rules)
 	}
-	for _, path := range []string{"/order", "/price", "/feed", "/xmlrpc", "/empty"} {
+	for _, path := range []string{"/order", "/price", "/feed", "/xmlrpc", "/empty", "/elements-at-cap"} {
 		if ev, ok := event(path)(); ok {
 			t.Errorf("%s matched %+v", path, ev.Rules)
 		}
@@ -643,8 +657,8 @@ func TestProxyRefusesArgumentsPastTheLimit(t *testing.T) {
 	}
 	refused := map[string]string{
 		"/search-flood": "Argument limit reached (GET/PATH args)",
-		"/login-flood":  "Argument limit reached (POST args)",
-		"/api-flood":    "Argument limit reached (POST args)",
+		"/login-flood":  "Argument limit reached (request body)",
+		"/api-flood":    "Argument limit reached (request body)",
 	}
 	waitFor(t, "the events", func() bool {
 		for path := range refused {

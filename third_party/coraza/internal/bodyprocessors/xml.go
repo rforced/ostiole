@@ -338,7 +338,8 @@ func decodeXML(reader io.Reader, maxDepth, limit int, cutByLimit bool) ([]string
 	}
 	dec := xml.NewDecoder(reader)
 	dec.Strict = false
-	dec.AutoClose = xml.HTMLAutoClose
+	// Changed by Ostiole: no HTML auto-close. An XML-RPC <param> or RSS <link>
+	// with an end tag did not parse.
 	dec.Entity = xml.HTMLEntity
 	var subsetErr error
 	// Token does not check the document shape: track the root and text outside it.

@@ -2,7 +2,6 @@ package main
 
 import (
 	"net/http"
-	"slices"
 	"strings"
 	"testing"
 
@@ -10,41 +9,10 @@ import (
 )
 
 // XML-RPC's <param> and RSS's <link> are HTML's empty elements, which
-// Coraza's own reader closes as they open, so their end tags did not
-// parse. A document is read for its attribute values and its text, a
-// DTD's entities are left as they are, and a document cut off is read up
-// to the cut.
-func TestAnXMLDocumentIsReadAsXML(t *testing.T) {
-	t.Parallel()
-	for _, c := range []struct {
-		name, body  string
-		attrs, text []string
-	}{
-		{"xml-rpc", `<?xml version="1.0"?><methodCall><methodName>wp.getUsersBlogs</methodName>` +
-			`<params><param><value><string>admin</string></value></param></params></methodCall>`,
-			nil, []string{"wp.getUsersBlogs", "admin"}},
-		{"rss", `<rss version="2.0"><channel><link>https://example.com/</link><title>News</title></channel></rss>`,
-			[]string{"2.0"}, []string{"https://example.com/", "News"}},
-		{"cdata", `<a b="x &amp; y"><![CDATA[<script>]]></a>`, []string{"x & y"}, []string{"<script>"}},
-		{"dtd", `<!DOCTYPE x [<!ENTITY e "boom">]><x>&e;</x>`, nil, []string{"&e;"}},
-		{"cut off", `<order id="7"><item>Tea</item><note>Leave`, []string{"7"}, []string{"Tea", "Leave"}},
-		{"empty", ``, nil, nil},
-	} {
-		attrs, text, err := readXML(strings.NewReader(c.body))
-		if err != nil || !slices.Equal(attrs, c.attrs) || !slices.Equal(text, c.text) {
-			t.Errorf("%s: attrs %q, text %q, %v", c.name, attrs, text, err)
-		}
-	}
-	for _, body := range []string{`<<order>`, `<a></b>`, "<a>\x00</a>"} {
-		if _, _, err := readXML(strings.NewReader(body)); err == nil {
-			t.Errorf("%q read", body)
-		}
-	}
-}
-
-// The WAF reads an XML body through it: a value in an XML-RPC <param> is
-// in XML:/*, where a rule finds it.
-func TestTheWAFReadsXMLThroughIt(t *testing.T) {
+// upstream's reader closes as they open, so their end tags did not parse.
+// The in-tree copy leaves that out (scripts/coraza/xml-no-html-autoclose.patch),
+// and a value in a <param> is in XML:/*, where a rule finds it.
+func TestTheWAFReadsHTMLsEmptyElementsInXML(t *testing.T) {
 	t.Parallel()
 	waf, err := coraza.NewWAF(coraza.NewWAFConfig().WithDirectives(strings.Join([]string{
 		"SecRuleEngine On",

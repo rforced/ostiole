@@ -216,7 +216,8 @@ func wafDirectives(dir string, w model.WAFProfile, siteID string, redact ...stri
 	fmt.Fprintf(&b, "SecRule REQBODY_ERROR \"!@eq 0\" \"id:%d,phase:2,t:none,log,deny,msg:'Failed to parse request body',logdata:'%%{reqbody_error_msg}',severity:2,chain\"\n", id)
 	fmt.Fprintf(&b, "SecRule REQBODY_ERROR_MSG \"!@rx \\A(?:[A-Z]+: )?SecArgumentsLimit exceeded\\z\" \"t:none%s\"\n", parse)
 	// Coraza reads the first 1,000 arguments of the query string, of the
-	// path and of the body, each counted on its own, and drops the rest,
+	// path and of the body (an XML one's attributes and texts together),
+	// each counted on its own, and drops the rest,
 	// where no rule sees them: a thousand harmless ones in front of an
 	// attack hid it. So a request with more is refused, from the query in
 	// phase 1 and from the body in phase 2, as the recommended rules 200004
@@ -225,7 +226,7 @@ func wafDirectives(dir string, w model.WAFProfile, siteID string, redact ...stri
 	id++
 	fmt.Fprintf(&b, "SecRule ARGUMENTS_LIMIT_REACHED \"@eq 1\" \"id:%d,phase:1,t:none,log,deny,msg:'Argument limit reached (GET/PATH args)',severity:2\"\n", id)
 	id++
-	fmt.Fprintf(&b, "SecRule ARGUMENTS_LIMIT_REACHED \"@eq 1\" \"id:%d,phase:2,t:none,log,deny,msg:'Argument limit reached (POST args)',severity:2\"\n", id)
+	fmt.Fprintf(&b, "SecRule ARGUMENTS_LIMIT_REACHED \"@eq 1\" \"id:%d,phase:2,t:none,log,deny,msg:'Argument limit reached (request body)',severity:2\"\n", id)
 	// A multipart body that repeats a part's header or a parameter, two
 	// filenames say, which backends settle differently, or that breaks the
 	// format in a way they might read past, is refused too, as the

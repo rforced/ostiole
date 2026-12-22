@@ -79,4 +79,10 @@
 #   load as an unknown operator. Upstream PR #1886, which moves the
 #   operator to santhosh-tekuri/jsonschema/v6, is the way back.
 #   Upstream: none.
+# - internal/bodyprocessors/xml.go: the XML reader closed HTML's empty
+#   elements as they opened (AutoClose = xml.HTMLAutoClose), so an XML-RPC
+#   <param> or an RSS <link> with an end tag did not parse and the body was
+#   refused. ostiole-proxy used to register a reader of its own for this,
+#   which missed upstream's limits (GHSA-3v33-7v5w-rmcf).
+#   Upstream: none.
 v3.9.0
