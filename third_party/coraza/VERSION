@@ -99,6 +99,11 @@
 #   uploaded picture through unread, now takes upper-case image types, such
 #   as image/PNG, that it missed, and no longer types with ,/:<=>?@ in them.
 #   Upstream: none.
+# - internal/operators/rx_space.go: pcreSpaceClasses read "[:]" as an empty
+#   class name, which left the class open, so a \s after it was rewritten as
+#   text for inside a class: [[:]\s+x did not match ": x". No rule Ostiole
+#   ships is affected.
+#   Upstream: none.
 # - internal/operators/validate_schema.go, validate_schema_bound.go and
 #   validate_schema_numbers.go are removed, so nothing in the copy imports
 #   kaptinlin/jsonschema. Ostiole renders no @validateSchema rule and CRS

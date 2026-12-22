@@ -1,0 +1,20 @@
+# - internal/operators/rx_space.go: pcreSpaceClasses read "[:]" as an empty
+#   class name, which left the class open, so a \s after it was rewritten as
+#   text for inside a class: [[:]\s+x did not match ": x". No rule Ostiole
+#   ships is affected.
+#   Upstream: none.
+diff --git a/internal/operators/rx_space.go b/internal/operators/rx_space.go
+index d0994dd0..cc4f9d5a 100644
+--- a/internal/operators/rx_space.go
++++ b/internal/operators/rx_space.go
+@@ -63,7 +63,9 @@ func pcreSpaceClasses(expr string) string {
+ 				i++
+ 			}
+ 		case c == '[' && inClass && i+1 < len(expr) && expr[i+1] == ':':
+-			if end := strings.Index(expr[i:], ":]"); end != -1 {
++			// Changed by Ostiole: "[:]" opens no name, as in regexp/syntax.
++			if end := strings.Index(expr[i+2:], ":]"); end != -1 {
++				end += 2
+ 				b.WriteString(expr[i : i+end+2])
+ 				i += end + 1
+ 			} else {

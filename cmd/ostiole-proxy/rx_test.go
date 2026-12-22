@@ -157,3 +157,46 @@ func TestCorazaPreFilterKeepsTheGroups(t *testing.T) {
 		}
 	}
 }
+
+// Coraza rewrites \s and \S to hold the vertical tab, in a class and outside
+// one by different text, so it has to see where a class ends: [[:] is a whole
+// one. scripts/coraza/rx-space-class-colon.patch.
+func TestCorazaReadsSpacesAfterAnyClass(t *testing.T) {
+	var patterns, values []string
+	for _, class := range []string{"[[:]", "[^[:]", "[a[:]", "[[:b]", "[][:]", "[^][:]", "[]]", "[^]]", "[[]", "[[:alpha:]]", "[[:alpha:][:]", "[[:alpha:]:]", `[\][:]`, `[[:\]]`, `[\s[:]`, `[[:\s]`, `[^\S[:]`, "[a-]", "[:]"} {
+		for _, tail := range []string{`\s+x`, `\S`, `[\s]x`, `[^\s]`, `[\S]`, `[\s-]x`} {
+			patterns = append(patterns, "^"+class+tail+"$", "(?i)^"+class+tail+"$")
+		}
+	}
+	for _, first := range []string{":", "[", "]", "a", "B", " ", "-", "b"} {
+		for _, rest := range []string{" x", " \t\nx", "x", "X", " ", "-x", " X", ":", "]", ""} {
+			values = append(values, first+rest)
+		}
+	}
+	var rules strings.Builder
+	for i, pattern := range patterns {
+		fmt.Fprintf(&rules, "SecRule ARGS_GET \"@rx %s\" \"id:%d,phase:1,pass,log\"\n", pattern, i+1)
+	}
+	got := map[string]bool{}
+	for _, mr := range corazaMatches(t, rules.String(), values...) {
+		for _, md := range mr.MatchedDatas() {
+			got[fmt.Sprint(mr.Rule().ID()-1, " ", md.Key())] = true
+		}
+	}
+	for i, pattern := range patterns {
+		re := regexp.MustCompile(pattern)
+		for n, value := range values {
+			if want := re.MatchString(value); got[fmt.Sprint(i, " ", n)] != want {
+				t.Errorf("%s on %q: matched %v, want %v", pattern, value, !want, want)
+			}
+		}
+	}
+
+	rules.Reset()
+	for i, pattern := range []string{`^\s$`, `^[\s]$`, `^[[:]?\s$`, `^[^\S]$`} {
+		fmt.Fprintf(&rules, "SecRule ARGS_GET \"@rx %s\" \"id:%d,phase:1,pass,log\"\n", pattern, i+1)
+	}
+	if n := len(corazaMatches(t, rules.String(), "\v")); n != 4 {
+		t.Errorf("%d of 4 patterns take the vertical tab as a space", n)
+	}
+}
