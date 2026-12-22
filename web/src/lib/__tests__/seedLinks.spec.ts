@@ -11,6 +11,9 @@ describe('seedCandidates', () => {
   it('offers what the router seed takes and hides what a runtime owns', () => {
     const links = [
       link('lo', 'loopback'),
+      link('tunl0', 'ipip'),
+      link('team0', 'team'),
+      link('team0.5', 'vlan', { parent: 'team0', vlanId: 5 }),
       link('eth0', 'ethernet'),
       link('eth0.10', 'vlan', { parent: 'eth0', vlanId: 10 }),
       link('br0', 'bridge'),

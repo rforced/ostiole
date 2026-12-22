@@ -32,7 +32,7 @@ vi.mock('@/lib/api', () => ({
 vi.mock('@/lib/apply', () => ({ applyWithConfirm: vi.fn() }))
 
 const link = (name: string, addresses: string[]) =>
-  fixture<LiveLink>({ name, kind: 'ether', carrier: true, addresses })
+  fixture<LiveLink>({ name, kind: 'ethernet', carrier: true, addresses })
 
 const eth0 = link('eth0', ['192.0.2.10/24'])
 const eth1 = link('eth1', [])
@@ -161,7 +161,7 @@ describe('WizardView modes', () => {
       fixture<LiveLink>({ name: 'wg0', kind: 'wireguard', addresses: ['10.66.0.1/24'] }),
       fixture<LiveLink>({ name: 'tailscale0', kind: 'tun', addresses: ['100.64.0.7/32'] }),
       fixture<LiveLink>({ name: 'ppp0', kind: 'ppp', addresses: ['203.0.113.5/32'] }),
-      fixture<LiveLink>({ name: 'eth1', kind: 'ether', master: 'br0', addresses: [] }),
+      fixture<LiveLink>({ name: 'eth1', kind: 'ethernet', master: 'br0', addresses: [] }),
       fixture<LiveLink>({ name: 'lo', kind: 'loopback', addresses: ['127.0.0.1/8'] }),
     ])
     expect(radio(w, 'Single interface').element.checked).toBe(true)

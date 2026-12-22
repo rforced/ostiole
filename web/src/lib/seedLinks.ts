@@ -1,17 +1,8 @@
 import type { Interface, LiveLink } from './types.gen'
 
-// What the router's own seed leaves out (internal/install/seed.go): a daemon owns these.
-const SKIPPED_KINDS = new Set([
-  'loopback',
-  'wireguard',
-  'ppp',
-  'tun',
-  'ovpn',
-  'vxlan',
-  'geneve',
-  'gretap',
-  'ip6gretap',
-])
+// What the router's own seed can make again after a reboot, or put a VLAN on
+// (internal/install/seed.go). It refuses or leaves out every other kind.
+const SEED_KINDS = new Set(['ethernet', 'dummy', 'veth', 'vlan', 'bridge', 'bond'])
 // Bridge ports a hypervisor, container runtime or overlay network adds and removes.
 const DAEMON_PORT_KINDS = new Set(['veth', 'tun', 'tap', 'vxlan', 'geneve', 'gretap', 'ip6gretap'])
 const TAILSCALE_DEVICE = 'tailscale0'
@@ -36,7 +27,7 @@ function onSkippedLink(l: LiveLink, links: LiveLink[]): boolean {
     const parent = links.find((p) => p.name === name)
     if (
       !parent ||
-      SKIPPED_KINDS.has(parent.kind) ||
+      !SEED_KINDS.has(parent.kind) ||
       empty(parent, links) ||
       parent.master ||
       parent.wireless ||
@@ -53,7 +44,7 @@ function onSkippedLink(l: LiveLink, links: LiveLink[]): boolean {
 export function seedCandidates(links: LiveLink[]): LiveLink[] {
   return links.filter(
     (l) =>
-      !SKIPPED_KINDS.has(l.kind) &&
+      SEED_KINDS.has(l.kind) &&
       l.name !== TAILSCALE_DEVICE &&
       !l.master &&
       !l.wireless &&
