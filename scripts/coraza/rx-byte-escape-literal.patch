@@ -1,0 +1,33 @@
+# - internal/operators/rx.go: matchesArbitraryBytes took the \x80 in \\x80 or
+#   in \Q\x80\E for a byte escape, so the pattern went to the matcher that
+#   reads bytes, where . and \p{L} take one byte, half a character. An
+#   escaped backslash and quoted text are now stepped over. No CRS rule is
+#   affected.
+#   Upstream: none.
+diff --git a/internal/operators/rx.go b/internal/operators/rx.go
+index 7cc31734..de9e46c4 100644
+--- a/internal/operators/rx.go
++++ b/internal/operators/rx.go
+@@ -329,9 +329,21 @@ func matchesArbitraryBytes(expr string) bool {
+ 			decoded = append(decoded, expr[i:]...)
+ 			break
+ 		}
++		// Changed by Ostiole: \Q...\E is literal text, and an escaped backslash
++		// does not start the escape its next letters would spell.
++		if expr[i+1] == 'Q' {
++			end := len(expr)
++			if n := strings.Index(expr[i:], `\E`); n != -1 {
++				end = i + n + 2
++			}
++			decoded = append(decoded, expr[i:end]...)
++			i = end - 1
++			continue
++		}
+ 		// Byte escapes are spelled \xNN, \x{NN} or octal \ooo.
+ 		if expr[i+1] != 'x' && (expr[i+1] < '0' || expr[i+1] > '7') {
+-			decoded = append(decoded, expr[i])
++			decoded = append(decoded, expr[i], expr[i+1])
++			i++
+ 			continue
+ 		}
+ 

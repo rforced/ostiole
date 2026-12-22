@@ -88,3 +88,39 @@ func TestCorazaFoldsClassesAsGoDoes(t *testing.T) {
 		t.Errorf("(?i) folds outside ASCII: %q", mr.MatchedDatas()[0].Value())
 	}
 }
+
+// A pattern with a byte escape such as \x80 is matched byte by byte. A
+// backslash or \Q in front makes the same letters plain text, and the pattern
+// has to stay with the matcher that reads characters.
+// scripts/coraza/rx-byte-escape-literal.patch.
+func TestCorazaTellsAByteEscapeFromText(t *testing.T) {
+	cases := []struct {
+		pattern, value string
+		want           bool
+	}{
+		{`^\\x80.$`, `\x80é`, true},
+		{`^\\x80\p{L}$`, `\x80é`, true},
+		{`^\\x{80}\p{L}$`, `\x{80}é`, false}, // {80} repeats the x
+		{`^\\200\p{L}$`, `\200é`, true},
+		{`^\\\\x80\p{L}$`, `\\x80é`, true},
+		{`^\Q\x80\E\p{L}$`, `\x80é`, true},
+		{`^\Q\\E\Qx80\E\p{L}$`, `\x80é`, true},
+		{`^\\Q\p{L}$`, `\Qé`, true},
+		{`^\\x80$`, "\x80", false},
+
+		{`^\x80.$`, "\x80\xc3", true},
+		{`^\\\x80.$`, "\\\x80\xc3", true},
+		{`^\\\\\x80.$`, "\\\\\x80\xc3", true},
+		{`^\\Q\x80.$`, "\\Q\x80\xc3", true},
+		{`^\Qa\E\x80.$`, "a\x80\xc3", true},
+		{`^\Q\\E\x80.$`, "\\\x80\xc3", true},
+		{`^\.\200$`, ".\x80", true},
+		{`^\x80.$`, "\u0080x", false},
+	}
+	for _, c := range cases {
+		rule := fmt.Sprintf(`SecRule ARGS_GET "@rx %s" "id:1,phase:1,pass,log"`, c.pattern)
+		if got := len(corazaMatches(t, rule, c.value)) > 0; got != c.want {
+			t.Errorf("%s on %q: matched %v, want %v", c.pattern, c.value, got, c.want)
+		}
+	}
+}
