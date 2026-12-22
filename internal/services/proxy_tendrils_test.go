@@ -70,7 +70,7 @@ var tdTitles = []string{"Eat potato’s", "Call the plumber about the sink", "Re
 	"Set a time to find my keys", "Watch the retrieval logs", "Watch this, then nice work", "Share one event with a non-user (.ics download)",
 	"Attach the file (PDF) to the claim", "Install the app on the old router for Sam /personal #", "Ask about the shared shelf toggle #",
 	"Check the deploy against the old schema (item 43)", "Migrate the database (v2) first", `Move the readers into pkg\storage (item 8)`,
-	`Back up C:\Users\sam\Documents`, "HTTP/3 on the proxy",
+	`Back up C:\Users\sam\Documents`, "HTTP/3 on the proxy", "Large transfers block the HTTP/3 tunnel",
 	"Fix cursor.execute() before get_user(id)", "Select a lead, then test create_user(name)"}
 
 // tdProse is what goes in notes, comments and the journal: Markdown with
@@ -106,7 +106,7 @@ var tdQuestions = []string{"What are the top three tasks to complete in the spac
 	"Which tasks wait on the plumber?", "Was habe ich diese Woche erledigt?", "Who's doing the groceries & the dishes?", "Sleep or work first?"}
 
 // tdSearches are what people type into the search box.
-var tdSearches = []string{"plumber", "Sam's", "café", "trip, day", "Q4 — work", "who", "schema (item 43)", "information_schema", `\d+ in the parser`, "http/3"}
+var tdSearches = []string{"plumber", "Sam's", "café", "trip, day", "Q4 — work", "who", "schema (item 43)", "information_schema", `\d+ in the parser`, "http/3", "block the HTTP/3"}
 
 // tdToolTitles are titles of tasks and pages about a tool, which begin
 // with its name, as one called "GZIP compression" did on a server in use.
@@ -1132,8 +1132,10 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 		{1, tdBody("POST", api+"/spaces", map[string]any{"name": "Home", "color": "information_schema"})},
 		// And JavaScript run without brackets.
 		{1, tdBody("POST", api+"/spaces", map[string]any{"name": "Home", "color": "[x].sort.call`a`"})},
-		// Or HTTP/3 in a title or search, which is read in non-text fields.
+		// Or HTTP/3 or a request line in a title or search, which are read in
+		// non-text fields.
 		{1, tdBody("POST", api+"/spaces", map[string]any{"name": "Home", "color": "http/3"})},
+		{1, tdBody("POST", api+"/spaces", map[string]any{"name": "Home", "color": "GET /x HTTP/1.1"})},
 		// Only recall's labels may come more than once.
 		{3, tdGet(api + "/spaces/" + space + "/recall?" + url.Values{"title": {"x"}, "label": {"ai", "fea"}, "q": {"a", "b"}}.Encode())},
 		{3, tdGet(api + "/search?" + url.Values{"q": {"x"}, "label": {"a", "b"}}.Encode())},
@@ -1294,6 +1296,16 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 			}
 			check("attacks", bare, pl, attacks)
 			check("inText", bareText, 1, inText)
+			// 921130 reads "HTTP/1" too, so only the events say whether 921110
+			// still reads a non-text field.
+			waitFor(t, "the request line's event", func() bool {
+				_, ok := findEvent(out, func(e wafevent.Event) bool {
+					return slices.ContainsFunc(e.Rules, func(h wafevent.Hit) bool {
+						return h.ID == 921110 && strings.Contains(h.Data, "ARGS:json.color")
+					})
+				})
+				return ok
+			})
 			for i, r := range unread {
 				what := fmt.Sprintf("unread[%d] %s %s %.100q", i, r.method, r.path, r.body)
 				if tdSend(t, plain, r, session) != http.StatusOK {
