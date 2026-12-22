@@ -111,3 +111,48 @@ func TestInspectForeignUnitsClassificationAndOverrides(t *testing.T) {
 		}
 	}
 }
+
+func TestInspectForeignUnitsSearchesUsrLocalLib(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+
+	// A .netdev in /usr/local/lib is a local admin's file and reported as active
+	// with scope "lib"; a .netdev in /usr/lib stays out.
+	writeTestFile(t, root, "usr/local/lib/systemd/network/10-local.netdev", "[NetDev]\nName=loc0\nKind=dummy\n")
+	writeTestFile(t, root, "usr/lib/systemd/network/10-vendor.netdev", "[NetDev]\nName=vend0\nKind=dummy\n")
+	// /usr/local/lib precedes /usr/lib (masking a same-named early unit in /usr/lib).
+	if err := os.MkdirAll(filepath.Join(root, "usr/local/lib/systemd/network"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/dev/null", filepath.Join(root, "usr/local/lib/systemd/network/00-masked.network")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, root, "usr/lib/systemd/network/00-masked.network", "[Match]\nName=*\n")
+	// /run overrides /usr/local/lib.
+	writeTestFile(t, root, "run/systemd/network/10-overridden.netdev", "[NetDev]\nName=r0\nKind=dummy\n")
+	writeTestFile(t, root, "usr/local/lib/systemd/network/10-overridden.netdev", "[NetDev]\nName=l0\nKind=dummy\n")
+	// Early .network in /usr/local/lib is reported as active with scope "lib".
+	writeTestFile(t, root, "usr/local/lib/systemd/network/00-local-early.network", "[Match]\nName=eth9\n")
+	// Later unused .network in /usr/local/lib is inert and skipped.
+	writeTestFile(t, root, "usr/local/lib/systemd/network/80-local-late.network", "[Match]\nName=eth9\n")
+
+	got, err := InspectForeignUnits(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []ForeignUnit{
+		{Name: "10-overridden.netdev", Path: "/run/systemd/network/10-overridden.netdev", Kind: "netdev", Scope: "run", Severity: "active"},
+		{Name: "00-local-early.network", Path: "/usr/local/lib/systemd/network/00-local-early.network", Kind: "network", Scope: "lib", Severity: "active", Precedes: true},
+		{Name: "10-local.netdev", Path: "/usr/local/lib/systemd/network/10-local.netdev", Kind: "netdev", Scope: "lib", Severity: "active"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("InspectForeignUnits = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i].Name != want[i].Name || got[i].Path != want[i].Path || got[i].Kind != want[i].Kind ||
+			got[i].Scope != want[i].Scope || got[i].Severity != want[i].Severity ||
+			got[i].Precedes != want[i].Precedes {
+			t.Errorf("unit[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}

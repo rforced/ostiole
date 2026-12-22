@@ -29,6 +29,7 @@ type ForeignUnit struct {
 var NetworkdSearchDirs = []string{
 	"/etc/systemd/network",
 	"/run/systemd/network",
+	"/usr/local/lib/systemd/network",
 	"/usr/lib/systemd/network",
 }
 
@@ -116,7 +117,7 @@ func InspectForeignUnits(fsRoot string) ([]ForeignUnit, error) {
 				matchedByScan[unitPath] = true
 			}
 
-			active := len(links) > 0 || (kind == "netdev" && scope != "lib") || precedes
+			active := len(links) > 0 || (kind == "netdev" && dir != "/usr/lib/systemd/network") || precedes
 			var severity string
 			switch {
 			case active:
