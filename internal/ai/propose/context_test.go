@@ -19,10 +19,11 @@ import (
 // parsedContext is the context read back, with the fields the tests look at.
 type parsedContext struct {
 	Zones []struct {
-		Name        string   `json:"name"`
-		Description string   `json:"description"`
-		Interfaces  []string `json:"interfaces"`
-		Unparsed    int      `json:"unparsed"`
+		Name         string   `json:"name"`
+		DropSilently bool     `json:"dropSilently"`
+		Description  string   `json:"description"`
+		Interfaces   []string `json:"interfaces"`
+		Unparsed     int      `json:"unparsed"`
 	} `json:"zones"`
 	Interfaces []struct {
 		Name      string   `json:"name"`
@@ -607,6 +608,7 @@ func modelFields(t reflect.Type, prefix string) []string {
 
 func TestContextHoldsTheNamedParts(t *testing.T) {
 	cfg, devs := fixture(t)
+	cfg.Zones[1].DropSilently = true
 	cfg.Interfaces = append(cfg.Interfaces,
 		model.Interface{Name: "wg0", Zone: "lan", Enabled: true, Description: "tunnel", WireGuard: &model.WireGuard{Peers: []model.WireGuardPeer{
 			{Name: "laptop", AllowedIPs: []string{"10.9.0.2/32", "10.9.1.0/24"}}, {Name: "phone", AllowedIPs: []string{"10.9.0.3/32"}}}}},
@@ -620,6 +622,9 @@ func TestContextHoldsTheNamedParts(t *testing.T) {
 		Source: model.Endpoint{Addresses: []string{"10.8.0.0/16", "192.0.2.200"}}, Destination: model.Endpoint{Peer: "wg0/laptop", Ports: []string{"22"}}})
 	text, addrs, _ := Context(cfg, devs)
 	p := parse(t, text)
+	if !p.Zones[1].DropSilently || p.Zones[0].DropSilently {
+		t.Errorf("zones = %+v, want DropSilently on %s only", p.Zones, cfg.Zones[1].Name)
+	}
 	if p.Management.WebPort == 0 || p.Management.SSHPort != 22 || p.Outbound.Mode != "hybrid" || len(p.Outbound.Rules) != 1 || len(p.OneToOne) != 1 || len(p.PortForwards) != 1 {
 		t.Errorf("management %+v, outbound %+v, 1:1 %d, forwards %d", p.Management, p.Outbound, len(p.OneToOne), len(p.PortForwards))
 	}

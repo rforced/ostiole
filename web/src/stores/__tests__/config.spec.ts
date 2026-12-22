@@ -204,6 +204,21 @@ describe('config store zones', () => {
     expect(config.zones.map((z) => z.name)).toEqual(['lan', 'dmz', 'wan'])
     expect(config.rules).toHaveLength(3)
   })
+
+  it('knows which zones refuse unmatched traffic', () => {
+    const config = useConfigStore()
+    const d = draft()
+    d.zones.push({ name: 'quiet', dropSilently: true })
+    d.zones.push({ name: 'ext-quiet', external: true, dropSilently: true })
+    config.replaceDraft(configOf(d))
+
+    expect(config.zoneRefuses('lan')).toBe(true)
+    expect(config.zoneRefuses('quiet')).toBe(false)
+    expect(config.zoneRefuses('wan')).toBe(false)
+    expect(config.zoneRefuses('ext-quiet')).toBe(false)
+    expect(config.zoneRefuses('missing')).toBe(false)
+    expect(config.zoneRefuses('')).toBe(false)
+  })
 })
 
 /** A draft where an interface is named by everything that can name one. */

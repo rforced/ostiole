@@ -156,9 +156,12 @@ func TestParseCounters(t *testing.T) {
 // with an exception gets exactly one more.
 func TestDefaultDropLogging(t *testing.T) {
 	t.Parallel()
-	base := func(global bool, overrides map[string]bool) *model.Config {
+	base := func(global bool, overrides map[string]bool, tweak func(*model.Config)) *model.Config {
 		cfg := loadConfig(t, "testdata/minimal.json")
 		cfg.System.Management.LogDefaultDrops = global
+		if tweak != nil {
+			tweak(cfg)
+		}
 		for i := range cfg.Interfaces {
 			if v, ok := overrides[cfg.Interfaces[i].Name]; ok {
 				cfg.Interfaces[i].LogDrops = &v
@@ -167,31 +170,49 @@ func TestDefaultDropLogging(t *testing.T) {
 		return cfg
 	}
 	iface := loadConfig(t, "testdata/minimal.json").Interfaces[0].Name
+	lanIface := loadConfig(t, "testdata/minimal.json").Interfaces[1].Name
 	const sampled = `limit rate 10/second counter log prefix "ostiole:c:input:drop: " group 1 comment "log:default-drop"`
 
 	cases := map[string]struct {
 		global    bool
 		overrides map[string]bool
+		tweak     func(*model.Config)
 		want      []string
 		notWant   []string
 	}{
-		"off everywhere": {false, nil,
+		"off everywhere": {false, nil, nil,
 			[]string{`counter comment "default-drop"`}, []string{"log prefix"}},
-		"on everywhere": {true, nil,
+		"on everywhere": {true, nil, nil,
 			[]string{sampled, `counter comment "default-drop"`}, []string{"default-drop:"}},
-		"one interface opts in": {false, map[string]bool{iface: true},
+		"one interface opts in": {false, map[string]bool{iface: true}, nil,
 			[]string{`iifname "` + iface + `" ` + sampled,
 				`iifname "` + iface + `" counter drop comment "default-drop:logged"`,
 				`counter comment "default-drop"`}, nil},
-		"one interface opts out": {true, map[string]bool{iface: false},
+		"one interface opts out": {true, map[string]bool{iface: false}, nil,
 			[]string{`iifname "` + iface + `" counter drop comment "default-drop:quiet"`, sampled}, nil},
-		"an override that agrees changes nothing": {true, map[string]bool{iface: true},
+		"an override that agrees changes nothing": {true, map[string]bool{iface: true}, nil,
 			[]string{sampled, `counter comment "default-drop"`}, []string{"default-drop:"}},
+		"interface in refusing zone is skipped": {false, map[string]bool{lanIface: true}, nil,
+			[]string{`counter comment "default-drop"`}, []string{"default-drop:logged", "default-drop:quiet"}},
+		"interface in zone with logDrops is skipped": {true, map[string]bool{iface: false},
+			func(cfg *model.Config) { cfg.Zones[0].LogDrops = true },
+			[]string{sampled, `counter comment "default-drop"`}, []string{"default-drop:logged", "default-drop:quiet"}},
+		"interface in no zone keeps its line": {false, map[string]bool{"eth2": true},
+			func(cfg *model.Config) {
+				cfg.Interfaces = append(cfg.Interfaces, model.Interface{
+					Name: "eth2", Enabled: true,
+					IPv4: model.IPv4{Mode: model.AddrStatic, Address: "192.168.9.1/24"},
+					IPv6: model.IPv6{Mode: model.AddrNone},
+				})
+			},
+			[]string{`iifname "eth2" ` + sampled,
+				`iifname "eth2" counter drop comment "default-drop:logged"`,
+				`counter comment "default-drop"`}, nil},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			got, err := Render(base(tc.global, tc.overrides))
+			got, err := Render(base(tc.global, tc.overrides, tc.tweak))
 			if err != nil {
 				t.Fatal(err)
 			}

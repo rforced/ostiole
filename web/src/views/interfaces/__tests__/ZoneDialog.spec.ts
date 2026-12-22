@@ -169,3 +169,69 @@ describe('ZoneDialog management sources', () => {
     expect(config.zones[0]).toEqual({ ...zone, description: 'Office' })
   })
 })
+
+const toggle = (w: VueWrapper, label: string) =>
+  w
+    .findAll<HTMLInputElement>('input[type="checkbox"]')
+    .find((i) => i.element.parentElement?.textContent?.includes(label))
+
+describe('ZoneDialog drop silently', () => {
+  beforeEach(() => setActivePinia(createPinia()))
+
+  it.each([
+    ['no flag', { name: 'lan' }],
+    ['the flag set', { name: 'lan', dropSilently: true }],
+    ['external with the flag stored', { name: 'wan', external: true, dropSilently: true }],
+  ] satisfies [string, Zone][])(
+    'leaves a zone with %s as it was on an untouched save',
+    async (_, zone) => {
+      const { w, config } = openSaved(zone, 'admin')
+      await w.get('form').trigger('submit')
+      expect(config.zones[0]).toEqual(zone)
+      expect(config.dirty).toBe(false)
+    },
+  )
+
+  it('writes true when ticked and removes the key when unticked', async () => {
+    const { w, config } = openSaved({ name: 'lan' }, 'admin')
+    await must(toggle(w, 'Drop silently')).setValue(true)
+    await w.get('form').trigger('submit')
+    expect(config.zones[0]).toEqual({ name: 'lan', dropSilently: true })
+
+    await must(toggle(w, 'Drop silently')).setValue(false)
+    await w.get('form').trigger('submit')
+    expect(config.zones[0]).toEqual({ name: 'lan' })
+    expect('dropSilently' in must(config.zones[0])).toBe(false)
+  })
+
+  it('hides the toggle while External is on and restores its state when unticked', async () => {
+    const { w, config } = openSaved({ name: 'lan', dropSilently: true }, 'admin')
+    expect(must(toggle(w, 'Drop silently')).element.checked).toBe(true)
+
+    await must(toggle(w, 'External')).setValue(true)
+    expect(toggle(w, 'Drop silently')).toBeUndefined()
+
+    await must(toggle(w, 'External')).setValue(false)
+    expect(must(toggle(w, 'Drop silently')).element.checked).toBe(true)
+
+    await w.get('form').trigger('submit')
+    expect(config.zones[0]).toEqual({ name: 'lan', dropSilently: true })
+  })
+
+  it('lets an operator tick Drop silently and save', async () => {
+    const { w, config } = openSaved({ name: 'lan' }, 'operator')
+    const box = must(toggle(w, 'Drop silently'))
+    expect(box.attributes('disabled')).toBeUndefined()
+    await box.setValue(true)
+    await w.get('form').trigger('submit')
+    expect(config.zones[0]).toEqual({ name: 'lan', dropSilently: true })
+  })
+
+  it('keeps dropSilently when External is ticked and saved while on', async () => {
+    const { w, config } = openSaved({ name: 'lan', dropSilently: true }, 'admin')
+    await must(toggle(w, 'External')).setValue(true)
+    expect(toggle(w, 'Drop silently')).toBeUndefined()
+    await w.get('form').trigger('submit')
+    expect(config.zones[0]).toEqual({ name: 'lan', external: true, dropSilently: true })
+  })
+})

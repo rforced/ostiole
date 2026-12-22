@@ -66,9 +66,11 @@ test('add and delete a zone', async ({ page }) => {
   const dialog = page.getByRole('dialog')
   await dialog.getByLabel('Name').fill('dmz')
   await dialog.getByLabel('Description').fill('Servers')
+  await dialog.getByLabel(/Drop silently/).check()
   await dialog.getByLabel(/Log drops/).check()
   await dialog.getByRole('button', { name: 'Save to draft' }).click()
   const row = page.getByRole('row').filter({ hasText: 'dmz' })
+  await expect(row).toContainText('no answer')
   await expect(row).toContainText('log drops')
   await page.screenshot({ path: shot('14-zones'), fullPage: true })
 

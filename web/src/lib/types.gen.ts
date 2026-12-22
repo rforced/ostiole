@@ -83,6 +83,7 @@ export interface Zone {
   external?: boolean
   antiLockout?: AntiLockout
   logDrops?: boolean
+  dropSilently?: boolean
   busy?: BusyHosts
 }
 

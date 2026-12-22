@@ -3491,3 +3491,50 @@ func TestValidateRefusesGatewaysOnPorts(t *testing.T) {
 		}
 	}
 }
+
+func TestZoneRefusesAndDropSilently(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		z    Zone
+		want bool
+	}{
+		{Zone{Name: "lan"}, true},
+		{Zone{Name: "guest", DropSilently: true}, false},
+		{Zone{Name: "wan", External: true}, false},
+		{Zone{Name: "wan", External: true, DropSilently: true}, false},
+	} {
+		if got := tc.z.Refuses(); got != tc.want {
+			t.Errorf("%+v.Refuses() = %v, want %v", tc.z, got, tc.want)
+		}
+	}
+
+	cfg := Starter(StarterOptions{Hostname: "fw", LAN: "eth1", LANAddress: "192.168.1.1/24", WAN: "eth0"})
+	cfg.Zones[0].DropSilently = true
+	if !cfg.Zones[0].External {
+		t.Fatal("Zones[0] is not external")
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("external zone with DropSilently failed Validate: %v", err)
+	}
+
+	// A stored configuration without dropSilently round-trips unchanged.
+	cfg.Zones[0].DropSilently = false
+	first, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(first), "dropSilently") {
+		t.Fatalf("unexpected dropSilently in %s", first)
+	}
+	var loaded Config
+	if err := json.Unmarshal(first, &loaded); err != nil {
+		t.Fatal(err)
+	}
+	again, err := json.Marshal(&loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(again) != string(first) {
+		t.Errorf("round-trip changed stored config:\n got %s\nwant %s", again, first)
+	}
+}

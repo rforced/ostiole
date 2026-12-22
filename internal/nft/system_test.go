@@ -83,7 +83,18 @@ func TestSystemRulesMatchRuleset(t *testing.T) {
 				case len(row.Zones) != 1:
 					t.Errorf("row %d (%s) is below a zone's rules but names %v", i, row.Description, row.Zones)
 				default:
-					zones[row.Zones[0]] = closesZone(row)
+					closed := closesZone(row)
+					zones[row.Zones[0]] = closed
+					if closed {
+						z, _ := cfg.Zone(row.Zones[0])
+						want := "drop"
+						if z.Refuses() {
+							want = "reject"
+						}
+						if row.Action != want {
+							t.Errorf("row %d (%s) for zone %s has action %q, want %q", i, row.Description, z.Name, row.Action, want)
+						}
+					}
 				}
 				for _, key := range row.Keys {
 					chain, comment, ok := strings.Cut(key, "/")
@@ -169,15 +180,16 @@ func TestSystemRulesFull(t *testing.T) {
 		t.Errorf("dns zones = %q, want %q", got, want)
 	}
 
-	// A zone that logs its own drops counts them under zone-default; the
-	// rest keep a tally of what fell through under zone-unmatched.
+	// A zone that refuses or logs its own drops counts them under
+	// zone-default; the rest keep a tally of what fell through under
+	// zone-unmatched.
 	tails := map[string]string{}
 	for _, r := range rows {
 		if r.After {
 			tails[r.Zones[0]] = r.Keys[0]
 		}
 	}
-	if tails["lan"] != "zone_lan/zone-default" || tails["dmz"] != "zone_dmz/zone-unmatched" {
+	if tails["lan"] != "zone_lan/zone-default" || tails["dmz"] != "zone_dmz/zone-default" || tails["wan"] != "zone_wan/zone-unmatched" {
 		t.Errorf("zone tails = %v", tails)
 	}
 

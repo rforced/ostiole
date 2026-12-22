@@ -74,8 +74,9 @@ func (e *logExpected) fact() string {
 }
 
 // expectedLogBlock marks the blocks Ostiole counts as routine, so the model
-// leaves its suggestions empty. Drops on an internal zone and reverse-path
-// drops are left out: they often point at a missing route or a tight limit.
+// leaves its suggestions empty. Drops and refusals on an internal zone and
+// reverse-path drops are left out: they often point at a missing route or a
+// tight limit.
 func expectedLogBlock(entry fwlog.Entry, cfg *model.Config, zone string) *logExpected {
 	external := false
 	if cfg != nil && zone != "" {

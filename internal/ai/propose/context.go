@@ -74,11 +74,12 @@ type lost struct {
 
 // ZoneView is a zone and the interfaces in it.
 type ZoneView struct {
-	Name        string   `json:"name"`
-	External    bool     `json:"external,omitempty"`
-	AntiLockout bool     `json:"antiLockout,omitempty"`
-	Description string   `json:"description,omitempty"`
-	Interfaces  []string `json:"interfaces,omitempty"`
+	Name         string   `json:"name"`
+	External     bool     `json:"external,omitempty"`
+	AntiLockout  bool     `json:"antiLockout,omitempty"`
+	DropSilently bool     `json:"dropSilently,omitempty"`
+	Description  string   `json:"description,omitempty"`
+	Interfaces   []string `json:"interfaces,omitempty"`
 	lost
 }
 
@@ -426,7 +427,7 @@ func (b *builder) render(t *trim) ContextView {
 	v.Outbound.Unparsed = out.unparsed
 	for _, z := range cfg.Zones {
 		var rd reader
-		zv := ZoneView{Name: rd.name(z.Name), External: z.External, AntiLockout: z.AntiLockout.Enabled, Description: desc(z.Description)}
+		zv := ZoneView{Name: rd.name(z.Name), External: z.External, AntiLockout: z.AntiLockout.Enabled, DropSilently: z.DropSilently, Description: desc(z.Description)}
 		for _, in := range cfg.Interfaces {
 			if in.Zone == z.Name {
 				if n := rd.name(in.Name); n != "" {

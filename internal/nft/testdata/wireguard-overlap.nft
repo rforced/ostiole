@@ -46,11 +46,17 @@ table inet ostiole {
 		ip saddr 192.168.1.50 counter accept comment "id:tv-out-wan"
 		counter accept comment "id:allow-lan"
 		oifname "wg2" ip daddr { 10.77.0.2, 192.168.1.0/24, 192.168.60.0/24 } tcp dport 631 counter accept comment "id:lan-to-cabin"
-		counter comment "zone-unmatched"
+		fib daddr type { broadcast, multicast } counter drop comment "zone-default"
+		fib saddr . iif oif missing counter drop comment "zone-default"
+		meta l4proto tcp counter reject with tcp reset comment "zone-default"
+		counter reject with icmpx type admin-prohibited comment "zone-default"
 	}
 	chain zone_sites {
 		iifname "wg2" ip saddr { 10.77.0.2, 192.168.1.0/24, 192.168.60.0/24 } ip daddr 192.168.1.10 tcp dport 443 counter accept comment "id:cabin-to-nas"
-		counter comment "zone-unmatched"
+		fib daddr type { broadcast, multicast } counter drop comment "zone-default"
+		fib saddr . iif oif missing counter drop comment "zone-default"
+		meta l4proto tcp counter reject with tcp reset comment "zone-default"
+		counter reject with icmpx type admin-prohibited comment "zone-default"
 	}
 	chain policy_prerouting {
 		type filter hook prerouting priority mangle; policy accept;

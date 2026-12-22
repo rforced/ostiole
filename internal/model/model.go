@@ -712,8 +712,8 @@ type Management struct {
 	SSHPasswords bool `json:"sshPasswords"`
 	// LogDefaultDrops is the default for every interface, and with a zone's
 	// LogDrops it answers a wider question than its name suggests: whether a
-	// packet this firewall drops on its own account is logged. See
-	// nft.zoneLogsDrops.
+	// packet this firewall drops or refuses on its own account is logged.
+	// See nft.zoneLogsDrops.
 	LogDefaultDrops bool `json:"logDefaultDrops,omitempty"`
 	// FirewallLog is how much of the firewall log is kept in memory.
 	FirewallLog FirewallLog `json:"firewallLog,omitzero"`
@@ -769,13 +769,20 @@ type Zone struct {
 	// AntiLockout always allows the management ports from this zone so a
 	// bad rule cannot lock the admin out.
 	AntiLockout AntiLockout `json:"antiLockout,omitzero"`
-	// LogDrops logs packets that reach the end of this zone's rules.
+	// LogDrops logs packets dropped or refused at the end of this zone's rules.
 	LogDrops bool `json:"logDrops,omitempty"`
+	// DropSilently drops unmatched traffic instead of answering with a TCP
+	// reset or ICMP admin-prohibited. Ignored on an external zone, which
+	// always drops silently.
+	DropSilently bool `json:"dropSilently,omitempty"`
 	// Busy holds back a host on this zone that is opening a lot of
 	// connections at once, which is what file sharing looks like from
 	// outside. Unset leaves every host alone.
 	Busy *BusyHosts `json:"busy,omitempty"`
 }
+
+// Refuses reports whether unmatched traffic in this zone gets a TCP reset or ICMP refusal.
+func (z Zone) Refuses() bool { return !z.External && !z.DropSilently }
 
 // Interface is a network interface Ostiole manages.
 type Interface struct {
@@ -831,8 +838,8 @@ type Interface struct {
 	Shaping *Shaping `json:"shaping,omitempty"`
 }
 
-// LogsDrops reports whether packets dropped by the default policy on this
-// interface should be logged, given the system default.
+// LogsDrops reports whether packets dropped or refused by the default policy
+// on this interface should be logged, given the system default.
 func (i Interface) LogsDrops(def bool) bool {
 	if i.LogDrops != nil {
 		return *i.LogDrops

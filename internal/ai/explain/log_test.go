@@ -119,26 +119,32 @@ func TestLogSubjectMarksRoutineBlocksOnly(t *testing.T) {
 		{"proxy", "wan", "", ""},
 		{"other", "wan", "", ""},
 	} {
-		entry := fwlog.Entry{Kind: c.kind, Action: "drop", Zone: c.zone, InIface: c.in, Family: "ipv4", Proto: "tcp", Src: "198.51.100.7", Dst: "192.0.2.1", DstPort: 22}
-		if c.kind == "rule" {
-			entry.RuleID = "guest-drop"
+		actions := []string{"drop"}
+		if c.kind == "zone-drop" && c.want == "" {
+			actions = []string{"drop", "reject"}
 		}
-		for _, overCap := range []bool{false, true} {
-			s := Log(entry, cfg, propose.View(cfg, devs), nil, overCap)
-			var sub struct {
-				Expected *logExpected `json:"expected"`
+		for _, act := range actions {
+			entry := fwlog.Entry{Kind: c.kind, Action: act, Zone: c.zone, InIface: c.in, Family: "ipv4", Proto: "tcp", Src: "198.51.100.7", Dst: "192.0.2.1", DstPort: 22}
+			if c.kind == "rule" {
+				entry.RuleID = "guest-drop"
 			}
-			if err := json.Unmarshal([]byte(s.Text), &sub); err != nil {
-				t.Fatal(err)
-			}
-			if c.want == "" {
-				if sub.Expected != nil || slices.ContainsFunc(s.Facts, func(f string) bool { return strings.Contains(f, "routine") }) {
-					t.Errorf("%s zone %q in %q overCap %v: marked routine: %s %q", c.kind, c.zone, c.in, overCap, s.Text, s.Facts)
+			for _, overCap := range []bool{false, true} {
+				s := Log(entry, cfg, propose.View(cfg, devs), nil, overCap)
+				var sub struct {
+					Expected *logExpected `json:"expected"`
 				}
-				continue
-			}
-			if sub.Expected == nil || sub.Expected.fact() != c.want || !slices.Contains(s.Facts, c.want) || s.Facts[0] != logFactNow || !slices.Equal(s.Checks, []string{c.want}) {
-				t.Errorf("%s zone %q in %q overCap %v: expected %+v, facts %q, want %q", c.kind, c.zone, c.in, overCap, sub.Expected, s.Facts, c.want)
+				if err := json.Unmarshal([]byte(s.Text), &sub); err != nil {
+					t.Fatal(err)
+				}
+				if c.want == "" {
+					if sub.Expected != nil || slices.ContainsFunc(s.Facts, func(f string) bool { return strings.Contains(f, "routine") }) {
+						t.Errorf("%s (%s) zone %q in %q overCap %v: marked routine: %s %q", c.kind, act, c.zone, c.in, overCap, s.Text, s.Facts)
+					}
+					continue
+				}
+				if sub.Expected == nil || sub.Expected.fact() != c.want || !slices.Contains(s.Facts, c.want) || s.Facts[0] != logFactNow || !slices.Equal(s.Checks, []string{c.want}) {
+					t.Errorf("%s (%s) zone %q in %q overCap %v: expected %+v, facts %q, want %q", c.kind, act, c.zone, c.in, overCap, sub.Expected, s.Facts, c.want)
+				}
 			}
 		}
 	}

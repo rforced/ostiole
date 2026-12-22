@@ -78,7 +78,10 @@ table inet ostiole {
 		fib daddr type != local udp dport @alias_dns_ports_ports counter reject with icmpx type admin-prohibited comment "id:force-local-dns"
 		tcp dport != { 25, 465 } counter accept comment "id:not-these-ports"
 		counter accept comment "id:lan-out"
-		counter comment "zone-unmatched"
+		fib daddr type { broadcast, multicast } counter drop comment "zone-default"
+		fib saddr . iif oif missing counter drop comment "zone-default"
+		meta l4proto tcp counter reject with tcp reset comment "zone-default"
+		counter reject with icmpx type admin-prohibited comment "zone-default"
 	}
 	chain nat_prerouting {
 		type nat hook prerouting priority dstnat; policy accept;

@@ -106,12 +106,12 @@ const system = [
     chain: 'zone_lan',
     after: true,
     zones: ['lan'],
-    action: 'drop',
+    action: 'reject',
     protocol: 'any',
     source: 'any',
     destination: 'any',
     description: 'Everything else',
-    keys: ['zone_lan/zone-unmatched'],
+    keys: ['zone_lan/zone-default'],
     setting: 'zone',
   },
   {
@@ -194,6 +194,46 @@ describe('RulesPage system rules', () => {
     expect(rows.at(-1)).toContain('Everything else')
     // The wan-only row stays off the lan tab.
     expect(rows.join('\n')).not.toContain('bogon')
+  })
+
+  it('says whether unmatched traffic is rejected or dropped for the selected zone', async () => {
+    const wrapper = await mountPage()
+    expect(wrapper.text()).toContain('Unmatched traffic is rejected.')
+    expect(
+      must(systemRows(wrapper).find((tr) => tr.text().includes('Everything else'))).text(),
+    ).toContain('reject')
+
+    await wrapper.find('[aria-label="Zone"] button:last-child').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Unmatched traffic is dropped.')
+    expect(
+      must(systemRows(wrapper).find((tr) => tr.text().includes('Everything else'))).text(),
+    ).toContain('drop')
+
+    await wrapper.find('[aria-label="Zone"] button:first-child').trigger('click')
+    await flushPromises()
+    useConfigStore().upsertZone({
+      name: 'lan',
+      antiLockout: { enabled: true },
+      dropSilently: true,
+    })
+    await nextTick()
+    expect(wrapper.text()).toContain('Unmatched traffic is dropped.')
+    wrapper.unmount()
+
+    setActivePinia(createPinia())
+    vi.mocked(api.systemRules).mockResolvedValue([])
+    const empty = await mountPage(
+      '/firewall/rules',
+      {},
+      {
+        version: 3,
+        zones: [],
+        interfaces: [],
+        rules: [],
+      },
+    )
+    expect(empty.text()).toContain('Unmatched traffic is dropped.')
   })
 
   it('offers no editing on a system rule, only the setting behind it', async () => {

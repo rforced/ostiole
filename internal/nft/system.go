@@ -214,14 +214,16 @@ func (r *renderer) exemptDestination(base string) string {
 	return addr
 }
 
-// zoneLogsDrops reports whether a packet this firewall drops in the zone is
-// logged: because the zone says so, or because every interface in it does.
+// zoneLogsDrops reports whether a packet this firewall drops or refuses in
+// the zone is logged: because the zone says so, or because every interface
+// in it does.
 //
-// It answers for every drop in the zone, not only the one at the end of its
-// chain. Ostiole's own drops — encrypted DNS, the flood and scan defence —
-// are terminal and sit earlier, so a packet they take never reaches an end
-// to fall off; asking this at each of them is what makes the setting mean
-// "log the drops in this zone" rather than "log one particular rule".
+// It answers for every drop or refusal in the zone, not only the one at the
+// end of its chain. Ostiole's own drops — encrypted DNS, the flood and scan
+// defence — are terminal and sit earlier, so a packet they take never
+// reaches an end to fall off; asking this at each of them is what makes the
+// setting mean "log the drops and refusals in this zone" rather than "log
+// one particular rule".
 func (r *renderer) zoneLogsDrops(z model.Zone) bool {
 	if z.LogDrops {
 		return true

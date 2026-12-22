@@ -44,8 +44,8 @@ const logLines = `The subject is one blocked packet from the firewall log, expla
 Kinds of firewall log entries
 - rule: a filter rule written by an administrator matched the packet.
 - proxy: a reverse proxy access rule matched the packet; its entries are not sent, so do not guess its conditions.
-- zone-drop: the zone's end-of-chain drop (when the zone logs drops) dropped a packet that no earlier rule in the zone matched.
-- default-drop: the input or forward base chain's default drop policy dropped a packet that no rule accepted.
+- zone-drop: the end of a zone's rules refused a packet that no earlier rule in the zone matched. action says how: reject when an internal zone answered the sender, drop when the zone is external or set to drop silently, for broadcast and multicast, for traffic over a rule's rate limit, and for a source address that does not belong on the link it came in by.
+- default-drop: the input or forward base chain's default drop policy dropped a packet that no rule accepted, from a zone that drops or an interface in no zone.
 - block-private: the interface's block-private setting dropped a packet arriving on that interface from a private (RFC 1918 or unique local) or loopback source address, after connection state in input or forward.
 - block-bogons: the interface's block-bogons setting dropped a packet arriving on that interface from a bogon source address, after connection state in input or forward.
 - block-dot: DNS enforcement rejected forwarded TCP or UDP traffic to port 853 (DNS over TLS) from an enforced zone, unless the source or destination is exempt.

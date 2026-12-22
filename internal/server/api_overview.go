@@ -433,7 +433,7 @@ func withErrors(links []LinkSummary, errs map[string]traffic.Errors) {
 }
 
 // topRules pairs configured rules with their counters, busiest first, and
-// sums the packets that fell through to a default drop.
+// sums the packets that fell through to a default drop or refusal.
 func topRules(cfg *model.Config, counters nft.Counters, limit int) ([]RuleCounter, nft.Counter) {
 	var blocked nft.Counter
 	for key, c := range counters {

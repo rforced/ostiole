@@ -437,6 +437,7 @@ function editZone(z: Zone | null) {
                   <span v-if="config.antiLockoutOn(z)" class="badge badge-ok">{{
                     z.antiLockout?.sources?.length ? 'anti-lockout limited' : 'anti-lockout'
                   }}</span>
+                  <span v-if="z.dropSilently && !z.external" class="badge">no answer</span>
                   <span v-if="z.logDrops" class="badge">log drops</span>
                 </td>
                 <td class="actions" data-label="">

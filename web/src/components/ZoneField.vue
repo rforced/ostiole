@@ -117,7 +117,7 @@ defineExpose({ commit })
     <ToggleRow
       v-model="newExternal"
       label="External"
-      hint="IPv4 leaving it is masqueraded when outbound NAT is automatic."
+      hint="IPv4 leaving it is masqueraded when outbound NAT is automatic. Traffic no rule allows is dropped without an answer."
     />
     <ErrorLine v-if="error" class="text-sm">{{ error }}</ErrorLine>
   </div>

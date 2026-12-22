@@ -155,6 +155,17 @@ func TestDraftOfNothingOrOfASecretAloneIsNothingToExplain(t *testing.T) {
 	}
 }
 
+func TestDraftZoneDropSilentlyIsExplained(t *testing.T) {
+	saved, draft := draftOf(t, func(c *model.Config) {
+		c.Zones[1].DropSilently = true
+	})
+	_, p := buildOK(t, saved, draft)
+	got := p.changesOf("zones")
+	if len(got) != 1 || got[0]["id"] != saved.Zones[1].Name || got[0]["field"] != "dropSilently" || got[0]["new"] != true {
+		t.Errorf("changes = %v, sections = %v", p.Changes, p.Sections)
+	}
+}
+
 func TestDraftSettingsTheViewDoesNotHoldAreOnlyCounted(t *testing.T) {
 	cases := []struct {
 		name    string

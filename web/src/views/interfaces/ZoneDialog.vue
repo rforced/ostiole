@@ -40,6 +40,7 @@ function blank(): ZoneForm {
     external: false,
     antiLockout: false,
     sources: '',
+    dropSilently: false,
     logDrops: false,
   }
 }
@@ -80,7 +81,7 @@ function save() {
   const { antiLockout, sources, ...rest } = form.value
   const out: Zone = { ...rest, name }
   for (const k of ['description'] as const) if (!out[k]) delete out[k]
-  for (const k of ['external', 'logDrops'] as const) if (!out[k]) delete out[k]
+  for (const k of ['external', 'logDrops', 'dropSilently'] as const) if (!out[k]) delete out[k]
   // A change to the block is an admin's, so anyone else writes it back as it was.
   const was = props.zone?.antiLockout
   if (!auth.isAdmin) {
@@ -126,7 +127,7 @@ function save() {
         <ToggleRow
           v-model="form.external"
           label="External"
-          hint="IPv4 leaving it is masqueraded when outbound NAT is automatic."
+          hint="IPv4 leaving it is masqueraded when outbound NAT is automatic. Traffic no rule allows is dropped without an answer."
         />
         <ToggleRow
           v-model="form.antiLockout"
@@ -159,9 +160,15 @@ function save() {
           anti-lockout, so management from a private upstream will be dropped.
         </AppNotice>
         <ToggleRow
+          v-if="!form.external"
+          v-model="form.dropSilently"
+          label="Drop silently"
+          hint="A device whose traffic no rule allows waits for a timeout instead of being refused at once."
+        />
+        <ToggleRow
           v-model="form.logDrops"
           label="Log drops"
-          hint="Every packet this router drops in this zone is logged: the ones no rule matched, and the ones it refused on its own."
+          hint="Every packet this router blocks in this zone is logged: the ones no rule matched, and the ones it refused on its own."
         />
       </div>
       <ErrorLine v-if="error" class="text-sm">{{ error }}</ErrorLine>

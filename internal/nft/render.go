@@ -1226,9 +1226,13 @@ func (r *renderer) defaultDrop(chain string) {
 	def := r.cfg.System.Management.LogDefaultDrops
 	var exceptions []string
 	for _, in := range r.cfg.Interfaces {
-		if in.Enabled && in.LogDrops != nil && *in.LogDrops != def {
-			exceptions = append(exceptions, in.Name)
+		if !in.Enabled || in.LogDrops == nil || *in.LogDrops == def {
+			continue
 		}
+		if z, ok := r.cfg.Zone(in.Zone); ok && (z.LogDrops || z.Refuses()) {
+			continue
+		}
+		exceptions = append(exceptions, in.Name)
 	}
 	if len(exceptions) == 0 {
 		if def {
@@ -1333,12 +1337,15 @@ func (r *renderer) zoneChains() {
 			// against every rule in the zone before it is dropped.
 			r.protectZone(z.Name)
 			r.busyHosts(z)
+			var limited []match
 			for i := range r.cfg.Rules {
 				rule := &r.cfg.Rules[i]
 				if rule.Zone != z.Name || !rule.Enabled {
 					continue
 				}
-				r.rule(rule)
+				if m, ok := r.rule(rule); ok && rule.Action == model.ActionAccept && len(limitExpr(rule.Limit)) > 0 {
+					limited = append(limited, m)
+				}
 			}
 			r.proxyAccess(z)
 			r.dialIns(z)
@@ -1346,26 +1353,79 @@ func (r *renderer) zoneChains() {
 			// Everything nothing allowed arrives here, which is what a port
 			// scan looks like from the router's side.
 			r.scanTally(z.Name)
-			// The tail counts what no rule matched. A zone that logs drops it
-			// here; the rest hand it back to the base chain, which decides
-			// per interface whether the drop is logged, so they only count.
-			key := "zone-unmatched"
-			var logKeys []string
-			if z.LogDrops {
-				key = "zone-default"
-				logKeys = []string{"zone_" + z.Name + "/log:zone-default"}
-				r.line(sampledLog("", "", fmt.Sprintf("ostiole:z:%s:drop: ", z.Name), "log:zone-default"))
-				r.line(`counter drop comment "zone-default"`)
-			} else {
-				r.line(`counter comment "zone-unmatched"`)
-			}
-			r.sys(SystemRule{
-				Chain: "zone_" + z.Name, After: true, Zones: []string{z.Name}, Action: "drop", Protocol: string(model.ProtocolAny),
-				Source: "any", Destination: "any", Description: "Everything else", Log: r.zoneLogsDrops(z),
-				Keys: []string{"zone_" + z.Name + "/" + key}, LogKeys: logKeys, Setting: "zone",
-			})
+			r.zoneTail(z, limited)
 		})
 	}
+}
+
+// offLink matches a source address the routes do not put on the arriving link:
+// it is forged or reached another way, and answering it would send a reset or
+// ICMP error to a stranger.
+const offLink = "fib saddr . iif oif missing"
+
+func (r *renderer) zoneTail(z model.Zone, limited []match) {
+	if z.Refuses() {
+		loud, all := r.loggingInterfaces(r.cfg.ZoneInterfaces(z.Name))
+		logs := z.LogDrops || len(loud) > 0
+		scope := ""
+		if logs && !z.LogDrops && !all {
+			scope = ifnameSet(loud)
+		}
+		dropPrefix := fmt.Sprintf("ostiole:z:%s:drop: ", z.Name)
+		rejectPrefix := fmt.Sprintf("ostiole:z:%s:reject: ", z.Name)
+		emitDrop := func(expr string) {
+			if logs {
+				r.line(sampledLog(expr, scope, dropPrefix, "log:zone-default"))
+			}
+			if expr == "" {
+				r.line(`counter drop comment "zone-default"`)
+			} else {
+				r.line(expr + ` counter drop comment "zone-default"`)
+			}
+		}
+
+		// Broadcast and multicast go first: the kernel would not answer them,
+		// while falling through would log them as rejected.
+		emitDrop("fib daddr type { broadcast, multicast }")
+		// A packet matching a limited accept rule here can only be over the
+		// limit; dropping it leaves the client's retry as the throttle.
+		for _, m := range limited {
+			for _, expr := range m.exprs() {
+				emitDrop(expr)
+			}
+		}
+		emitDrop(offLink)
+		if logs {
+			r.line(sampledLog("", scope, rejectPrefix, "log:zone-default"))
+		}
+		r.line(`meta l4proto tcp counter ` + rejectTCP + ` comment "zone-default"`)
+		r.line(`counter ` + rejectOther + ` comment "zone-default"`)
+
+		r.sys(SystemRule{
+			Chain: "zone_" + z.Name, After: true, Zones: []string{z.Name}, Action: "reject", Protocol: string(model.ProtocolAny),
+			Source: "any", Destination: "any", Description: "Everything else", Log: r.zoneLogsDrops(z),
+			Keys:    []string{"zone_" + z.Name + "/zone-default"},
+			LogKeys: logKeys(logs, "zone_"+z.Name+"/log:zone-default"),
+			Setting: "zone",
+		})
+		return
+	}
+
+	key := "zone-unmatched"
+	var lk []string
+	if z.LogDrops {
+		key = "zone-default"
+		lk = []string{"zone_" + z.Name + "/log:zone-default"}
+		r.line(sampledLog("", "", fmt.Sprintf("ostiole:z:%s:drop: ", z.Name), "log:zone-default"))
+		r.line(`counter drop comment "zone-default"`)
+	} else {
+		r.line(`counter comment "zone-unmatched"`)
+	}
+	r.sys(SystemRule{
+		Chain: "zone_" + z.Name, After: true, Zones: []string{z.Name}, Action: "drop", Protocol: string(model.ProtocolAny),
+		Source: "any", Destination: "any", Description: "Everything else", Log: r.zoneLogsDrops(z),
+		Keys: []string{"zone_" + z.Name + "/" + key}, LogKeys: lk, Setting: "zone",
+	})
 }
 
 // proxyAccess writes the zone's lines of the proxy's access list, in order,
@@ -1725,10 +1785,10 @@ func (r *renderer) emptyPortAlias(e model.Endpoint) bool {
 	return ok && !a.Fetched() && len(r.entriesOf(*a)) == 0
 }
 
-// emit writes the rule once, or once per address family when the two ends
-// need different expressions.
-func (r *renderer) emit(id string, m match, verdict []string) {
-	one := func(addr ...string) {
+// exprs returns the match expressions of m, once per address family when the
+// two ends need different expressions, or empty when no family matches both.
+func (m match) exprs() []string {
+	one := func(addr ...string) string {
 		parts := m.head()
 		for _, a := range addr {
 			if a != "" {
@@ -1738,41 +1798,54 @@ func (r *renderer) emit(id string, m match, verdict []string) {
 		if m.l4 != "" {
 			parts = append(parts, m.l4)
 		}
-		parts = append(parts, verdict...)
-		r.line(strings.Join(parts, " "))
+		return strings.Join(parts, " ")
 	}
 	if !m.src.split() && !m.dst.split() {
 		s, _ := m.src.expr(4)
 		d, _ := m.dst.expr(4)
-		one(s, d)
-		return
+		return []string{one(s, d)}
 	}
-	emitted := false
+	var out []string
 	for _, fam := range []int{4, 6} {
 		s, sok := m.src.expr(fam)
 		d, dok := m.dst.expr(fam)
 		if !sok || !dok {
 			continue
 		}
-		one(s, d)
-		emitted = true
+		out = append(out, one(s, d))
 	}
-	if !emitted {
+	return out
+}
+
+// emit writes the rule once, or once per address family when the two ends
+// need different expressions.
+func (r *renderer) emit(id string, m match, verdict []string) {
+	exprs := m.exprs()
+	if len(exprs) == 0 {
 		r.line(fmt.Sprintf("# rule %s skipped: source and destination cannot match the same address family (empty alias, or IPv4 on one side and IPv6 on the other)", id))
+		return
+	}
+	v := strings.Join(verdict, " ")
+	for _, expr := range exprs {
+		if expr == "" {
+			r.line(v)
+		} else {
+			r.line(expr + " " + v)
+		}
 	}
 }
 
-func (r *renderer) rule(rule *model.Rule) {
-	r.ruleAs(rule, "id:"+rule.ID, fmt.Sprintf("ostiole:r:%s:%s: ", rule.ID, rule.Action))
+func (r *renderer) rule(rule *model.Rule) (match, bool) {
+	return r.ruleAs(rule, "id:"+rule.ID, fmt.Sprintf("ostiole:r:%s:%s: ", rule.ID, rule.Action))
 }
 
 // ruleAs writes a rule under the comment its counter is keyed by and the
 // prefix it logs with, so a rule Ostiole writes from other settings, a line
 // of the proxy's access list, matches the way one on the Rules page does.
-func (r *renderer) ruleAs(rule *model.Rule, comment, prefix string) {
+func (r *renderer) ruleAs(rule *model.Rule, comment, prefix string) (match, bool) {
 	m, ok := r.buildMatch(rule, true)
 	if !ok {
-		return
+		return match{}, false
 	}
 
 	// A per-source limit is a rule of its own, and it has to come first:
@@ -1809,10 +1882,11 @@ func (r *renderer) ruleAs(rule *model.Rule, comment, prefix string) {
 		verdict = append(verdict, "drop")
 	case model.ActionReject:
 		r.reject(rule, m, verdict, comment)
-		return
+		return m, true
 	}
 	verdict = append(verdict, fmt.Sprintf("comment %q", comment))
 	r.emit(rule.ID, m, verdict)
+	return m, true
 }
 
 // A reject answers TCP with a reset, since some clients ignore ICMP while

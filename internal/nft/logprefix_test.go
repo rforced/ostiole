@@ -24,6 +24,7 @@ func TestEveryLogPrefixIsReadable(t *testing.T) {
 	t.Parallel()
 	kinds := map[string]int{}
 	actionsSeen := map[string]int{}
+	zoneDropActions := map[string]int{}
 	for _, in := range goldenCases(t) {
 		name := strings.TrimSuffix(filepath.Base(in), ".json")
 		cfg := loadConfig(t, in)
@@ -38,7 +39,12 @@ func TestEveryLogPrefixIsReadable(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: Build: %v", name, err)
 		}
-		for _, m := range logPrefixRe.FindAllStringSubmatch(out.Ruleset, -1) {
+		lines := strings.Split(out.Ruleset, "\n")
+		for idx, line := range lines {
+			m := logPrefixRe.FindStringSubmatch(line)
+			if m == nil {
+				continue
+			}
 			ruleID, zone, kind, action := fwlog.ParsePrefix(m[1])
 			if kind == "other" {
 				t.Errorf("%s: prefix %q is not one the reader knows", name, m[1])
@@ -60,6 +66,18 @@ func TestEveryLogPrefixIsReadable(t *testing.T) {
 				if zone == "" {
 					t.Errorf("%s: zone-drop prefix %q names no zone", name, m[1])
 				}
+				zoneDropActions[action]++
+				wantNext := "counter drop"
+				if action == "reject" {
+					wantNext = "counter reject with"
+				}
+				if idx+1 >= len(lines) || !strings.Contains(lines[idx+1], wantNext) {
+					next := ""
+					if idx+1 < len(lines) {
+						next = strings.TrimSpace(lines[idx+1])
+					}
+					t.Errorf("%s: %q followed by %q, want %q", name, m[1], next, wantNext)
+				}
 			}
 			kinds[kind]++
 			actionsSeen[action]++
@@ -71,6 +89,9 @@ func TestEveryLogPrefixIsReadable(t *testing.T) {
 		if kinds[want] == 0 {
 			t.Errorf("no fixture renders a %s prefix: %v", want, kinds)
 		}
+	}
+	if zoneDropActions["reject"] == 0 {
+		t.Errorf("no fixture renders a zone-drop prefix with reject: %v", zoneDropActions)
 	}
 	for kind := range fwlog.SystemKinds {
 		if kinds[kind] == 0 {

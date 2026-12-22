@@ -44,16 +44,25 @@ table inet ostiole {
 	chain zone_lan {
 		counter accept comment "id:allow-lan"
 		ip daddr { 10.77.0.2, 192.168.50.0/24 } tcp dport 22 counter accept comment "id:lan-to-friend"
-		counter comment "zone-unmatched"
+		fib daddr type { broadcast, multicast } counter drop comment "zone-default"
+		fib saddr . iif oif missing counter drop comment "zone-default"
+		meta l4proto tcp counter reject with tcp reset comment "zone-default"
+		counter reject with icmpx type admin-prohibited comment "zone-default"
 	}
 	chain zone_devices {
 		ip saddr 10.66.0.2 ip daddr 192.168.1.0/24 counter accept comment "id:laptop-in"
 		ip saddr != 10.66.0.3 fib daddr type local udp dport 53 counter accept comment "id:devices-dns"
 		meta nfproto ipv6 fib daddr type local udp dport 53 counter accept comment "id:devices-dns"
-		counter comment "zone-unmatched"
+		fib daddr type { broadcast, multicast } counter drop comment "zone-default"
+		fib saddr . iif oif missing counter drop comment "zone-default"
+		meta l4proto tcp counter reject with tcp reset comment "zone-default"
+		counter reject with icmpx type admin-prohibited comment "zone-default"
 	}
 	chain zone_sites {
-		counter comment "zone-unmatched"
+		fib daddr type { broadcast, multicast } counter drop comment "zone-default"
+		fib saddr . iif oif missing counter drop comment "zone-default"
+		meta l4proto tcp counter reject with tcp reset comment "zone-default"
+		counter reject with icmpx type admin-prohibited comment "zone-default"
 	}
 	chain nat_prerouting {
 		type nat hook prerouting priority dstnat; policy accept;

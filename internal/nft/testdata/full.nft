@@ -97,8 +97,13 @@ table inet ostiole {
 		# rule to-guest skipped: destination zone "guest" has no enabled interfaces
 		meta l4proto udp counter reject with icmpx type admin-prohibited comment "id:reject-udp"
 		ct status dnat fib daddr type != local counter accept comment "port-forwards"
-		limit rate 10/second counter log prefix "ostiole:z:lan:drop: " group 1 comment "log:zone-default"
-		counter drop comment "zone-default"
+		fib daddr type { broadcast, multicast } limit rate 10/second counter log prefix "ostiole:z:lan:drop: " group 1 comment "log:zone-default"
+		fib daddr type { broadcast, multicast } counter drop comment "zone-default"
+		fib saddr . iif oif missing limit rate 10/second counter log prefix "ostiole:z:lan:drop: " group 1 comment "log:zone-default"
+		fib saddr . iif oif missing counter drop comment "zone-default"
+		limit rate 10/second counter log prefix "ostiole:z:lan:reject: " group 1 comment "log:zone-default"
+		meta l4proto tcp counter reject with tcp reset comment "zone-default"
+		counter reject with icmpx type admin-prohibited comment "zone-default"
 	}
 	chain zone_dmz {
 		meta day { "Monday", "Tuesday", "Wednesday", "Thursday", "Friday" } meta hour "08:30"-"17:30" ip saddr @alias_servers_v4 meta l4proto { tcp, udp } th dport @alias_web_ports counter accept comment "id:web-from-servers"
@@ -106,10 +111,19 @@ table inet ostiole {
 		fib daddr type local udp dport 53 counter accept comment "id:dns-to-self"
 		ip saddr { 10.0.0.1, 10.1.0.0/16 } ip daddr 192.168.1.0/24 counter drop comment "id:mixed-families"
 		ct status dnat fib daddr type != local counter accept comment "port-forwards"
-		counter comment "zone-unmatched"
+		fib daddr type { broadcast, multicast } limit rate 10/second counter log prefix "ostiole:z:dmz:drop: " group 1 comment "log:zone-default"
+		fib daddr type { broadcast, multicast } counter drop comment "zone-default"
+		fib saddr . iif oif missing limit rate 10/second counter log prefix "ostiole:z:dmz:drop: " group 1 comment "log:zone-default"
+		fib saddr . iif oif missing counter drop comment "zone-default"
+		limit rate 10/second counter log prefix "ostiole:z:dmz:reject: " group 1 comment "log:zone-default"
+		meta l4proto tcp counter reject with tcp reset comment "zone-default"
+		counter reject with icmpx type admin-prohibited comment "zone-default"
 	}
 	chain zone_guest {
-		counter comment "zone-unmatched"
+		fib daddr type { broadcast, multicast } counter drop comment "zone-default"
+		fib saddr . iif oif missing counter drop comment "zone-default"
+		meta l4proto tcp counter reject with tcp reset comment "zone-default"
+		counter reject with icmpx type admin-prohibited comment "zone-default"
 	}
 	chain nat_prerouting {
 		type nat hook prerouting priority dstnat; policy accept;

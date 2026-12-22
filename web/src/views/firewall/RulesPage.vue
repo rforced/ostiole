@@ -311,7 +311,8 @@ onMounted(() => {
 
     <SectionCard title="Rules" :count="rules.length" flush>
       <template #intro>
-        First match wins, top to bottom. Unmatched traffic is dropped.
+        First match wins, top to bottom. Unmatched traffic is
+        {{ config.zoneRefuses(zone) ? 'rejected' : 'dropped' }}.
         <template v-if="members.length">
           Zone <span class="font-mono">{{ zone }}</span> covers
           <span class="font-mono">{{ members.join(', ') }}</span

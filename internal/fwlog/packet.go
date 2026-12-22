@@ -20,9 +20,10 @@ type Entry struct {
 	RuleID string `json:"ruleId,omitempty"`
 	Zone   string `json:"zone,omitempty"`
 	// Kind is what matched: rule, proxy (a line of the proxy's access list,
-	// its ID in RuleID), zone-drop, default-drop, block-private,
-	// block-bogons, one of SystemKinds, or other. Action is what happened to
-	// the packet: accept, drop, reject, or empty when the prefix does not say.
+	// its ID in RuleID), zone-drop (a zone's default drop or reject),
+	// default-drop, block-private, block-bogons, one of SystemKinds, or other.
+	// Action is what happened to the packet: accept, drop, reject, or empty
+	// when the prefix does not say.
 	Kind     string `json:"kind"`
 	Action   string `json:"action,omitempty"`
 	InIface  string `json:"in,omitempty"`
@@ -63,7 +64,7 @@ var SystemKinds = map[string]bool{
 //
 //	ostiole:r:<rule-id>:<accept|drop|reject>:
 //	ostiole:p:<access-id>:<accept|drop|reject>:
-//	ostiole:z:<zone>:drop:
+//	ostiole:z:<zone>:<drop|reject>:
 //	ostiole:c:<chain>:<drop|block-private|block-bogons>:
 //	ostiole:s:<system-kind>:<accept|drop|reject>:
 func ParsePrefix(prefix string) (ruleID, zone, kind, action string) {
@@ -89,8 +90,8 @@ func ParsePrefix(prefix string) (ruleID, zone, kind, action string) {
 			return parts[1], "", "proxy", parts[2]
 		}
 	case "z":
-		if parts[1] != "" && parts[2] == "drop" {
-			return "", parts[1], "zone-drop", "drop"
+		if parts[1] != "" && (parts[2] == "drop" || parts[2] == "reject") {
+			return "", parts[1], "zone-drop", parts[2]
 		}
 	case "c":
 		switch parts[2] {

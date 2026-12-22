@@ -258,4 +258,27 @@ describe('InterfacesView', () => {
     await nextTick()
     expect(locked('limited')).toBe(false)
   })
+
+  it('shows the no answer badge only for an internal zone with dropSilently', async () => {
+    const config = useConfigStore()
+    config.draft = {
+      ...emptyConfig(),
+      zones: [
+        { name: 'lan' },
+        { name: 'quiet', dropSilently: true, logDrops: true },
+        { name: 'wan', external: true, dropSilently: true },
+      ],
+    }
+    config.loaded = true
+    const wrapper = mount(InterfacesView, { global: { stubs } })
+    await flushPromises()
+
+    const badges = (zone: string) =>
+      rowFor(wrapper, zone)
+        .findAll('td[data-label="Flags"] .badge')
+        .map((b) => b.text())
+    expect(badges('lan')).toEqual([])
+    expect(badges('quiet')).toEqual(['no answer', 'log drops'])
+    expect(badges('wan')).toEqual(['external'])
+  })
 })

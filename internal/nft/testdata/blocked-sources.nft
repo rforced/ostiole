@@ -67,7 +67,6 @@ table inet ostiole {
 		iifname "eth0" tcp dport { 443, 22 } counter accept comment "anti-lockout:wan"
 		iifname "eth1" tcp dport { 443, 22 } counter accept comment "anti-lockout:lan"
 		iifname vmap { "eth0" : jump zone_wan, "eth1" : jump zone_lan, "eth2" : jump zone_iot }
-		iifname "eth1" counter drop comment "default-drop:quiet"
 		limit rate 10/second counter log prefix "ostiole:c:input:drop: " group 1 comment "log:default-drop"
 		counter comment "default-drop"
 	}
@@ -86,7 +85,6 @@ table inet ostiole {
 		iifname "eth0" ip6 saddr @bogons_v6 limit rate 10/second counter log prefix "ostiole:c:forward:block-bogons: " group 1 comment "log:block-bogons"
 		iifname "eth0" ip6 saddr @bogons_v6 counter drop comment "block-bogons"
 		iifname vmap { "eth0" : jump zone_wan, "eth1" : jump zone_lan, "eth2" : jump zone_iot }
-		iifname "eth1" counter drop comment "default-drop:quiet"
 		limit rate 10/second counter log prefix "ostiole:c:forward:drop: " group 1 comment "log:default-drop"
 		counter comment "default-drop"
 	}
@@ -98,10 +96,19 @@ table inet ostiole {
 	}
 	chain zone_lan {
 		counter accept comment "id:lan-out"
-		counter comment "zone-unmatched"
+		fib daddr type { broadcast, multicast } counter drop comment "zone-default"
+		fib saddr . iif oif missing counter drop comment "zone-default"
+		meta l4proto tcp counter reject with tcp reset comment "zone-default"
+		counter reject with icmpx type admin-prohibited comment "zone-default"
 	}
 	chain zone_iot {
-		counter comment "zone-unmatched"
+		fib daddr type { broadcast, multicast } limit rate 10/second counter log prefix "ostiole:z:iot:drop: " group 1 comment "log:zone-default"
+		fib daddr type { broadcast, multicast } counter drop comment "zone-default"
+		fib saddr . iif oif missing limit rate 10/second counter log prefix "ostiole:z:iot:drop: " group 1 comment "log:zone-default"
+		fib saddr . iif oif missing counter drop comment "zone-default"
+		limit rate 10/second counter log prefix "ostiole:z:iot:reject: " group 1 comment "log:zone-default"
+		meta l4proto tcp counter reject with tcp reset comment "zone-default"
+		counter reject with icmpx type admin-prohibited comment "zone-default"
 	}
 	chain nat_prerouting {
 		type nat hook prerouting priority dstnat; policy accept;

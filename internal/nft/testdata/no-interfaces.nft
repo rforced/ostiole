@@ -35,7 +35,10 @@ table inet ostiole {
 	}
 	chain zone_lan {
 		counter accept comment "id:allow-lan"
-		counter comment "zone-unmatched"
+		fib daddr type { broadcast, multicast } counter drop comment "zone-default"
+		fib saddr . iif oif missing counter drop comment "zone-default"
+		meta l4proto tcp counter reject with tcp reset comment "zone-default"
+		counter reject with icmpx type admin-prohibited comment "zone-default"
 	}
 	chain nat_prerouting {
 		type nat hook prerouting priority dstnat; policy accept;

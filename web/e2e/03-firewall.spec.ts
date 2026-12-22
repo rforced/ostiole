@@ -66,6 +66,7 @@ test('add an alias, a rule using it, and a port forward, then apply', async ({ p
   await showSystemRules(page)
   await expect(replies).toBeVisible()
   await expect(everything).toBeVisible()
+  await expect(everything.getByText('drop', { exact: true })).toBeVisible()
   await expect(everything.getByRole('checkbox')).toHaveCount(0)
   const order = await page.getByRole('row').allTextContents()
   const at = (needle: string) => order.findIndex((t) => t.includes(needle))
@@ -77,6 +78,7 @@ test('add an alias, a rule using it, and a port forward, then apply', async ({ p
   await expect(lockout).toContainText('this router : ')
   await expect(lockout.getByRole('link', { name: 'Edit' })).toBeVisible()
   await expect(page.getByRole('row').filter({ hasText: 'DNS queries' })).toBeVisible()
+  await expect(everything.getByText('reject', { exact: true })).toBeVisible()
 
   // Port forward
   await sidebar(page, 'NAT')

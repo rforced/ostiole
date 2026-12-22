@@ -1,0 +1,121 @@
+{
+  "version": 19,
+  "system": {
+    "hostname": "refusal",
+    "management": {
+      "webPort": 443,
+      "sshPort": 22
+    }
+  },
+  "zones": [
+    {
+      "name": "wan",
+      "external": true,
+      "dropSilently": true
+    },
+    {
+      "name": "lan",
+      "antiLockout": { "enabled": true }
+    },
+    {
+      "name": "iot",
+      "logDrops": true
+    },
+    {
+      "name": "guest",
+      "dropSilently": true
+    }
+  ],
+  "interfaces": [
+    {
+      "name": "eth0",
+      "zone": "wan",
+      "enabled": true,
+      "ipv4": { "mode": "dhcp" },
+      "ipv6": { "mode": "slaac" }
+    },
+    {
+      "name": "eth1",
+      "zone": "lan",
+      "enabled": true,
+      "logDrops": true,
+      "ipv4": { "mode": "static", "address": "192.168.2.1/24" },
+      "ipv6": { "mode": "static", "address": "2001:db8:2::1/64" }
+    },
+    {
+      "name": "eth2",
+      "zone": "lan",
+      "enabled": true,
+      "ipv4": { "mode": "static", "address": "192.168.3.1/24" },
+      "ipv6": { "mode": "none" }
+    },
+    {
+      "name": "eth3",
+      "zone": "iot",
+      "enabled": true,
+      "ipv4": { "mode": "static", "address": "192.168.4.1/24" },
+      "ipv6": { "mode": "none" }
+    },
+    {
+      "name": "eth4",
+      "zone": "guest",
+      "enabled": true,
+      "ipv4": { "mode": "static", "address": "192.168.5.1/24" },
+      "ipv6": { "mode": "none" }
+    },
+    {
+      "name": "eth5",
+      "enabled": true,
+      "ipv4": { "mode": "static", "address": "192.168.6.1/24" },
+      "ipv6": { "mode": "none" }
+    }
+  ],
+  "aliases": [
+    {
+      "name": "empty_ports",
+      "type": "ports",
+      "entries": []
+    }
+  ],
+  "rules": [
+    {
+      "id": "lan-shared",
+      "enabled": true,
+      "zone": "lan",
+      "action": "accept",
+      "protocol": "tcp",
+      "source": {
+        "addresses": ["192.168.2.0/24", "2001:db8:2::/64"]
+      },
+      "destination": {
+        "ports": ["443"]
+      },
+      "limit": { "rate": 10, "unit": "second", "burst": 5 }
+    },
+    {
+      "id": "lan-persource",
+      "enabled": true,
+      "zone": "lan",
+      "action": "accept",
+      "protocol": "tcp",
+      "source": {},
+      "destination": {
+        "ports": ["80"]
+      },
+      "limit": { "rate": 5, "unit": "second", "burst": 10, "perSource": true }
+    },
+    {
+      "id": "lan-empty-ports",
+      "enabled": true,
+      "zone": "lan",
+      "action": "accept",
+      "protocol": "tcp",
+      "source": {},
+      "destination": {
+        "portAlias": "empty_ports"
+      },
+      "limit": { "rate": 10, "unit": "second" }
+    }
+  ],
+  "nat": { "outbound": { "mode": "automatic" } }
+}

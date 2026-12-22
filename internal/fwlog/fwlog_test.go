@@ -110,6 +110,7 @@ func TestParsePrefix(t *testing.T) {
 		"ostiole:p:wan-us:accept: ":        {"wan-us", "", "proxy", "accept"},
 		"ostiole:p:scanners:drop: ":        {"scanners", "", "proxy", "drop"},
 		"ostiole:z:lan:drop: ":             {"", "lan", "zone-drop", "drop"},
+		"ostiole:z:lan:reject: ":           {"", "lan", "zone-drop", "reject"},
 		"ostiole:c:input:drop: ":           {"", "", "default-drop", "drop"},
 		"ostiole:c:forward:drop: ":         {"", "", "default-drop", "drop"},
 		"ostiole:c:input:block-private: ":  {"", "", "block-private", "drop"},
@@ -127,6 +128,7 @@ func TestParsePrefix(t *testing.T) {
 		"ostiole:z:lan:drop":   {"", "lan", "zone-drop", "drop"},
 		// Nonsense in a tagged position is not guessed at.
 		"ostiole:r:web:mangle: ":    {"", "", "other", ""},
+		"ostiole:z:lan:accept: ":    {"", "", "other", ""},
 		"ostiole:x:web:drop: ":      {"", "", "other", ""},
 		"ostiole:r::accept: ":       {"", "", "other", ""},
 		"ostiole:p::accept: ":       {"", "", "other", ""},

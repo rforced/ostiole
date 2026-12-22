@@ -645,6 +645,13 @@ export const useConfigStore = defineStore('config', () => {
     return z?.antiLockout?.enabled === true
   }
 
+  /** Whether traffic no rule allows in this zone is refused rather than dropped. */
+  function zoneRefuses(name: string): boolean {
+    if (!name) return false
+    const z = zones.value.find((x) => x.name === name)
+    return Boolean(z && !z.external && !z.dropSilently)
+  }
+
   /**
    * Rules and NAT entries written against a zone. They go with it when it
    * is deleted: none of them mean anything without their zone, and a rule
@@ -2000,6 +2007,7 @@ export const useConfigStore = defineStore('config', () => {
     upsertZone,
     zoneInterfaces,
     antiLockoutOn,
+    zoneRefuses,
     zoneDependents,
     removeZone,
     rulesForZone,

@@ -225,7 +225,10 @@ table inet ostiole {
 	}
 	chain zone_lan {
 		counter accept comment "id:allow-lan"
-		counter comment "zone-unmatched"
+		fib daddr type { broadcast, multicast } counter drop comment "zone-default"
+		fib saddr . iif oif missing counter drop comment "zone-default"
+		meta l4proto tcp counter reject with tcp reset comment "zone-default"
+		counter reject with icmpx type admin-prohibited comment "zone-default"
 	}
 	chain zone_guest {
 		ip saddr @scanners_guest_v4 counter drop comment "protect:scanner"
@@ -237,7 +240,10 @@ table inet ostiole {
 		fib daddr type local udp dport 53 counter accept comment "id:guest-dns"
 		meta l4proto { tcp, udp } add @scan_guest_v4 { ip saddr limit rate over 20/minute } add @scanners_guest_v4 { ip saddr } counter comment "protect:scan"
 		meta l4proto { tcp, udp } add @scan_guest_v6 { ip6 saddr limit rate over 20/minute } add @scanners_guest_v6 { ip6 saddr } counter comment "protect:scan"
-		counter comment "zone-unmatched"
+		fib daddr type { broadcast, multicast } counter drop comment "zone-default"
+		fib saddr . iif oif missing counter drop comment "zone-default"
+		meta l4proto tcp counter reject with tcp reset comment "zone-default"
+		counter reject with icmpx type admin-prohibited comment "zone-default"
 	}
 	chain plog_wan2_lockflood {
 		limit rate 10/second counter log prefix "ostiole:s:protect-synflood:drop: " group 1 comment "log:protect-synflood"
