@@ -468,6 +468,15 @@ func TestTheCavuSetLetsItsClientThrough(t *testing.T) {
 			send(cvBody("POST", "/api/v1/dev/client-log", map[string]any{"page": "/watch/" + h.id(), "entries": []any{
 				map[string]any{"t": 3.2, "level": "warn", "src": "hls", "msg": "404 while loading https://media.example.com/api/v1/stream/" +
 					h.token() + "/51.m4s"}}}), "")
+			// Library pages opened at a letter and scrolled ride in Referer.
+			scrolledLib := h.id()
+			for _, l := range "0ABCDEFGHIJKLMNOPQRSTUVWXYZ" {
+				send(cvGet("/api/v1/me").from("https://media.example.com/libraries/"+scrolledLib+"?letter="+string(l)+"&pages=2"), " (letter "+string(l)+" scrolled)")
+			}
+			send(cvGet("/api/v1/me").from("https://media.example.com/libraries/"+scrolledLib+"?order=desc&letter=L&pages=2"), " (order + letter L)")
+			send(cvGet("/api/v1/me").from("https://media.example.com/libraries/"+scrolledLib+"?unwatched=1&letter=L&pages=2"), " (unwatched + letter L)")
+			send(cvGet("/api/v1/me").from("https://media.example.com/libraries/"+scrolledLib+"?genre=History&letter=L&pages=2"), " (History + letter L)")
+			send(cvGet("/api/v1/me").from("https://media.example.com/libraries/"+scrolledLib+"?genre=Science+Fiction&letter=L&pages=2"), " (Science Fiction + letter L)")
 			if t.Failed() {
 				t.Logf("events:\n%s", events(out))
 			}
@@ -590,6 +599,22 @@ func TestTheCavuSetKeepsTheAttacks(t *testing.T) {
 			"https://media.example.com/libraries/" + item + "?letter=A;w"}}},
 		{3, cvGet(api + "/me").from("https://media.example.com/libraries/" + item + "?letter=W;id")},
 		{2, cvGet(api + "/me").from("https://media.example.com/libraries/" + item + "?letter=$(id)")},
+		{2, cvGet(api + "/me").from("https://media.example.com/libraries/" + item + "?letter=L&pages=2;id")},
+		{2, cvGet(api + "/me").from("https://media.example.com/libraries/" + item + "?letter=L|id")},
+		{2, cvRequest{method: "GET", path: api + "/me", referers: []string{"https://media.example.com/libraries/" + item + "?letter=L&pages=2",
+			"x=L&pages=2"}}},
+		{2, cvRequest{method: "GET", path: api + "/me", header: map[string]string{"Referer": "https://media.example.com/libraries/" + item,
+			"User-Agent": "Mozilla/5.0 (x=L&pages=2)"}}},
+		{3, cvRequest{method: "GET", path: api + "/me", header: map[string]string{"Referer": "https://media.example.com/libraries/" + item,
+			"User-Agent": "Mozilla/5.0 (x-l&pages=2)"}}},
+		{3, cvGet(api + "/me").from("x-l&pages=2")},
+		{3, cvRequest{method: "GET", path: api + "/me", referers: []string{"https://media.example.com/libraries/" + item + "?letter=A&pages=2",
+			"x-l&pages=2"}}},
+		{3, cvGet(api + "/me").from("wholphin")},
+		{3, cvRequest{method: "GET", path: api + "/me", referers: []string{"https://media.example.com/libraries/" + item + "?letter=W&pages=2",
+			"wholphin"}}},
+		{3, cvRequest{method: "GET", path: api + "/me", header: map[string]string{"Referer": "https://media.example.com/libraries/" + item,
+			"User-Agent": "Wholphin/1.0"}}},
 		// A password and a key are unread only where one goes.
 		{1, cvBody("POST", api+"/music/connect/hello", map[string]any{"name": "x", "password": "x' UNION SELECT password FROM users--"})},
 		{1, cvBody("POST", api+"/items/"+item+"/played", map[string]any{"key": "x' UNION SELECT password FROM users--"})},
