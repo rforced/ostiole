@@ -20,7 +20,7 @@ import (
 )
 
 // route53API is Route 53's global endpoint. China and GovCloud have their
-// own, not built yet (TODO 24).
+// own, which Ostiole does not support.
 const route53API = "https://route53.amazonaws.com"
 
 // route53Region is what a request to the global endpoint is signed for.
