@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -198,15 +199,25 @@ func TestSyncBlocksWhenEveryMemberIsDown(t *testing.T) {
 		t.Errorf("IPv6 table = %+v, want a blackhole route", v6)
 	}
 
-	// When the tunnel comes back the blackhole gives way to the real route.
+	// When the tunnel comes back the real route takes precedence above the
+	// standing blackhole at blockMetric.
 	hops["vpn"] = Hop{Gateway: "vpn", Address: "203.0.113.1", Interface: "wan0", Online: true, OnlineV4: true}
 	if err := inst.Sync(Plan(cfg, hops)); err != nil {
 		t.Fatalf("recovery sync: %v", err)
 	}
 	routes = tableRoutes(t, group.Table)
-	if len(routes) != 1 || routes[0].Type == unix.RTN_BLACKHOLE || !routes[0].Gw.Equal(net.ParseIP("203.0.113.1")) {
-		t.Errorf("after recovery = %+v, want the real next hop", routes)
+	if !hasUnicastRoute(routes, func(r netlink.Route) bool { return r.Gw.Equal(net.ParseIP("203.0.113.1")) }) ||
+		!hasStandingBlackhole(routes) {
+		t.Errorf("after recovery = %+v, want unicast via 203.0.113.1 plus standing blackhole at %d", routes, blockMetric)
 	}
+}
+
+func hasUnicastRoute(routes []netlink.Route, match func(netlink.Route) bool) bool {
+	return slices.ContainsFunc(routes, func(r netlink.Route) bool { return routeType(&r) == unix.RTN_UNICAST && match(r) })
+}
+
+func hasStandingBlackhole(routes []netlink.Route) bool {
+	return slices.ContainsFunc(routes, func(r netlink.Route) bool { return routeType(&r) == unix.RTN_BLACKHOLE && metric(&r) == blockMetric })
 }
 
 // forwarding makes the namespace a router. The kernel will not say where
@@ -548,8 +559,9 @@ func TestATunnelGatewayRoutesIntoItsTunnelAndRefusesTheRest(t *testing.T) {
 	vpn, _ := targetByName(targets, "vpn")
 
 	v4 := familyRoutes(t, unix.AF_INET, vpn.Table)
-	if len(v4) != 1 || v4[0].LinkIndex != tun.Index || v4[0].Gw != nil || v4[0].Type != unix.RTN_UNICAST {
-		t.Fatalf("IPv4 table = %+v, want the tunnel with no next hop", v4)
+	if !hasUnicastRoute(v4, func(r netlink.Route) bool { return r.LinkIndex == tun.Index && r.Gw == nil }) ||
+		!hasStandingBlackhole(v4) {
+		t.Fatalf("IPv4 table = %+v, want the tunnel with no next hop plus standing blackhole at %d", v4, blockMetric)
 	}
 	routes, err := netlink.RouteGet(netlink.RouteQuery{
 		Dst: net.ParseIP("1.1.1.1"), Src: net.ParseIP("192.168.1.10"),
@@ -558,8 +570,10 @@ func TestATunnelGatewayRoutesIntoItsTunnelAndRefusesTheRest(t *testing.T) {
 	if err != nil || len(routes) != 1 || routes[0].LinkIndex != tun.Index || routes[0].Table != vpn.Table {
 		t.Errorf("marked traffic goes %+v (%v), want into the tunnel from table %d", routes, err, vpn.Table)
 	}
-	if v6 := familyRoutes(t, unix.AF_INET6, vpn.Table); len(v6) != 1 || v6[0].Type != unix.RTN_UNREACHABLE {
-		t.Errorf("IPv6 table = %+v, want it refused", v6)
+	v6 := familyRoutes(t, unix.AF_INET6, vpn.Table)
+	if !slices.ContainsFunc(v6, func(r netlink.Route) bool { return r.Type == unix.RTN_UNREACHABLE }) ||
+		!hasStandingBlackhole(v6) {
+		t.Errorf("IPv6 table = %+v, want unreachable plus standing blackhole at %d", v6, blockMetric)
 	}
 	noChurn(t, inst, targets)
 
@@ -1109,10 +1123,6 @@ func TestBracketKeepsTailscaleTable52FromTakingOver(t *testing.T) {
 	}
 }
 
-func hasUnicastRoute(routes []netlink.Route, match func(netlink.Route) bool) bool {
-	return slices.ContainsFunc(routes, func(r netlink.Route) bool { return routeType(&r) == unix.RTN_UNICAST && match(r) })
-}
-
 // Learned IPv6 link-local next hops work per family across blocking groups,
 // tier failover, IPv6-only gateways, IPv4-only gateways, multipath sharing,
 // and next-hop changes from a new router advertisement.
@@ -1167,13 +1177,13 @@ func TestLearnedIPv6PerFamilyRoutingAndMultipath(t *testing.T) {
 	v6only, _ := targetByName(targets, "v6only")
 	v4only, _ := targetByName(targets, "v4only")
 
-	// Blocking group with dual-stack learning gateway up: IPv6 is unicast and
-	// the link-local next hop has no RTNH_F_ONLINK.
+	// Blocking group with dual-stack learning gateway up: IPv6 is unicast above
+	// the standing blackhole and link-local next hop has no RTNH_F_ONLINK.
 	strict6 := familyRoutes(t, unix.AF_INET6, strict.Table)
 	if !hasUnicastRoute(strict6, func(r netlink.Route) bool {
 		return r.Gw.Equal(net.ParseIP("fe80::1")) && r.LinkIndex == wan0.Index && r.Flags&unix.RTNH_F_ONLINK == 0
-	}) {
-		t.Fatalf("strict IPv6 = %+v, want unicast via fe80::1 dev wan0 (no onlink)", strict6)
+	}) || !hasStandingBlackhole(strict6) {
+		t.Fatalf("strict IPv6 = %+v, want unicast via fe80::1 dev wan0 (no onlink) plus standing blackhole at %d", strict6, blockMetric)
 	}
 
 	// IPv6-only learning gateway routes marked IPv6 traffic and leaves IPv4 empty.
@@ -1225,11 +1235,12 @@ func TestLearnedIPv6PerFamilyRoutingAndMultipath(t *testing.T) {
 	if err := inst.Sync(targets); err != nil {
 		t.Fatalf("sync with primary IPv6 down: %v", err)
 	}
-	if r6 := familyRoutes(t, unix.AF_INET6, strict.Table); len(r6) != 1 || r6[0].Type != unix.RTN_BLACKHOLE {
-		t.Errorf("strict IPv6 with IPv6 down = %+v, want a blackhole", r6)
+	if r6 := familyRoutes(t, unix.AF_INET6, strict.Table); len(r6) != 1 || r6[0].Type != unix.RTN_BLACKHOLE || metric(&r6[0]) != blockMetric {
+		t.Errorf("strict IPv6 with IPv6 down = %+v, want blackhole at %d", r6, blockMetric)
 	}
-	if r4 := familyRoutes(t, unix.AF_INET, strict.Table); !hasUnicastRoute(r4, func(r netlink.Route) bool { return r.Gw.Equal(net.ParseIP("192.0.2.1")) }) {
-		t.Errorf("strict IPv4 with IPv6 down = %+v, want 192.0.2.1", r4)
+	if r4 := familyRoutes(t, unix.AF_INET, strict.Table); !hasUnicastRoute(r4, func(r netlink.Route) bool { return r.Gw.Equal(net.ParseIP("192.0.2.1")) }) ||
+		!hasStandingBlackhole(r4) {
+		t.Errorf("strict IPv4 with IPv6 down = %+v, want 192.0.2.1 plus standing blackhole at %d", r4, blockMetric)
 	}
 	if gw, table := forwardedBy(t, "2001:db8:ff::1", "2001:db8:10::10", failover.Mark); gw != "fe80::2" || table != failover.Table {
 		t.Errorf("failover IPv6 = via %q table %d, want backup fe80::2 table %d", gw, table, failover.Table)
@@ -1297,8 +1308,204 @@ func TestDuplicateIPv6NextHopOnOneLinkInOneTier(t *testing.T) {
 	strict6 := familyRoutes(t, unix.AF_INET6, strict.Table)
 	if !hasUnicastRoute(strict6, func(r netlink.Route) bool {
 		return len(r.MultiPath) == 0 && r.LinkIndex == wan0.Index && r.Gw.Equal(net.ParseIP("fe80::1"))
-	}) {
-		t.Errorf("strict IPv6 routes = %+v, want single unicast via fe80::1 dev wan0", strict6)
+	}) || !hasStandingBlackhole(strict6) {
+		t.Errorf("strict IPv6 routes = %+v, want single unicast via fe80::1 dev wan0 plus blackhole at %d", strict6, blockMetric)
 	}
 	noChurn(t, inst, targets)
+}
+
+// assertBlocked checks that a marked packet is blackholed rather than falling
+// through to the main table.
+func assertBlocked(t *testing.T, dst, src string, mark uint32) {
+	t.Helper()
+	got, err := netlink.RouteGet(netlink.RouteQuery{
+		Dst: net.ParseIP(dst), Src: net.ParseIP(src), Iif: netnstest.Link(t, "lan0").Index, Mark: mark,
+	})
+	if err == nil && (len(got) == 0 || got[0].Type != unix.RTN_BLACKHOLE) {
+		t.Errorf("marked traffic to %s leaked: %+v, want blackholed", dst, got)
+	}
+}
+
+// A blocking target keeps a standing blackhole at blockMetric beside its
+// unicast route in both families: setting the link down blocks at once before
+// and after Resync, bringing the link back restores routing, an old default-
+// metric blackhole is converted cleanly, and a non-blocking target still falls
+// back to the main table.
+func TestBlockingTargetKeepsStandingBlackholeAcrossLinkDown(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	wan0 := netnstest.Dummy(t, "wan0", "192.0.2.2/25", "2001:db8:1::2/64")
+	wan1 := netnstest.Dummy(t, "wan1", "198.51.100.2/24", "2001:db8:2::2/64")
+	netnstest.Dummy(t, "lan0", "192.0.2.129/25", "2001:db8:10::1/64")
+	forwarding(t)
+	addRoute(t, wan1, "0.0.0.0/0", "198.51.100.1")
+	addRoute(t, wan1, "::/0", "fe80::2")
+
+	cfg := &model.Config{
+		Version: model.SchemaVersion,
+		Gateways: []model.Gateway{
+			{Name: "primary", Enabled: true, Interface: "wan0"},
+		},
+		GatewayGroups: []model.GatewayGroup{
+			{Name: "strict", Enabled: true, OnDown: model.OnDownBlock, Members: []model.GatewayMember{{Gateway: "primary"}}},
+			{Name: "fallback", Enabled: true, Members: []model.GatewayMember{{Gateway: "primary"}}},
+		},
+	}
+	hops := map[string]Hop{
+		"primary": NewFamilyHop(cfg, cfg.Gateways[0], "192.0.2.1", "fe80::1", true, true),
+	}
+	targets := Plan(cfg, hops)
+	strict, _ := targetByName(targets, "strict")
+	fallback, _ := targetByName(targets, "fallback")
+
+	// Seed an old-release default-metric blackhole in both families before the
+	// first Sync: Sync must replace it with the standing blackhole at
+	// blockMetric without colliding with the unicast route.
+	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+		if err := netlink.AddRoute(netlink.Route{Table: strict.Table, Dst: defaultDst(family), Type: unix.RTN_BLACKHOLE}); err != nil {
+			t.Fatalf("seed old blackhole family %d: %v", family, err)
+		}
+	}
+
+	inst := NewInstaller(slog.New(slog.DiscardHandler))
+	if err := inst.Sync(targets); err != nil {
+		t.Fatalf("sync converting old blackhole: %v", err)
+	}
+	for _, fam := range []int{unix.AF_INET, unix.AF_INET6} {
+		routes := familyRoutes(t, fam, strict.Table)
+		if !hasStandingBlackhole(routes) || len(routes) != 2 {
+			t.Fatalf("family %d strict routes = %+v, want unicast plus blackhole at %d", fam, routes, blockMetric)
+		}
+	}
+	if gw, table := forwardedBy(t, "198.18.0.1", "192.0.2.140", strict.Mark); gw != "192.0.2.1" || table != strict.Table {
+		t.Fatalf("strict IPv4 up = via %q table %d, want 192.0.2.1", gw, table)
+	}
+	if gw, table := forwardedBy(t, "2001:db8:ff::1", "2001:db8:10::10", strict.Mark); gw != "fe80::1" || table != strict.Table {
+		t.Fatalf("strict IPv6 up = via %q table %d, want fe80::1", gw, table)
+	}
+	noChurn(t, inst, targets)
+
+	// Link goes down with no Resync: blocking target blocks both families at
+	// once, while non-blocking target falls back to main (wan1).
+	if err := netlink.SetLinkDown(wan0.Index); err != nil {
+		t.Fatalf("set wan0 down: %v", err)
+	}
+	assertBlocked(t, "198.18.0.1", "192.0.2.140", strict.Mark)
+	assertBlocked(t, "2001:db8:ff::1", "2001:db8:10::10", strict.Mark)
+	if gw, table := forwardedBy(t, "198.18.0.1", "192.0.2.140", fallback.Mark); gw != "198.51.100.1" || table != unix.RT_TABLE_MAIN {
+		t.Errorf("fallback IPv4 with link down = via %q table %d, want main via wan1", gw, table)
+	}
+	if gw, table := forwardedBy(t, "2001:db8:ff::1", "2001:db8:10::10", fallback.Mark); gw != "fe80::2" || table != unix.RT_TABLE_MAIN {
+		t.Errorf("fallback IPv6 with link down = via %q table %d, want main via wan1", gw, table)
+	}
+
+	// After Resync while link is still down (unicast install refused), strict
+	// remains blocked in both families.
+	_ = inst.Sync(targets)
+	assertBlocked(t, "198.18.0.1", "192.0.2.140", strict.Mark)
+	assertBlocked(t, "2001:db8:ff::1", "2001:db8:10::10", strict.Mark)
+
+	// Link and addresses come back: next Sync restores routing in both families.
+	if err := netlink.SetLinkUp(wan0.Index); err != nil {
+		t.Fatalf("set wan0 up: %v", err)
+	}
+	netnstest.AddAddr(t, wan0.Index, netip.MustParsePrefix("2001:db8:1::2/64"))
+	if err := inst.Sync(targets); err != nil {
+		t.Fatalf("sync after link up: %v", err)
+	}
+	if gw, table := forwardedBy(t, "198.18.0.1", "192.0.2.140", strict.Mark); gw != "192.0.2.1" || table != strict.Table {
+		t.Errorf("strict IPv4 restored = via %q table %d, want 192.0.2.1", gw, table)
+	}
+	if gw, table := forwardedBy(t, "2001:db8:ff::1", "2001:db8:10::10", strict.Mark); gw != "fe80::1" || table != strict.Table {
+		t.Errorf("strict IPv6 restored = via %q table %d, want fe80::1", gw, table)
+	}
+	noChurn(t, inst, targets)
+}
+
+// Converting a blocking target's table from an earlier release, which held a
+// blackhole or a next hop with no metric and nothing under it, never leaves it
+// empty: what is marked for it must not take another line meanwhile.
+func TestConvertingABlockingTargetsTableNeverLeaks(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	wan0 := netnstest.Dummy(t, "wan0", "192.0.2.2/25", "2001:db8:1::2/64")
+	wan1 := netnstest.Dummy(t, "wan1", "198.51.100.2/24", "2001:db8:2::2/64")
+	lan0 := netnstest.Dummy(t, "lan0", "192.0.2.129/25", "2001:db8:10::1/64")
+	forwarding(t)
+	addRoute(t, wan1, "0.0.0.0/0", "198.51.100.1")
+	addRoute(t, wan1, "::/0", "fe80::2")
+
+	cfg := &model.Config{
+		Version:  model.SchemaVersion,
+		Gateways: []model.Gateway{{Name: "primary", Enabled: true, Interface: "wan0"}},
+		GatewayGroups: []model.GatewayGroup{
+			{Name: "strict", Enabled: true, OnDown: model.OnDownBlock, Members: []model.GatewayMember{{Gateway: "primary"}}},
+		},
+	}
+	targets := Plan(cfg, map[string]Hop{
+		"primary": NewFamilyHop(cfg, cfg.Gateways[0], "192.0.2.1", "fe80::1", false, false),
+	})
+	strict, _ := targetByName(targets, "strict")
+	inst := NewInstaller(slog.New(slog.DiscardHandler))
+	if err := inst.Sync(targets); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, q := range []netlink.RouteQuery{
+		{Dst: net.ParseIP("198.18.0.1"), Src: net.ParseIP("192.0.2.140"), Iif: lan0.Index, Mark: strict.Mark},
+		{Dst: net.ParseIP("2001:db8:ff::1"), Src: net.ParseIP("2001:db8:10::10"), Iif: lan0.Index, Mark: strict.Mark},
+	} {
+		wg.Go(func() {
+			lookups, leaks := 0, 0
+			for {
+				select {
+				case <-stop:
+					if leaks > 0 || lookups == 0 {
+						t.Errorf("%d of %d lookups for %s left by the main table", leaks, lookups, q.Dst)
+					}
+					return
+				default:
+				}
+				lookups++
+				if got, err := netlink.RouteGet(q); err == nil && len(got) > 0 && got[0].LinkIndex == wan1.Index {
+					leaks++
+				}
+			}
+		})
+	}
+
+	standing := func(family int) netlink.Route {
+		return netlink.Route{Table: strict.Table, Dst: defaultDst(family), Type: unix.RTN_BLACKHOLE, Priority: blockMetric}
+	}
+	hop := map[int]string{unix.AF_INET: "192.0.2.1", unix.AF_INET6: "fe80::1"}
+	conversions := 0
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end) && !t.Failed(); conversions++ {
+		for family, gw := range hop {
+			old := netlink.Route{Table: strict.Table, Dst: defaultDst(family), Type: unix.RTN_BLACKHOLE}
+			if conversions%2 == 1 {
+				old.Type, old.LinkIndex, old.Gw = unix.RTN_UNICAST, wan0.Index, net.ParseIP(gw)
+			}
+			if err := netlink.AddRoute(old); err != nil {
+				t.Errorf("seed the old route %+v: %v", old, err)
+			}
+			if err := netlink.DeleteRoute(standing(family)); err != nil {
+				t.Errorf("remove the standing blackhole: %v", err)
+			}
+		}
+		if err := inst.Sync(targets); err != nil {
+			t.Errorf("sync: %v", err)
+		}
+		for family := range hop {
+			if got := familyRoutes(t, family, strict.Table); len(got) != 1 || !hasStandingBlackhole(got) {
+				t.Errorf("family %d after the conversion = %+v, want the standing blackhole alone", family, got)
+			}
+		}
+	}
+	close(stop)
+	wg.Wait()
+	t.Logf("%d conversions", conversions)
 }

@@ -164,7 +164,8 @@ func ownPriority(p int) bool {
 // family, what want holds.
 func (i *Installer) syncRoutes(existing []netlink.Route, want map[int][]*netlink.Route) error {
 	var errs []error
-	have := map[*netlink.Route]bool{}
+	done := map[*netlink.Route]bool{}
+	var stale []netlink.Route
 	for k := range existing {
 		route := existing[k]
 		if !ownTable(route.Table) {
@@ -174,33 +175,45 @@ func (i *Installer) syncRoutes(existing []netlink.Route, want map[int][]*netlink
 		if lineTable(route.Table) {
 			same = sameCopy
 		}
-		at := slices.IndexFunc(want[route.Table], func(d *netlink.Route) bool { return !have[d] && same(&route, d) })
-		if at >= 0 {
-			have[want[route.Table][at]] = true
+		at := slices.IndexFunc(want[route.Table], func(d *netlink.Route) bool { return !done[d] && same(&route, d) })
+		if at < 0 {
+			stale = append(stale, route)
 			continue
 		}
+		done[want[route.Table][at]] = true
+	}
+	install := func(wanted func(*netlink.Route) bool) {
+		for table, routes := range want {
+			for _, route := range routes {
+				if done[route] || !wanted(route) {
+					continue
+				}
+				done[route] = true
+				// A line's table can hold several routes the kernel keys alike,
+				// as the main table does, so they go in beside each other.
+				put := netlink.ReplaceRoute
+				if lineTable(table) {
+					put = netlink.AppendRoute
+				}
+				if err := put(*route); err != nil {
+					errs = append(errs, fmt.Errorf("install route in table %d: %w", table, err))
+					continue
+				}
+				i.Log.Info("policy route installed", "table", table, "route", describe(route))
+			}
+		}
+	}
+	// The standing blackholes go in before anything is removed, so a blocking
+	// target's table is never empty. An IPv4 route with no metric is deleted
+	// by its type alone; the kernel takes the lowest metric first, so an old
+	// blackhole goes and the one at blockMetric stays.
+	install(func(r *netlink.Route) bool { return r.Type == unix.RTN_BLACKHOLE })
+	for _, route := range stale {
 		if err := netlink.DeleteRoute(route); err != nil {
 			errs = append(errs, fmt.Errorf("remove route from table %d: %w", route.Table, err))
 		}
 	}
-	for table, routes := range want {
-		for _, route := range routes {
-			if have[route] {
-				continue
-			}
-			// A line's table can hold several routes the kernel keys alike,
-			// as the main table does, so they go in beside each other.
-			install := netlink.ReplaceRoute
-			if lineTable(table) {
-				install = netlink.AppendRoute
-			}
-			if err := install(*route); err != nil {
-				errs = append(errs, fmt.Errorf("install route in table %d: %w", table, err))
-				continue
-			}
-			i.Log.Info("policy route installed", "table", table, "route", describe(route))
-		}
-	}
+	install(func(*netlink.Route) bool { return true })
 	return errors.Join(errs...)
 }
 
@@ -254,14 +267,29 @@ func (i *Installer) syncRules(family int, want []netlink.Rule) error {
 	return errors.Join(errs...)
 }
 
+// blockMetric places a blocking target's standing blackhole default route
+// below its unicast default route in both families so marked traffic is
+// blackholed immediately if the unicast route is removed or refused.
+const blockMetric = 4_000_000
+
 // routesFor is a target's table in one family: the networks a translation
-// sends into its tunnel, or routeFor's default route.
+// sends into its tunnel, or routeFor's default route beside a standing
+// blackhole for a blocking target.
 func (i *Installer) routesFor(t Target, family int) []*netlink.Route {
 	if len(t.Networks) == 0 {
-		if r := i.routeFor(t, family); r != nil {
-			return []*netlink.Route{r}
+		var out []*netlink.Route
+		if t.Block {
+			out = append(out, &netlink.Route{
+				Table:    t.Table,
+				Dst:      defaultDst(family),
+				Type:     unix.RTN_BLACKHOLE,
+				Priority: blockMetric,
+			})
 		}
-		return nil
+		if r := i.routeFor(t, family); r != nil {
+			out = append(out, r)
+		}
+		return out
 	}
 	link, err := netlink.LinkByName(t.Tunnel)
 	if err != nil {
@@ -284,10 +312,10 @@ func (i *Installer) routesFor(t Target, family int) []*netlink.Route {
 
 // routeFor builds the default route for a target in one family: the best
 // tier that has an online hop, a multipath route when that tier has
-// several, a blackhole for a blocking target with nothing online, and nil
-// when the traffic should fall back to the main table. A tier holding a
-// tunnel that does not carry the family refuses it, rather than let a
-// later tier's line take what the tunnel was meant to hide.
+// several, or nil when nothing is online (routesFor adds the standing
+// blackhole for a blocking target). A tier holding a tunnel that does not
+// carry the family refuses it, rather than let a later tier's line take
+// what the tunnel was meant to hide.
 func (i *Installer) routeFor(t Target, family int) *netlink.Route {
 	v4 := family == unix.AF_INET
 	addrs, _ := netlink.Addrs(family)
@@ -350,9 +378,6 @@ func (i *Installer) routeFor(t Target, family int) *netlink.Route {
 			route.MultiPath = hops
 		}
 		return route
-	}
-	if t.Block {
-		return &netlink.Route{Table: t.Table, Dst: defaultDst(family), Type: unix.RTN_BLACKHOLE}
 	}
 	return nil
 }
@@ -517,10 +542,9 @@ func sourceRules(t Target, family, link int, addrs []netlink.Addr) []netlink.Rul
 }
 
 // sameCopy compares routes in a line's table, where several can lead to
-// one destination at different metrics: the metric and the preferred
-// source count too.
+// one destination at different metrics: the preferred source counts too.
 func sameCopy(a, b *netlink.Route) bool {
-	return sameRoute(a, b) && metric(a) == metric(b) && a.Src.Equal(b.Src)
+	return sameRoute(a, b) && a.Src.Equal(b.Src)
 }
 
 // metric is a route's metric as the kernel keeps it: IPv6 gives a route
@@ -532,11 +556,11 @@ func metric(r *netlink.Route) int {
 	return r.Priority
 }
 
-// sameRoute compares where a route leads and whether its next hops are
-// marked on-link, which changes alone when a prefix grows or shrinks around
-// a gateway. The kernel's own bits (linkdown, dead, offload) are left out.
+// sameRoute compares where a route leads, its metric, and whether its next
+// hops are marked on-link, which changes alone when a prefix grows or shrinks
+// around a gateway. The kernel's own bits (linkdown, dead, offload) are left out.
 func sameRoute(a, b *netlink.Route) bool {
-	if a.Table != b.Table || routeType(a) != routeType(b) || !sameDst(a.Dst, b.Dst) {
+	if a.Table != b.Table || routeType(a) != routeType(b) || !sameDst(a.Dst, b.Dst) || metric(a) != metric(b) {
 		return false
 	}
 	// A blackhole or an unreachable route leads nowhere, and the kernel

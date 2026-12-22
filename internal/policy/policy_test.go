@@ -1,10 +1,14 @@
 package policy
 
 import (
+	"net"
 	"slices"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"ostiole/internal/model"
+	"ostiole/internal/netlink"
 )
 
 func testConfig() *model.Config {
@@ -392,5 +396,35 @@ func TestIPv6OnlyAndDualStackLearningHopsInPlan(t *testing.T) {
 	group, _ = targetByName(Plan(cfg, hops), "failover")
 	if group.Online() || len(group.ActiveHops()) != 0 {
 		t.Errorf("all-down failover = online:%v active:%+v, want offline and empty", group.Online(), group.ActiveHops())
+	}
+}
+
+func TestSameRouteComparesMetricForBlackholesAndIPv6Default(t *testing.T) {
+	t.Parallel()
+	oldV4 := &netlink.Route{Family: unix.AF_INET, Table: 2201, Type: unix.RTN_BLACKHOLE, Priority: 0}
+	wantV4 := &netlink.Route{Table: 2201, Dst: defaultDst(unix.AF_INET), Type: unix.RTN_BLACKHOLE, Priority: blockMetric}
+	if sameRoute(oldV4, wantV4) {
+		t.Error("old default-metric IPv4 blackhole matched standing blockMetric blackhole")
+	}
+	newV4 := &netlink.Route{Family: unix.AF_INET, Table: 2201, Type: unix.RTN_BLACKHOLE, Priority: blockMetric}
+	if !sameRoute(newV4, wantV4) {
+		t.Error("standing IPv4 blackhole did not match itself")
+	}
+
+	oldV6 := &netlink.Route{Family: unix.AF_INET6, Table: 2201, Type: unix.RTN_BLACKHOLE, Priority: 1024}
+	wantV6 := &netlink.Route{Table: 2201, Dst: defaultDst(unix.AF_INET6), Type: unix.RTN_BLACKHOLE, Priority: blockMetric}
+	if sameRoute(oldV6, wantV6) {
+		t.Error("old default-metric IPv6 blackhole matched standing blockMetric blackhole")
+	}
+	newV6 := &netlink.Route{Family: unix.AF_INET6, Table: 2201, Type: unix.RTN_BLACKHOLE, Priority: blockMetric}
+	if !sameRoute(newV6, wantV6) {
+		t.Error("standing IPv6 blackhole did not match itself")
+	}
+
+	// Unicast IPv6 requested with Priority 0 reads back from kernel at 1024.
+	kernV6 := &netlink.Route{Family: unix.AF_INET6, Table: 2201, Type: unix.RTN_UNICAST, LinkIndex: 2, Gw: net.ParseIP("fe80::1"), Priority: 1024}
+	askV6 := &netlink.Route{Table: 2201, Dst: defaultDst(unix.AF_INET6), LinkIndex: 2, Gw: net.ParseIP("fe80::1")}
+	if !sameRoute(kernV6, askV6) {
+		t.Error("IPv6 unicast default route at kernel metric 1024 did not match Priority 0 request")
 	}
 }
