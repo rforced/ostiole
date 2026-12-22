@@ -74,6 +74,12 @@
 #   group, which every added, removed or in-place edited rule changes, and
 #   the removals share one capped slice: 30 us and 116 allocations.
 #   Upstream: issue #1848 and PR #1849 (2026-11-08), open at v3.9.0.
+# - experimental/plugins/macro/macro.go, internal/corazarules/rule_match.go,
+#   internal/corazawaf/rule.go: a rule's msg and logdata were expanded whole
+#   for every match and then cut to 280 bytes, so CRS 942130 and 942133 on
+#   an 11 MB form with long names allocated 22 GB. The expansion now stops at
+#   the cut; the text kept is the same.
+#   Upstream: none.
 # - internal/operators/rx.go: matchesArbitraryBytes took the \x80 in \\x80 or
 #   in \Q\x80\E for a byte escape, so the pattern went to the matcher that
 #   reads bytes, where . and \p{L} take one byte, half a character. An
