@@ -106,7 +106,7 @@ func wafDirectives(dir string, w model.WAFProfile, siteID string, redact ...stri
 	b.WriteString("SecRequestBodyLimitAction ProcessPartial\n")
 	if w.InspectResponses {
 		b.WriteString("SecResponseBodyAccess On\n")
-		b.WriteString("SecResponseBodyMimeType text/plain text/html text/xml application/json\n")
+		b.WriteString("SecResponseBodyMimeType text/plain text/html text/xml application/json application/xhtml+xml application/xml\n")
 	} else {
 		b.WriteString("SecResponseBodyAccess Off\n")
 	}

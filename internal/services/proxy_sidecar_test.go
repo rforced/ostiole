@@ -1013,6 +1013,10 @@ func TestProxyInspectsMixedCaseResponseContentTypes(t *testing.T) {
 			w.Header().Set("Content-Type", "text/html ; charset=utf-8")
 		case "/multi":
 			w.Header()["Content-Type"] = []string{"application/octet-stream", "text/html"}
+		case "/xhtml":
+			w.Header().Set("Content-Type", "application/xhtml+xml")
+		case "/xml":
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 		}
 		_, _ = io.WriteString(w, sqlLeak)
 	}))
@@ -1027,7 +1031,7 @@ func TestProxyInspectsMixedCaseResponseContentTypes(t *testing.T) {
 			PlainHTTP: true, WAF: "p1"}},
 	}
 	plain, _, _ := runSidecar(t, bin, cfg, "", map[string][]string{model.SelfCertificate: {"127.0.0.1"}})
-	for _, path := range []string{"/mixed", "/spaced", "/multi"} {
+	for _, path := range []string{"/mixed", "/spaced", "/multi", "/xhtml", "/xml"} {
 		if got, _ := fetch(t, plain, "", "http://web.example.com"+path); got != http.StatusForbidden {
 			t.Errorf("%s: status %d, want 403", path, got)
 		}
