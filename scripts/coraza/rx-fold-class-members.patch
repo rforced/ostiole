@@ -1,0 +1,52 @@
+# - internal/operators/rx_fold.go: asciiFold wrote a (?i) class's folded
+#   ranges behind all its members, where a closing literal - became a range
+#   operator: (?i)[^Z-] did not match "a" and (?i)[a-z0-] not "M". Each range
+#   now follows its own member. "[:]" was read as an empty class name, which
+#   left the class open and everything after it unfolded: (?i)[[:]x did not
+#   match ":X". No CRS rule changes. Our Jellyfin rule 21141, which lets an
+#   uploaded picture through unread, now takes upper-case image types, such
+#   as image/PNG, that it missed, and no longer types with ,/:<=>?@ in them.
+#   Upstream: none.
+diff --git a/internal/operators/rx_fold.go b/internal/operators/rx_fold.go
+index 098b27f7..2920f7e3 100644
+--- a/internal/operators/rx_fold.go
++++ b/internal/operators/rx_fold.go
+@@ -279,7 +279,6 @@ func (f *folder) class() {
+ 		f.b.WriteByte('^')
+ 		j++
+ 	}
+-	var extra strings.Builder
+ 	for first := true; ; first = false {
+ 		if j >= len(e) {
+ 			f.i = j
+@@ -289,7 +288,9 @@ func (f *folder) class() {
+ 			break
+ 		}
+ 		if strings.HasPrefix(e[j:], "[:") {
+-			if end := strings.Index(e[j:], ":]"); end != -1 {
++			// Changed by Ostiole: "[:]" opens no name, as in regexp/syntax.
++			if end := strings.Index(e[j+2:], ":]"); end != -1 {
++				end += 2
+ 				name := e[j : j+end+2]
+ 				if f.fold && (name == "[:upper:]" || name == "[:lower:]") {
+ 					name = "[:alpha:]"
+@@ -313,16 +314,17 @@ func (f *folder) class() {
+ 			f.b.WriteString(e[j:end])
+ 			j = end
+ 		}
++		// Changed by Ostiole: each folded range follows its own member. Written
++		// behind them all, it made a closing literal - a range operator.
+ 		if f.fold && !isSet {
+ 			for _, p := range [...]struct{ from, to, shift rune }{{'a', 'z', -32}, {'A', 'Z', 32}} {
+ 				if a, z := max(lo, p.from), min(hi, p.to); a <= z {
+-					extra.WriteString(string(a+p.shift) + "-" + string(z+p.shift))
++					f.b.WriteString(string(a+p.shift) + "-" + string(z+p.shift))
+ 					f.changed = true
+ 				}
+ 			}
+ 		}
+ 	}
+-	f.b.WriteString(extra.String())
+ 	f.b.WriteByte(']')
+ 	f.i = j + 1
+ }

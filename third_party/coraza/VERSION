@@ -74,6 +74,15 @@
 #   group, which every added, removed or in-place edited rule changes, and
 #   the removals share one capped slice: 30 us and 116 allocations.
 #   Upstream: issue #1848 and PR #1849 (2026-11-08), open at v3.9.0.
+# - internal/operators/rx_fold.go: asciiFold wrote a (?i) class's folded
+#   ranges behind all its members, where a closing literal - became a range
+#   operator: (?i)[^Z-] did not match "a" and (?i)[a-z0-] not "M". Each range
+#   now follows its own member. "[:]" was read as an empty class name, which
+#   left the class open and everything after it unfolded: (?i)[[:]x did not
+#   match ":X". No CRS rule changes. Our Jellyfin rule 21141, which lets an
+#   uploaded picture through unread, now takes upper-case image types, such
+#   as image/PNG, that it missed, and no longer types with ,/:<=>?@ in them.
+#   Upstream: none.
 # - internal/operators/validate_schema.go, validate_schema_bound.go and
 #   validate_schema_numbers.go are removed, so nothing in the copy imports
 #   kaptinlin/jsonschema. Ostiole renders no @validateSchema rule and CRS
