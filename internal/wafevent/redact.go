@@ -21,7 +21,7 @@ func (ev Event) Redacted() Event {
 	if ev.Rules != nil {
 		rules := make([]Hit, len(ev.Rules))
 		for i, h := range ev.Rules {
-			h.Data = redactData(h.Data)
+			h.Data = redactHit(h)
 			rules[i] = h
 		}
 		ev.Rules = rules
@@ -186,6 +186,65 @@ var pairs = regexp.MustCompile(`([^=&?;\s]+)=([^&;\s]*)`)
 // jsonPairs are the "name": "value" pairs of a JSON body a rule quotes,
 // the value perhaps cut off at the end.
 var jsonPairs = regexp.MustCompile(`"((?:[^"\\]|\\.){1,64})"(\s*:\s*)"((?:[^"\\]|\\.)*)("?)`)
+
+// kept is the variable CRS 942570 keeps a match in, named for where it was
+// found: "TX:942570_rest_1_ARGS:password".
+var kept = regexp.MustCompile(`( found within )TX:\d+_rest_\d*_`)
+
+// matchList is how CRS 942133 and 942134 name every match, as "<variable>
+// <word>/<word>". 942133 puts one of the words in front of the list, in a
+// variable's name, and a long one can push the list out of the text.
+var matchList = regexp.MustCompile(`(?s)^Matched Data: (?:TX:\d+_pair_\w* in )?pairs:(.*)$`)
+
+// redactHit is what a rule quotes without the credentials in it, in the
+// forms CRS 4.32 brought and in the usual one.
+func redactHit(h Hit) string {
+	switch h.ID {
+	case 921290:
+		// The path in hex, which hides nothing. The event has the path.
+		return ""
+	case 942133, 942134:
+		if m := matchList.FindStringSubmatch(h.Data); m != nil {
+			return "Matched Data: pairs:" + redactList(m[1], h.ID == 942133)
+		}
+		if h.Data == "" {
+			return ""
+		}
+		return "Matched Data: " + Redacted
+	case 942570:
+		return redactData(kept.ReplaceAllString(h.Data, "$1"))
+	}
+	return redactData(h.Data)
+}
+
+// redactList hides every word of the list when a credential may be in it: a
+// parameter's name can hold blanks, so which words are whose is not certain.
+// A word holds neither ':' nor '#', which a variable and a number do. With
+// equal only two equal words are a match, and any other pair is hidden: it
+// can be the end of a name and a value, "id/<value>" of "session-id=<value>".
+func redactList(list string, equal bool) string {
+	fields := strings.Split(list, " ")
+	secret := slices.ContainsFunc(fields, func(f string) bool {
+		if strings.HasPrefix(f, "REQUEST_COOKIES") || strings.HasPrefix(f, "XML:") {
+			return true
+		}
+		if _, name, ok := strings.Cut(f, ":"); ok && strings.HasPrefix(f, "ARGS") {
+			f = name
+		}
+		// The first word can be a name inside a link: "pw/<value>".
+		word, _, _ := strings.Cut(f, "/")
+		return secretName(f) || secretName(word)
+	})
+	for i, f := range fields {
+		if f == "" || strings.ContainsAny(f, ":#") {
+			continue
+		}
+		if a, b, pair := strings.Cut(f, "/"); secret || equal && pair && !strings.EqualFold(a, b) {
+			fields[i] = Redacted
+		}
+	}
+	return jwts.ReplaceAllString(strings.Join(fields, " "), Redacted)
+}
 
 func redactData(data string) string {
 	m := evidence.FindStringSubmatch(data)

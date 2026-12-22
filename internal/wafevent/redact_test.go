@@ -12,6 +12,43 @@ import (
 // signature.
 const token = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.c2lnbmF0dXJl"
 
+// CRS 4.32 brought forms of its own: a match kept in a TX variable, a list
+// of matched words, and a path in hex.
+func TestCRS432EvidenceIsRedacted(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		rule     int
+		in, want string
+	}{
+		{942570, "Matched Data: user( found within TX:942570_rest_1_ARGS:password: select zq7 user(", "Matched Data: REDACTED found within ARGS:password: REDACTED"},
+		{942570, "Matched Data: user( found within TX:942570_rest_1_REQUEST_COOKIES:a: select user(", "Matched Data: REDACTED found within REQUEST_COOKIES:a: REDACTED"},
+		{942570, "Matched Data: user( found within TX:942570_rest_12_XML:/*: select user(", "Matched Data: REDACTED found within XML:/*: REDACTED"},
+		{942570, "Matched Data: user( found within TX:942570_rest_1_ARGS:q: select a user(", "Matched Data: user( found within ARGS:q: select a user("},
+		{942133, "Matched Data: TX:942130_pair_0_zq7 in pairs: #0 ARGS:password zq7/zq7 #1 ARGS:q a/a", "Matched Data: pairs: #0 ARGS:password REDACTED #1 ARGS:q REDACTED"},
+		{942133, "Matched Data: TX:942130_pair_0_a in pairs: #0 ARGS:q a/a", "Matched Data: pairs: #0 ARGS:q a/a"},
+		{942133, "Matched Data: TX:942130_pair_0_zq7 in pai", "Matched Data: REDACTED"},
+		{942134, "Matched Data: pairs: ARGS:q a/b", "Matched Data: pairs: ARGS:q a/b"},
+		{942134, "Matched Data: pairs: ARGS:id a/b", "Matched Data: pairs: ARGS:id a/b"},
+		{942134, "", ""},
+		{942134, "Matched Data: pairs: ARGS:q a/b ARGS:my password zq7/zq", "Matched Data: pairs: ARGS:q REDACTED ARGS:my REDACTED REDACTED"},
+		{942134, "Matched Data: pairs: ARGS:password zq…", "Matched Data: pairs: ARGS:password REDACTED"},
+		{942134, "Matched Data: pairs: XML://@* zq7/x REQUEST_COOKIES:theme zq7/y", "Matched Data: pairs: XML://@* REDACTED REQUEST_COOKIES:theme REDACTED"},
+		{942133, "Matched Data: TX:942130_pair_0_x in pairs: #0 ARGS:next access_token/zq7 #1 ARGS:z x/x", "Matched Data: pairs: #0 ARGS:next REDACTED #1 ARGS:z REDACTED"},
+		{942134, "Matched Data: pairs: ARGS:next pw/zq7", "Matched Data: pairs: ARGS:next REDACTED"},
+		{942133, "Matched Data: TX:942130_pair_1_x in pairs: #0 ARGS:next id/zq7 #1 ARGS:z x/X", "Matched Data: pairs: #0 ARGS:next REDACTED #1 ARGS:z x/X"},
+		{921290, "Matched Data: 2f732fe280a8 found within REQUEST_FILENAME: 2f732fe280a8", ""},
+		{944100, "Matched Data: pairs:x found within ARGS:password: zq7", "Matched Data: REDACTED found within ARGS:password: REDACTED"},
+	} {
+		ev := Event{URI: "/", Rules: []Hit{{ID: c.rule, Data: c.in}}}.Redacted()
+		if got := ev.Rules[0].Data; got != c.want {
+			t.Errorf("%d %q became %q, want %q", c.rule, c.in, got, c.want)
+		}
+		if again := ev.Redacted().Rules[0].Data; again != c.want {
+			t.Errorf("%d %q: read again, it became %q", c.rule, c.in, again)
+		}
+	}
+}
+
 // A token in a query, under a credential's name or none, in a path, or
 // cut short in a rule's evidence, is replaced; what a request or a rule
 // says otherwise is left as it was.
