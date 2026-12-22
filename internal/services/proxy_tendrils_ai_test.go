@@ -184,8 +184,11 @@ func (g td) aiRequests() []tdRequest {
 	provider := map[string]any{"kind": g.pick("openai", "anthropic", "openai_compatible"), "label": g.pick("Ollama on the NAS", "Sam's key (work)"),
 		"base_url": g.baseURL(), "api_key": g.secret(), "models": map[string]any{"fast": g.model(), "smart": g.model()}, "local": true,
 		"structured": true, "max_parallel": 2, "ctx_chars": 32000, "enabled": true, "position": 1,
-		"notice": "Runs at home; nothing leaves the house.", "extra": map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false},
-			"temperature": 0.2}}
+		"notice": "Runs at home; nothing leaves the house."}
+	slot := func(effort string) map[string]any {
+		return map[string]any{"id": g.model(), "effort": effort, "input_usd_mtok": 0.1, "output_usd_mtok": 0.2,
+			"cache_read_usd_mtok": nil, "context": 128000}
+	}
 	return []tdRequest{
 		tdGet(api + "/ai/status"),
 		tdGet(api + "/ai/usage" + tdQuery("period", g.pick("month", "day"))),
@@ -208,7 +211,7 @@ func (g td) aiRequests() []tdRequest {
 			"instance_cap_micros": 50000000, "features": map[string]any{"jabber": true, "break_down": true, "weekly_review": false, "briefing": true}}),
 		tdBody("POST", api+"/admin/ai/providers", provider),
 		tdBody("PATCH", api+"/admin/ai/providers/"+g.id(), map[string]any{"base_url": g.baseURL(), "api_key": g.secret(),
-			"models": map[string]any{"fast": g.model()}, "extra": map[string]any{"top_p": 0.9}}),
+			"models": map[string]any{"fast": slot("low"), "smart": slot("medium"), "agent": slot("high")}, "rev": 3}),
 		tdBody("PATCH", api+"/admin/ai/users/"+g.id(), map[string]any{"cap_micros": 2000000}),
 		tdBody("POST", api+"/tokens", map[string]any{"name": g.pick("Claude Code on the laptop", "Sam's agent (read only)"),
 			"scope": g.pick("read", "write"), "space_mode": "some", "space_ids": []string{space, g.id()}, "expires_in_days": 90, "ack": true}),
@@ -277,7 +280,7 @@ func (g td) baseURL() string {
 // servers use.
 func (g td) model() string {
 	return g.pick("llama3.1:8b", "org/qwen3.8", "qwen2.5-coder:32b-instruct-q4_K_M", "gpt-5.1-mini", "meta-llama/Llama-3.3-70B-Instruct",
-		"hf.co/example/Qwen3-8B-GGUF:Q4_K_M", "claude-sonnet-5-5")
+		"hf.co/example/Qwen3-8B-GGUF:Q4_K_M", "claude-sonnet-5-5", "acme-labs/Beacon-V4.2-Flash-1108")
 }
 
 // secret is an API key, a service's or a home server's, which holds

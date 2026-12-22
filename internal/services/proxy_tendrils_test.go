@@ -889,6 +889,15 @@ func TestTheTendrilsSetLetsItsClientThrough(t *testing.T) {
 					send(r, "")
 				}
 			}
+			// A provider edit sends every model slot as an object whose id can
+			// carry a slash and dots.
+			modelSlot := func(effort string) map[string]any {
+				return map[string]any{"id": "acme-labs/Beacon-V4.2-Flash-1108", "effort": effort, "input_usd_mtok": 0.1,
+					"output_usd_mtok": 0.2, "cache_read_usd_mtok": nil, "context": 128000}
+			}
+			send(tdBody("PATCH", "/api/v1/admin/ai/providers/"+g.id(), map[string]any{
+				"models": map[string]any{"fast": modelSlot("low"), "smart": modelSlot("medium"), "agent": modelSlot("high")},
+				"rev":    3}), " (provider model objects)")
 			// What an agent writes, as a title, notes, an addition to them
 			// and a search, the longest each takes, and many tokens.
 			for _, text := range append(tdTitles, tdAgentText[:2]...) {
@@ -1207,6 +1216,11 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 		{1, tdBody("POST", api+"/ai/review/briefing", map[string]any{"job_id": task, "preferred": "instance.x' OR '1'='1"})},
 		{1, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "models": map[string]any{"fast": "llama' OR 1=1--"}})},
 		{4, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "models": map[string]any{"smart": "a);(b"}})},
+		{1, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "models": map[string]any{"agent": map[string]any{"id": "llama' OR 1=1--"}}})},
+		{4, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "models": map[string]any{"fast": map[string]any{"id": "a);(b"}}})},
+		{4, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "models": map[string]any{"agent": map[string]any{"id": "a);(b"}}})},
+		{4, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "models": map[string]any{"agent": map[string]any{"id": "acme-labs/Beacon-V4.2-Flash-1108", "effort": "a);(b"}}})},
+		{4, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "models": map[string]any{"fast": map[string]any{"effort": "org/x.y:z"}}})},
 		{1, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "base_url": "http://169.254.169.254/latest/meta-data/"})},
 		{1, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "base_url": "http://localhost:11434/v1"})},
 		{1, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "base_url": "https://127.0.0.1:11434/v1"})},
