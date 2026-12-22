@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2447,5 +2448,93 @@ func TestRemoveOwnedNetworkdUnitsRemovesBothPrefixAndCatchAll(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "05-eth1.network")); err != nil {
 		t.Errorf("foreign unit removed: %v", err)
+	}
+}
+
+func TestCopyRegularUnitFilePreservesModeOwnerAndRefusesSymlink(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	src := filepath.Join(dir, "05-src.netdev")
+	dst := filepath.Join(dir, "05-dst.netdev")
+	wantBody := "[NetDev]\nName=vx0\nKind=dummy\n"
+	if err := os.WriteFile(src, []byte(wantBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(src, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	// If the test can change uid or gid (root or a supplementary group), verify
+	// that copyRegularUnitFile preserves the non-default ownership.
+	if os.Geteuid() == 0 {
+		_ = os.Chown(src, 1, 1)
+	} else if groups, err := os.Getgroups(); err == nil {
+		egid := os.Getegid()
+		for _, g := range groups {
+			if g != egid {
+				if os.Chown(src, -1, g) == nil {
+					break
+				}
+			}
+		}
+	}
+	srcInfo, err := os.Lstat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcStat := srcInfo.Sys().(*syscall.Stat_t)
+
+	if err := copyRegularUnitFile(src, dst); err != nil {
+		t.Fatalf("copyRegularUnitFile: %v", err)
+	}
+	if _, err := os.Lstat(src); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("source still present after copy: %v", err)
+	}
+	dstInfo, err := os.Lstat(dst)
+	if err != nil {
+		t.Fatalf("stat dst: %v", err)
+	}
+	if dstInfo.Mode().Perm() != 0o640 {
+		t.Errorf("dst mode = %04o, want 0640", dstInfo.Mode().Perm())
+	}
+	dstStat := dstInfo.Sys().(*syscall.Stat_t)
+	if dstStat.Uid != srcStat.Uid || dstStat.Gid != srcStat.Gid {
+		t.Errorf("dst owner = %d:%d, want %d:%d", dstStat.Uid, dstStat.Gid, srcStat.Uid, srcStat.Gid)
+	}
+	gotBody, err := os.ReadFile(dst)
+	if err != nil || string(gotBody) != wantBody {
+		t.Errorf("dst content = %q, %v", string(gotBody), err)
+	}
+
+	// A source that has become a symlink by the time it is opened must be refused.
+	target := filepath.Join(dir, "real.network")
+	if err := os.WriteFile(target, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sym := filepath.Join(dir, "06-swapped.network")
+	if err := os.Symlink(target, sym); err != nil {
+		t.Fatal(err)
+	}
+	symDst := filepath.Join(dir, "06-dst.network")
+	if err := copyRegularUnitFile(sym, symDst); !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("copyRegularUnitFile(symlink) = %v, want ELOOP", err)
+	}
+	if _, err := os.Lstat(symDst); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("symlink copy created dst: %v", err)
+	}
+	if _, err := os.Lstat(sym); err != nil {
+		t.Errorf("refused symlink source removed: %v", err)
+	}
+
+	// A non-regular file (FIFO) does not block and is refused.
+	fifo := filepath.Join(dir, "07-fifo.network")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fifoDst := filepath.Join(dir, "07-dst.network")
+	if err := copyRegularUnitFile(fifo, fifoDst); err == nil {
+		t.Fatal("copyRegularUnitFile(fifo) succeeded, want error")
+	}
+	if _, err := os.Lstat(fifo); err != nil {
+		t.Errorf("refused fifo source removed: %v", err)
 	}
 }

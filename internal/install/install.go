@@ -1815,8 +1815,7 @@ func validUnitBasename(name string) bool {
 
 // moveUnitFile moves src to dst without following symlinks. On EXDEV it
 // recreates symlinks verbatim via Readlink+Symlink, and copies regular files
-// atomically preserving their mode (backupDir itself is 0700 root-only, while
-// restored .network files must keep their original readability for networkd).
+// atomically preserving their mode, owner and group.
 func moveUnitFile(src, dst string) error {
 	if err := os.Rename(src, dst); err == nil {
 		return nil
@@ -1841,15 +1840,40 @@ func moveUnitFile(src, dst string) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("refusing to copy non-regular file %s", src)
 	}
-	raw, err := os.ReadFile(src)
+	return copyRegularUnitFile(src, dst)
+}
+
+// copyRegularUnitFile copies a regular file without following symlinks,
+// keeping its mode, uid and gid from the open handle, then removes src.
+func copyRegularUnitFile(src, dst string) error {
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
-	perm := info.Mode().Perm()
-	if perm == 0 {
-		perm = 0o644
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
 	}
-	if err := atomicfile.Write(dst, raw, perm); err != nil {
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to copy non-regular file %s", src)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("read ownership of %s: unsupported stat", src)
+	}
+	out, err := atomicfile.Create(dst, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	if _, err := io.Copy(out, in); err != nil {
+		return err
+	}
+	if err := out.Chown(int(st.Uid), int(st.Gid)); err != nil {
+		return err
+	}
+	if err := out.Commit(); err != nil {
 		return err
 	}
 	return os.Remove(src)
