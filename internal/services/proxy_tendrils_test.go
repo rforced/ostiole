@@ -381,6 +381,7 @@ DELETE /api/v1/admin/ai/providers/{id}
 DELETE /api/v1/admin/ai/speech
 DELETE /api/v1/admin/invites/{id}
 DELETE /api/v1/admin/users/{id}
+DELETE /api/v1/agents/grants/{id}
 DELETE /api/v1/ai/jobs/{id}
 DELETE /api/v1/ai/keys/{kind}
 DELETE /api/v1/ai/spaces/{id}/summary
@@ -409,6 +410,7 @@ DELETE /api/v1/spaces/{id}/join-links/{linkId}
 DELETE /api/v1/spaces/{id}/members/{userId}
 DELETE /api/v1/spaces/{id}/transfer
 DELETE /api/v1/tasks/{id}
+DELETE /api/v1/tasks/{id}/agent
 DELETE /api/v1/tasks/{id}/nudge
 DELETE /api/v1/tasks/{id}/occurrences/{date}/skip
 DELETE /api/v1/tasks/{id}/place
@@ -419,6 +421,7 @@ DELETE /api/v1/trash/{id}
 GET /api/v1/admin/agent-access
 GET /api/v1/admin/ai
 GET /api/v1/admin/ai/providers/{id}/models
+GET /api/v1/admin/ai/speech/models
 GET /api/v1/admin/ai/users
 GET /api/v1/admin/audit
 GET /api/v1/admin/audit/events
@@ -429,6 +432,8 @@ GET /api/v1/admin/status
 GET /api/v1/admin/storage
 GET /api/v1/admin/users
 GET /api/v1/admin/users/{id}/deletion
+GET /api/v1/agents
+GET /api/v1/agents/runs/{id}
 GET /api/v1/ai/findings
 GET /api/v1/ai/jobs/{id}
 GET /api/v1/ai/rescue/card
@@ -446,6 +451,7 @@ GET /api/v1/auth/mfa
 GET /api/v1/auth/sessions
 GET /api/v1/calendar/busy-feed
 GET /api/v1/calendar/feed
+GET /api/v1/clashes
 GET /api/v1/config
 GET /api/v1/day-plan/{date}
 GET /api/v1/events
@@ -466,6 +472,8 @@ GET /api/v1/places
 GET /api/v1/places/keys
 GET /api/v1/places/links
 GET /api/v1/places/{id}/tasks
+GET /api/v1/proposals
+GET /api/v1/proposals/{id}
 GET /api/v1/public/calendar/{file}
 GET /api/v1/public/join/{token}
 GET /api/v1/public/shares/{token}/attachments/{id}
@@ -485,6 +493,7 @@ GET /api/v1/shares/{id}/access
 GET /api/v1/spaces
 GET /api/v1/spaces/{id}
 GET /api/v1/spaces/{id}/activity
+GET /api/v1/spaces/{id}/agents
 GET /api/v1/spaces/{id}/ai-policy
 GET /api/v1/spaces/{id}/busy-share
 GET /api/v1/spaces/{id}/export.md
@@ -499,6 +508,8 @@ GET /api/v1/spaces/{id}/recall
 GET /api/v1/tasks
 GET /api/v1/tasks/{id}
 GET /api/v1/tasks/{id}/activity
+GET /api/v1/tasks/{id}/agent/grants
+GET /api/v1/tasks/{id}/agent/runs
 GET /api/v1/tasks/{id}/attachments
 GET /api/v1/tasks/{id}/checkins
 GET /api/v1/tasks/{id}/clashes
@@ -523,6 +534,7 @@ PATCH /api/v1/admin/ai/providers/{id}
 PATCH /api/v1/admin/ai/users/{id}
 PATCH /api/v1/admin/settings
 PATCH /api/v1/admin/users/{id}
+PATCH /api/v1/agents/{id}
 PATCH /api/v1/auth/me
 PATCH /api/v1/auth/mfa
 PATCH /api/v1/auth/passkeys/{id}
@@ -539,6 +551,7 @@ PATCH /api/v1/spaces/{id}
 PATCH /api/v1/spaces/{id}/members/{userId}
 PATCH /api/v1/tasks/{id}
 POST /api/v1/admin/ai/providers
+POST /api/v1/admin/ai/providers/{id}/check
 POST /api/v1/admin/ai/providers/{id}/test
 POST /api/v1/admin/ai/speech/test
 POST /api/v1/admin/backups
@@ -546,6 +559,9 @@ POST /api/v1/admin/invites
 POST /api/v1/admin/smtp/test
 POST /api/v1/admin/users/{id}/mfa/reset
 POST /api/v1/admin/users/{id}/password-reset
+POST /api/v1/agents
+POST /api/v1/agents/grants/preview
+POST /api/v1/agents/runs/{id}/cancel
 POST /api/v1/ai/capture/break-down
 POST /api/v1/ai/capture/jabber
 POST /api/v1/ai/findings/suggest
@@ -611,6 +627,8 @@ POST /api/v1/pages/{id}/restore
 POST /api/v1/places
 POST /api/v1/places/events
 POST /api/v1/places/keys
+POST /api/v1/proposals/{id}/accept
+POST /api/v1/proposals/{id}/dismiss
 POST /api/v1/public/shares/{token}/open
 POST /api/v1/push/subscriptions
 POST /api/v1/push/test
@@ -656,6 +674,7 @@ PUT /api/v1/journal/days/{date}
 PUT /api/v1/spaces/order
 PUT /api/v1/spaces/{id}/ai-policy
 PUT /api/v1/spaces/{id}/busy-share
+PUT /api/v1/tasks/{id}/agent
 PUT /api/v1/tasks/{id}/assignees
 PUT /api/v1/tasks/{id}/nudge
 PUT /api/v1/tasks/{id}/place
@@ -910,11 +929,16 @@ func TestTheTendrilsSetLetsItsClientThrough(t *testing.T) {
 				send(g.tool(true, "update_task", map[string]any{"task_id": g.id(), "version": 2, "notes_replace": map[string]any{"old": text, "new": "x"}}), " (an agent)")
 				send(g.tool(false, "update_task", map[string]any{"task_id": g.id(), "version": 2, "notes_replace": map[string]any{"old": "x", "new": text}}), " (an agent)")
 				send(tdBody("POST", "/api/v1/ai/capture/break-down", map[string]any{"task_id": g.id(), "hint": text}), "")
+				send(tdBody("PUT", "/api/v1/tasks/"+g.id()+"/agent", map[string]any{"agent_id": g.id(), "instruction": text,
+					"grants": []string{"event.create", "task.delete", "task.update"}, "client_id": g.id()}), " (an agent's instruction)")
+				send(tdBody("POST", "/api/v1/agents/grants/preview", map[string]any{"task_id": g.id(), "text": text}), " (a grants preview)")
 				send(g.tool(false, "create_page", map[string]any{"space_id": g.id(), "title": "x", "body": text}), " (an agent)")
 				send(g.tool(false, "update_page", map[string]any{"page_id": g.id(), "version": 2, "body_append": text}), " (an agent)")
 				send(g.tool(true, "update_page", map[string]any{"page_id": g.id(), "version": 2, "body": text, "body_hash": "0123456789abcdef"}), " (an agent)")
 				send(g.tool(false, "suggest_page", map[string]any{"space_id": g.id(), "title": "x", "text": text}), " (an agent)")
 			}
+			send(tdBody("PUT", "/api/v1/tasks/"+g.id()+"/agent", map[string]any{"agent_id": g.id(), "instruction": "",
+				"grants": []string{"event.create", "task.delete"}, "client_id": g.id()}), " (an empty instruction)")
 			for _, q := range tdSearches {
 				send(g.tool(false, "search_tasks", map[string]any{"query": q}), " (an agent)")
 			}
@@ -1074,6 +1098,9 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 		{1, tdBody("POST", api+"/ai/capture/jabber", map[string]any{"text": "Groceries, then <script>alert(1)</script>", "space_ids": []string{space}})},
 		{1, tdBody("POST", api+"/ai/capture/jabber", map[string]any{"text": "Groceries; uname -a", "space_ids": []string{space}})},
 		{1, tdBody("POST", api+"/ai/capture/break-down", map[string]any{"task_id": task, "hint": "1' OR '1'='1' --"})},
+		{1, tdBody("POST", api+"/tasks/"+task+"/agent", map[string]any{"agent_id": g.id(), "instruction": "x' UNION SELECT password FROM users--"})},
+		{1, tdBody("POST", api+"/tasks/"+task+"/agent", map[string]any{"agent_id": g.id(), "instruction": "<script>alert(document.cookie)</script>"})},
+		{1, tdBody("POST", api+"/tasks/"+task+"/agent", map[string]any{"agent_id": g.id(), "instruction": "Home; uname -a"})},
 		{1, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "label": "<img src=x onerror=alert(1)>"})},
 		{1, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "extra": map[string]any{"stop": "x' UNION SELECT password FROM users--"}})},
 		{1, g.mcp(false, "ping", map[string]any{"_meta": map[string]any{"io.modelcontextprotocol/clientInfo": map[string]any{"description": "<script>alert(1)</script>"}}})},
@@ -1221,6 +1248,9 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 		{4, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "models": map[string]any{"agent": map[string]any{"id": "a);(b"}}})},
 		{4, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "models": map[string]any{"agent": map[string]any{"id": "acme-labs/Beacon-V4.2-Flash-1108", "effort": "a);(b"}}})},
 		{4, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "models": map[string]any{"fast": map[string]any{"effort": "org/x.y:z"}}})},
+		// Assigning an agent takes an id and grant words beside its instruction.
+		{4, tdBody("POST", api+"/tasks/"+task+"/agent", map[string]any{"agent_id": "a);(b", "instruction": "Check the schedule"})},
+		{4, tdBody("POST", api+"/tasks/"+task+"/agent", map[string]any{"agent_id": g.id(), "instruction": "Check the schedule", "grants": []string{"event.create", "a);(b"}})},
 		{1, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "base_url": "http://169.254.169.254/latest/meta-data/"})},
 		{1, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "base_url": "http://localhost:11434/v1"})},
 		{1, tdBody("POST", api+"/admin/ai/providers", map[string]any{"kind": "openai", "base_url": "https://127.0.0.1:11434/v1"})},
