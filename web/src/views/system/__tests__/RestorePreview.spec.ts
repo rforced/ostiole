@@ -129,6 +129,14 @@ describe('RestorePreview AI assistant settings', () => {
     expect(w.text()).toContain(
       'with the status report summaries and firewall log lines switches on, which take effect only while the assistant is on.',
     )
+
+    w = open('admin', pendingOf({ ...held, logAnalysis: true }))
+    expect(w.text()).toContain('with log analysis on.')
+
+    w = open('admin', pendingOf({ ...held, report: true, sendLogs: true, logAnalysis: true }))
+    expect(w.text()).toContain(
+      'with status report summaries, firewall log lines and log analysis on.',
+    )
   })
 
   it('restores from the file already chosen, then says it is done', async () => {
@@ -278,6 +286,21 @@ describe('RestorePreview AI assistant settings', () => {
         'both switches, assistant off',
         { ...held, enabled: false, report: true, sendLogs: true },
         'The assistant turns off. The status report summaries and sending firewall log lines switches are restored on and take effect only while the assistant is on.',
+      ],
+      [
+        'log analysis alone, assistant on',
+        { ...held, logAnalysis: true },
+        'The assistant turns on. Log analysis turns on with it.',
+      ],
+      [
+        'log analysis alone, assistant off',
+        { ...held, enabled: false, logAnalysis: true },
+        'The assistant turns off. The log analysis switch is restored on and takes effect only while the assistant is on.',
+      ],
+      [
+        'all three switches, assistant on',
+        { ...held, report: true, sendLogs: true, logAnalysis: true },
+        'The assistant turns on. Status report summaries, sending firewall log lines and log analysis turn on with it.',
       ],
     ])(
       'names sending firewall log lines in the overwrite confirm (%s)',

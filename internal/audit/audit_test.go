@@ -312,36 +312,42 @@ func countLines(raw []byte) int {
 }
 
 func TestAIEventsNeverCarryAKey(t *testing.T) {
-	detail := AIDetail("", true, false, false, "api.example.com", "example-org/model-1", AIKeySet)
+	detail := AIDetail("", true, false, false, false, "api.example.com", "example-org/model-1", AIKeySet)
 	if detail != "on, endpoint api.example.com, model example-org/model-1, key set" {
 		t.Errorf("detail = %q", detail)
 	}
 	// Each boolean's position is pinned on its own.
-	if got := AIDetail("", false, true, false, "api.example.com", "example-org/model-1", AIKeySet); got != "off, report summaries on, endpoint api.example.com, model example-org/model-1, key set" {
+	if got := AIDetail("", false, true, false, false, "api.example.com", "example-org/model-1", AIKeySet); got != "off, report summaries on, endpoint api.example.com, model example-org/model-1, key set" {
 		t.Errorf("report alone = %q", got)
 	}
-	if got := AIDetail("", false, false, true, "api.example.com", "example-org/model-1", AIKeySet); got != "off, log lines on, endpoint api.example.com, model example-org/model-1, key set" {
+	if got := AIDetail("", false, false, true, false, "api.example.com", "example-org/model-1", AIKeySet); got != "off, log lines on, endpoint api.example.com, model example-org/model-1, key set" {
 		t.Errorf("logs alone = %q", got)
 	}
-	if got := AIDetail("", true, true, false, "api.example.com", "example-org/model-1", AIKeySet); got != "on, report summaries on, endpoint api.example.com, model example-org/model-1, key set" {
+	if got := AIDetail("", false, false, false, true, "api.example.com", "example-org/model-1", AIKeySet); got != "off, log analysis on, endpoint api.example.com, model example-org/model-1, key set" {
+		t.Errorf("analysis alone = %q", got)
+	}
+	if got := AIDetail("", true, true, false, false, "api.example.com", "example-org/model-1", AIKeySet); got != "on, report summaries on, endpoint api.example.com, model example-org/model-1, key set" {
 		t.Errorf("detail with the report switch = %q", got)
 	}
-	if got := AIDetail("", true, false, true, "api.example.com", "example-org/model-1", AIKeySet); got != "on, log lines on, endpoint api.example.com, model example-org/model-1, key set" {
+	if got := AIDetail("", true, false, true, false, "api.example.com", "example-org/model-1", AIKeySet); got != "on, log lines on, endpoint api.example.com, model example-org/model-1, key set" {
 		t.Errorf("detail with the logs switch = %q", got)
 	}
-	if got := AIDetail("", true, true, true, "api.example.com", "example-org/model-1", AIKeySet); got != "on, report summaries on, log lines on, endpoint api.example.com, model example-org/model-1, key set" {
-		t.Errorf("detail with both switches = %q", got)
+	if got := AIDetail("", true, true, true, true, "api.example.com", "example-org/model-1", AIKeySet); got != "on, report summaries on, log lines on, log analysis on, endpoint api.example.com, model example-org/model-1, key set" {
+		t.Errorf("detail with all switches = %q", got)
 	}
-	if got := AIDetail("restored from a backup", false, true, false, "192.0.2.7:11434", "m", AINoKey); got != "restored from a backup, off, report summaries on, endpoint 192.0.2.7:11434, model m, no key" {
+	if got := AIDetail("restored from a backup", false, true, false, false, "192.0.2.7:11434", "m", AINoKey); got != "restored from a backup, off, report summaries on, endpoint 192.0.2.7:11434, model m, no key" {
 		t.Errorf("restore detail = %q", got)
 	}
-	if got := AIDetail("restored from a backup", false, false, true, "192.0.2.7:11434", "m", AINoKey); got != "restored from a backup, off, log lines on, endpoint 192.0.2.7:11434, model m, no key" {
+	if got := AIDetail("restored from a backup", false, false, true, false, "192.0.2.7:11434", "m", AINoKey); got != "restored from a backup, off, log lines on, endpoint 192.0.2.7:11434, model m, no key" {
 		t.Errorf("restore detail with logs = %q", got)
 	}
-	if got := AIDetail("", false, false, false, "api.example.com", "", AIKeyRemoved); got != "off, endpoint api.example.com, no model, key removed" {
+	if got := AIDetail("restored from a backup", false, false, false, true, "192.0.2.7:11434", "m", AINoKey); got != "restored from a backup, off, log analysis on, endpoint 192.0.2.7:11434, model m, no key" {
+		t.Errorf("restore detail with analysis = %q", got)
+	}
+	if got := AIDetail("", false, false, false, false, "api.example.com", "", AIKeyRemoved); got != "off, endpoint api.example.com, no model, key removed" {
 		t.Errorf("detail without a model = %q", got)
 	}
-	if got := AIDetail("unreadable settings cleared", false, false, false, "", "", ""); got != "unreadable settings cleared, off, no model" {
+	if got := AIDetail("unreadable settings cleared", false, false, false, false, "", "", ""); got != "unreadable settings cleared, off, no model" {
 		t.Errorf("detail with no word on the key = %q", got)
 	}
 	for _, c := range []struct {
@@ -356,6 +362,8 @@ func TestAIEventsNeverCarryAKey(t *testing.T) {
 		{Event{Action: AIExplain, Target: "r-1", Detail: "rule"}, "Asked the AI assistant to explain part of the configuration"},
 		{Event{Action: AIExplainLog}, "Asked the AI assistant to explain a firewall log entry"},
 		{Event{Action: AIExplainLog, Target: "42", Detail: "log"}, "Asked the AI assistant to explain a firewall log entry"},
+		{Event{Action: AILogAnalysis}, "Asked the AI assistant to analyse the logs"},
+		{Event{Action: AILogAnalysis, Target: "abc", Detail: "log"}, "Asked the AI assistant to analyse the logs"},
 		{Event{Action: NetworkdRemove, Target: "05-eth0.network"}, "Removed the networkd file 05-eth0.network"},
 	} {
 		if got := c.ev.Sentence(); got != c.want {

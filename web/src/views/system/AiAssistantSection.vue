@@ -18,6 +18,7 @@ const ai = useAiStore()
 const enabled = ref(false)
 const reportOn = ref(false)
 const sendLogsOn = ref(false)
+const logAnalysisOn = ref(false)
 const endpointInput = ref('')
 const model = ref('')
 const effort = ref<Effort>('low')
@@ -40,6 +41,7 @@ watch(
     enabled.value = s.enabled
     reportOn.value = s.report === true
     sendLogsOn.value = s.sendLogs === true
+    logAnalysisOn.value = s.logAnalysis === true
     if (!was || endpointInput.value === (was.endpoint ?? '')) endpointInput.value = s.endpoint ?? ''
     if (!was || model.value === was.model) model.value = s.model
     if (!was || effort.value === (was.effort ?? 'low')) effort.value = s.effort ?? 'low'
@@ -92,9 +94,11 @@ const dropsKey = computed(
 )
 const reportSaved = computed(() => ai.settings?.report === true)
 const logsSaved = computed(() => ai.settings?.sendLogs === true)
+const logAnalysisSaved = computed(() => ai.settings?.logAnalysis === true)
 const savedSwitches = computed(() => [
   ...(reportSaved.value ? ['status report summaries'] : []),
   ...(logsSaved.value ? ['sending firewall log lines'] : []),
+  ...(logAnalysisSaved.value ? ['log analysis'] : []),
 ])
 function joinList(items: string[]) {
   if (items.length <= 1) return items[0] ?? ''
@@ -287,6 +291,26 @@ async function setSendLogs(on: boolean) {
   if (!(await toggleLogs.run())) sendLogsOn.value = ai.settings?.sendLogs === true
 }
 
+const toggleLogAnalysis = useAsync(
+  told(
+    async () => {
+      await ai.save({
+        enabled: ai.settings?.enabled ?? false,
+        model: savedModel.value,
+        logAnalysis: logAnalysisOn.value,
+      })
+      keyCleared.value = false
+      return true
+    },
+    { saves: true },
+  ),
+)
+
+async function setLogAnalysis(on: boolean) {
+  logAnalysisOn.value = on
+  if (!(await toggleLogAnalysis.run())) logAnalysisOn.value = ai.settings?.logAnalysis === true
+}
+
 const remove = useAsync(
   told(
     async () => {
@@ -377,6 +401,7 @@ const busy = computed(
     removeEndpoint.busy.value ||
     toggleReport.busy.value ||
     toggleLogs.busy.value ||
+    toggleLogAnalysis.busy.value ||
     refresh.busy.value ||
     test.busy.value,
 )
@@ -442,6 +467,17 @@ const logsHint = computed(() => {
     return `${base} ${cleared.value ? TYPE_BACK : 'Save the changes first.'}`
   return base
 })
+const canSetLogAnalysis = computed(
+  () => logAnalysisOn.value || (savedEndpoint.value !== '' && !endpointDirty.value),
+)
+const logAnalysisHint = computed(() => {
+  const base =
+    'Sends aggregated firewall, WAF, and proxy metrics with bounded request samples and matched device names when you run Log Analysis.'
+  if (!logAnalysisOn.value && savedEndpoint.value === '') return `${base} Save an endpoint first.`
+  if (!logAnalysisOn.value && endpointDirty.value)
+    return `${base} ${cleared.value ? TYPE_BACK : 'Save the changes first.'}`
+  return base
+})
 const testHint = computed(() => {
   if (canTest.value) return ''
   if (cleared.value) return TYPE_BACK
@@ -471,7 +507,7 @@ const removeEndpointText = computed(() => {
 <template>
   <SectionCard
     title="AI Assistant"
-    intro="Drafts firewall entries, explains rules, summarises reports, and keeps the saved key when switched off."
+    intro="Drafts firewall entries, explains rules, summarises reports, and analyses logs. Keeps the saved key when switched off."
   >
     <template #actions>
       <ToggleRow
@@ -717,6 +753,14 @@ const removeEndpointText = computed(() => {
             :hint="logsHint"
             :disabled="busy || !canSetLogs"
             @update:model-value="setSendLogs($event as boolean)"
+          />
+          <ToggleRow
+            id="ai-log-analysis"
+            :model-value="logAnalysisOn"
+            label="Analyse logs"
+            :hint="logAnalysisHint"
+            :disabled="busy || !canSetLogAnalysis"
+            @update:model-value="setLogAnalysis($event as boolean)"
           />
           <p class="text-sm text-ink-muted">
             These take effect while the assistant is on, and turn off if you change the endpoint or

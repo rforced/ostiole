@@ -199,6 +199,38 @@ func TestChangeCarriesTheSendLogsSwitch(t *testing.T) {
 	}
 }
 
+func TestChangeCarriesTheLogAnalysisSwitch(t *testing.T) {
+	t.Parallel()
+	on, off := true, false
+	cur := ready()
+	cur.LogAnalysis = true
+	same := ChangeRequest{Enabled: true, Endpoint: cur.Endpoint, Model: cur.Model}
+	with := func(f func(*ChangeRequest)) ChangeRequest {
+		r := same
+		f(&r)
+		return r
+	}
+	for name, tc := range map[string]struct {
+		cur  Settings
+		req  ChangeRequest
+		want bool
+	}{
+		"nil keeps it":                  {cur, same, true},
+		"set on":                        {ready(), with(func(r *ChangeRequest) { r.LogAnalysis = &on }), true},
+		"set off":                       {cur, with(func(r *ChangeRequest) { r.LogAnalysis = &off }), false},
+		"the assistant off keeps it":    {cur, with(func(r *ChangeRequest) { r.Enabled = false }), true},
+		"a key typed in place keeps it": {cur, with(func(r *ChangeRequest) { r.Key = "typed-key-1" }), true},
+		"another endpoint clears it":    {cur, with(func(r *ChangeRequest) { r.Endpoint = "https://llm.example.org/v1"; r.LogAnalysis = &on }), false},
+		"remove the key clears it":      {cur, with(func(r *ChangeRequest) { r.ClearKey = true; r.LogAnalysis = &on }), false},
+		"an empty endpoint clears it":   {cur, ChangeRequest{LogAnalysis: &on}, false},
+	} {
+		next, _ := Change(tc.cur, tc.req)
+		if next.LogAnalysis != tc.want || next.Report || next.SendLogs {
+			t.Errorf("%s: logAnalysis %t report %t logs %t, want %t false false", name, next.LogAnalysis, next.Report, next.SendLogs, tc.want)
+		}
+	}
+}
+
 // The effort is kept unless set, dropped with a new endpoint, and the probed
 // mode goes only when the effective effort moves.
 func TestChangeCarriesTheEffort(t *testing.T) {

@@ -34,6 +34,9 @@ type Settings struct {
 	// SendLogs is the switch for sending firewall log lines to Endpoint. It is
 	// stored as set and takes effect only while Enabled is on.
 	SendLogs bool `json:"sendLogs,omitempty"`
+	// LogAnalysis is the switch for sending log analysis digests to Endpoint.
+	// It is stored as set and takes effect only while Enabled is on.
+	LogAnalysis bool `json:"logAnalysis,omitempty"`
 	// Endpoint is the base URL of an OpenAI-compatible API, in the normal
 	// form endpoint.Parse gives; empty until one is saved.
 	Endpoint string `json:"endpoint"`
@@ -72,7 +75,7 @@ func (s Settings) String() string {
 	if s.Key != "" {
 		key = "set"
 	}
-	return fmt.Sprintf("{enabled:%t report:%t logs:%t host:%s model:%s mode:%s key:%s}", s.Enabled, s.Report, s.SendLogs, s.Host(), s.Model, s.Mode, key)
+	return fmt.Sprintf("{enabled:%t report:%t logs:%t analysis:%t host:%s model:%s mode:%s key:%s}", s.Enabled, s.Report, s.SendLogs, s.LogAnalysis, s.Host(), s.Model, s.Mode, key)
 }
 
 // GoString is String for %#v.
@@ -84,7 +87,7 @@ func (s Settings) GoString() string { return s.String() }
 // a model and a mode. The error never holds a value.
 func (s Settings) check() error {
 	if s.Endpoint == "" {
-		if s.Key != "" || s.Model != "" || s.Effort != "" || s.Mode != "" || s.Enabled || s.Report || s.SendLogs {
+		if s.Key != "" || s.Model != "" || s.Effort != "" || s.Mode != "" || s.Enabled || s.Report || s.SendLogs || s.LogAnalysis {
 			return errors.New("settings without an endpoint")
 		}
 		return nil
@@ -265,6 +268,8 @@ type ChangeRequest struct {
 	Report *bool
 	// SendLogs sets the firewall log lines switch; nil keeps the saved one.
 	SendLogs *bool
+	// LogAnalysis sets the log analysis switch; nil keeps the saved one.
+	LogAnalysis *bool
 	// Key is the key typed in this save, trimmed; empty keeps the saved one.
 	Key string
 	// ClearKey removes the key and turns the assistant off.
@@ -294,12 +299,15 @@ func Change(cur Settings, req ChangeRequest) (next Settings, keyCleared bool) {
 	if req.Endpoint == "" {
 		return Settings{}, false
 	}
-	next = Settings{Enabled: req.Enabled, Report: cur.Report, SendLogs: cur.SendLogs, Endpoint: req.Endpoint, Model: req.Model, Key: req.Key}
+	next = Settings{Enabled: req.Enabled, Report: cur.Report, SendLogs: cur.SendLogs, LogAnalysis: cur.LogAnalysis, Endpoint: req.Endpoint, Model: req.Model, Key: req.Key}
 	if req.Report != nil {
 		next.Report = *req.Report
 	}
 	if req.SendLogs != nil {
 		next.SendLogs = *req.SendLogs
+	}
+	if req.LogAnalysis != nil {
+		next.LogAnalysis = *req.LogAnalysis
 	}
 	if req.Endpoint == cur.Endpoint {
 		next.Mode, next.Effort = cur.Mode, cur.Effort
@@ -308,13 +316,13 @@ func Change(cur Settings, req ChangeRequest) (next Settings, keyCleared bool) {
 		}
 	} else {
 		keyCleared = cur.Key != "" && req.Key == ""
-		next.Enabled, next.Report, next.SendLogs = false, false, false
+		next.Enabled, next.Report, next.SendLogs, next.LogAnalysis = false, false, false, false
 	}
 	if req.Effort != nil {
 		next.Effort = *req.Effort
 	}
 	if req.ClearKey {
-		next.Key, next.Enabled, next.Report, next.SendLogs, keyCleared = "", false, false, false, false
+		next.Key, next.Enabled, next.Report, next.SendLogs, next.LogAnalysis, keyCleared = "", false, false, false, false, false
 	}
 	if next.Key != cur.Key || next.Model != cur.Model || next.Effort.Effective() != cur.Effort.Effective() {
 		next.Mode = ""

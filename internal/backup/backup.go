@@ -86,9 +86,11 @@ type AISettings struct {
 	// Report is the switch for sending status report data to the endpoint.
 	Report bool `json:"report,omitempty"`
 	// SendLogs is the switch for sending firewall log lines to the endpoint.
-	SendLogs bool   `json:"sendLogs,omitempty"`
-	Endpoint string `json:"endpoint"`
-	Model    string `json:"model,omitempty"`
+	SendLogs bool `json:"sendLogs,omitempty"`
+	// LogAnalysis is the switch for sending log analysis digests to the endpoint.
+	LogAnalysis bool   `json:"logAnalysis,omitempty"`
+	Endpoint    string `json:"endpoint"`
+	Model       string `json:"model,omitempty"`
 	// Effort is carried so a restore brings it back; nothing prints it.
 	Effort endpoint.Effort `json:"effort,omitempty"`
 	Mode   endpoint.Mode   `json:"mode,omitempty"`
@@ -102,8 +104,8 @@ func (s AISettings) String() string {
 	if s.Key != "" {
 		key = "set"
 	}
-	return fmt.Sprintf("{enabled:%t report:%t logs:%t host:%s model:%s mode:%s key:%s}",
-		s.Enabled, s.Report, s.SendLogs, aiHost(s.Endpoint), s.Model, s.Mode, key)
+	return fmt.Sprintf("{enabled:%t report:%t logs:%t analysis:%t host:%s model:%s mode:%s key:%s}",
+		s.Enabled, s.Report, s.SendLogs, s.LogAnalysis, aiHost(s.Endpoint), s.Model, s.Mode, key)
 }
 
 // aiHost is the host of an endpoint that is in its normal form, and
@@ -400,6 +402,8 @@ type AISummary struct {
 	Report bool `json:"report,omitempty"`
 	// SendLogs is the switch for firewall log lines, as stored.
 	SendLogs bool `json:"sendLogs,omitempty"`
+	// LogAnalysis is the switch for log analysis, as stored.
+	LogAnalysis bool `json:"logAnalysis,omitempty"`
 	// Host is where the endpoint is, without its path.
 	Host   string `json:"host,omitempty"`
 	Model  string `json:"model,omitempty"`
@@ -428,7 +432,7 @@ func (a *Archive) Summary() Summary {
 	}
 	switch {
 	case a.AI != nil:
-		s.AI = &AISummary{Enabled: a.AI.Enabled, Report: a.AI.Report, SendLogs: a.AI.SendLogs, Host: aiHost(a.AI.Endpoint), Model: a.AI.Model, KeySet: a.AI.Key != ""}
+		s.AI = &AISummary{Enabled: a.AI.Enabled, Report: a.AI.Report, SendLogs: a.AI.SendLogs, LogAnalysis: a.AI.LogAnalysis, Host: aiHost(a.AI.Endpoint), Model: a.AI.Model, KeySet: a.AI.Key != ""}
 	case a.AIInvalid:
 		s.AI = &AISummary{Invalid: true}
 	}

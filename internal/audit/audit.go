@@ -116,6 +116,7 @@ const (
 	ReportSummary     = "report.summary"       // the actor and the time, nothing of the digest or the reply
 	AIExplain         = "ai.explain"           // the actor and the time, no target: nothing of the rule, the draft or the reply
 	AIExplainLog      = "ai.explain.log"       // the actor and the time, no target: nothing of the log entry or the reply
+	AILogAnalysis     = "ai.log-analysis"      // the actor and the time, no target: nothing of the digest or the reply
 
 	MFATOTP         = "mfa-totp"
 	MFAClear        = "mfa-clear"
@@ -150,10 +151,11 @@ func AIKeyState(set bool) string {
 }
 
 // AIDetail is the Detail of an AI settings event: an optional note, the
-// switch, the report and log lines switches when on, the endpoint's host, the
-// model and what became of the key, left out when key is empty because it
-// could not be told. Neither the key nor the endpoint's path is in it.
-func AIDetail(note string, enabled, report, logs bool, host, model, key string) string {
+// switch, the report, log lines and log analysis switches when on, the
+// endpoint's host, the model and what became of the key, left out when key is
+// empty because it could not be told. Neither the key nor the endpoint's path
+// is in it.
+func AIDetail(note string, enabled, report, logs, analysis bool, host, model, key string) string {
 	state := "off"
 	if enabled {
 		state = "on"
@@ -164,6 +166,9 @@ func AIDetail(note string, enabled, report, logs bool, host, model, key string) 
 	}
 	if logs {
 		parts = append(parts, "log lines on")
+	}
+	if analysis {
+		parts = append(parts, "log analysis on")
 	}
 	if host != "" {
 		parts = append(parts, "endpoint "+host)
@@ -371,6 +376,8 @@ func (e *Event) Sentence() string {
 		return "Asked the AI assistant to explain part of the configuration"
 	case AIExplainLog:
 		return "Asked the AI assistant to explain a firewall log entry"
+	case AILogAnalysis:
+		return "Asked the AI assistant to analyse the logs"
 	case MFATOTP:
 		return "Set up an authenticator app"
 	case MFAClear:

@@ -341,7 +341,7 @@ func restoreAI(g *globals, out io.Writer, archive *backup.Archive, with bool) er
 		got := store.Get()
 		g.audit().Add(audit.Event{
 			Action: audit.AISettings, By: audit.ShellActor(),
-			Detail: audit.AIDetail("restored from a backup", got.Enabled, got.Report, got.SendLogs, got.Host(), got.Model, audit.AIKeyState(got.Key != "")),
+			Detail: audit.AIDetail("restored from a backup", got.Enabled, got.Report, got.SendLogs, got.LogAnalysis, got.Host(), got.Model, audit.AIKeyState(got.Key != "")),
 		})
 		fmt.Fprintln(out, "restored the AI assistant settings; no call was made to the endpoint")
 	case archive.AI != nil:
@@ -384,13 +384,23 @@ func aiSummaryLine(s *backup.AISummary) string {
 	if s.SendLogs {
 		switches = append(switches, "firewall log lines")
 	}
+	if s.LogAnalysis {
+		switches = append(switches, "log analysis")
+	}
 	if len(switches) > 0 {
-		key += ", " + strings.Join(switches, " and ") + " on"
+		key += ", " + joinWords(switches) + " on"
 		if !s.Enabled {
 			key += ", effective only while the assistant is on"
 		}
 	}
 	return fmt.Sprintf("AI assistant settings: %s, %s", line, key)
+}
+
+func joinWords(items []string) string {
+	if len(items) <= 1 {
+		return strings.Join(items, "")
+	}
+	return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
 }
 
 // aiRestorable refuses what --with-ai cannot restore, before anything

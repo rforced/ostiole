@@ -41,6 +41,7 @@ const (
 	aiKindExplainItem   = "explain-item"
 	aiKindExplainReview = "explain-review"
 	aiKindExplainLog    = "explain-log"
+	aiKindLogAnalysis   = "log-analysis"
 )
 
 // AIDeps are what the AI rule assistant needs. Without a store and a model
@@ -78,7 +79,7 @@ func (d AIDeps) deadlineFor(kind string, effort endpoint.Effort, mode endpoint.M
 		t = aiDeadlinesHigh
 	}
 	switch kind {
-	case "ask", aiKindExplainDraft, aiKindExplainItem, aiKindExplainReview, aiKindExplainLog:
+	case "ask", aiKindExplainDraft, aiKindExplainItem, aiKindExplainReview, aiKindExplainLog, aiKindLogAnalysis:
 		return durationOr(d.askTimeout, t.ask), true
 	case "report":
 		return durationOr(d.reportTimeout, t.report), true
@@ -162,13 +163,14 @@ func (a *api) aiReply(admin bool) aiSettingsReply {
 	rep := aiSettingsReply{
 		Enabled: s.Enabled, Ready: s.Enabled,
 		ReportReady: s.Enabled && s.Report, LogsReady: s.Enabled && s.SendLogs,
-		Model: s.Model, Host: s.Host(),
+		LogAnalysisReady: s.Enabled && s.LogAnalysis,
+		Model:            s.Model, Host: s.Host(),
 	}
 	if !admin {
 		return rep
 	}
-	keySet, plain, updated, ep, report, sendLogs := s.Key != "", strings.HasPrefix(s.Endpoint, "http://"), s.Stamp(), s.Endpoint, s.Report, s.SendLogs
-	rep.Endpoint, rep.KeySet, rep.PlainHTTP, rep.Updated, rep.Mode, rep.Report, rep.SendLogs = &ep, &keySet, &plain, &updated, s.Mode, &report, &sendLogs
+	keySet, plain, updated, ep, report, sendLogs, logAnalysis := s.Key != "", strings.HasPrefix(s.Endpoint, "http://"), s.Stamp(), s.Endpoint, s.Report, s.SendLogs, s.LogAnalysis
+	rep.Endpoint, rep.KeySet, rep.PlainHTTP, rep.Updated, rep.Mode, rep.Report, rep.SendLogs, rep.LogAnalysis = &ep, &keySet, &plain, &updated, s.Mode, &report, &sendLogs, &logAnalysis
 	rep.Damaged = damaged
 	if s.Endpoint != "" {
 		rep.Effort = s.Effort.Effective()
@@ -244,7 +246,7 @@ func (a *api) putAISettings(w http.ResponseWriter, r *http.Request) error {
 	case next.Endpoint == "":
 		note = "endpoint removed"
 	}
-	a.record(r, audit.AISettings, "", audit.AIDetail(note, next.Enabled, next.Report, next.SendLogs, next.Host(), next.Model, key))
+	a.record(r, audit.AISettings, "", audit.AIDetail(note, next.Enabled, next.Report, next.SendLogs, next.LogAnalysis, next.Host(), next.Model, key))
 	rep := a.aiReply(true)
 	rep.KeyCleared = keyCleared
 	writeJSON(w, http.StatusOK, rep)
@@ -318,6 +320,8 @@ func (a *api) planAISave(cur ai.Settings, req aiSettingsRequest) (next ai.Settin
 			return ai.Settings{}, false, &badRequest{errors.New("the report switch needs an endpoint")}
 		case req.SendLogs != nil && *req.SendLogs:
 			return ai.Settings{}, false, &badRequest{errors.New("the log lines switch needs an endpoint")}
+		case req.LogAnalysis != nil && *req.LogAnalysis:
+			return ai.Settings{}, false, &badRequest{errors.New("the log analysis switch needs an endpoint")}
 		case req.Effort != nil:
 			return ai.Settings{}, false, &badRequest{errors.New("reasoning effort needs an endpoint")}
 		}
@@ -344,7 +348,7 @@ func (a *api) planAISave(cur ai.Settings, req aiSettingsRequest) (next ai.Settin
 	}
 	next, keyCleared = ai.Change(cur, ai.ChangeRequest{
 		Enabled: req.Enabled, Endpoint: base, Model: strings.TrimSpace(req.Model), Effort: req.Effort,
-		Report: req.Report, SendLogs: req.SendLogs, Key: req.Key, ClearKey: req.ClearKey,
+		Report: req.Report, SendLogs: req.SendLogs, LogAnalysis: req.LogAnalysis, Key: req.Key, ClearKey: req.ClearKey,
 	})
 	if next.Key != "" {
 		if err := backup.CheckAIKey(next.Key); err != nil {
@@ -554,7 +558,7 @@ func (a *api) settleTest(r *http.Request, s ai.Settings, mode endpoint.Mode, pro
 			return aiTestReply{}, err
 		}
 		a.keepModels(ai.Settings{Endpoint: s.Endpoint, Key: s.Key, Updated: s.Updated}, a.assistant.Store.Get())
-		a.record(r, audit.AISettings, "", audit.AIDetail("request format found by a test", s.Enabled, s.Report, s.SendLogs, s.Host(), s.Model, audit.AIKeyState(s.Key != "")))
+		a.record(r, audit.AISettings, "", audit.AIDetail("request format found by a test", s.Enabled, s.Report, s.SendLogs, s.LogAnalysis, s.Host(), s.Model, audit.AIKeyState(s.Key != "")))
 	}
 	return aiTestReply{OK: true, Mode: mode}, nil
 }

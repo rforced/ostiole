@@ -102,6 +102,11 @@ const REFUSED: Record<string, string> = {
   ask_busy_router: 'The assistant is busy with other questions. Try again shortly.',
   review_busy: 'A rule review is already running. Try again in a moment.',
   risks_busy: 'A risk check is already running. Try again in a moment.',
+  log_analysis_ai_off:
+    'AI log analysis is turned off. An administrator can turn it on under System › General.',
+  log_analysis_busy: 'A log analysis from this account is already running. Try again in a moment.',
+  log_analysis_busy_router: 'Another log analysis is already running. Try again in a moment.',
+  analysis_busy: 'An AI analysis of this run is already being made.',
 }
 
 /** What a refused ask or explanation says, by the code the router answered with. */
@@ -273,6 +278,8 @@ export const useAiStore = defineStore('ai', () => {
   const reportReady = computed(() => settings.value?.reportReady === true)
   /** Ready, with sending firewall log lines switched on as well. */
   const logsReady = computed(() => settings.value?.logsReady === true)
+  /** Ready, with AI log analysis switched on as well. */
+  const logAnalysisReady = computed(() => settings.value?.logAnalysisReady === true)
 
   /** The settings read in flight, so pages that mount together share one. */
   let reading: Promise<AiSettingsReply> | null = null
@@ -671,6 +678,7 @@ export const useAiStore = defineStore('ai', () => {
     ready,
     reportReady,
     logsReady,
+    logAnalysisReady,
     loadSettings,
     loadModels,
     save,

@@ -352,7 +352,7 @@ func TestSettingsNeverPrintTheirKeyOrPath(t *testing.T) {
 			t.Errorf("the key or the path is in %q", got)
 		}
 	}
-	if got := fmt.Sprint(v); got != "{enabled:true report:false logs:false host:api.example.com:8443 model:example-org/model-1 mode:schema key:set}" {
+	if got := fmt.Sprint(v); got != "{enabled:true report:false logs:false analysis:false host:api.example.com:8443 model:example-org/model-1 mode:schema key:set}" {
 		t.Errorf("String = %q", got)
 	}
 }
@@ -407,7 +407,7 @@ func TestTheReportSwitchShowsInTheSettingsString(t *testing.T) {
 		t.Errorf("String = %q", got)
 	}
 	got := backup.AISettings{Enabled: true, Report: true, Endpoint: testEndpoint, Key: testKey}.String()
-	if got != "{enabled:true report:true logs:false host:api.example.com model: mode: key:set}" {
+	if got != "{enabled:true report:true logs:false analysis:false host:api.example.com model: mode: key:set}" {
 		t.Errorf("backup String = %q", got)
 	}
 }
@@ -462,7 +462,37 @@ func TestTheSendLogsSwitchShowsInTheSettingsString(t *testing.T) {
 		t.Errorf("String = %q", got)
 	}
 	got := backup.AISettings{Enabled: true, SendLogs: true, Endpoint: testEndpoint, Key: testKey}.String()
-	if got != "{enabled:true report:false logs:true host:api.example.com model: mode: key:set}" {
+	if got != "{enabled:true report:false logs:true analysis:false host:api.example.com model: mode: key:set}" {
+		t.Errorf("backup String = %q", got)
+	}
+}
+
+func TestStoreReadsAndWritesTheLogAnalysisSwitch(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s := NewStore(dir)
+	if err := s.Set(Settings{LogAnalysis: true}); err == nil {
+		t.Error("allowed logAnalysis without an endpoint")
+	}
+	if err := s.Set(Settings{Endpoint: testEndpoint}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(dir, "ai.json"))
+	if bytes.Contains(raw, []byte("logAnalysis")) {
+		t.Errorf("an unset switch is in the file: %s", raw)
+	}
+	if err := s.Set(Settings{Endpoint: testEndpoint, LogAnalysis: true}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = os.ReadFile(filepath.Join(dir, "ai.json"))
+	if !bytes.Contains(raw, []byte(`"logAnalysis": true`)) || !s.Get().LogAnalysis || s.Get().Report || s.Get().SendLogs {
+		t.Errorf("a set switch is not kept alone: %s", raw)
+	}
+	if got := s.Get().String(); !strings.Contains(got, "analysis:true") {
+		t.Errorf("String = %q", got)
+	}
+	got := backup.AISettings{Enabled: true, LogAnalysis: true, Endpoint: testEndpoint, Key: testKey}.String()
+	if got != "{enabled:true report:false logs:false analysis:true host:api.example.com model: mode: key:set}" {
 		t.Errorf("backup String = %q", got)
 	}
 }

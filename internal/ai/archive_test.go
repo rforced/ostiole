@@ -135,6 +135,27 @@ func TestStoreRestoreCarriesTheSendLogsSwitch(t *testing.T) {
 	}
 }
 
+func TestStoreRestoreCarriesTheLogAnalysisSwitch(t *testing.T) {
+	t.Parallel()
+	in := backup.AISettings{Enabled: true, Report: true, SendLogs: true, LogAnalysis: true, Endpoint: testEndpoint, Model: testModel, Mode: endpoint.ModeSchema, Key: testKey}
+	s := NewStore(t.TempDir())
+	if err := s.Restore(&in); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Get(); !got.LogAnalysis || !got.Report || !got.SendLogs {
+		t.Errorf("restored %+v", got)
+	}
+	if got := s.Archive(); got == nil || *got != in {
+		t.Errorf("archive %+v, want %+v", got, in)
+	}
+	if err := s.Restore(&backup.AISettings{Endpoint: testEndpoint}); err != nil {
+		t.Fatal(err)
+	}
+	if s.Get().LogAnalysis {
+		t.Error("restore with logAnalysis off left it on")
+	}
+}
+
 func TestStoreRestore(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

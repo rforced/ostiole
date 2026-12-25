@@ -35,12 +35,18 @@ type aiSettingsReply struct {
 	// LogsReady says firewall log lines may be explained: the assistant is on
 	// and so is the sendLogs switch. Everyone this answers.
 	LogsReady bool `json:"logsReady,omitempty"`
+	// LogAnalysisReady says log analysis may call the AI endpoint: the assistant
+	// is on and so is the logAnalysis switch. Everyone this answers.
+	LogAnalysisReady bool `json:"logAnalysisReady,omitempty"`
 	// Report is the report switch as saved, which counts only while the
 	// assistant is on. Administrators only.
 	Report *bool `json:"report,omitempty"`
 	// SendLogs is the firewall log lines switch as saved, which counts only
 	// while the assistant is on. Administrators only.
 	SendLogs *bool `json:"sendLogs,omitempty"`
+	// LogAnalysis is the log analysis switch as saved, which counts only while
+	// the assistant is on. Administrators only.
+	LogAnalysis *bool `json:"logAnalysis,omitempty"`
 	// Endpoint is the saved base URL, in its normal form; empty before one
 	// is saved. Administrators only.
 	Endpoint *string `json:"endpoint,omitempty"`
@@ -87,6 +93,10 @@ type aiSettingsRequest struct {
 	// keeps the saved one. It needs an endpoint, and works while the assistant
 	// is off.
 	SendLogs *bool `json:"sendLogs,omitempty"`
+	// LogAnalysis switches sending log analysis digests to the endpoint; absent
+	// keeps the saved one. It needs an endpoint, and works while the assistant
+	// is off.
+	LogAnalysis *bool `json:"logAnalysis,omitempty"`
 	// Effort sets the reasoning effort; absent keeps the saved one. It needs
 	// an endpoint.
 	Effort *endpoint.Effort `json:"effort,omitempty"`

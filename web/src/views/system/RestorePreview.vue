@@ -104,20 +104,25 @@ function overwrite() {
     confirmLabel: 'Restore',
   }
 }
+function joinWords(items: string[]) {
+  if (items.length <= 1) return items[0] ?? ''
+  return `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`
+}
 /** The switches a backup holds, which take effect only while the assistant is on. */
 function switchWords() {
   const items: string[] = []
   if (heldAi.value?.report) items.push('status report summaries')
   if (heldAi.value?.sendLogs) items.push('sending firewall log lines')
+  if (heldAi.value?.logAnalysis) items.push('log analysis')
   if (!items.length) return ''
+  const joined = joinWords(items)
   if (heldAi.value?.enabled) {
-    const lead = items.join(' and ')
-    const verb = items.length === 1 && heldAi.value.sendLogs ? 'turns' : 'turn'
-    return `${lead.charAt(0).toUpperCase()}${lead.slice(1)} ${verb} on with it.`
+    const verb = items.length === 1 && !heldAi.value.report ? 'turns' : 'turn'
+    return `${joined.charAt(0).toUpperCase()}${joined.slice(1)} ${verb} on with it.`
   }
   return items.length === 1
-    ? `The ${items[0]} switch is restored on and takes effect only while the assistant is on.`
-    : `The ${items.join(' and ')} switches are restored on and take effect only while the assistant is on.`
+    ? `The ${joined} switch is restored on and takes effect only while the assistant is on.`
+    : `The ${joined} switches are restored on and take effect only while the assistant is on.`
 }
 const heldLine = computed(() => {
   const held = heldAi.value
@@ -127,13 +132,15 @@ const heldLine = computed(() => {
   const items: string[] = []
   if (held.report) items.push('status report summaries')
   if (held.sendLogs) items.push('firewall log lines')
+  if (held.logAnalysis) items.push('log analysis')
+  const joined = joinWords(items)
   const switches = !items.length
     ? ''
     : held.enabled
-      ? `, with ${items.join(' and ')} on`
+      ? `, with ${joined} on`
       : items.length === 1
-        ? `, with the ${items[0]} switch on, which takes effect only while the assistant is on`
-        : `, with the ${items.join(' and ')} switches on, which take effect only while the assistant is on`
+        ? `, with the ${joined} switch on, which takes effect only while the assistant is on`
+        : `, with the ${joined} switches on, which take effect only while the assistant is on`
   return `${held.enabled ? 'on' : 'off'}${model}${at}, ${held.keySet ? 'with a key' : 'without a key'}${switches}`
 })
 

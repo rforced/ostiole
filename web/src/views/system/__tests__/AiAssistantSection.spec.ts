@@ -1843,4 +1843,46 @@ describe('AiAssistantSection', () => {
       expect(beside(wrapper, 'Load models')).not.toContain('Save the endpoint first.')
     })
   })
+
+  describe('the log analysis switch', () => {
+    const analysisSwitch = (wrapper: Wrapper) => wrapper.get<HTMLInputElement>('#ai-log-analysis')
+    const analysisHint = (wrapper: Wrapper) =>
+      wrapper.get('label[for=ai-log-analysis]').text().replace('Analyse logs', '').trim()
+
+    it('is its own switch, off by default, and saves independently', async () => {
+      const wrapper = await open(
+        saved({ keySet: true, logAnalysis: false, logAnalysisReady: false }),
+      )
+      expect(analysisSwitch(wrapper).element.checked).toBe(false)
+      expect(analysisSwitch(wrapper).element.disabled).toBe(false)
+      vi.mocked(api.ai.saveSettings).mockResolvedValue(saved({ keySet: true, logAnalysis: true }))
+      await analysisSwitch(wrapper).setValue(true)
+      await flushPromises()
+      expect(api.ai.saveSettings).toHaveBeenCalledWith({
+        enabled: false,
+        endpoint: ENDPOINT,
+        model: MODEL,
+        basedOn: STAMP,
+        logAnalysis: true,
+      })
+      expect(analysisSwitch(wrapper).element.checked).toBe(true)
+    })
+
+    it('is disabled until an endpoint is saved and named when removing the key', async () => {
+      const empty = await open()
+      expect(analysisSwitch(empty).element.disabled).toBe(true)
+      expect(analysisHint(empty)).toContain('Save an endpoint first.')
+
+      const ask = vi.spyOn(useConfirmStore(), 'ask').mockResolvedValue(false)
+      const on = await open(saved({ keySet: true, logAnalysis: true }))
+      await button(on, 'Remove key').trigger('click')
+      expect(ask).toHaveBeenCalledWith(
+        expect.objectContaining({
+          description: expect.stringContaining(
+            'The AI assistant and log analysis turn off',
+          ) as string,
+        }),
+      )
+    })
+  })
 })

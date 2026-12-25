@@ -2669,6 +2669,7 @@ export interface AISummary {
   enabled: boolean
   report?: boolean
   sendLogs?: boolean
+  logAnalysis?: boolean
   host?: string
   model?: string
   keySet: boolean
@@ -3336,8 +3337,10 @@ export interface AiSettingsReply {
   host: string
   reportReady?: boolean
   logsReady?: boolean
+  logAnalysisReady?: boolean
   report?: boolean
   sendLogs?: boolean
+  logAnalysis?: boolean
   endpoint?: string
   keySet?: boolean
   mode?: Mode
@@ -3361,6 +3364,7 @@ export interface AiSettingsRequest {
   clearKey?: boolean
   report?: boolean
   sendLogs?: boolean
+  logAnalysis?: boolean
   effort?: Effort
 }
 
