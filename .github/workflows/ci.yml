@@ -169,6 +169,12 @@ jobs:
       - run: go test -race -cover -count=1 -p 2 ./...
         env:
           TESTENV_REQUIRE: '1'
+      # Under -race the read-back memory test cuts its entries to a tenth and
+      # skips the peak check; run it once without -race at full size.
+      - name: Read-back peak memory
+        run: |
+          go test -list '^TestReadBackPeaksNearTheLiveSize$' ./internal/cli | grep -qx 'TestReadBackPeaksNearTheLiveSize'
+          go test -count=1 ./internal/cli -run '^TestReadBackPeaksNearTheLiveSize$'
 
   e2e:
     name: Browser

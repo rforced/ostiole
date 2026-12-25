@@ -26,7 +26,8 @@ import (
 
 // The logs read back at once, as serve.go reads them, under a limit set as
 // memlimit.Derive sets it, peak near what they hold, and an entry holds no
-// more than the model's figure. OSTIOLE_STARTMEM=1 takes the counts from
+// more than the model's figure. Under -race the peak check is skipped (CI runs
+// this test by name without -race). OSTIOLE_STARTMEM=1 takes the counts from
 // SM_QUERIES, SM_FIREWALL, SM_EVENTS and SM_REQUESTS and reads each log alone too.
 func TestReadBackPeaksNearTheLiveSize(t *testing.T) {
 	logs := madeUpLogs()
@@ -428,6 +429,13 @@ func (r memRun) row(name string) memRow {
 
 func (r memRun) checkPeak(t *testing.T, name string) {
 	t.Helper()
+	// Under -race without OSTIOLE_STARTMEM, memCount cuts entries to a tenth
+	// (~7.5 MB live), leaving ~2 MB between the 1.5x limit and 1.8x that one
+	// concurrent GC cycle can overshoot on few CPUs. The non-race run checks
+	// the peak at full size.
+	if raceEnabled && !memMeasuring() {
+		return
+	}
 	if float64(r.peak) > memPeakFactor*float64(r.total) {
 		t.Errorf("%s: the heap rose %.1f MB reading back what holds %.1f MB, %.2f times, over %.1f",
 			name, mb(r.peak), mb(r.total), float64(r.peak)/float64(r.total), memPeakFactor)
