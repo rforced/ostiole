@@ -63,7 +63,7 @@ cat >"$dest/VERSION" <<EOF
 # and the sha256 of the signed tarball it came from. The script takes
 # crs-setup's SecDefaultAction for phases 3 and 4 out, since the daemon
 # writes those, and writes version.go. crs.go, wrapfs.go and LICENSE were
-# copied unchanged from coraza-coreruleset crs/v4.31.0; compare them with
+# copied unchanged from coraza-coreruleset crs/v4.32.0; compare them with
 # upstream's crs/v4 tag of each new release.
 v$version $(sha256sum "$work/$tarball" | cut -d' ' -f1)
 EOF
