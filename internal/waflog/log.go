@@ -416,6 +416,15 @@ func (l *Log) Held() (int, time.Time) {
 	return l.n, l.ring[l.start].Logged
 }
 
+// Lost is when the newest event the log let go of (by ceiling, age or Clear)
+// was logged, zero if none has ever been dropped.
+func (l *Log) Lost() time.Time {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.expire(time.Now())
+	return l.lost
+}
+
 // Clear empties the log. The numbers carry on, so what arrives next is
 // newer than anything a page read before, and what it held counts as let
 // go, so a count reaching back over it is short.

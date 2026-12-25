@@ -51,8 +51,9 @@ type slots[T any] struct {
 }
 
 // place stores e after the newest, in more places while there are fewer
-// than size, over the oldest once size are full.
-func (s *slots[T]) place(e T, size int) {
+// than size, over the oldest once size are full. It returns the evicted entry
+// and true when an entry was overwritten.
+func (s *slots[T]) place(e T, size int) (evicted T, overwrote bool) {
 	switch {
 	case s.n < len(s.ring):
 		s.ring[(s.start+s.n)%len(s.ring)] = e
@@ -62,9 +63,12 @@ func (s *slots[T]) place(e T, size int) {
 		s.ring[s.n] = e
 		s.n++
 	default:
+		evicted = s.ring[s.start]
 		s.ring[s.start] = e
 		s.start = (s.start + 1) % len(s.ring)
+		return evicted, true
 	}
+	return evicted, false
 }
 
 // grow gives full slots more places, doubling up to size, and puts the
@@ -85,6 +89,7 @@ type Ring[T any, P Entry[T]] struct {
 	slots[T]
 	seq     uint64
 	cleared bool
+	lost    time.Time
 
 	subs    map[chan T]struct{}
 	dropped uint64
@@ -122,11 +127,31 @@ func (r *Ring[T, P]) fit() {
 		return
 	}
 	held := min(r.n, r.size)
+	if held < r.n {
+		r.let(stamp[T, P](r.at(r.n - held - 1)).Time)
+	}
 	next := make([]T, min(r.size, max(held, initialRing)))
 	for i := range held {
 		next[i] = r.ring[(r.start+r.n-held+i)%len(r.ring)]
 	}
 	r.ring, r.start, r.n = next, 0, held
+}
+
+// let notes that the ring let go of an entry logged at t. The caller holds the
+// lock.
+func (r *Ring[T, P]) let(t time.Time) {
+	if t.After(r.lost) {
+		r.lost = t
+	}
+}
+
+// Lost is when the newest entry the ring let go of (by ceiling, age or Clear)
+// was logged, zero if none has ever been dropped.
+func (r *Ring[T, P]) Lost() time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.expire(time.Now())
+	return r.lost
 }
 
 // Size is the ceiling the ring is holding to.
@@ -171,7 +196,9 @@ func (r *Ring[T, P]) put(e T) T {
 	r.seq++
 	stamp[T, P](&e).Seq = r.seq
 	r.expire(time.Now())
-	r.place(e, r.size)
+	if old, overwrote := r.place(e, r.size); overwrote {
+		r.let(stamp[T, P](&old).Time)
+	}
 	return e
 }
 
@@ -325,6 +352,7 @@ type Restorer[T any, P Entry[T]] struct {
 	r    *Ring[T, P]
 	size int
 	last uint64
+	lost time.Time
 	slots[T]
 }
 
@@ -352,7 +380,11 @@ func (s *Restorer[T, P]) Push(e T) {
 		return
 	}
 	s.last = seq
-	s.place(e, s.size)
+	if old, overwrote := s.place(e, s.size); overwrote {
+		if t := stamp[T, P](&old).Time; t.After(s.lost) {
+			s.lost = t
+		}
+	}
 }
 
 // Done hands the ring what was pushed, keeping what its size and age
@@ -370,6 +402,7 @@ func (s *Restorer[T, P]) Done(newest uint64) (int, error) {
 	if r.cleared {
 		return 0, errCleared
 	}
+	r.let(s.lost)
 	if s.n > 0 {
 		r.slots, s.slots = s.slots, slots[T]{}
 		r.fit()
@@ -383,6 +416,9 @@ func (s *Restorer[T, P]) Done(newest uint64) (int, error) {
 func (r *Ring[T, P]) Clear() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.n > 0 {
+		r.let(stamp[T, P](r.at(r.n - 1)).Time)
+	}
 	r.ring, r.start, r.n = nil, 0, 0
 	r.cleared = true
 }
@@ -415,6 +451,7 @@ func (r *Ring[T, P]) expire(now time.Time) {
 	}
 	cutoff := now.Add(-r.keep)
 	for r.n > 0 && stamp[T, P](&r.ring[r.start]).Time.Before(cutoff) {
+		r.let(stamp[T, P](&r.ring[r.start]).Time)
 		var zero T
 		r.ring[r.start] = zero
 		r.start = (r.start + 1) % len(r.ring)

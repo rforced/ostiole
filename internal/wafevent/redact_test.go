@@ -303,3 +303,23 @@ func TestHidingPathsLeavesTheGivenEventAndTheLineHoldsNoTail(t *testing.T) {
 		t.Error("an event with nothing to hide changed")
 	}
 }
+
+func TestRedactPath(t *testing.T) {
+	t.Parallel()
+	prefixes := []string{"/s/", "/s/sub/", "/feed/"}
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"/s/secret-tok/view?x=1", "/s/REDACTED"},
+		{"/s/sub/deep-tok", "/s/REDACTED"},
+		{"/s/", "/s/"},
+		{"/feed/cal.ics?key=123", "/feed/REDACTED"},
+		{"/api/" + token + "/info?foo=bar", "/api/REDACTED/info"},
+		{"/normal/path?secret=1", "/normal/path"},
+	} {
+		if got := RedactPath(tc.raw, prefixes); got != tc.want {
+			t.Errorf("RedactPath(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}

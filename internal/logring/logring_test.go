@@ -342,3 +342,60 @@ func TestRestorerRefusesAfterClear(t *testing.T) {
 		t.Errorf("holds %v, newest %d after a Clear during the read-back, want none and 8", got, during.Newest())
 	}
 }
+
+func TestLostTracksEvictionShrinkExpiryClearAndRestore(t *testing.T) {
+	t.Parallel()
+	now := time.Now().Truncate(time.Second)
+
+	r := newRing(2, time.Hour)
+	if !r.Lost().IsZero() {
+		t.Fatalf("fresh Lost = %v, want zero", r.Lost())
+	}
+	t1 := now.Add(-10 * time.Minute)
+	t2 := now.Add(-5 * time.Minute)
+	t3 := now.Add(-1 * time.Minute)
+	r.Add(w("a", t1))
+	r.Add(w("b", t2))
+	if !r.Lost().IsZero() {
+		t.Errorf("within capacity Lost = %v, want zero", r.Lost())
+	}
+	// Eviction pushes t1 out.
+	r.Add(w("c", t3))
+	if !r.Lost().Equal(t1) {
+		t.Errorf("after eviction Lost = %v, want %v", r.Lost(), t1)
+	}
+	// Configure shrink drops t2.
+	r.Configure(1, time.Hour)
+	if !r.Lost().Equal(t2) {
+		t.Errorf("after shrink Lost = %v, want %v", r.Lost(), t2)
+	}
+	// Clear drops t3.
+	r.Clear()
+	if !r.Lost().Equal(t3) {
+		t.Errorf("after Clear Lost = %v, want %v", r.Lost(), t3)
+	}
+
+	// Expiry drops an entry older than keep.
+	exp := newRing(4, 10*time.Minute)
+	old := now.Add(-20 * time.Minute)
+	exp.Add(w("old", old))
+	if !exp.Lost().Equal(old) {
+		t.Errorf("after expiry Lost = %v, want %v", exp.Lost(), old)
+	}
+
+	// Restorer overflow tracks the newest dropped restored entry.
+	res := newRing(2, 0)
+	s, err := res.Restorer(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Push(word{Stamp{Seq: 1, Time: t1}, "1"})
+	s.Push(word{Stamp{Seq: 2, Time: t2}, "2"})
+	s.Push(word{Stamp{Seq: 3, Time: t3}, "3"})
+	if _, err := s.Done(3); err != nil {
+		t.Fatal(err)
+	}
+	if !res.Lost().Equal(t1) {
+		t.Errorf("after restore overflow Lost = %v, want %v", res.Lost(), t1)
+	}
+}

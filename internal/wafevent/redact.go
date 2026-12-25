@@ -65,6 +65,22 @@ func (ev Event) HidingPaths(prefixes []string) Event {
 	return ev
 }
 
+// RedactPath strips any legacy query string, hides secret path tails under
+// prefixes (shortest match wins, matching HidingPaths), and replaces JWT shapes.
+func RedactPath(raw string, prefixes []string) string {
+	path, _, _ := strings.Cut(raw, "?")
+	prefix := ""
+	for _, p := range prefixes {
+		if p != "" && len(path) > len(p) && strings.HasPrefix(path, p) && (prefix == "" || len(p) < len(prefix)) {
+			prefix = p
+		}
+	}
+	if prefix != "" {
+		return prefix + Redacted
+	}
+	return jwts.ReplaceAllString(path, Redacted)
+}
+
 // hideData hides the tails in what a rule quotes. A quote of the whole
 // path, as REQUEST_URI, REQUEST_FILENAME and REQUEST_LINE give it, keeps
 // the prefix; REQUEST_BASENAME is the end of the tail alone.
