@@ -183,6 +183,7 @@ func (g cv) requests() []cvRequest {
 		cvGet(api + "/me").from("https://media.example.com/libraries/" + lib + "?genre=Action+%26+Adventure&letter=W"),
 		cvGet(api + "/me").from("https://media.example.com/libraries/" + lib + "?" + g.pick("sort=added&order=desc", "letter=0&order=desc&pages=3")),
 		cvGet(api + "/images/" + g.id() + "?w=240&v=" + g.b64url(6)).from("http://192.0.2.10:8740/libraries/" + lib + "?letter=W"),
+		cvGet(api + "/images/c1?v=1&w=" + g.pick("240", "480")),
 		cvGet("/admin/activity/history?" + url.Values{"user": {g.id()}}.Encode()),
 		cvGet("/account/history"),
 		cvGet("/libraries/" + lib + "?letter=W"),
@@ -535,6 +536,14 @@ func TestTheCavuSetKeepsTheAttacks(t *testing.T) {
 		{1, cvBody("POST", api+"/music/tracks/batch", map[string]any{"ids": slices.Repeat([]string{item}, 1001)})},
 		{1, cvBody("POST", api+"/dev/client-log", cvLogBatch("<script>alert(document.cookie)</script>"))},
 		{2, cvBody("POST", api+"/dev/client-log", map[string]any{"entries": []any{map[string]any{"src": "player | at now", "msg": "x"}}})},
+		// Only a picture's width goes by the name w. What it holds, the
+		// picture's id and any other name are still read.
+		{1, cvGet(api + "/images/c1?v=1&" + url.Values{"w": {"x' UNION SELECT password FROM users--"}}.Encode())},
+		{1, cvGet(api + "/images/c1?v=1&" + url.Values{"w": {"; cat /etc/passwd"}}.Encode())},
+		{3, cvGet(api + "/images/c1?v=1&w=top")},
+		{3, cvGet(api + "/images/top?v=1&w=240")},
+		{3, cvGet(api + "/images/c1/x?w=240")},
+		{3, cvGet(api + "/images/c1?id=1")},
 		// Without a character only the rules that count them see. Where
 		// the client sends ids, numbers and words these are marked, and
 		// read as CRS reads them.
