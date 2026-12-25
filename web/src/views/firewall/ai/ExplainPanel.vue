@@ -48,9 +48,8 @@ const NOUN: Record<ExplainKind, string> = {
   rule: 'this rule',
   alias: 'this alias',
   system: 'the system rules',
-  draft:
-    "what this draft changes, old values and removed rows included, and Ostiole's risk list for it",
-  review: "Ostiole's rule review findings and the rules they name",
+  draft: 'what this draft changes and its risks',
+  review: 'the rule review findings',
   log: 'this log line',
 }
 
@@ -323,22 +322,15 @@ const usage = computed(() => {
 
     <template v-if="!auth.readOnly">
       <AppNotice v-if="off" kind="info" role="status">{{ offText }}</AppNotice>
-      <p class="text-sm text-ink-muted">
-        This router's configuration and device list go as they are, with {{ NOUN[kind] }}.
-        <template v-if="kind === 'system'">
-          That includes the reverse proxy's access entries, with their descriptions and sources, and
-          each zone's anti-lockout source list.
-        </template>
-        <template v-if="kind === 'draft'">
-          Settings in the other parts, DHCP, DNS, notifications, the reverse proxy, cron jobs and
-          sign-in among them, go only as a count of how many changed in each part.
-        </template>
-        <template v-if="host && !off">Sent to {{ host }}.</template>
-      </p>
-
       <div class="space-y-2">
-        <div class="flex flex-wrap items-center gap-3">
+        <p class="text-sm text-ink-muted">
+          Sends router configuration, known devices, and {{ NOUN[kind]
+          }}<template v-if="host && !off"> to {{ host }}</template
+          >.
+        </p>
+        <div class="flex flex-wrap items-center gap-2">
           <ActionButton
+            kind="link"
             label="Show what will be sent"
             busy-label="Reading…"
             :busy="previewBusy"
@@ -346,16 +338,17 @@ const usage = computed(() => {
             @click="showPreview"
           />
           <button v-if="preview" type="button" class="link-action" @click="hide">Hide it</button>
-          <span class="grow"></span>
-          <button v-if="asking" type="button" class="btn-secondary" @click="stop">Stop</button>
-          <ActionButton
-            kind="primary"
-            :label="label"
-            busy-label="Explaining…"
-            :busy="asking"
-            :disabled="!canAsk || previewBusy || factsReading"
-            @click="run"
-          />
+          <div class="ml-auto flex items-center gap-2">
+            <button v-if="asking" type="button" class="btn-secondary" @click="stop">Stop</button>
+            <ActionButton
+              kind="primary"
+              :label="label"
+              busy-label="Explaining…"
+              :busy="asking"
+              :disabled="!canAsk || previewBusy || factsReading"
+              @click="run"
+            />
+          </div>
         </div>
         <ErrorLine v-if="previewError">{{ previewError }}</ErrorLine>
         <AppNotice v-if="stale" kind="info" role="status">
@@ -404,7 +397,7 @@ const usage = computed(() => {
         </ul>
         <div v-if="suggestions.length" class="space-y-1 border-t border-line pt-2" data-suggestions>
           <p class="text-sm font-medium">Suggestions</p>
-          <p class="text-sm text-ink-muted">The assistant's own opinion, not checked by Ostiole.</p>
+          <p class="text-sm text-ink-muted">Model opinion, not checked by Ostiole.</p>
           <ul class="space-y-1.5 text-sm">
             <li v-for="(s, i) in suggestions" :key="i" data-suggestion>
               <span v-if="s.ref"

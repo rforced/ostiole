@@ -186,8 +186,8 @@ describe('ReportDialog', () => {
       const w = await open('viewer', summarised())
       const block = w.get('section[data-summary]')
       expect(block.get('h3').text()).toBe('AI Summary')
-      expect(block.text()).toContain('Written by the model acme/model-a.')
-      expect(block.text()).toContain('The figures are in the lines below, written by Ostiole.')
+      expect(block.text()).toContain('Model summary (acme/model-a).')
+      expect(block.text()).toContain("Ostiole's figures are below.")
       expect(block.text()).toContain('One gateway needs a look')
       expect(block.text()).toContain('wan was down for a while. The rest is quiet.')
     })
@@ -205,7 +205,7 @@ describe('ReportDialog', () => {
     it('draws no summary card when the prose is gone, and keeps the pick beside its line', async () => {
       const w = await open('viewer', summarised({ headline: '', text: '' }))
       expect(w.find('[data-summary]').exists()).toBe(false)
-      expect(w.text()).not.toContain('Written by the model')
+      expect(w.text()).not.toContain('Model summary')
       expect(w.text()).not.toContain('AI Summary')
       expect(w.text()).toContain('The model says: The line was down and nobody was told.')
       const headline = await open('viewer', summarised({ text: '' }))
@@ -255,7 +255,7 @@ describe('ReportDialog', () => {
         expect(api.ai.settings).toHaveBeenCalledTimes(1)
         expect(hasButton(w, 'Summarise with AI')).toBe(true)
         expect(hasButton(w, 'Show what will be sent')).toBe(true)
-        expect(w.text()).toContain('A summary is sent to api.example.com.')
+        expect(w.text()).toContain('Sends report data to api.example.com.')
       },
     )
 

@@ -603,7 +603,7 @@ describe('ApplyBar, a draft', () => {
       expect(panel(w).element.contains(list(w).element)).toBe(false)
       expect(list(w).element.contains(panel(w).element)).toBe(false)
       expect(panel(w).text()).toContain(
-        "with what this draft changes, old values and removed rows included, and Ostiole's risk list for it.",
+        'Sends router configuration, known devices, and what this draft changes and its risks to api.example.com.',
       )
       expect(api.ai.explain).not.toHaveBeenCalled()
       expect(api.ai.explainPreview).not.toHaveBeenCalled()

@@ -114,7 +114,7 @@ describe('ExplainPanel', () => {
     const { wrapper } = mountPanel()
     await flushPromises()
     expect(wrapper.text()).toContain(
-      "This router's configuration and device list go as they are, with this rule. Sent to api.example.com.",
+      'Sends router configuration, known devices, and this rule to api.example.com.',
     )
     expect(wrapper.find('#explain-preview').exists()).toBe(false)
     expect(box(wrapper).exists()).toBe(false)
@@ -546,17 +546,13 @@ describe('ExplainPanel', () => {
   })
 
   it('names what goes with each kind', () => {
-    expect(mountPanel('alias', 'servers').wrapper.text()).toContain('with this alias.')
-    expect(mountPanel('system', '').wrapper.text()).toContain('with the system rules.')
+    expect(mountPanel('alias', 'servers').wrapper.text()).toContain('and this alias')
+    expect(mountPanel('system', '').wrapper.text()).toContain('and the system rules')
     const draft = mountPanel('draft', '').wrapper.text()
-    // The same disclosure as the settings card's: old values and removed rows, a count for the rest, the risk list.
     expect(draft).toContain(
-      "go as they are, with what this draft changes, old values and removed rows included, and Ostiole's risk list for it.",
+      'Sends router configuration, known devices, and what this draft changes and its risks to api.example.com.',
     )
-    expect(draft).toContain(
-      'Settings in the other parts, DHCP, DNS, notifications, the reverse proxy, cron jobs and sign-in among them, go only as a count of how many changed in each part.',
-    )
-    expect(mountPanel('rule', 'r1').wrapper.text()).not.toContain('go only as a count')
+    expect(mountPanel('review', '').wrapper.text()).toContain('and the rule review findings')
   })
 
   it('puts a line of the router after the model box, outside it, and only once there is a text', async () => {
@@ -738,7 +734,7 @@ describe('ExplainPanel', () => {
     const block = model.get('[data-suggestions]')
     expect(wrapper.findAll('[data-suggestions]')).toHaveLength(1)
     expect(block.get('p').text()).toBe('Suggestions')
-    expect(block.text()).toContain("The assistant's own opinion, not checked by Ostiole.")
+    expect(block.text()).toContain('Model opinion, not checked by Ostiole.')
     expect(block.findAll('[data-suggestion]').map((s) => s.text())).toEqual([
       'Rule r2: Narrow its source.',
       'Rule r-gone: Was removed.',
@@ -765,7 +761,7 @@ describe('ExplainPanel', () => {
     await explain(wrapper)
     expect(wrapper.find('[data-suggestions]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Suggestions')
-    expect(wrapper.text()).not.toContain("The assistant's own opinion")
+    expect(wrapper.text()).not.toContain('Model opinion')
   })
 
   it('tells the page when a link in the answer was followed', async () => {
@@ -973,20 +969,18 @@ describe('ExplainPanel', () => {
     const { wrapper } = mountPanel('rule', 'r1', false)
     await flushPromises()
     expect(wrapper.text()).toContain('The AI assistant is turned off.')
-    expect(wrapper.text()).not.toContain('Sent to')
+    expect(wrapper.text()).not.toContain('to api.example.com')
     expect(button(wrapper, 'Explain').element.disabled).toBe(true)
     expect(button(wrapper, 'Show what will be sent').element.disabled).toBe(true)
     await button(wrapper, 'Explain').trigger('click')
     expect(asked).not.toHaveBeenCalled()
   })
 
-  it('says the system rules include the proxy access entries and the anti-lockout sources', () => {
+  it('names the system rules in the destination note', () => {
     const text = mountPanel('system', '').wrapper.text()
     expect(text).toContain(
-      "That includes the reverse proxy's access entries, with their descriptions and sources, and each zone's anti-lockout source list.",
+      'Sends router configuration, known devices, and the system rules to api.example.com.',
     )
-    expect(mountPanel('rule', 'r1').wrapper.text()).not.toContain('anti-lockout')
-    expect(mountPanel('alias', 'servers').wrapper.text()).not.toContain('anti-lockout')
   })
 
   it("shows the router's own notes under its heading, outside the model box, for an answer", async () => {
@@ -1180,8 +1174,8 @@ describe('ExplainPanel', () => {
       'This rule accepts traffic from anywhere.',
     )
     expect(wrapper.findAll('button')).toHaveLength(0)
-    expect(wrapper.text()).not.toContain('Sent to')
-    expect(wrapper.text()).not.toContain("This router's configuration")
+    expect(wrapper.text()).not.toContain('to api.example.com')
+    expect(wrapper.text()).not.toContain('Sends router configuration')
     expect(asked).not.toHaveBeenCalled()
     expect(previewed).toHaveBeenCalledTimes(1)
   })

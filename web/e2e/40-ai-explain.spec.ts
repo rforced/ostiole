@@ -202,7 +202,11 @@ test('explain a rule: read what is sent, ask, and find the answer in the model b
   await page.goto('/firewall/rules#lan')
   await page.getByRole('button', { name: 'Explain rule ex-first' }).click()
   const dialog = page.getByRole('dialog', { name: 'Explain Rule ex-first' })
-  await expect(dialog.getByText(/Sent to 127\.0\.0\.1:\d+\./)).toBeVisible()
+  await expect(
+    dialog.getByText(
+      /Sends router configuration, known devices, and this rule to 127\.0\.0\.1:\d+\./,
+    ),
+  ).toBeVisible()
 
   // What Ostiole holds about the rule is stated first and outside the model's box.
   const fact = dialog.getByRole('region', { name: 'Checked by Ostiole' })
@@ -241,7 +245,7 @@ test('explain a rule: read what is sent, ask, and find the answer in the model b
   // The model's suggestions sit inside its box under their own label, with the same link rules.
   const suggestions = model.locator('[data-suggestions]')
   await expect(page.locator('[data-suggestions]')).toHaveCount(1)
-  await expect(suggestions).toContainText("The assistant's own opinion, not checked by Ostiole.")
+  await expect(suggestions).toContainText('Model opinion, not checked by Ostiole.')
   await expect(suggestions.locator('[data-suggestion]')).toHaveText([
     'Rule ex-first: Narrow it to the printing port.',
     'Remove the rule that is not there.',
@@ -364,11 +368,11 @@ test('a viewer sees what Ostiole checked for a rule, and nothing reaches the mod
     await expect(viewer.getByRole('button', { name: 'Explain rule ex-first' })).toHaveCount(0)
     await viewer.getByRole('button', { name: 'Checks for rule ex-first' }).click()
     const dialog = viewer.getByRole('dialog', { name: 'Checks for Rule ex-first' })
-    await expect(dialog).toContainText('What Ostiole checked for this rule. Nothing changes.')
+    await expect(dialog).toContainText('What Ostiole checked for this rule.')
     await expect(dialog.getByRole('region', { name: 'Checked by Ostiole' })).toContainText(RISK)
     await expect(dialog.getByRole('button', { name: 'Explain', exact: true })).toHaveCount(0)
     await expect(dialog.getByRole('button', { name: 'Show what will be sent' })).toHaveCount(0)
-    await expect(dialog.getByText(/Sent to/)).toHaveCount(0)
+    await expect(dialog.getByText(/Sends router configuration/)).toHaveCount(0)
     await dialog.getByRole('button', { name: 'Close', exact: true }).last().click()
     await expect(dialog).toHaveCount(0)
 

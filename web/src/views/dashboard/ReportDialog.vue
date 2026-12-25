@@ -57,9 +57,10 @@ const failure = computed(() =>
 const prose = computed(
   () => written.value !== null && !!(written.value.headline || written.value.text),
 )
-const writtenBy = computed(
-  () =>
-    `Written by the model${written.value?.model ? ` ${written.value.model}` : ''}. The figures are in the lines below, written by Ostiole.`,
+const writtenBy = computed(() =>
+  written.value?.model
+    ? `Model summary (${written.value.model}). Ostiole's figures are below.`
+    : "Model summary. Ostiole's figures are below.",
 )
 const attention = computed(() => (shown.value ? attentionOf(shown.value) : []))
 const sections = computed(() => shown.value?.sections ?? [])
@@ -247,17 +248,24 @@ function stop() {
       </section>
 
       <div v-if="canSummarise" class="space-y-2">
-        <div class="flex flex-wrap items-center gap-3">
-          <ActionButton
-            label="Show what will be sent"
-            busy-label="Reading…"
-            :busy="showSent.busy.value"
-            :disabled="summarising"
-            @click="showSent.run"
-          />
-          <button v-if="sent" type="button" class="link-action" @click="sent = null">
-            Hide it
-          </button>
+        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+          <p class="text-sm text-ink-muted">
+            Sends report data<template v-if="host"> to {{ host }}</template
+            >.
+          </p>
+          <div class="flex items-center gap-3">
+            <ActionButton
+              kind="link"
+              label="Show what will be sent"
+              busy-label="Reading…"
+              :busy="showSent.busy.value"
+              :disabled="summarising"
+              @click="showSent.run"
+            />
+            <button v-if="sent" type="button" class="link-action" @click="sent = null">
+              Hide it
+            </button>
+          </div>
         </div>
         <ErrorLine v-if="showSent.error.value">{{ showSent.error.value }}</ErrorLine>
         <AppNotice v-if="stale" kind="info" role="status">
@@ -275,9 +283,6 @@ function stop() {
             class="max-h-72 overflow-auto rounded-lg border border-line bg-surface-2 p-3 font-mono text-code break-words whitespace-pre-wrap"
             >{{ sent.user }}</pre>
         </template>
-        <p v-if="host" class="text-sm text-ink-muted">
-          A summary is sent to {{ host }}. Whoever runs it can keep what it receives.
-        </p>
       </div>
       <p v-if="summarising && elapsed >= WAIT_SHOWN" class="text-sm text-ink-muted">
         Waiting for {{ host || 'the endpoint' }}, {{ clock }}. A slow model can take several

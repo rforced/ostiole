@@ -160,12 +160,10 @@ describe('AskAiDialog question', () => {
     }
   })
 
-  it('says the question and the configuration go as they are', () => {
+  it('says the question, configuration, and known devices are sent', () => {
     const { wrapper } = mountDialog()
     const text = wrapper.text()
-    expect(text).toContain(
-      "Your question goes as you typed it, with this router's configuration and device list as they are.",
-    )
+    expect(text).toContain('Sends your question, router configuration, and known devices.')
     for (const gone of ['stand-ins', 'common English words', 'product names']) {
       expect(text).not.toContain(gone)
     }
@@ -224,10 +222,10 @@ describe('AskAiDialog question', () => {
 
   it('names the host the question goes to, once the settings are known', async () => {
     const { wrapper, ai } = mountDialog()
-    expect(wrapper.text()).not.toContain('Sent to')
+    expect(wrapper.text()).not.toContain('to api.example.com')
     ai.settings = { enabled: true, ready: true, model: 'acme/model-a', host: 'api.example.com' }
     await nextTick()
-    expect(wrapper.text()).toContain('Sent to api.example.com.')
+    expect(wrapper.text()).toContain('to api.example.com.')
   })
 
   it('holds the question and says so when the assistant is not on', async () => {
@@ -236,7 +234,7 @@ describe('AskAiDialog question', () => {
     ai.settings = { enabled: false, ready: false, model: 'acme/model-a', host: 'api.example.com' }
     await type(wrapper)
     expect(wrapper.get('[role=status]').text()).toBe('The AI assistant is turned off.')
-    expect(wrapper.text()).not.toContain('Sent to')
+    expect(wrapper.text()).not.toContain('to api.example.com')
     expect(button(wrapper, 'Ask').element.disabled).toBe(true)
     expect(button(wrapper, 'Show what will be sent').element.disabled).toBe(true)
     await button(wrapper, 'Ask').trigger('click')
@@ -258,14 +256,14 @@ describe('AskAiDialog question', () => {
     const { wrapper, ai } = mountDialog()
     ai.settings = { enabled: true, ready: true, model: 'acme/model-a', host: 'api.example.com' }
     await nextTick()
-    expect(wrapper.text()).toContain('Sent to api.example.com.')
+    expect(wrapper.text()).toContain('to api.example.com.')
     expect(read).not.toHaveBeenCalled()
 
     await wrapper.setProps({ open: false })
     await wrapper.setProps({ open: true })
     await flushPromises()
     expect(read).toHaveBeenCalledTimes(1)
-    expect(wrapper.text()).toContain('Sent to llm.example.net.')
+    expect(wrapper.text()).toContain('to llm.example.net.')
     expect(wrapper.text()).not.toContain('api.example.com')
   })
 
@@ -276,7 +274,7 @@ describe('AskAiDialog question', () => {
     await wrapper.setProps({ open: false })
     await wrapper.setProps({ open: true })
     await flushPromises()
-    expect(wrapper.text()).toContain('Sent to api.example.com.')
+    expect(wrapper.text()).toContain('to api.example.com.')
   })
 })
 

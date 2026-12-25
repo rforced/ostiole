@@ -205,7 +205,7 @@ describe('ExplainDialog', () => {
     await wrapper.setProps({ open: true })
     await flushPromises()
     expect(read).toHaveBeenCalledTimes(1)
-    expect(wrapper.text()).toContain('Sent to api.example.com.')
+    expect(wrapper.text()).toContain('to api.example.com.')
   })
 
   it('still opens when the router has no assistant to read', async () => {
@@ -257,7 +257,7 @@ describe('ExplainDialog', () => {
     expect(read).not.toHaveBeenCalled()
     expect(wrapper.get('[data-title]').attributes('data-title')).toBe('Checks for Rule r1')
     expect(wrapper.find('[data-description]').attributes('data-description')).toBe(
-      'What Ostiole checked for this rule. Nothing changes.',
+      'What Ostiole checked for this rule.',
     )
     expect(wrapper.find('[data-checked]').text()).toContain('A risk.')
     expect(wrapper.findAll('button')).toHaveLength(0)
@@ -267,7 +267,7 @@ describe('ExplainDialog', () => {
     const log = mountDialog('log', '42:2026-12-12T14:30:00Z', true, { role: 'viewer' })
     expect(log.wrapper.get('[data-title]').attributes('data-title')).toBe('Why Was This Blocked')
     expect(log.wrapper.find('[data-description]').attributes('data-description')).toBe(
-      'What Ostiole checked for this logged packet. Nothing changes.',
+      'What Ostiole checked for this logged packet.',
     )
   })
 

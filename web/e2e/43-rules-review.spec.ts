@@ -182,8 +182,11 @@ test('finds a shadowed pair, explains the review, and removes the shadowed rule 
   // Open the shared Explain dialog for the review and inspect checked facts and preview.
   await review.getByRole('button', { name: 'Explain all' }).click()
   const dialog = page.getByRole('dialog', { name: 'Explain Rule Review' })
-  await expect(dialog.getByText(/Sent to 127\.0\.0\.1:\d+\./)).toBeVisible()
-  await expect(dialog).toContainText("with Ostiole's rule review findings and the rules they name.")
+  await expect(
+    dialog.getByText(
+      /Sends router configuration, known devices, and the rule review findings to 127\.0\.0\.1:\d+\./,
+    ),
+  ).toBeVisible()
   const checked = dialog.getByRole('region', { name: 'Checked by Ostiole' })
   await expect(checked).toContainText('1 warning, 1 note.')
   await expect(dialog.getByRole('region', { name: 'From the Model' })).toHaveCount(0)

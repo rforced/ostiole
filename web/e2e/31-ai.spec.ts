@@ -326,7 +326,9 @@ test('ask, read what is sent, review the rule and find it where the reply put it
   await page.goto('/firewall/rules')
   const start = seen.length
   const dialog = await askForPrinting(page)
-  await expect(dialog.getByText(`Sent to ${HOST}.`)).toBeVisible()
+  await expect(
+    dialog.getByText(`Sends your question, router configuration, and known devices to ${HOST}.`),
+  ).toBeVisible()
 
   // The preview is there when asked for, and holds the names and addresses as they are.
   await expect(dialog.locator('#ai-preview')).toHaveCount(0)
@@ -564,7 +566,9 @@ test('an operator can ask, sees only where it goes, and cannot see the settings'
 
     await op.goto('/firewall/rules')
     const dialog = await askForPrinting(op)
-    await expect(dialog.getByText(`Sent to ${HOST}.`)).toBeVisible()
+    await expect(
+      dialog.getByText(`Sends your question, router configuration, and known devices to ${HOST}.`),
+    ).toBeVisible()
     await dialog.getByRole('button', { name: 'Ask', exact: true }).click()
     await expect(dialog.getByRole('button', { name: 'Review and add' })).toHaveCount(1)
   } finally {

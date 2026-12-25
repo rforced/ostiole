@@ -309,9 +309,7 @@ test('a viewer sees what Ostiole checked for a blocked packet, and nothing reach
     ).toHaveCount(2)
     await whyButton(viewer, '198.51.100.30').click()
     const dialog = viewer.getByRole('dialog', { name: 'Why Was This Blocked' })
-    await expect(dialog).toContainText(
-      'What Ostiole checked for this logged packet. Nothing changes.',
-    )
+    await expect(dialog).toContainText('What Ostiole checked for this logged packet.')
     await expect(dialog.getByRole('region', { name: 'Checked by Ostiole' })).toContainText(ROUTINE)
     await expect(dialog.getByRole('button', { name: 'Explain', exact: true })).toHaveCount(0)
     await expect(dialog.getByRole('button', { name: 'Show what will be sent' })).toHaveCount(0)

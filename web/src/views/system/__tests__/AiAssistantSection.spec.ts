@@ -76,7 +76,7 @@ const hasButton = (wrapper: Wrapper, label: string) =>
 const field = (wrapper: Wrapper, id: string) => wrapper.get<HTMLInputElement>(`#${id}`)
 const switchOf = (wrapper: Wrapper) => wrapper.get<HTMLInputElement>('#ai-enabled')
 const beside = (wrapper: Wrapper, label: string) =>
-  must(button(wrapper, label).element.parentElement).textContent
+  must(button(wrapper, label).element.closest('fieldset, .field')).textContent
 const switchHint = (wrapper: Wrapper) =>
   wrapper.get('label[for=ai-enabled]').text().replace('Enabled', '').trim()
 
@@ -101,24 +101,11 @@ describe('AiAssistantSection', () => {
     const text = wrapper.text()
     const card = text.slice(0, text.indexOf('Endpoint'))
     expect(card).toContain(
-      "each question goes to the endpoint below as you typed it, with this router's configuration: zones, interfaces, aliases, schedules, gateways, VPN peers with their names and addresses, the firewall and NAT rules, the management ports, and every description written on them.",
+      'Sends your router configuration, known devices, and descriptions as written; passwords, keys, and tokens in their own fields never leave, and fetched lists send host names only.',
     )
+    expect(card).toContain('Preview exact outgoing text with “Show what will be sent”.')
     expect(card).toContain(
-      'The devices this router knows go too, with their names, addresses and MAC addresses. Nothing is replaced or hidden, with two exceptions.',
-    )
-    expect(card).toContain(
-      'Passwords, keys and tokens in their own fields are never sent; anything typed into a description or the question goes as written. Of a list fetched from a URL only the host name is sent.',
-    )
-    expect(card).toContain(
-      "Explain on a rule, an alias or the system rules sends the same configuration and device list, with that rule, that alias or the system rules. The system rules include the reverse proxy's access entries, with their descriptions and sources, and each zone's anti-lockout source list.",
-    )
-    expect(card).toContain(
-      "Explain on the draft, in the Apply bar, sends the same configuration and device list, with what the draft changes against the saved configuration, old values and removed rows included, in the names, addresses, ports and descriptions of zones, interfaces, aliases, schedules, gateways, VPN peers, rules, NAT and management ports. For every other part, DHCP, DNS, notifications, the reverse proxy, cron jobs and sign-in settings among them, only a count of how many settings changed in each goes. Ostiole's list of the draft's risks goes with it.",
-    )
-    expect(card).toContain('“Show what will be sent” shows the exact text first.')
-    expect(card).toContain('Whoever runs the endpoint can store and read what is sent.')
-    expect(card).toContain(
-      "The endpoint sees this router's public address, and a key is billed by its provider.",
+      "Whoever runs the endpoint sees this router's public address and may store or bill requests.",
     )
     for (const gone of [
       'stand-in',
@@ -129,8 +116,8 @@ describe('AiAssistantSection', () => {
     ]) {
       expect(card).not.toContain(gone)
     }
-    expect(text).toContain('save at once, outside Apply and History')
-    expect(text).toContain('holds the key')
+    expect(text).toContain('Saves at once, outside Apply and History.')
+    expect(text).toContain('hold the saved key')
   })
 
   it('is titled in title case', async () => {
@@ -144,7 +131,7 @@ describe('AiAssistantSection', () => {
       const endpoint = field(wrapper, 'ai-endpoint')
       expect(endpoint.attributes('placeholder')).toBeUndefined()
       expect(endpoint.element.value).toBe('')
-      expect(wrapper.text()).toContain('Up to and including /v1, as in https://api.example.com/v1.')
+      expect(wrapper.text()).toContain('Up to /v1, as in https://api.example.com/v1.')
     })
 
     it('always says a self-signed certificate is refused, and what to do about it', async () => {
@@ -246,7 +233,7 @@ describe('AiAssistantSection', () => {
       const wrapper = await open()
       await field(wrapper, 'ai-endpoint').setValue(ENDPOINT)
       expect(wrapper.text()).toContain(
-        'Leave empty for a server that needs none. It is never shown again.',
+        'Leave empty for a server that needs none. Never shown again.',
       )
       vi.mocked(api.ai.saveSettings).mockResolvedValue(saved())
       await button(wrapper, 'Save').trigger('click')
@@ -264,9 +251,9 @@ describe('AiAssistantSection', () => {
       expect(button(wrapper, 'Replace')).toBeTruthy()
       expect(button(wrapper, 'Remove key')).toBeTruthy()
       expect(wrapper.text()).toContain(
-        'Removing it does not revoke the key at its provider. Older backups, remote and local, still hold it.',
+        'Removing it does not revoke it at its provider. Older unredacted backups still hold it.',
       )
-      expect(wrapper.text().match(/older backups/gi)).toHaveLength(1)
+      expect(wrapper.text().match(/older unredacted backups/gi)).toHaveLength(1)
     })
 
     it('is replaced by typing a new one, and the old one can be kept', async () => {
@@ -606,45 +593,39 @@ describe('AiAssistantSection', () => {
       const wrapper = await open(saved({ keySet: true, report: false, reportReady: false }))
       expect(reportSwitch(wrapper).element.checked).toBe(false)
       expect(reportSwitch(wrapper).element.disabled).toBe(false)
-      expect(wrapper.get('legend').text()).toBeTruthy()
-      expect(wrapper.text()).toContain('Status reports')
+      expect(wrapper.text()).toContain('Features')
+      expect(wrapper.text()).toContain('Summarise status reports')
       expect(switchOf(wrapper).element.checked).toBe(false)
     })
 
     it('is off, and says to save an endpoint first, until one is saved', async () => {
       const wrapper = await open()
       expect(reportSwitch(wrapper).element.disabled).toBe(true)
-      expect(reportHint(wrapper)).toBe('Save an endpoint first.')
+      expect(reportHint(wrapper)).toContain('Save an endpoint first.')
     })
 
-    it('says it takes effect only while the assistant is on', async () => {
+    it('says the features take effect only while the assistant is on', async () => {
       const off = await open(saved({ report: true, reportReady: false }))
       expect(reportSwitch(off).element.checked).toBe(true)
-      expect(reportHint(off)).toBe('Takes effect while the AI assistant is on.')
-      const on = await open(saved({ enabled: true, ready: true, report: true, reportReady: true }))
-      expect(reportHint(on)).toBe('')
+      expect(off.text()).toContain(
+        'These take effect while the assistant is on, and turn off if you change the endpoint or remove the key.',
+      )
     })
 
-    it('says what is sent, what never is, and that the endpoint keeps what it likes', async () => {
+    it('says what is sent and that notices carry the summary as written', async () => {
       const text = (await open(saved())).text()
       expect(text).toContain(
-        'each daily status report, and each report you ask to have summarised on the Dashboard, also goes to the endpoint, as the Dashboard shows it: counts, times and events with the names of uplinks, interfaces, zones, sites, address lists and blocklists, backup jobs, drives and certificates, the addresses of WAF clients, and each device first seen by its name, or its address when it has none, or its MAC address or DHCP DUID when it has neither. Nothing is replaced or hidden. An email or webhook notice carries the summary as written, so it may name devices and WAF clients.',
+        'Sends status report counts, site and device names, and WAF client addresses on demand and with daily notices (which carry the summary as written).',
       )
-      expect(text).toContain(
-        "Never sent: this router's name, drive models, account names, passwords and keys, error messages, log text and version numbers.",
-      )
-      expect(text).toContain('the report goes out without a summary')
-      const card = text.slice(text.indexOf('Status reports'))
-      expect(card).not.toContain('stand-in')
-      expect(card).not.toContain('GW_1')
+      expect(text).not.toContain('stand-in')
+      expect(text).not.toContain('GW_1')
     })
 
-    it('says the endpoint can store and read what is sent once in the report text', async () => {
+    it('states the endpoint retention disclosure once on the card', async () => {
       const text = (await open(saved())).text()
-      const card = text.slice(text.indexOf('Status reports'))
       const sentence =
-        'Ostiole cannot know what the endpoint keeps: whoever runs it can store and read what is sent.'
-      expect(card.split(sentence)).toHaveLength(2)
+        "Whoever runs the endpoint sees this router's public address and may store or bill requests."
+      expect(text.split(sentence)).toHaveLength(2)
     })
 
     it('turns on by the saved settings alone, keeping the assistant as it is', async () => {
@@ -695,7 +676,7 @@ describe('AiAssistantSection', () => {
       const wrapper = await open(saved())
       await field(wrapper, 'ai-endpoint').setValue(OTHER_ENDPOINT)
       expect(reportSwitch(wrapper).element.disabled).toBe(true)
-      expect(reportHint(wrapper)).toBe('Save the changes first.')
+      expect(reportHint(wrapper)).toContain('Save the changes first.')
       const on = await open(saved({ report: true }))
       await field(on, 'ai-endpoint').setValue(OTHER_ENDPOINT)
       expect(reportSwitch(on).element.disabled).toBe(false)
@@ -771,33 +752,32 @@ describe('AiAssistantSection', () => {
       const wrapper = await open(saved({ keySet: true, sendLogs: false, logsReady: false }))
       expect(logsSwitch(wrapper).element.checked).toBe(false)
       expect(logsSwitch(wrapper).element.disabled).toBe(false)
-      expect(wrapper.text()).toContain('Firewall log')
+      expect(wrapper.text()).toContain('Send firewall log lines')
       expect(switchOf(wrapper).element.checked).toBe(false)
     })
 
     it('is off, and says to save an endpoint first, until one is saved', async () => {
       const wrapper = await open()
       expect(logsSwitch(wrapper).element.disabled).toBe(true)
-      expect(logsHint(wrapper)).toBe('Save an endpoint first.')
+      expect(logsHint(wrapper)).toContain('Save an endpoint first.')
     })
 
     it('says it takes effect only while the assistant is on', async () => {
       const off = await open(saved({ sendLogs: true, logsReady: false }))
       expect(logsSwitch(off).element.checked).toBe(true)
-      expect(logsHint(off)).toBe('Takes effect while the AI assistant is on.')
-      const on = await open(saved({ enabled: true, ready: true, sendLogs: true, logsReady: true }))
-      expect(logsHint(on)).toBe('')
+      expect(off.text()).toContain(
+        'These take effect while the assistant is on, and turn off if you change the endpoint or remove the key.',
+      )
     })
 
-    it('says what is sent and that nothing goes until someone presses Explain in the dialog', async () => {
+    it('says what is sent when Explain is pressed on a firewall log line', async () => {
       const text = (await open(saved())).text()
       expect(text).toContain(
-        'When this is on, pressing Explain in the “Why was this blocked” dialog of a firewall log line sends that line to the endpoint as the Log page shows it: the time, both addresses, the ports, the protocol, the interfaces, and which rule or built-in check matched.',
+        'Sends one clicked blocked packet, router configuration, and known devices when you press Explain in Firewall › Log.',
       )
-      expect(text).toContain('Nothing is sent until someone presses Explain in that dialog.')
-      expect(text).toContain('Only lines still in memory can be explained.')
-      expect(text).toContain('Whoever runs the endpoint can store and read what is sent.')
-      expect(text).toContain('Removing the key or changing the endpoint turns this off.')
+      expect(text).toContain(
+        'These take effect while the assistant is on, and turn off if you change the endpoint or remove the key.',
+      )
     })
 
     it('turns on and off by the saved settings alone without touching report or calling test', async () => {
@@ -832,7 +812,7 @@ describe('AiAssistantSection', () => {
       const wrapper = await open(saved())
       await field(wrapper, 'ai-endpoint').setValue(OTHER_ENDPOINT)
       expect(logsSwitch(wrapper).element.disabled).toBe(true)
-      expect(logsHint(wrapper)).toBe('Save the changes first.')
+      expect(logsHint(wrapper)).toContain('Save the changes first.')
       const on = await open(saved({ sendLogs: true }))
       await field(on, 'ai-endpoint').setValue(OTHER_ENDPOINT)
       expect(logsSwitch(on).element.disabled).toBe(false)
@@ -953,9 +933,6 @@ describe('AiAssistantSection', () => {
     it('is off while the endpoint or the key has unsaved changes, and says to save first', async () => {
       const wrapper = await open(saved({ keySet: true }))
       expect(button(wrapper, 'Load models').element.disabled).toBe(false)
-      expect(wrapper.text()).toContain(
-        "Asks the endpoint for its models. It sees this router's address.",
-      )
 
       await field(wrapper, 'ai-endpoint').setValue(OTHER_ENDPOINT)
       expect(button(wrapper, 'Load models').element.disabled).toBe(true)
@@ -1123,17 +1100,18 @@ describe('AiAssistantSection', () => {
       expect(button(wrapper, 'Save').element.disabled).toBe(true)
     })
 
-    it('says it sends a test request only when it leaves the assistant on', async () => {
-      const hint = 'Sends a short test request to the endpoint.'
-      const beside = (w: Wrapper) => must(button(w, 'Save').element.parentElement).textContent
+    it('says it sends a test request only when it leaves the assistant on, and keeps the disabled Test hint visible', async () => {
+      const hint = 'Saving sends a short test request to the endpoint.'
       const on = await open(saved({ enabled: true, ready: true }), loaded)
-      expect(beside(on)).not.toContain(hint)
+      expect(beside(on, 'Save')).not.toContain(hint)
       await on.get('#ai-model').setValue(OTHER)
-      expect(beside(on)).toContain(hint)
+      expect(beside(on, 'Save')).toContain(hint)
+      expect(button(on, 'Test').element.disabled).toBe(true)
+      expect(beside(on, 'Test')).toContain('Save the changes first.')
 
       const off = await open(saved(), loaded)
       await off.get('#ai-model').setValue(OTHER)
-      expect(beside(off)).not.toContain(hint)
+      expect(beside(off, 'Save')).not.toContain(hint)
     })
 
     it('sends the saved switch, the stamp and only what was typed', async () => {
@@ -1264,7 +1242,9 @@ describe('AiAssistantSection', () => {
       const wrapper = await open(saved({ keySet: true, enabled: true, ready: true }), loaded)
       await effortOf(wrapper).setValue('high')
       expect(button(wrapper, 'Save').element.disabled).toBe(false)
-      expect(beside(wrapper, 'Save')).toContain('Sends a short test request to the endpoint.')
+      expect(beside(wrapper, 'Save')).toContain(
+        'Saving sends a short test request to the endpoint.',
+      )
       await effortOf(wrapper).setValue('low')
       expect(button(wrapper, 'Save').element.disabled).toBe(true)
       await effortOf(wrapper).setValue('default')
@@ -1428,9 +1408,11 @@ describe('AiAssistantSection', () => {
     it('does not say a save asks the endpoint when the address changes', async () => {
       const wrapper = await open(saved({ enabled: true, ready: true }), loaded)
       await field(wrapper, 'ai-model').setValue(OTHER)
-      expect(beside(wrapper, 'Save')).toContain('Sends a short test request to the endpoint.')
+      expect(beside(wrapper, 'Save')).toContain(
+        'Saving sends a short test request to the endpoint.',
+      )
       await field(wrapper, 'ai-endpoint').setValue(OTHER_ENDPOINT)
-      expect(beside(wrapper, 'Save')).not.toContain('Sends a short test request')
+      expect(beside(wrapper, 'Save')).not.toContain('Saving sends a short test request')
     })
 
     it('is saved with the assistant off, as the router answers', async () => {

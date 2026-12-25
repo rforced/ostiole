@@ -165,15 +165,15 @@ const modelHint = computed(() => {
 })
 
 const keyHint = computed(() => {
-  if (!keySet.value) return 'Leave empty for a server that needs none. It is never shown again.'
-  if (keyEditing.value) return 'The new key is saved here and never shown again.'
-  return 'Removing it does not revoke the key at its provider. Older backups, remote and local, still hold it.'
+  if (!keySet.value) return 'Leave empty for a server that needs none. Never shown again.'
+  if (keyEditing.value) return 'Saved here and never shown again.'
+  return 'Removing it does not revoke it at its provider. Older unredacted backups still hold it.'
 })
 
 // Only a save that leaves the endpoint alone and the assistant on asks the endpoint anything.
 const saveHint = computed(() =>
   ai.settings?.enabled && dirty.value && !endpointDirty.value
-    ? 'Sends a short test request to the endpoint.'
+    ? 'Saving sends a short test request to the endpoint.'
     : '',
 )
 
@@ -389,7 +389,7 @@ const canLoad = computed(
 const cleared = computed(() => typedEndpoint.value === '' && savedEndpoint.value !== '')
 const TYPE_BACK = 'Type the saved endpoint back first.'
 const loadHint = computed(() => {
-  if (canLoad.value) return "Asks the endpoint for its models. It sees this router's address."
+  if (canLoad.value) return ''
   if (cleared.value) return TYPE_BACK
   return savedEndpoint.value === '' || endpointDirty.value
     ? 'Save the endpoint first.'
@@ -424,22 +424,26 @@ const canSetReport = computed(
   () => reportOn.value || (savedEndpoint.value !== '' && !endpointDirty.value),
 )
 const reportHint = computed(() => {
-  if (!reportOn.value && savedEndpoint.value === '') return 'Save an endpoint first.'
+  const base =
+    'Sends status report counts, site and device names, and WAF client addresses on demand and with daily notices (which carry the summary as written).'
+  if (!reportOn.value && savedEndpoint.value === '') return `${base} Save an endpoint first.`
   if (!reportOn.value && endpointDirty.value)
-    return cleared.value ? TYPE_BACK : 'Save the changes first.'
-  return ai.settings?.enabled ? '' : 'Takes effect while the AI assistant is on.'
+    return `${base} ${cleared.value ? TYPE_BACK : 'Save the changes first.'}`
+  return base
 })
 const canSetLogs = computed(
   () => sendLogsOn.value || (savedEndpoint.value !== '' && !endpointDirty.value),
 )
 const logsHint = computed(() => {
-  if (!sendLogsOn.value && savedEndpoint.value === '') return 'Save an endpoint first.'
+  const base =
+    'Sends one clicked blocked packet, router configuration, and known devices when you press Explain in Firewall › Log.'
+  if (!sendLogsOn.value && savedEndpoint.value === '') return `${base} Save an endpoint first.`
   if (!sendLogsOn.value && endpointDirty.value)
-    return cleared.value ? TYPE_BACK : 'Save the changes first.'
-  return ai.settings?.enabled ? '' : 'Takes effect while the AI assistant is on.'
+    return `${base} ${cleared.value ? TYPE_BACK : 'Save the changes first.'}`
+  return base
 })
 const testHint = computed(() => {
-  if (canTest.value) return 'Sends a short test request to the endpoint.'
+  if (canTest.value) return ''
   if (cleared.value) return TYPE_BACK
   return dirty.value ? 'Save the changes first.' : 'Save an endpoint and a model first.'
 })
@@ -467,7 +471,7 @@ const removeEndpointText = computed(() => {
 <template>
   <SectionCard
     title="AI Assistant"
-    intro="Drafts firewall entries from a question, explains rules, and keeps the saved key when switched off."
+    intro="Drafts firewall entries, explains rules, summarises reports, and keeps the saved key when switched off."
   >
     <template #actions>
       <ToggleRow
@@ -483,285 +487,247 @@ const removeEndpointText = computed(() => {
     </template>
 
     <div class="space-y-4">
-      <p class="max-w-3xl">
-        When this is on, each question goes to the endpoint below as you typed it, with this
-        router's configuration: zones, interfaces, aliases, schedules, gateways, VPN peers with
-        their names and addresses, the firewall and NAT rules, the management ports, and every
-        description written on them. The devices this router knows go too, with their names,
-        addresses and MAC addresses. Nothing is replaced or hidden, with two exceptions. Passwords,
-        keys and tokens in their own fields are never sent; anything typed into a description or the
-        question goes as written. Of a list fetched from a URL only the host name is sent. “Show
-        what will be sent” shows the exact text first. Whoever runs the endpoint can store and read
-        what is sent. The endpoint sees this router's public address, and a key is billed by its
-        provider.
-      </p>
-      <p class="max-w-3xl">
-        Explain on a rule, an alias or the system rules sends the same configuration and device
-        list, with that rule, that alias or the system rules. The system rules include the reverse
-        proxy's access entries, with their descriptions and sources, and each zone's anti-lockout
-        source list.
-      </p>
-      <p class="max-w-3xl">
-        Explain on the draft, in the Apply bar, sends the same configuration and device list, with
-        what the draft changes against the saved configuration, old values and removed rows
-        included, in the names, addresses, ports and descriptions of zones, interfaces, aliases,
-        schedules, gateways, VPN peers, rules, NAT and management ports. For every other part, DHCP,
-        DNS, notifications, the reverse proxy, cron jobs and sign-in settings among them, only a
-        count of how many settings changed in each goes. Ostiole's list of the draft's risks goes
-        with it.
+      <p class="max-w-3xl text-sm text-ink-muted">
+        Sends your router configuration, known devices, and descriptions as written; passwords,
+        keys, and tokens in their own fields never leave, and fetched lists send host names only.
+        Preview exact outgoing text with “Show what will be sent”. Whoever runs the endpoint sees
+        this router's public address and may store or bill requests.
       </p>
       <ErrorLine v-if="failure">{{ failure }}</ErrorLine>
       <p v-if="!ai.settings && !load.error.value" class="text-ink-muted">Reading…</p>
 
       <template v-if="ai.settings">
-        <div class="fields fields-card">
-          <FormField id="ai-endpoint" label="Endpoint" class="sm:col-span-2">
-            <input
-              id="ai-endpoint"
-              v-model="endpointInput"
-              type="text"
-              class="input font-mono"
-              autocomplete="off"
-              autocapitalize="off"
-              spellcheck="false"
-              :disabled="busy"
-            />
-            <p class="text-sm text-ink-muted">
-              Up to and including /v1, as in https://api.example.com/v1.
-            </p>
-            <p class="text-sm text-ink-muted">{{ SELF_SIGNED }}</p>
-            <p v-if="typedEndpoint === '' && savedEndpoint" class="text-sm text-ink-muted">
-              Use Remove endpoint to clear it.
-            </p>
-            <AppNotice v-if="plainHttp" kind="warn">
-              {{ httpLead }} The key and every question travel unencrypted, to whatever answers at
-              this address or on this name. Ostiole allows this only for a private address. Prefer
-              the server's address or a host override to a name a device can claim.
-            </AppNotice>
-            <AppNotice v-if="damaged" kind="warn">
-              The settings file could not be read. Remove endpoint clears it, and saving an endpoint
-              replaces it.
-            </AppNotice>
-            <AppNotice v-if="turnsOff" kind="warn">{{ turnsOffText }}</AppNotice>
-            <div v-if="savedEndpoint || damaged" class="pt-1">
-              <ConfirmButton
-                label="Remove endpoint"
-                :question="clearsFile ? 'Clear the unreadable settings?' : 'Remove the endpoint?'"
-                :description="removeEndpointText"
-                :confirm-label="clearsFile ? 'Clear' : 'Remove'"
-                :busy="removeEndpoint.busy.value"
+        <fieldset class="field-group">
+          <legend>Connection</legend>
+          <div class="fields fields-card">
+            <FormField id="ai-endpoint" label="Endpoint" class="sm:col-span-2">
+              <input
+                id="ai-endpoint"
+                v-model="endpointInput"
+                type="text"
+                class="input font-mono"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
                 :disabled="busy"
-                @confirm="removeEndpoint.run"
+              />
+              <p class="text-sm text-ink-muted">
+                Up to /v1, as in https://api.example.com/v1. {{ SELF_SIGNED }}
+              </p>
+              <p v-if="typedEndpoint === '' && savedEndpoint" class="text-sm text-ink-muted">
+                Use Remove endpoint to clear it.
+              </p>
+              <AppNotice v-if="plainHttp" kind="warn">
+                {{ httpLead }} The key and every question travel unencrypted, to whatever answers at
+                this address or on this name. Ostiole allows this only for a private address. Prefer
+                the server's address or a host override to a name a device can claim.
+              </AppNotice>
+              <AppNotice v-if="damaged" kind="warn">
+                The settings file could not be read. Remove endpoint clears it, and saving an
+                endpoint replaces it.
+              </AppNotice>
+              <AppNotice v-if="turnsOff" kind="warn">{{ turnsOffText }}</AppNotice>
+            </FormField>
+
+            <FormField id="ai-key" label="Key">
+              <input
+                id="ai-key"
+                :type="keyEditing ? 'password' : 'text'"
+                class="input font-mono"
+                :value="keyEditing ? keyInput : 'A key is saved'"
+                :readonly="!keyEditing"
+                :disabled="busy"
+                autocomplete="new-password"
+                spellcheck="false"
+                @input="typeKey"
+              />
+              <p class="text-sm text-ink-muted">{{ keyHint }}</p>
+              <div v-if="keySet" class="flex flex-wrap items-center gap-3">
+                <ActionButton
+                  v-if="!keyEditing"
+                  kind="link"
+                  label="Replace"
+                  :disabled="busy"
+                  @click="replace"
+                />
+                <ActionButton
+                  v-else-if="!endpointDirty"
+                  kind="link"
+                  label="Keep the saved key"
+                  :disabled="busy"
+                  @click="keepKey"
+                />
+                <ConfirmButton
+                  label="Remove key"
+                  question="Remove the key?"
+                  :description="removeKeyText"
+                  confirm-label="Remove"
+                  :busy="remove.busy.value"
+                  :disabled="busy"
+                  @confirm="remove.run"
+                />
+              </div>
+              <AppNotice v-if="dropsKey" kind="warn">
+                Saving a new endpoint removes the saved key. Type its key here if it needs one.
+              </AppNotice>
+              <AppNotice v-if="keyCleared" kind="info" role="status">
+                The saved key was removed because the endpoint changed.
+              </AppNotice>
+            </FormField>
+
+            <FormField
+              id="ai-effort"
+              label="Reasoning effort"
+              hint="Higher effort is slower and costs more."
+            >
+              <select id="ai-effort" v-model="effort" class="input" :disabled="busy">
+                <option value="default">Endpoint default</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </FormField>
+
+            <FormField id="ai-model" label="Model" class="sm:col-span-2">
+              <div class="flex items-center gap-2 max-sm:flex-col max-sm:items-stretch">
+                <select
+                  v-if="choosing"
+                  id="ai-model"
+                  v-model="model"
+                  class="input min-w-0 flex-1"
+                  :disabled="busy"
+                >
+                  <option v-if="!model" value="" disabled>Choose a model</option>
+                  <option v-for="o in options" :key="o.id" :value="o.id">
+                    {{ o.label }}
+                  </option>
+                </select>
+                <input
+                  v-else
+                  id="ai-model"
+                  v-model="model"
+                  type="text"
+                  class="input min-w-0 flex-1 font-mono"
+                  autocomplete="off"
+                  autocapitalize="off"
+                  spellcheck="false"
+                  :disabled="busy"
+                />
+                <ActionButton
+                  label="Load models"
+                  busy-label="Loading…"
+                  class="shrink-0"
+                  :busy="refresh.busy.value"
+                  :disabled="busy || !canLoad"
+                  @click="refresh.run"
+                />
+              </div>
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-ink-muted">
+                <span>{{ modelHint }}</span>
+                <span v-if="loadHint">{{ loadHint }}</span>
+                <ActionButton
+                  v-if="listed && !typingModel"
+                  kind="link"
+                  label="Type a name instead"
+                  :disabled="busy"
+                  @click="typingModel = true"
+                />
+                <ActionButton
+                  v-else-if="listed"
+                  kind="link"
+                  label="Choose from the list"
+                  :disabled="busy"
+                  @click="typingModel = false"
+                />
+              </div>
+              <p v-if="skipped" class="text-sm text-ink-muted">{{ skipped }}</p>
+              <p v-if="cutShort" class="text-sm text-ink-muted">
+                The list was cut short. Type the name of a model that is not shown.
+              </p>
+            </FormField>
+          </div>
+
+          <div class="flex max-w-2xl flex-wrap items-center gap-3 pt-1">
+            <ConfirmButton
+              v-if="savedEndpoint || damaged"
+              label="Remove endpoint"
+              :question="clearsFile ? 'Clear the unreadable settings?' : 'Remove the endpoint?'"
+              :description="removeEndpointText"
+              :confirm-label="clearsFile ? 'Clear' : 'Remove'"
+              :busy="removeEndpoint.busy.value"
+              :disabled="busy"
+              @confirm="removeEndpoint.run"
+            />
+            <div class="ml-auto flex flex-wrap items-center gap-2">
+              <ActionButton
+                label="Test"
+                busy-label="Testing…"
+                :busy="test.busy.value"
+                :disabled="busy || !canTest"
+                @click="test.run"
+              />
+              <ActionButton
+                kind="primary"
+                label="Save"
+                busy-label="Saving…"
+                :busy="save.busy.value"
+                :disabled="busy || !dirty || typedEndpoint === ''"
+                @click="save.run"
               />
             </div>
-          </FormField>
+          </div>
 
-          <FormField id="ai-key" label="Key">
-            <input
-              id="ai-key"
-              :type="keyEditing ? 'password' : 'text'"
-              class="input font-mono"
-              :value="keyEditing ? keyInput : 'A key is saved'"
-              :readonly="!keyEditing"
-              :disabled="busy"
-              autocomplete="new-password"
-              spellcheck="false"
-              @input="typeKey"
-            />
-            <p class="text-sm text-ink-muted">{{ keyHint }}</p>
-            <div v-if="keySet" class="flex flex-wrap items-center gap-3">
-              <ActionButton
-                v-if="!keyEditing"
-                kind="link"
-                label="Replace"
-                :disabled="busy"
-                @click="replace"
-              />
-              <ActionButton
-                v-else-if="!endpointDirty"
-                kind="link"
-                label="Keep the saved key"
-                :disabled="busy"
-                @click="keepKey"
-              />
-              <ConfirmButton
-                label="Remove key"
-                question="Remove the key?"
-                :description="removeKeyText"
-                confirm-label="Remove"
-                :busy="remove.busy.value"
-                :disabled="busy"
-                @confirm="remove.run"
-              />
-            </div>
-            <AppNotice v-if="dropsKey" kind="warn">
-              Saving a new endpoint removes the saved key. Type its key here if it needs one.
-            </AppNotice>
-            <AppNotice v-if="keyCleared" kind="info" role="status">
-              The saved key was removed because the endpoint changed.
-            </AppNotice>
-          </FormField>
-
-          <FormField id="ai-model" label="Model">
-            <select v-if="choosing" id="ai-model" v-model="model" class="input" :disabled="busy">
-              <option v-if="!model" value="" disabled>Choose a model</option>
-              <option v-for="o in options" :key="o.id" :value="o.id">
-                {{ o.label }}
-              </option>
-            </select>
-            <input
-              v-else
-              id="ai-model"
-              v-model="model"
-              type="text"
-              class="input font-mono"
-              autocomplete="off"
-              autocapitalize="off"
-              spellcheck="false"
-              :disabled="busy"
-            />
-            <p class="text-sm text-ink-muted">{{ modelHint }}</p>
-            <p v-if="skipped" class="text-sm text-ink-muted">{{ skipped }}</p>
-            <p v-if="cutShort" class="text-sm text-ink-muted">
-              The list was cut short. Type the name of a model that is not shown.
-            </p>
-            <ActionButton
-              v-if="listed && !typingModel"
-              kind="link"
-              label="Type a name instead"
-              :disabled="busy"
-              @click="typingModel = true"
-            />
-            <ActionButton
-              v-else-if="listed"
-              kind="link"
-              label="Choose from the list"
-              :disabled="busy"
-              @click="typingModel = false"
-            />
-            <div class="space-y-1 pt-2">
-              <ActionButton
-                label="Load models"
-                busy-label="Loading…"
-                :busy="refresh.busy.value"
-                :disabled="busy || !canLoad"
-                @click="refresh.run"
-              />
-              <p class="text-sm text-ink-muted">{{ loadHint }}</p>
-            </div>
-          </FormField>
-
-          <FormField
-            id="ai-effort"
-            label="Reasoning effort"
-            hint="Higher effort is slower and costs more."
+          <div
+            v-if="tested || formatLine || shownMode === 'prompt' || saveHint || testHint"
+            class="max-w-2xl space-y-1"
           >
-            <select id="ai-effort" v-model="effort" class="input" :disabled="busy">
-              <option value="default">Endpoint default</option>
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-            </select>
-          </FormField>
-        </div>
+            <p
+              v-if="tested"
+              role="status"
+              class="text-sm"
+              :class="tested.ok ? 'text-ok' : 'text-bad'"
+            >
+              {{ tested.text }}
+            </p>
+            <p v-else-if="formatLine" class="text-sm text-ink-muted">
+              {{ formatLine }}
+            </p>
+            <p v-if="shownMode === 'prompt'" class="text-sm text-ink-muted">
+              {{ NO_FORMAT }}
+            </p>
+            <p v-if="saveHint" class="text-sm text-ink-muted">{{ saveHint }}</p>
+            <p v-if="testHint" class="text-sm text-ink-muted">{{ testHint }}</p>
+          </div>
+        </fieldset>
 
-        <div class="max-w-2xl space-y-1">
-          <ActionButton
-            label="Test"
-            busy-label="Testing…"
-            :busy="test.busy.value"
-            :disabled="busy || !canTest"
-            @click="test.run"
+        <fieldset class="field-group max-w-3xl">
+          <legend>Features</legend>
+          <ToggleRow
+            id="ai-report"
+            :model-value="reportOn"
+            label="Summarise status reports"
+            :hint="reportHint"
+            :disabled="busy || !canSetReport"
+            @update:model-value="setReport($event as boolean)"
           />
-          <p class="text-sm text-ink-muted">{{ testHint }}</p>
-          <p
-            v-if="tested"
-            role="status"
-            class="text-sm"
-            :class="tested.ok ? 'text-ok' : 'text-bad'"
-          >
-            {{ tested.text }}
-          </p>
-          <p v-else-if="formatLine" class="text-sm text-ink-muted">
-            {{ formatLine }}
-          </p>
-          <p v-if="shownMode === 'prompt'" class="text-sm text-ink-muted">
-            {{ NO_FORMAT }}
-          </p>
-        </div>
-
-        <div class="flex max-w-2xl flex-wrap items-center justify-end gap-3 pt-2">
-          <p v-if="saveHint" class="text-sm text-ink-muted">{{ saveHint }}</p>
-          <ActionButton
-            kind="primary"
-            label="Save"
-            busy-label="Saving…"
-            :busy="save.busy.value"
-            :disabled="busy || !dirty || typedEndpoint === ''"
-            @click="save.run"
+          <ToggleRow
+            id="ai-send-logs"
+            :model-value="sendLogsOn"
+            label="Send firewall log lines"
+            :hint="logsHint"
+            :disabled="busy || !canSetLogs"
+            @update:model-value="setSendLogs($event as boolean)"
           />
-        </div>
+          <p class="text-sm text-ink-muted">
+            These take effect while the assistant is on, and turn off if you change the endpoint or
+            remove the key.
+          </p>
+        </fieldset>
       </template>
-
-      <fieldset v-if="ai.settings" class="field-group max-w-3xl">
-        <legend>Status reports</legend>
-        <ToggleRow
-          id="ai-report"
-          :model-value="reportOn"
-          label="Summarise status reports"
-          :hint="reportHint"
-          :disabled="busy || !canSetReport"
-          @update:model-value="setReport($event as boolean)"
-        />
-        <p class="text-sm">
-          When this is on, each daily status report, and each report you ask to have summarised on
-          the Dashboard, also goes to the endpoint, as the Dashboard shows it: counts, times and
-          events with the names of uplinks, interfaces, zones, sites, address lists and blocklists,
-          backup jobs, drives and certificates, the addresses of WAF clients, and each device first
-          seen by its name, or its address when it has none, or its MAC address or DHCP DUID when it
-          has neither. Nothing is replaced or hidden. An email or webhook notice carries the summary
-          as written, so it may name devices and WAF clients.
-        </p>
-        <p class="text-sm">
-          Never sent: this router's name, drive models, account names, passwords and keys, error
-          messages, log text and version numbers.
-        </p>
-        <p class="text-sm">
-          Ostiole cannot know what the endpoint keeps: whoever runs it can store and read what is
-          sent.
-        </p>
-        <p class="text-sm">
-          If the endpoint does not answer, the report goes out without a summary. Removing the key
-          or changing the endpoint turns this off.
-        </p>
-      </fieldset>
-
-      <fieldset v-if="ai.settings" class="field-group max-w-3xl">
-        <legend>Firewall log</legend>
-        <ToggleRow
-          id="ai-send-logs"
-          :model-value="sendLogsOn"
-          label="Send firewall log lines"
-          :hint="logsHint"
-          :disabled="busy || !canSetLogs"
-          @update:model-value="setSendLogs($event as boolean)"
-        />
-        <p class="text-sm">
-          When this is on, pressing Explain in the “Why was this blocked” dialog of a firewall log
-          line sends that line to the endpoint as the Log page shows it: the time, both addresses,
-          the ports, the protocol, the interfaces, and which rule or built-in check matched.
-          Addresses of outside hosts and of your devices go as they are. This router's configuration
-          goes with it, as for a question. Nothing is sent until someone presses Explain in that
-          dialog. Only lines still in memory can be explained. Whoever runs the endpoint can store
-          and read what is sent.
-        </p>
-        <p class="text-sm">Removing the key or changing the endpoint turns this off.</p>
-      </fieldset>
-
-      <p class="max-w-3xl text-sm text-ink-muted">
-        These settings save at once, outside Apply and History. A backup made without “Leave secrets
-        out” holds the key.
-      </p>
     </div>
+
+    <template #footer>
+      Saves at once, outside Apply and History. Unredacted backups hold the saved key.
+    </template>
   </SectionCard>
 </template>

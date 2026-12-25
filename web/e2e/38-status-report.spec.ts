@@ -203,9 +203,15 @@ test('the summaries are switched on beside the assistant, and need it on', async
   const sendLogs = card.getByRole('checkbox', { name: 'Send firewall log lines' })
   await expect(summaries).not.toBeChecked()
   await expect(sendLogs).not.toBeChecked()
-  await expect(card.getByText("Never sent: this router's name, drive models")).toBeVisible()
   await expect(
-    card.getByText('Nothing is sent until someone presses Explain in that dialog.'),
+    card.getByText(
+      'Sends status report counts, site and device names, and WAF client addresses on demand and with daily notices (which carry the summary as written).',
+    ),
+  ).toBeVisible()
+  await expect(
+    card.getByText(
+      'Sends one clicked blocked packet, router configuration, and known devices when you press Explain in Firewall › Log.',
+    ),
   ).toBeVisible()
 
   await summaries.check()
@@ -233,7 +239,11 @@ test('the summaries are switched on beside the assistant, and need it on', async
   const whileOff = await readSettings(page)
   expect(whileOff.reportReady ?? false).toBe(false)
   expect(whileOff.logsReady ?? false).toBe(false)
-  await expect(card.getByText('Takes effect while the AI assistant is on.')).toHaveCount(2)
+  await expect(
+    card.getByText(
+      'These take effect while the assistant is on, and turn off if you change the endpoint or remove the key.',
+    ),
+  ).toBeVisible()
 
   await assistant.check()
   await expect
@@ -269,7 +279,7 @@ test('a summary is asked for after the exact text is read, and is labelled as th
 
     await dialog.getByRole('button', { name: 'Summarise with AI' }).click()
     const summary = dialog.getByRole('region', { name: 'AI Summary' })
-    await expect(summary).toContainText(`Written by the model ${MODEL}.`)
+    await expect(summary).toContainText(`Model summary (${MODEL}).`)
     await expect(summary).toContainText(HEADLINE)
     await expect(summary).toContainText('Nothing here needs more than a glance.')
     await expect(summary).toContainText(`The backup job ${JOB} is quiet.`)

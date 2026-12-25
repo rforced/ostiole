@@ -250,7 +250,7 @@ const usage = computed(() => {
   <AppDialog
     v-model:open="open"
     title="Ask AI"
-    description="Describe what to allow, block or forward. The answer is a proposal you review before anything is added."
+    description="Describe what to allow, block, or forward. Review each proposal before adding it to the draft."
   >
     <div class="space-y-4">
       <AppNotice v-if="off" kind="info" role="status">{{ OFF_TEXT }}</AppNotice>
@@ -269,11 +269,6 @@ const usage = computed(() => {
             spellcheck="true"
           ></textarea>
         </FormField>
-        <p class="text-sm text-ink-muted">
-          Your question goes as you typed it, with this router's configuration and device list as
-          they are.
-          <template v-if="host && !off">Sent to {{ host }}.</template>
-        </p>
         <p v-if="asking && elapsed >= WAIT_SHOWN" class="text-sm text-ink-muted">
           Waiting for {{ host || 'the endpoint' }}, {{ clock }}. A slow model can take several
           minutes.
@@ -282,17 +277,27 @@ const usage = computed(() => {
           Stopped. The endpoint may still finish this request and bill it.
         </AppNotice>
         <div class="space-y-2">
-          <div class="flex flex-wrap items-center gap-3">
-            <ActionButton
-              label="Show what will be sent"
-              busy-label="Reading…"
-              :busy="showPreview.busy.value"
-              :disabled="!canAsk || asking"
-              @click="showPreview.run"
-            />
-            <button v-if="preview" type="button" class="link-action" @click="preview = null">
-              Hide it
-            </button>
+          <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+            <p class="text-sm text-ink-muted">
+              Sends your question, router configuration, and known devices<template
+                v-if="host && !off"
+              >
+                to {{ host }}</template
+              >.
+            </p>
+            <div class="flex items-center gap-3">
+              <ActionButton
+                kind="link"
+                label="Show what will be sent"
+                busy-label="Reading…"
+                :busy="showPreview.busy.value"
+                :disabled="!canAsk || asking"
+                @click="showPreview.run"
+              />
+              <button v-if="preview" type="button" class="link-action" @click="preview = null">
+                Hide it
+              </button>
+            </div>
           </div>
           <ErrorLine v-if="showPreview.error.value">{{ showPreview.error.value }}</ErrorLine>
           <AppNotice v-if="stale" kind="info" role="status">

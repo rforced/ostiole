@@ -185,10 +185,11 @@ test('explain the draft: risks first, the text read, then the model in its own b
 
   const list = page.locator('[data-risk-list]')
   const panel = page.locator('[data-draft-explain]')
-  await expect(panel.getByText(/Sent to 127\.0\.0\.1:\d+\./)).toBeVisible()
-  await expect(panel).toContainText(
-    "with what this draft changes, old values and removed rows included, and Ostiole's risk list for it.",
-  )
+  await expect(
+    panel.getByText(
+      /Sends router configuration, known devices, and what this draft changes and its risks to 127\.0\.0\.1:\d+\./,
+    ),
+  ).toBeVisible()
   // The router's own list is above the panel and outside it.
   const above = (await list.boundingBox())?.y ?? Infinity
   const below = (await panel.boundingBox())?.y ?? -Infinity
@@ -222,7 +223,7 @@ test('explain the draft: risks first, the text read, then the model in its own b
   await expect(model.locator('[data-unlinked]')).toHaveText('Rule ex-lan-in')
   // An empty list of suggestions shows nothing for them.
   await expect(model.locator('[data-suggestions]')).toHaveCount(0)
-  await expect(model).not.toContainText("The assistant's own opinion")
+  await expect(model).not.toContainText('Model opinion')
 
   // The router's line follows the model's text, outside its box, and the list above is unchanged.
   await expect(panel.locator('[data-checks-line]')).toHaveText(CHECKS_COUNT)
