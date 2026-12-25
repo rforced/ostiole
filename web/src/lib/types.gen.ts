@@ -3482,3 +3482,422 @@ export interface AiExplainPoint {
   ref: string
   text: string
 }
+
+export interface LogAnalysisRequest {
+  window?: string
+  sources?: string[]
+}
+
+export interface LogAnalysisAIRequest {
+  previewHash?: string
+}
+
+export interface LogAnalysisSourceInfo {
+  source: string
+  available: boolean
+  enabled: boolean
+  reason?: string
+  held: number
+  oldest?: string
+}
+
+export interface LogAnalysisSourcesReply {
+  sources: LogAnalysisSourceInfo[] | null
+  inFiles: boolean
+}
+
+export interface LogAnalysisOutgoing {
+  system: string
+  user: string
+  hash: string
+  truncated: boolean
+}
+
+export interface LogAnalysisStale {
+  error: string
+  code: string
+  preview: LogAnalysisOutgoing
+}
+
+export interface AnalysisEntry {
+  id: string
+  at: string
+  from: string
+  to: string
+  window: string
+  by?: string
+  level: AnalysisLevel | ''
+  sources: string[] | null
+  findingCount: number
+  analysed: boolean
+}
+
+export type AnalysisLevel = 'warn' | 'info' | 'ok'
+
+export interface Analysis {
+  id: string
+  at: string
+  from: string
+  to: string
+  window: string
+  by?: string
+  level: AnalysisLevel | ''
+  sources: SourceStatus[] | null
+  findings: AnalysisFinding[] | null
+  firewall?: FirewallDigest
+  waf?: WAFDigest
+  requests?: RequestsDigest
+  correlations?: Correlations
+  timeline?: TimelineBucket[]
+  context: AnalysisContext
+  ai?: AIResult
+}
+
+export interface SourceStatus {
+  source: string
+  available: boolean
+  enabled: boolean
+  included: boolean
+  reason?: string
+  scanned: number
+  baselineScanned?: number
+  coveredFrom?: string
+  truncated?: boolean
+  sampledCap?: boolean
+}
+
+export interface AnalysisFinding {
+  id: string
+  code: string
+  level: AnalysisLevel | ''
+  source: string
+  title: string
+  detail?: string
+}
+
+export interface FirewallDigest {
+  total: number
+  allowed: number
+  blocked: number
+  unknownAction?: number
+  baselineBlocked?: number
+  baselineCoveredHours?: number
+  hasBaseline?: boolean
+  byKind?: CountItem[]
+  byZone?: CountItem[]
+  byProto?: CountItem[]
+  topBlockedSources?: FWSourceItem[]
+  topTargetedPorts?: FWPortItem[]
+  topRules?: FWRuleItem[]
+  internalBlocked?: FWSourceItem[]
+  samples?: FWSample[]
+}
+
+export interface CountItem {
+  key: string
+  count: number
+  baseline?: number
+}
+
+export interface FWSourceItem {
+  ip: string
+  scope?: string
+  device?: string
+  namedBy?: string
+  count: number
+  distinctPorts: number
+  topKinds?: string[]
+  topPorts?: string[]
+}
+
+export interface FWPortItem {
+  proto: string
+  port: number
+  count: number
+  distinctSources: number
+}
+
+export interface FWRuleItem {
+  kind: string
+  ruleId?: string
+  description?: string
+  action?: string
+  count: number
+}
+
+export interface FWSample {
+  time: string
+  action?: string
+  kind: string
+  ruleId?: string
+  zone?: string
+  in?: string
+  out?: string
+  proto?: string
+  src?: string
+  dst?: string
+  dstPort?: number
+  tcpFlags?: string
+  icmpType?: number
+}
+
+export interface WAFDigest {
+  total: number
+  blocked: number
+  wouldBlock: number
+  matched: number
+  baselineBlocked?: number
+  baselineWouldBlock?: number
+  baselineCoveredHours?: number
+  hasBaseline?: boolean
+  bySite?: WAFSiteItem[]
+  topClients?: WAFClientItem[]
+  topRules?: WAFRuleItem[]
+  topPaths?: WAFPathItem[]
+  samples?: WAFSample[]
+}
+
+export interface WAFSiteItem {
+  site: string
+  wafMode?: string
+  wafProfile?: string
+  blocked: number
+  wouldBlock: number
+  matched: number
+  distinctClients: number
+}
+
+export interface WAFClientItem {
+  client: string
+  scope?: string
+  device?: string
+  namedBy?: string
+  blocked: number
+  wouldBlock: number
+  matched: number
+  sites?: string[]
+  topRules?: number[]
+}
+
+export interface WAFRuleItem {
+  id: number
+  message?: string
+  severity?: string
+  count: number
+  blocked: number
+  wouldBlock: number
+  distinctClients: number
+  topPaths?: string[]
+}
+
+export interface WAFPathItem {
+  site?: string
+  method?: string
+  path: string
+  count: number
+  blocked: number
+  wouldBlock: number
+}
+
+export interface WAFSample {
+  time: string
+  site?: string
+  client?: string
+  method?: string
+  uri?: string
+  status?: number
+  verdict: string
+  ruleIds?: number[]
+  ruleMessage?: string
+  evidence?: string
+}
+
+export interface RequestsDigest {
+  total: number
+  status2xx: number
+  status3xx: number
+  status4xx: number
+  status5xx: number
+  bySite: number
+  byWaf: number
+  byProxy: number
+  bytesTotal: number
+  baselineTotal?: number
+  baseline4xx?: number
+  baseline5xx?: number
+  baselineCoveredHours?: number
+  hasBaseline?: boolean
+  sites?: ReqSiteItem[]
+  topStatus?: StatusCount[]
+  topClients?: ReqClientItem[]
+  topErrorPaths?: ReqPathItem[]
+  slowPaths?: ReqSlowItem[]
+  topAgents?: ReqAgentItem[]
+  unmatchedHosts?: CountItem[]
+  samples?: ReqSample[]
+}
+
+export interface ReqSiteItem {
+  site: string
+  total: number
+  s2xx: number
+  s3xx: number
+  s4xx: number
+  s5xx: number
+  byProxy: number
+  byWaf: number
+  maxDurationMs: number
+  slowCount: number
+  bytes: number
+}
+
+export interface StatusCount {
+  status: number
+  count: number
+}
+
+export interface ReqClientItem {
+  client: string
+  scope?: string
+  device?: string
+  namedBy?: string
+  total: number
+  s4xx: number
+  s5xx: number
+  byWaf: number
+  distinctPaths: number
+}
+
+export interface ReqPathItem {
+  site?: string
+  method?: string
+  path: string
+  status: number
+  by?: string
+  count: number
+  distinctClients: number
+}
+
+export interface ReqSlowItem {
+  site?: string
+  method?: string
+  path: string
+  count: number
+  maxDurationMs: number
+  avgDurationMs: number
+}
+
+export interface ReqAgentItem {
+  agent: string
+  count: number
+  errorCount: number
+  distinctClients: number
+}
+
+export interface ReqSample {
+  time: string
+  site?: string
+  client?: string
+  method?: string
+  host?: string
+  path?: string
+  status: number
+  by?: string
+  durationMs: number
+  bytes: number
+  agent?: string
+}
+
+export interface Correlations {
+  sharedActors?: CrossActor[]
+  burstBuckets?: TimelineBucket[]
+}
+
+export interface CrossActor {
+  ip: string
+  scope?: string
+  device?: string
+  namedBy?: string
+  fwBlocked?: number
+  wafBlocked?: number
+  wafWouldBlock?: number
+  proxyRequests?: number
+  proxy4xx?: number
+  proxy5xx?: number
+  fwKinds?: string[]
+  sites?: string[]
+}
+
+export interface TimelineBucket {
+  from: string
+  fwBlocked: number
+  fwAllowed: number
+  wafBlocked: number
+  wafWouldBlock: number
+  proxyTotal: number
+  proxy4xx: number
+  proxy5xx: number
+}
+
+export interface AnalysisContext {
+  timezone?: string
+  zones?: ContextZone[]
+  sites?: ContextSite[]
+  rules?: ContextRule[]
+  devices?: ContextDevice[]
+}
+
+export interface ContextZone {
+  name: string
+  external?: boolean
+}
+
+export interface ContextSite {
+  id: string
+  hosts?: string[]
+  wafMode?: string
+  wafProfile?: string
+}
+
+export interface ContextRule {
+  id: string
+  zone?: string
+  action?: string
+  description?: string
+}
+
+export interface ContextDevice {
+  ip: string
+  name?: string
+  namedBy?: string
+}
+
+export interface AIResult {
+  state: string
+  reason?: string
+  model?: string
+  at: string
+  summary?: string
+  anomalies?: AIAnomaly[]
+  trafficSummary?: string[]
+  recommendations?: AIRecommendation[]
+  caveats?: string[]
+  truncated?: boolean
+  cut?: boolean
+  usage?: AnalysisAIUsage
+}
+
+export interface AIAnomaly {
+  source: string
+  title: string
+  detail: string
+  evidence?: string
+}
+
+export interface AIRecommendation {
+  kind?: string
+  ref?: string
+  text: string
+}
+
+export type AnalysisAIUsage = AiUsage

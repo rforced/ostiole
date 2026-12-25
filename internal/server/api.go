@@ -36,6 +36,7 @@ import (
 	"ostiole/internal/gateway"
 	"ostiole/internal/host"
 	"ostiole/internal/install"
+	"ostiole/internal/loganalysis"
 	"ostiole/internal/logfile"
 	"ostiole/internal/model"
 	"ostiole/internal/network"
@@ -180,9 +181,10 @@ type api struct {
 	// reports keeps the status reports, in memory. began is when this api was
 	// built, from which the logs only in memory have known the router.
 	// wafNotice is the day's WAF count, which a scheduled report marks as sent.
-	reports   *report.Store
-	began     time.Time
-	wafNotice *wafNoticer
+	reports     *report.Store
+	logAnalyses *loganalysis.Store
+	began       time.Time
+	wafNotice   *wafNoticer
 	// clearMu orders a Clear of the reports against the run that commits one:
 	// the run checks the Clear count, keeps the report, queues its notice and
 	// marks the day under it, and clearReports works under it. It is taken
@@ -285,6 +287,7 @@ func (a *api) register(mux *router) {
 	a.registerReports(mux)
 	a.registerReportRun(mux)
 	a.registerReportSummary(mux)
+	a.registerLogAnalysis(mux)
 	a.registerAIAsk(mux)
 	a.registerAIExplain(mux)
 	a.registerRuleCheck(mux)

@@ -65,28 +65,33 @@ func errFilesStay(err error) error {
 }
 
 // clearable is a log a Clear takes: its directory among the log files,
-// and what empties it in memory.
+// what empties it in memory, and an optional post-delete hook run after
+// the log's files have been removed.
 type clearable struct {
 	name  string
 	empty func()
+	after func()
 }
 
 // clearables are the logs this daemon keeps that a Clear takes. The
 // journal is not among them.
 func (a *api) clearables() []clearable {
 	var out []clearable
-	add := func(name string, empty func()) { out = append(out, clearable{name, empty}) }
+	add := func(name string, empty func()) { out = append(out, clearable{name: name, empty: empty}) }
+	addAfter := func(name string, empty, after func()) {
+		out = append(out, clearable{name: name, empty: empty, after: after})
+	}
 	if a.fwlog != nil {
-		add(fwlog.FileName, a.fwlog.Clear)
+		addAfter(fwlog.FileName, a.fwlog.Clear, a.clearLogAnalyses)
 	}
 	if a.querylog != nil {
 		add(dnslog.FileName, a.querylog.Clear)
 	}
 	if a.waflog != nil {
-		add(waflog.FileName, a.clearWAF)
+		addAfter(waflog.FileName, a.clearWAF, a.clearLogAnalyses)
 	}
 	if a.requests != nil {
-		add(requestlog.FileName, a.requests.Clear)
+		addAfter(requestlog.FileName, a.requests.Clear, a.clearLogAnalyses)
 	}
 	if a.dhcplog != nil {
 		add(dhcplog.FileName, a.dhcplog.Clear)
@@ -142,6 +147,9 @@ func (a *api) clearOne(name string) func(http.ResponseWriter, *http.Request) err
 				continue
 			}
 			err := a.clearLog(c.name, c.empty)
+			if c.after != nil {
+				c.after()
+			}
 			a.noteCleared(r, name)
 			if err != nil {
 				return errFilesStay(err)
@@ -163,7 +171,11 @@ func (a *api) logsClear(w http.ResponseWriter, r *http.Request) error {
 			names = append(names, logFileNames[c.name])
 			errs = append(errs, err)
 		}
+		if c.after != nil {
+			c.after()
+		}
 	}
+	a.clearLogAnalyses()
 	a.noteCleared(r, "")
 	if len(errs) > 0 {
 		return fmt.Errorf("every log is empty, but the files of the %s could not be deleted: %w",
@@ -208,6 +220,7 @@ var logFileNames = map[string]string{
 	gateway.HistoryFileName:  "gateway history",
 	gateway.EventsFileName:   "gateway events",
 	audit.Name:               "audit log",
+	logAnalysisClearName:     "log analysis",
 }
 
 // logFileWarnings are the dashboard's say on the files: writing waits for

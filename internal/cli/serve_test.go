@@ -17,6 +17,7 @@ import (
 
 	"ostiole/internal/logging"
 	"ostiole/internal/notify"
+	"ostiole/internal/waflog"
 )
 
 // A second daemon on the same configuration is refused, and says which
@@ -394,6 +395,55 @@ func TestLoadFakeFirewallLog(t *testing.T) {
 		t.Parallel()
 		if _, err := loadFakeFirewallLog(filepath.Join(t.TempDir(), "missing.json")); err == nil {
 			t.Error("missing file succeeded, want error")
+		}
+	})
+}
+
+func TestLoadFakeWAFAndRequestLogs(t *testing.T) {
+	t.Parallel()
+	writeFile := func(t *testing.T, body string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "fake.json")
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("waf defaults zero logged to event time or now", func(t *testing.T) {
+		t.Parallel()
+		recent := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Second)
+		p := writeFile(t, `[
+			{"time":"`+recent.Format(time.RFC3339)+`","site":"app","client":"203.0.113.1","verdict":"blocked"},
+			{"site":"app","client":"203.0.113.2","verdict":"would-block"}
+		]`)
+		l, err := loadFakeWAFLog(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held, _ := l.Held()
+		if held != 2 {
+			t.Fatalf("waf held = %d, want 2", held)
+		}
+		buf := make([]waflog.Entry, 4)
+		n, _ := l.Before(0, buf)
+		if n != 2 || buf[0].Logged.IsZero() || !buf[1].Logged.Equal(recent) {
+			t.Errorf("waf entries = %+v", buf[:n])
+		}
+	})
+
+	t.Run("request log defaults zero time", func(t *testing.T) {
+		t.Parallel()
+		p := writeFile(t, `[
+			{"site":"app","client":"203.0.113.1","method":"GET","host":"app.example.com","path":"/","status":502,"by":"proxy","duration":2.5}
+		]`)
+		l, err := loadFakeRequestLog(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held, oldest := l.Held()
+		if held != 1 || oldest.IsZero() {
+			t.Fatalf("requests held=%d oldest=%v", held, oldest)
 		}
 	})
 }

@@ -84,6 +84,12 @@ type globals struct {
 	// fakeFirewallLog seeds an in-memory firewall log ring from the named
 	// JSON file when the daemon is not root, for the end-to-end tests.
 	fakeFirewallLog string
+	// fakeWAFLog seeds an in-memory WAF event log from the named JSON file
+	// when the daemon is not root, for the end-to-end tests.
+	fakeWAFLog string
+	// fakeRequestLog seeds an in-memory proxy request log from the named
+	// JSON file when the daemon is not root, for the end-to-end tests.
+	fakeRequestLog string
 	// backupDir is where backup crons write, backup.Dir unless a test
 	// says otherwise.
 	backupDir string
@@ -358,6 +364,10 @@ func newRootCmd() *cobra.Command {
 	_ = pf.MarkHidden("fake-probes")
 	pf.StringVar(&g.fakeFirewallLog, "fake-firewall-log", "", "seed an in-memory firewall log from this JSON file when not root")
 	_ = pf.MarkHidden("fake-firewall-log")
+	pf.StringVar(&g.fakeWAFLog, "fake-waf-log", "", "seed an in-memory WAF event log from this JSON file when not root")
+	_ = pf.MarkHidden("fake-waf-log")
+	pf.StringVar(&g.fakeRequestLog, "fake-request-log", "", "seed an in-memory proxy request log from this JSON file when not root")
+	_ = pf.MarkHidden("fake-request-log")
 	cmd.AddCommand(
 		newInterfacesCmd(g),
 		newServeCmd(g),

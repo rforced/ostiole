@@ -13,9 +13,11 @@ const answers = (url: string) =>
     () => false,
   )
 
-export interface FakeFirewallLog {
+export interface FakeLogSeed {
   entries: unknown[]
 }
+
+export type FakeFirewallLog = FakeLogSeed
 
 export interface RunningServer {
   url: string
@@ -37,11 +39,15 @@ export async function startServer({
   seed = '',
   dir = '',
   fakeFirewallLog = null,
+  fakeWAFLog = null,
+  fakeRequestLog = null,
 }: {
   port: number
   seed?: string
   dir?: string
   fakeFirewallLog?: FakeFirewallLog | null
+  fakeWAFLog?: FakeLogSeed | null
+  fakeRequestLog?: FakeLogSeed | null
 }): Promise<RunningServer> {
   const url = `http://127.0.0.1:${port}`
   if (await answers(url)) throw new Error(`something already answers on ${url}`)
@@ -52,6 +58,16 @@ export async function startServer({
     fakeLogPath = join(dir, 'firewall-log.json')
     writeFileSync(fakeLogPath, JSON.stringify(fakeFirewallLog.entries))
   }
+  let fakeWafPath = ''
+  if (fakeWAFLog !== null) {
+    fakeWafPath = join(dir, 'waf-log.json')
+    writeFileSync(fakeWafPath, JSON.stringify(fakeWAFLog.entries))
+  }
+  let fakeReqPath = ''
+  if (fakeRequestLog !== null) {
+    fakeReqPath = join(dir, 'request-log.json')
+    writeFileSync(fakeReqPath, JSON.stringify(fakeRequestLog.entries))
+  }
   const child = spawn('sh', [SERVE], {
     env: {
       ...process.env,
@@ -59,6 +75,8 @@ export async function startServer({
       E2E_SEED: seed,
       E2E_DIR: dir,
       E2E_FAKE_FIREWALL_LOG: fakeLogPath,
+      E2E_FAKE_WAF_LOG: fakeWafPath,
+      E2E_FAKE_REQUEST_LOG: fakeReqPath,
     },
     stdio: ['ignore', 'ignore', 'pipe'],
   })

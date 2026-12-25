@@ -574,49 +574,90 @@ at your own.`,
 			// What the WAF matched, fed from the proxy's journal: read back
 			// from its files at start while they are on, then from the
 			// journal after the newest event they held. Without root there
-			// is no proxy to read, and the log stays empty.
-			wafLog := waflog.New()
+			// is no proxy to read, and the log stays empty unless seeded
+			// with --fake-waf-log / --fake-request-log for end-to-end tests.
+			var (
+				wafLog   *waflog.Log
+				requests *requestlog.Log
+				fakeWAF  bool
+				fakeReq  bool
+			)
+			if os.Geteuid() != 0 && g.fakeWAFLog != "" {
+				seeded, err := loadFakeWAFLog(g.fakeWAFLog)
+				if err != nil {
+					return fmt.Errorf("--fake-waf-log: %w", err)
+				}
+				wafLog, fakeWAF = seeded, true
+			} else {
+				wafLog = waflog.New()
+			}
 			deps.WAFLog = wafLog
-			// The proxy's requests, fed from the same journal while the
-			// level keeps them.
-			requests := requestlog.New()
+			if os.Geteuid() != 0 && g.fakeRequestLog != "" {
+				seeded, err := loadFakeRequestLog(g.fakeRequestLog)
+				if err != nil {
+					return fmt.Errorf("--fake-request-log: %w", err)
+				}
+				requests, fakeReq = seeded, true
+			} else {
+				requests = requestlog.New()
+			}
 			deps.Requests = requests
+			var proxyTaps []journalfeed.AnyTap
+			if !fakeWAF {
+				proxyTaps = append(proxyTaps, &journalfeed.Tap[wafevent.Event]{
+					Log: wafLog, Parse: wafevent.Parse, Name: "the WAF events",
+					Settings: func(c *model.Config) (int, time.Duration) {
+						return c.Services.Proxy.Events.Size(), c.System.Logging.MemoryKeep()
+					},
+					On: func(c *model.Config) bool { return c.ProxyEnabled() },
+				})
+			}
+			if !fakeReq {
+				proxyTaps = append(proxyTaps, &journalfeed.Tap[requestlog.Request]{
+					Log: requests, Parse: requestlog.Parse, Name: "the proxy's requests",
+					Settings: requestlog.Settings, Kept: requestlog.Kept,
+					On: func(c *model.Config) bool { return c.ProxyEnabled() },
+				})
+			}
 			proxyFeed := &journalfeed.Feed{
 				Journal: journalfeed.Journalctl{Unit: services.ProxyUnit}, Source: sized, Slog: log,
-				Taps: []journalfeed.AnyTap{
-					&journalfeed.Tap[wafevent.Event]{
-						Log: wafLog, Parse: wafevent.Parse, Name: "the WAF events",
-						Settings: func(c *model.Config) (int, time.Duration) {
-							return c.Services.Proxy.Events.Size(), c.System.Logging.MemoryKeep()
-						},
-						On: func(c *model.Config) bool { return c.ProxyEnabled() },
-					},
-					&journalfeed.Tap[requestlog.Request]{
-						Log: requests, Parse: requestlog.Parse, Name: "the proxy's requests",
-						Settings: requestlog.Settings, Kept: requestlog.Kept,
-						On: func(c *model.Config) bool { return c.ProxyEnabled() },
-					},
-				},
+				Taps: proxyTaps,
 			}
 			if deps.Proxy != nil {
 				proxyFeed.Installed = deps.Proxy.Installed
 			}
 			var proxyFiles sync.WaitGroup
-			proxyFiles.Add(2)
+			nonFakeProxyReads := 0
+			if !fakeWAF {
+				nonFakeProxyReads++
+			}
+			if !fakeReq {
+				nonFakeProxyReads++
+			}
+			proxyFiles.Add(nonFakeProxyReads)
 			wafRead := make(chan struct{})
 			deps.WAFReadBack = wafRead
-			reads.start(ctx, log, "WAF event files", "proxy journal", func() {
-				defer proxyFiles.Done()
-				defer close(wafRead)
-				readWAFEvents(reads.source(), wafLog, files, reads.skip, log)
-			}, func(ctx context.Context) {
-				proxyFiles.Wait()
-				proxyFeed.Run(ctx)
-			})
-			reads.start(ctx, log, "proxy request files", "proxy requests", func() {
-				defer proxyFiles.Done()
-				readRing(reads.source(), requests, requestlog.Files(requests), requestlog.Settings, files, reads.skip, log)
-			}, func(ctx context.Context) { <-ctx.Done() })
+			if fakeWAF {
+				close(wafRead)
+			} else {
+				reads.start(ctx, log, "WAF event files", "WAF events", func() {
+					defer proxyFiles.Done()
+					defer close(wafRead)
+					readWAFEvents(reads.source(), wafLog, files, reads.skip, log)
+				}, func(ctx context.Context) { <-ctx.Done() })
+			}
+			if !fakeReq {
+				reads.start(ctx, log, "proxy request files", "proxy requests", func() {
+					defer proxyFiles.Done()
+					readRing(reads.source(), requests, requestlog.Files(requests), requestlog.Settings, files, reads.skip, log)
+				}, func(ctx context.Context) { <-ctx.Done() })
+			}
+			if len(proxyFeed.Taps) > 0 {
+				go panics.Loop(ctx, log, "proxy journal", func(ctx context.Context) {
+					proxyFiles.Wait()
+					proxyFeed.Run(ctx)
+				})
+			}
 			// What the DHCP server says of its clients, fed from its journal
 			// while the level keeps it.
 			dhcpLog := dhcplog.New()
@@ -1385,4 +1426,58 @@ func loadFakeFirewallLog(path string) (*fwlog.Ring, error) {
 		ring.Add(e)
 	}
 	return ring, nil
+}
+
+// loadFakeWAFLog seeds an in-memory WAF event log from a JSON array of
+// waflog.Entry values when running non-root for end-to-end tests. Zero
+// Entry.Logged values default to Entry.Time (or time.Now()) so waflog.expire
+// does not immediately drop them.
+func loadFakeWAFLog(path string) (*waflog.Log, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var entries []waflog.Entry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return nil, err
+	}
+	l := waflog.New()
+	if len(entries) > model.DefaultProxyEventEntries {
+		l.Configure(len(entries), model.Logging{}.MemoryKeep())
+	}
+	for _, e := range entries {
+		logged := e.Logged
+		if logged.IsZero() {
+			logged = e.Time
+		}
+		if logged.IsZero() {
+			logged = time.Now()
+		}
+		l.Add(logged, e.Event)
+	}
+	return l, nil
+}
+
+// loadFakeRequestLog seeds an in-memory proxy request log from a JSON array of
+// requestlog.Request values when running non-root for end-to-end tests.
+func loadFakeRequestLog(path string) (*requestlog.Log, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var entries []requestlog.Request
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return nil, err
+	}
+	l := requestlog.New()
+	if len(entries) > model.DefaultRequestEntries {
+		l.Configure(len(entries), model.Logging{}.MemoryKeep())
+	}
+	for _, e := range entries {
+		if e.Time.IsZero() {
+			e.Time = time.Now()
+		}
+		l.Add(e)
+	}
+	return l, nil
 }

@@ -37,21 +37,27 @@ type window struct {
 // aiLimits are what one account or token may do, per bucket. Every window of
 // a bucket has to have room.
 var aiLimits = map[string][]window{
-	"ask":             {{6, time.Minute}, {60, time.Hour}},
-	"gateway-suggest": {{6, time.Minute}},
-	"preview":         {{30, time.Minute}},
-	"refresh":         {{30, time.Hour}},
-	"report":          {{6, time.Minute}, {30, time.Hour}},
-	"report-build":    {{10, time.Minute}},
-	"review":          {{60, time.Minute}},
-	"risks":           {{60, time.Minute}},
-	"test":            {{6, time.Minute}},
+	"ask":                {{6, time.Minute}, {60, time.Hour}},
+	"gateway-suggest":    {{6, time.Minute}},
+	"log-analysis":       {{6, time.Minute}, {30, time.Hour}},
+	"log-analysis-build": {{10, time.Minute}},
+	"preview":            {{30, time.Minute}},
+	"refresh":            {{30, time.Hour}},
+	"report":             {{6, time.Minute}, {30, time.Hour}},
+	"report-build":       {{10, time.Minute}},
+	"review":             {{60, time.Minute}},
+	"risks":              {{60, time.Minute}},
+	"test":               {{6, time.Minute}},
 }
 
 // aiAsksInFlight is how many asks the daemon holds at once, whoever asks:
 // each keeps a draft and a chat reply of up to 1 MiB in memory for as long as
 // its deadline.
 const aiAsksInFlight = 4
+
+// logAnalysisBuildsInFlight caps concurrent plain log analysis scans daemon-wide
+// so parallel viewer requests cannot spike memory or CPU on a 1 GB router.
+const logAnalysisBuildsInFlight = 2
 
 // aiBusyWait is the Retry-After of a busy answer. An ask can last minutes,
 // so a second is no help.
@@ -63,13 +69,17 @@ type limiter struct {
 	now func() time.Time
 	// inFlight is the daemon-wide count of asks; aiAsksInFlight when zero.
 	inFlight int
+	// analysisInFlight is the daemon-wide count of log analysis builds;
+	// logAnalysisBuildsInFlight when zero.
+	analysisInFlight int
 
-	mu      sync.Mutex
-	hits    map[string][]time.Time
-	busy    map[string]bool
-	asking  int
-	listing bool
-	swept   time.Time
+	mu       sync.Mutex
+	hits     map[string][]time.Time
+	busy     map[string]bool
+	asking   int
+	building int
+	listing  bool
+	swept    time.Time
 }
 
 func (l *limiter) clock() time.Time {
@@ -223,6 +233,34 @@ func (l *limiter) holdReview(who string) (func(), error) {
 // the code risks_busy.
 func (l *limiter) holdRisks(who string) (func(), error) {
 	return l.holdOne("risks", who, "risks_busy", "a risk check from this account is already running; try again shortly")
+}
+
+// holdLogAnalysis lets one log analysis build by who run at a time, and at
+// most logAnalysisBuildsInFlight across the daemon.
+func (l *limiter) holdLogAnalysis(who string) (func(), error) {
+	key := "log-analysis-build|" + who
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.busy[key] {
+		return nil, &rateLimited{wait: aiBusyWait, code: "log_analysis_busy", msg: "a log analysis from this account is already running; try again shortly"}
+	}
+	if l.building >= cmp.Or(l.analysisInFlight, logAnalysisBuildsInFlight) {
+		return nil, &rateLimited{wait: aiBusyWait, code: "log_analysis_busy_router", msg: "the router is busy with other log analyses; try again shortly"}
+	}
+	if l.busy == nil {
+		l.busy = map[string]bool{}
+	}
+	l.busy[key] = true
+	l.building++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			delete(l.busy, key)
+			l.building--
+		})
+	}, nil
 }
 
 // limiterKey names the caller. A personal token counts as its owner, so

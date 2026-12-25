@@ -39,6 +39,12 @@ set -- \
 if [ -n "${E2E_FAKE_FIREWALL_LOG:-}" ]; then
   set -- "$@" --fake-firewall-log "$E2E_FAKE_FIREWALL_LOG"
 fi
+if [ -n "${E2E_FAKE_WAF_LOG:-}" ]; then
+  set -- "$@" --fake-waf-log "$E2E_FAKE_WAF_LOG"
+fi
+if [ -n "${E2E_FAKE_REQUEST_LOG:-}" ]; then
+  set -- "$@" --fake-request-log "$E2E_FAKE_REQUEST_LOG"
+fi
 "$BIN" "$@" serve --listen "127.0.0.1:${E2E_PORT:-18090}" --log-level warn &
 pid=$!
 # The e2e fixtures stop the server with SIGTERM. The shell stays to remove

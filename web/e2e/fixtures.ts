@@ -1,6 +1,6 @@
 import { test as base } from '@playwright/test'
 
-import { startServer, type FakeFirewallLog, type RunningServer } from './server'
+import { startServer, type FakeFirewallLog, type FakeLogSeed, type RunningServer } from './server'
 
 interface Worker {
   port: number
@@ -17,13 +17,21 @@ export { expect } from '@playwright/test'
  * by side.
  */
 export const test = base.extend<
-  { seeded: boolean; fakeFirewallLog: FakeFirewallLog | null; server: RunningServer },
+  {
+    seeded: boolean
+    fakeFirewallLog: FakeFirewallLog | null
+    fakeWAFLog: FakeLogSeed | null
+    fakeRequestLog: FakeLogSeed | null
+    server: RunningServer
+  },
   { worker: Worker }
 >({
   // Every file starts from the router global-setup.ts configured, except
   // 01-first-run.spec.ts, which makes one.
   seeded: [true, { option: true }],
   fakeFirewallLog: [null, { option: true }],
+  fakeWAFLog: [null, { option: true }],
+  fakeRequestLog: [null, { option: true }],
   worker: [
     // eslint-disable-next-line no-empty-pattern
     async ({}, use, workerInfo) => {
@@ -34,7 +42,7 @@ export const test = base.extend<
     { scope: 'worker' },
   ],
   server: [
-    async ({ worker, seeded, fakeFirewallLog }, use, testInfo) => {
+    async ({ worker, seeded, fakeFirewallLog, fakeWAFLog, fakeRequestLog }, use, testInfo) => {
       if (worker.file !== testInfo.file) {
         await worker.server?.stop()
         worker.server = null
@@ -42,6 +50,8 @@ export const test = base.extend<
           port: worker.port,
           seed: seeded ? process.env.E2E_SEED : '',
           fakeFirewallLog,
+          fakeWAFLog,
+          fakeRequestLog,
         })
         worker.file = testInfo.file
       }
