@@ -30,6 +30,8 @@ import type {
   AiSettingsReply,
   AiSettingsRequest,
   AiTestReply,
+  Analysis,
+  AnalysisEntry,
   Applied,
   ApplyRequest,
   ApplyResult,
@@ -94,6 +96,10 @@ import type {
   JournalEntry,
   Lease,
   LiveLink,
+  LogAnalysisAIRequest,
+  LogAnalysisOutgoing,
+  LogAnalysisRequest,
+  LogAnalysisSourcesReply,
   LogLimitsInfo,
   LogfileStatus,
   LoginPageResponse,
@@ -819,6 +825,33 @@ export const api = {
     /** Whether the router's clock skips or repeats a time of day, within a year. */
     timeCheck: (time: string) =>
       get<ReportTimeCheck>(`/reports/time-check?time=${encodeURIComponent(time)}`),
+  },
+  logAnalysis: {
+    /** Kept log analyses in memory, newest first. */
+    list: () => get<AnalysisEntry[]>('/diagnostics/log-analysis'),
+    /** Availability and enabled status of firewall, WAF, and proxy request logs. */
+    sources: () => get<LogAnalysisSourcesReply>('/diagnostics/log-analysis/sources'),
+    /** Runs a plain log analysis across the chosen window and sources; sends nothing off the router. */
+    run: (body: LogAnalysisRequest = {}, signal?: AbortSignal) =>
+      request<Analysis>('POST', '/diagnostics/log-analysis', body, signal),
+    /** One kept log analysis; 404 once cleared or aged out. */
+    get: (id: string) => get<Analysis>(`/diagnostics/log-analysis/${encodeURIComponent(id)}`),
+    /** Exact system and user text an AI log analysis call would send; sends nothing. */
+    outgoing: (id: string, signal?: AbortSignal) =>
+      get<LogAnalysisOutgoing>(
+        `/diagnostics/log-analysis/${encodeURIComponent(id)}/outgoing`,
+        signal,
+      ),
+    /** Asks the model to analyse a kept plain log analysis. A stale previewHash returns 409. */
+    analyse: (id: string, previewHash?: string, signal?: AbortSignal) =>
+      request<Analysis>(
+        'POST',
+        `/diagnostics/log-analysis/${encodeURIComponent(id)}/ai`,
+        (previewHash ? { previewHash } : undefined) satisfies LogAnalysisAIRequest | undefined,
+        signal,
+      ),
+    /** Drops every kept log analysis from memory without clearing the underlying logs. */
+    clear: () => request<ClearedReply>('DELETE', '/diagnostics/log-analysis'),
   },
   notifications: {
     /** How mail and the webhook have done, and what went out lately. */

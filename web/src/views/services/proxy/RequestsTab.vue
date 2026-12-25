@@ -74,6 +74,9 @@ const empty = computed(() => {
         <template v-else>Kept in memory, so a restart empties it.</template>
       </template>
       <template #actions>
+        <RouterLink v-if="kept" to="/diagnostics/log-analysis" class="btn-secondary">
+          Analyse
+        </RouterLink>
         <LiveButton v-model="live" :failing="Boolean(error)" />
         <ClearLogButton
           v-if="kept"

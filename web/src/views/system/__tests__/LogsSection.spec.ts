@@ -162,6 +162,7 @@ describe('LogsSection', () => {
           'Gateway history',
           'Gateway events',
           'Audit log',
+          'Log analysis',
         ],
       }),
     )

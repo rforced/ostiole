@@ -59,7 +59,7 @@ const retention = numberField('retentionDays')
 const maxUse = numberField('maxUseGB')
 
 /** What Clear every log takes: every log a page clears. */
-const CLEARED = [...Object.values(FILE_LOG_NAMES), 'Audit log']
+const CLEARED = [...Object.values(FILE_LOG_NAMES), 'Audit log', 'Log analysis']
 
 /** Kept in files as well, by the configuration the router runs. */
 const inFiles = computed(() => Boolean(config.saved?.system?.logging?.files?.enabled))

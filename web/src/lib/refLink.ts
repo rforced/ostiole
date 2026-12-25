@@ -3,6 +3,8 @@ import { useConfigStore } from '@/stores/config'
 /** How a reference to an item reads, by the kind it names. */
 export const KIND_LABEL: Record<string, string> = {
   rule: 'Rule',
+  site: 'Site',
+  waf: 'WAF profile',
   portForward: 'Port forward',
   outboundRule: 'Outbound rule',
   oneToOne: '1:1 NAT',
@@ -35,6 +37,12 @@ export function useRefLink() {
         const r = config.rules.find((x) => x.id === ref)
         return r ? `/firewall/rules#${r.zone}` : null
       }
+      case 'site':
+        return (config.proxy.sites ?? []).some((s) => s.id === ref) ? '/services/proxy#sites' : null
+      case 'waf':
+        return (config.proxy.wafProfiles ?? []).some((p) => p.id === ref)
+          ? '/services/proxy#waf'
+          : null
       case 'alias':
         return config.aliases.some((a) => a.name === ref) ? '/firewall/aliases' : null
       case 'portForward':

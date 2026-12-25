@@ -386,6 +386,11 @@ export const NAV: NavItem[] = [
         view: () => import('@/views/diagnostics/DrivesPage.vue'),
       },
       { path: 'logs', label: 'Logs', view: () => import('@/views/diagnostics/LogsPage.vue') },
+      {
+        path: 'log-analysis',
+        label: 'Log Analysis',
+        view: () => import('@/views/diagnostics/LogAnalysisPage.vue'),
+      },
     ],
   },
 ]

@@ -86,9 +86,13 @@ function serve(held: FwlogEntry[], explainFrom?: number) {
   })
 }
 
+const routerLinkStub = { props: ['to'], template: '<a :href="to"><slot /></a>' }
+
 async function open(held: FwlogEntry[]) {
   serve(held)
-  const w = mount(LogPage)
+  const w = mount(LogPage, {
+    global: { stubs: { RouterLink: routerLinkStub } },
+  })
   await flushPromises()
   return w
 }
@@ -117,6 +121,9 @@ describe('LogPage', () => {
   it('opens on everything, whatever happened to it', async () => {
     const w = await open(log)
     expect(matched(w)).toEqual(['allow-web', 'block-iot', 'no-smb', 'guest default'])
+    const analyse = w.find('a[href="/diagnostics/log-analysis"]')
+    expect(analyse.exists()).toBe(true)
+    expect(analyse.text()).toBe('Analyse')
   })
 
   it('narrows to the refusals, or to what was let through', async () => {
@@ -229,7 +236,7 @@ describe('LogPage', () => {
       held: 204,
       explainFrom: 1,
     })
-    const w = mount(LogPage)
+    const w = mount(LogPage, { global: { stubs: { RouterLink: routerLinkStub } } })
     await flushPromises()
     serve(log)
     await must(w.findAll('button').find((b) => b.text() === 'Load more')).trigger('click')
@@ -387,7 +394,9 @@ describe('LogPage AI explain button', () => {
     const oldDropRow = entry({ seq: 5, kind: 'rule', ruleId: 'old-drop', action: 'drop' })
     serve([dropRow, rejectRow, acceptRow, otherRow, oldDropRow], 10)
 
-    const w = mount(LogPage, { global: { stubs: { ExplainDialog: explainDialogStub } } })
+    const w = mount(LogPage, {
+      global: { stubs: { ExplainDialog: explainDialogStub, RouterLink: routerLinkStub } },
+    })
     await flushPromises()
     expect(rows(w)).toHaveLength(5)
     expect(api.ai.settings).not.toHaveBeenCalled()
@@ -437,7 +446,9 @@ describe('LogPage AI explain button', () => {
         explainFrom: 20,
       })
 
-    const w = mount(LogPage, { global: { stubs: { ExplainDialog: explainDialogStub } } })
+    const w = mount(LogPage, {
+      global: { stubs: { ExplainDialog: explainDialogStub, RouterLink: routerLinkStub } },
+    })
     await flushPromises()
     expect(w.findAll('[data-explain-log]')).toHaveLength(2)
 
@@ -455,7 +466,9 @@ describe('LogPage AI explain button', () => {
     serve([dropRow], 1)
 
     useAuthStore().user = { username: 'eyes', role: 'viewer' } as Session
-    const viewer = mount(LogPage, { global: { stubs: { ExplainDialog: explainDialogStub } } })
+    const viewer = mount(LogPage, {
+      global: { stubs: { ExplainDialog: explainDialogStub, RouterLink: routerLinkStub } },
+    })
     await flushPromises()
     expect(viewer.findAll('[data-explain-log]')).toHaveLength(1)
     expect(api.ai.settings).not.toHaveBeenCalled()
@@ -476,7 +489,9 @@ describe('LogPage AI explain button', () => {
       model: 'acme/model-a',
       host: 'api.example.com',
     }
-    const off = mount(LogPage, { global: { stubs: { ExplainDialog: explainDialogStub } } })
+    const off = mount(LogPage, {
+      global: { stubs: { ExplainDialog: explainDialogStub, RouterLink: routerLinkStub } },
+    })
     await flushPromises()
     expect(off.findAll('[data-explain-log]')).toHaveLength(1)
   })
@@ -499,7 +514,9 @@ describe('LogPage AI explain button', () => {
       vi.mocked(api.log.clear).mockResolvedValue({ cleared: true })
       vi.spyOn(useConfirmStore(), 'ask').mockResolvedValue(true)
 
-      const w = mount(LogPage, { global: { stubs: { ExplainDialog: explainDialogStub } } })
+      const w = mount(LogPage, {
+        global: { stubs: { ExplainDialog: explainDialogStub, RouterLink: routerLinkStub } },
+      })
       await flushPromises()
       send(entry({ seq: 1, kind: 'rule', ruleId: 'first-drop', action: 'drop' }))
       vi.advanceTimersByTime(LAND_MS)
