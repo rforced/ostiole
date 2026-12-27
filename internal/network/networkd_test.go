@@ -723,6 +723,363 @@ func TestRenderPortVLANs(t *testing.T) {
 	}
 }
 
+// An unconfigured physical parent or port boots at 1500, which makes the
+// kernel refuse a jumbo VLAN and cap a jumbo bridge. Raising it to the
+// largest MTU above 1500 needed above it keeps the virtual link's MTU
+// without shrinking a trunk for smaller MTUs or overriding configured links.
+func TestRenderRaisesUnconfiguredLowerMTU(t *testing.T) {
+	t.Parallel()
+	none6 := model.IPv6{Mode: model.AddrNone}
+	vlan := func(name, parent string, id uint16, mtu int, addr string) model.Interface {
+		return model.Interface{
+			Name: name, Zone: "lan", Enabled: true, MTU: mtu,
+			IPv4: model.IPv4{Mode: model.AddrStatic, Address: addr},
+			IPv6: none6,
+			VLAN: &model.VLAN{Parent: parent, ID: id},
+		}
+	}
+	cases := []struct {
+		name  string
+		extra []model.Interface
+		unit  string
+		want  string
+	}{
+		{
+			name:  "jumbo VLAN raises unconfigured trunk",
+			extra: []model.Interface{vlan("eth2.10", "eth2", 10, 9000, "198.51.100.1/25")},
+			unit:  "00-ostiole-eth2.network",
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Link]\nMTUBytes=9000\n\n" +
+				"[Network]\nDescription=VLAN trunk (managed by ostiole)\nLinkLocalAddressing=no\nVLAN=eth2.10\n",
+		},
+		{
+			name: "two VLANs take the highest jumbo MTU",
+			extra: []model.Interface{
+				vlan("eth2.10", "eth2", 10, 4000, "198.51.100.1/25"),
+				vlan("eth2.20", "eth2", 20, 9000, "198.51.100.129/25"),
+			},
+			unit: "00-ostiole-eth2.network",
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Link]\nMTUBytes=9000\n\n" +
+				"[Network]\nDescription=VLAN trunk (managed by ostiole)\nLinkLocalAddressing=no\nVLAN=eth2.10\nVLAN=eth2.20\n",
+		},
+		{
+			name:  "non-jumbo VLAN leaves trunk untouched",
+			extra: []model.Interface{vlan("eth2.10", "eth2", 10, 1400, "198.51.100.1/25")},
+			unit:  "00-ostiole-eth2.network",
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Network]\nDescription=VLAN trunk (managed by ostiole)\nLinkLocalAddressing=no\nVLAN=eth2.10\n",
+		},
+		{
+			name: "jumbo bridge raises unconfigured port",
+			extra: []model.Interface{{
+				Name: "br0", Zone: "lan", Enabled: true, MTU: 9000,
+				IPv4:   model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.1/25"},
+				IPv6:   none6,
+				Bridge: &model.Bridge{Members: []string{"eth2"}},
+			}},
+			unit: "00-ostiole-eth2.network",
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Link]\nMTUBytes=9000\n\n" +
+				"[Network]\nDescription=Port on br0 (managed by ostiole)\nLinkLocalAddressing=no\nBridge=br0\n",
+		},
+		{
+			name: "jumbo bond raises unconfigured port",
+			extra: []model.Interface{{
+				Name: "bond0", Zone: "lan", Enabled: true, MTU: 9000,
+				IPv4: model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.1/25"},
+				IPv6: none6,
+				Bond: &model.Bond{Members: []string{"eth2"}, Mode: model.BondActiveBackup},
+			}},
+			unit: "00-ostiole-eth2.network",
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Link]\nMTUBytes=9000\n\n" +
+				"[Network]\nDescription=Port on bond0 (managed by ostiole)\nLinkLocalAddressing=no\nBond=bond0\n",
+		},
+		{
+			name: "bridge port carrying a higher jumbo VLAN takes the max",
+			extra: []model.Interface{
+				{
+					Name: "br0", Zone: "lan", Enabled: true, MTU: 4000,
+					IPv4:   model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.1/25"},
+					IPv6:   none6,
+					Bridge: &model.Bridge{Members: []string{"eth2"}},
+				},
+				vlan("eth2.10", "eth2", 10, 9000, "198.51.100.129/25"),
+			},
+			unit: "00-ostiole-eth2.network",
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Link]\nMTUBytes=9000\n\n" +
+				"[Network]\nDescription=Port on br0 (managed by ostiole)\nLinkLocalAddressing=no\nBridge=br0\nVLAN=eth2.10\n",
+		},
+		{
+			name: "PPPoE parent carrying a jumbo VLAN gets its MTU",
+			extra: []model.Interface{
+				{
+					Name: "ppp0", Zone: "wan", Enabled: true,
+					IPv4:  model.IPv4{Mode: model.AddrPPP},
+					IPv6:  none6,
+					PPPoE: &model.PPPoE{Parent: "eth2", Username: "user@example.com", Password: "secret"},
+				},
+				vlan("eth2.10", "eth2", 10, 9000, "198.51.100.1/25"),
+			},
+			unit: "00-ostiole-eth2.network",
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Link]\nMTUBytes=9000\n\n" +
+				"[Network]\nDescription=Carries the PPPoE session ppp0 (managed by ostiole)\nLinkLocalAddressing=no\nVLAN=eth2.10\n",
+		},
+		{
+			name: "disabled jumbo VLAN still raises trunk to match its netdev",
+			extra: []model.Interface{{
+				Name: "eth2.10", Zone: "lan", Enabled: false, MTU: 9000,
+				IPv4: model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.1/25"},
+				IPv6: none6,
+				VLAN: &model.VLAN{Parent: "eth2", ID: 10},
+			}},
+			unit: "00-ostiole-eth2.network",
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Link]\nMTUBytes=9000\n\n" +
+				"[Network]\nDescription=VLAN trunk (managed by ostiole)\nLinkLocalAddressing=no\nVLAN=eth2.10\n",
+		},
+		{
+			name: "configured port with default MTU inherits jumbo master MTU",
+			extra: []model.Interface{
+				{
+					Name: "br0", Zone: "lan", Enabled: true, MTU: 9000,
+					IPv4:   model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.1/25"},
+					IPv6:   none6,
+					Bridge: &model.Bridge{Members: []string{"eth2"}},
+				},
+				{
+					Name: "eth2", Description: "Uplink port", Enabled: true,
+					IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: none6,
+				},
+			},
+			unit: "00-ostiole-eth2.network",
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Link]\nMTUBytes=9000\n\n" +
+				"[Network]\nDescription=Uplink port\nLinkLocalAddressing=no\nBridge=br0\n",
+		},
+		{
+			name: "configured unaddressed physical trunk inherits jumbo VLAN MTU",
+			extra: []model.Interface{
+				{
+					Name: "eth2", Description: "Tagged uplink", Enabled: true,
+					IPv4: model.IPv4{Mode: model.AddrNone}, IPv6: none6,
+				},
+				vlan("eth2.10", "eth2", 10, 9000, "198.51.100.1/25"),
+			},
+			unit: "00-ostiole-eth2.network",
+			want: fileHeader +
+				"[Match]\nName=eth2\n\n" +
+				"[Link]\nMTUBytes=9000\n\n" +
+				"[Network]\nDescription=Tagged uplink\nDHCP=no\nLLMNR=no\nMulticastDNS=no\nLLDP=no\nEmitLLDP=no\nIPv6AcceptRA=no\nLinkLocalAddressing=no\nVLAN=eth2.10\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := loadConfig(t, "testdata/minimal.json")
+			cfg.Interfaces = append(cfg.Interfaces, tc.extra...)
+			files, err := (&Networkd{}).Render(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := files[tc.unit]; got != tc.want {
+				t.Errorf("%s mismatch\n--- got ---\n%s--- want ---\n%s", tc.unit, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("configured parent with explicit MTU is not overridden", func(t *testing.T) {
+		t.Parallel()
+		cfg := loadConfig(t, "testdata/minimal.json")
+		cfg.Interfaces = append(cfg.Interfaces,
+			model.Interface{
+				Name: "eth2", Zone: "lan", Enabled: true, MTU: 4000,
+				IPv4: model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.1/25"},
+				IPv6: none6,
+			},
+			vlan("eth2.10", "eth2", 10, 9000, "198.51.100.129/25"),
+		)
+		files, err := (&Networkd{}).Render(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := files["00-ostiole-eth2.network"]; !strings.Contains(got, "\nMTUBytes=4000\n") || strings.Contains(got, "MTUBytes=9000") {
+			t.Errorf("00-ostiole-eth2.network overrode explicit parent MTU:\n%s", got)
+		}
+	})
+
+	t.Run("addressed parent with default MTU is not silently raised", func(t *testing.T) {
+		t.Parallel()
+		cfg := loadConfig(t, "testdata/minimal.json")
+		cfg.Interfaces = append(cfg.Interfaces,
+			model.Interface{
+				Name: "br0", Zone: "lan", Enabled: true,
+				IPv4:   model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.1/25"},
+				IPv6:   none6,
+				Bridge: &model.Bridge{Members: []string{"eth2"}},
+			},
+			vlan("br0.10", "br0", 10, 9000, "198.51.100.129/25"),
+		)
+		files, err := (&Networkd{}).Render(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, unit := range []string{"00-ostiole-br0.netdev", "00-ostiole-br0.network", "00-ostiole-eth2.network"} {
+			if strings.Contains(files[unit], "MTUBytes=") {
+				t.Errorf("%s raised an addressed L3 parent or its port:\n%s", unit, files[unit])
+			}
+		}
+	})
+
+	t.Run("stacked unaddressed virtual links propagate jumbo MTU downward", func(t *testing.T) {
+		t.Parallel()
+		none4 := model.IPv4{Mode: model.AddrNone}
+		for _, tc := range []struct {
+			name  string
+			extra []model.Interface
+			units []string
+		}{
+			{
+				name: "VLAN on unaddressed bond on physical port",
+				extra: []model.Interface{
+					{Name: "bond0", Enabled: true, IPv4: none4, IPv6: none6, Bond: &model.Bond{Members: []string{"eth2"}, Mode: model.BondLACP}},
+					vlan("bond0.10", "bond0", 10, 9000, "198.51.100.1/25"),
+				},
+				units: []string{"00-ostiole-bond0.netdev", "00-ostiole-bond0.network", "00-ostiole-eth2.network"},
+			},
+			{
+				name: "bridge on VLAN on physical trunk",
+				extra: []model.Interface{
+					{Name: "eth2.10", Enabled: true, IPv4: none4, IPv6: none6, VLAN: &model.VLAN{Parent: "eth2", ID: 10}},
+					{Name: "br0", Zone: "lan", Enabled: true, MTU: 9000, IPv4: model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.1/25"}, IPv6: none6, Bridge: &model.Bridge{Members: []string{"eth2.10"}}},
+				},
+				units: []string{"00-ostiole-eth2.10.netdev", "00-ostiole-eth2.10.network", "00-ostiole-eth2.network"},
+			},
+			{
+				name: "QinQ VLAN on unaddressed VLAN on physical trunk",
+				extra: []model.Interface{
+					{Name: "eth2.10", Enabled: true, IPv4: none4, IPv6: none6, VLAN: &model.VLAN{Parent: "eth2", ID: 10}},
+					vlan("eth2.10.20", "eth2.10", 20, 9000, "198.51.100.1/25"),
+				},
+				units: []string{"00-ostiole-eth2.10.netdev", "00-ostiole-eth2.10.network", "00-ostiole-eth2.network"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				cfg := loadConfig(t, "testdata/minimal.json")
+				cfg.Interfaces = append(cfg.Interfaces, tc.extra...)
+				files, err := (&Networkd{}).Render(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, unit := range tc.units {
+					if !strings.Contains(files[unit], "MTUBytes=9000\n") {
+						t.Errorf("%s missing MTUBytes=9000:\n%s", unit, files[unit])
+					}
+				}
+			})
+		}
+	})
+}
+
+// Raising an existing VLAN from 1500 to 9000 hits ERANGE in the kernel if
+// the VLAN is reconfigured before its parent's MTU is raised. Apply raises
+// lower links bottom-up before calling networkctl reload/reconfigure.
+func TestApplyRaisesLowerMTUsBeforeReloadInKernel(t *testing.T) {
+	if !netnstest.Enter(t) {
+		return
+	}
+	netnstest.Dummy(t, "eth0")
+	netnstest.VLAN(t, "dmz", "eth0", 10, 0x8100)
+	netnstest.Dummy(t, "p1")
+	netnstest.Bridge(t, "br0", "p1")
+	netnstest.VLAN(t, "br0.20", "br0", 20, 0x8100)
+
+	none4 := model.IPv4{Mode: model.AddrNone}
+	none6 := model.IPv6{Mode: model.AddrNone}
+	cfg := loadConfig(t, "testdata/minimal.json")
+	cfg.Interfaces = []model.Interface{
+		{
+			Name: "dmz", Zone: "lan", Enabled: true, MTU: 9000,
+			IPv4: model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.1/25"},
+			IPv6: none6,
+			VLAN: &model.VLAN{Parent: "eth0", ID: 10},
+		},
+		{
+			Name: "br0", Enabled: true, IPv4: none4, IPv6: none6,
+			Bridge: &model.Bridge{Members: []string{"p1"}},
+		},
+		{
+			Name: "br0.20", Zone: "lan", Enabled: true, MTU: 9000,
+			IPv4: model.IPv4{Mode: model.AddrStatic, Address: "198.51.100.129/25"},
+			IPv6: none6,
+			VLAN: &model.VLAN{Parent: "br0", ID: 20},
+		},
+	}
+
+	var observed []string
+	n := &Networkd{
+		Dir: t.TempDir(),
+		Cmd: cmdFunc(func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			if len(args) > 0 && args[0] == "reconfigure" {
+				// Simulate networkd raising upper VLANs first (alphabetical
+				// order puts br0.20 and dmz before eth0 and p1). Without
+				// Apply raising lower links first, the kernel rejects both
+				// with ERANGE.
+				for _, name := range []string{"dmz", "br0.20"} {
+					l, err := netlink.LinkByName(name)
+					if err != nil {
+						return nil, err
+					}
+					if err := netlink.SetLinkMTU(l.Index, 9000); err != nil {
+						return nil, err
+					}
+					observed = append(observed, name)
+				}
+			}
+			return nil, nil
+		}),
+	}
+	files, err := n.Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Apply(context.Background(), files); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if !slices.Equal(observed, []string{"dmz", "br0.20"}) {
+		t.Fatalf("reconfigure callback saw %v", observed)
+	}
+	for _, name := range []string{"eth0", "dmz", "p1", "br0", "br0.20"} {
+		l, err := netlink.LinkByName(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.MTU != 9000 {
+			t.Errorf("%s MTU = %d, want 9000", name, l.MTU)
+		}
+	}
+}
+
+type cmdFunc func(context.Context, string, ...string) ([]byte, error)
+
+func (f cmdFunc) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return f(ctx, name, args...)
+}
+
 // Every plain key in a .network file belongs to the section above it, so
 // a VLAN written after [DHCPv6] opens would be read as a DHCP setting and
 // rejected. This caught exactly that.

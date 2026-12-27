@@ -51,6 +51,10 @@ type Networkd struct {
 	// DelAddr takes an address off a link; default uses netlink. Taking
 	// one that is already gone is not an error.
 	DelAddr func(name string, p netip.Prefix) error
+	// RaiseMTU raises a live link's MTU before networkd reconfigures its
+	// upper VLANs, bridges or bonds; default uses netlink and raises only
+	// when the link exists at a lower MTU.
+	RaiseMTU func(name string, mtu int) error
 	// CatchAll overrides NetworkdCatchAll in tests.
 	CatchAll string
 }
@@ -138,18 +142,26 @@ func (n *Networkd) Render(cfg *model.Config) (Files, error) {
 	}
 	files := Files{}
 
+	masters := cfg.MasterOf()
+	dialled := cfg.PPPoEParents()
+	needMTU := lowerMTU(cfg, masters, dialled)
+
 	vlansByParent := map[string][]string{}
 	for _, in := range cfg.Interfaces {
-		switch in.Kind() {
+		eff := in
+		if eff.MTU == 0 {
+			eff.MTU = needMTU[eff.Name]
+		}
+		switch eff.Kind() {
 		case model.KindVLAN:
-			vlansByParent[in.VLAN.Parent] = append(vlansByParent[in.VLAN.Parent], in.Name)
-			files[n.netdevFile(in.Name)] = renderNetdev(in)
+			vlansByParent[eff.VLAN.Parent] = append(vlansByParent[eff.VLAN.Parent], eff.Name)
+			files[n.netdevFile(eff.Name)] = renderNetdev(eff)
 		case model.KindWireGuard:
-			files[n.netdevFile(in.Name)] = n.renderWireGuardNetdev(in, files)
+			files[n.netdevFile(eff.Name)] = n.renderWireGuardNetdev(eff, files)
 		case model.KindBridge:
-			files[n.netdevFile(in.Name)] = renderBridgeNetdev(in)
+			files[n.netdevFile(eff.Name)] = renderBridgeNetdev(eff)
 		case model.KindBond:
-			files[n.netdevFile(in.Name)] = renderBondNetdev(in)
+			files[n.netdevFile(eff.Name)] = renderBondNetdev(eff)
 		}
 	}
 
@@ -157,11 +169,13 @@ func (n *Networkd) Render(cfg *model.Config) (Files, error) {
 	if err != nil {
 		return nil, err
 	}
-	masters := cfg.MasterOf()
-	dialled := cfg.PPPoEParents()
 
 	for _, in := range cfg.Interfaces {
-		switch in.Kind() {
+		eff := in
+		if eff.MTU == 0 {
+			eff.MTU = needMTU[eff.Name]
+		}
+		switch eff.Kind() {
 		case model.KindTailscale, model.KindOpenVPN:
 			// tailscaled and openvpn create the interface and put the address
 			// on it, so networkd is told to keep its hands off rather than
@@ -173,17 +187,17 @@ func (n *Networkd) Render(cfg *model.Config) (Files, error) {
 			// accept router advertisements at the gateway's metric (even
 			// while forwarding is on) without disturbing pppd's IPv4 peer
 			// address or boot route.
-			if in.Enabled && in.IPv6.Mode == model.AddrPPP {
-				files[n.networkFile(in.Name)] = renderPPPoEIPv6(in, gatewaysFor(cfg, in.Name))
+			if eff.Enabled && eff.IPv6.Mode == model.AddrPPP {
+				files[n.networkFile(eff.Name)] = renderPPPoEIPv6(eff, gatewaysFor(cfg, eff.Name))
 			}
 			continue
 		}
 		// A link that carries a bridge, a bond, or a dialled session is a
 		// port: it comes up, and nothing else.
-		attach := enslavement(cfg, masters[in.Name])
-		port := attach != "" || dialled[in.Name] != ""
-		files[n.networkFile(in.Name)] = renderNetwork(in, vlansByParent[in.Name], routes[in.Name],
-			gatewaysFor(cfg, in.Name), port, attach)
+		attach := enslavement(cfg, masters[eff.Name])
+		port := attach != "" || dialled[eff.Name] != ""
+		files[n.networkFile(eff.Name)] = renderNetwork(eff, vlansByParent[eff.Name], routes[eff.Name],
+			gatewaysFor(cfg, eff.Name), port, attach)
 	}
 	// A VLAN parent that is not itself configured still needs a unit so
 	// networkd brings the trunk up and attaches the VLANs.
@@ -191,7 +205,7 @@ func (n *Networkd) Render(cfg *model.Config) (Files, error) {
 		if _, ok := cfg.Interface(parent); ok || masters[parent] != "" || dialled[parent] != "" {
 			continue
 		}
-		files[n.networkFile(parent)] = renderTrunk(parent, vlans)
+		files[n.networkFile(parent)] = renderTrunk(parent, vlans, needMTU[parent])
 	}
 	// Same for a bridge or bond member that is not configured in its own
 	// right, which is the usual case: it is a port, not an interface.
@@ -199,7 +213,7 @@ func (n *Networkd) Render(cfg *model.Config) (Files, error) {
 		if _, ok := cfg.Interface(member); ok {
 			continue
 		}
-		files[n.networkFile(member)] = renderPort(member, "Port on "+master, enslavement(cfg, master), vlansByParent[member])
+		files[n.networkFile(member)] = renderPort(member, "Port on "+master, enslavement(cfg, master), vlansByParent[member], needMTU[member])
 	}
 	// The link under a dialled session needs a unit only so networkd
 	// brings it up; pppd does the rest over it.
@@ -207,13 +221,13 @@ func (n *Networkd) Render(cfg *model.Config) (Files, error) {
 		if _, ok := cfg.Interface(parent); ok {
 			continue
 		}
-		files[n.networkFile(parent)] = renderPort(parent, "Carries the PPPoE session "+session, "", vlansByParent[parent])
+		files[n.networkFile(parent)] = renderPort(parent, "Carries the PPPoE session "+session, "", vlansByParent[parent], needMTU[parent])
 	}
 	// A radio's own interface carries nothing. It stays up because a card
 	// that forgets its country when the firmware restarts only learns it
 	// again by scanning on a live interface (ADR-0015).
 	for _, r := range cfg.ActiveRadios() {
-		files[n.networkFile(r.Name)] = renderPort(r.Name, "Radio; its networks are interfaces of their own", "", nil)
+		files[n.networkFile(r.Name)] = renderPort(r.Name, "Radio; its networks are interfaces of their own", "", nil, 0)
 	}
 	files[n.catchAllFile()] = renderCatchAll()
 	return files, nil
@@ -289,16 +303,94 @@ func renderBondNetdev(in model.Interface) string {
 	return b.String()
 }
 
+// defaultMTU is the Ethernet MTU a physical link boots at. Only a virtual
+// link above it is capped by an unconfigured parent or port.
+const defaultMTU = 1500
+
+// lowerMTU computes the jumbo MTU (> 1500) needed by each unconfigured lower
+// link, configured port with MTU 0, or unaddressed supporting virtual link
+// with MTU 0 so VLANs, bridges and bonds above it are not capped at 1500.
+// Addressed parents and links with an explicit MTU are never overridden.
+func lowerMTU(cfg *model.Config, masters, dialled map[string]string) map[string]int {
+	byName := make(map[string]model.Interface, len(cfg.Interfaces))
+	for _, in := range cfg.Interfaces {
+		byName[in.Name] = in
+	}
+	inheritable := func(name string) bool {
+		in, ok := byName[name]
+		if !ok {
+			return true
+		}
+		if in.MTU != 0 {
+			return false
+		}
+		if masters[name] != "" || dialled[name] != "" {
+			return true
+		}
+		switch in.Kind() {
+		case model.KindPhysical, model.KindVLAN, model.KindBridge, model.KindBond:
+			return in.Zone == "" && in.IPv4.Mode == model.AddrNone && in.IPv6.Mode == model.AddrNone
+		}
+		return false
+	}
+
+	need := map[string]int{}
+	raise := func(name string, mtu int) bool {
+		if mtu > defaultMTU && mtu > need[name] {
+			need[name] = mtu
+			return true
+		}
+		return false
+	}
+	for range len(cfg.Interfaces) + 1 {
+		changed := false
+		for _, in := range cfg.Interfaces {
+			mtu := in.MTU
+			if mtu == 0 && inheritable(in.Name) {
+				mtu = need[in.Name]
+			}
+			if mtu <= defaultMTU {
+				continue
+			}
+			switch in.Kind() {
+			case model.KindVLAN:
+				if inheritable(in.VLAN.Parent) && raise(in.VLAN.Parent, mtu) {
+					changed = true
+				}
+			case model.KindBridge:
+				for _, m := range in.Bridge.Members {
+					if inheritable(m) && raise(m, mtu) {
+						changed = true
+					}
+				}
+			case model.KindBond:
+				for _, m := range in.Bond.Members {
+					if inheritable(m) && raise(m, mtu) {
+						changed = true
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return need
+}
+
 // renderPort is the unit for a link that carries someone else's traffic:
 // a bridge or bond port, or the Ethernet under a dialled session. It gets
 // no addressing of its own, only whatever attaches it to its owner and any
 // VLANs on it.
-func renderPort(name, description, attach string, vlans []string) string {
+func renderPort(name, description, attach string, vlans []string, mtu int) string {
 	var b strings.Builder
 	b.WriteString(fileHeader)
-	fmt.Fprintf(&b, "[Match]\nName=%s\n\n[Network]\nDescription=%s (managed by ostiole)\n",
-		name, sanitizeValue(description))
-	b.WriteString("LinkLocalAddressing=no\n")
+	fmt.Fprintf(&b, "[Match]\nName=%s\n", name)
+	if mtu > 0 {
+		fmt.Fprintf(&b, "\n[Link]\nMTUBytes=%d\n", mtu)
+	}
+	fmt.Fprintf(&b, "\n[Network]\nDescription=%s (managed by ostiole)\nLinkLocalAddressing=no\n",
+		sanitizeValue(description))
 	if attach != "" {
 		b.WriteString(attach + "\n")
 	}
@@ -378,10 +470,14 @@ func (n *Networkd) renderWireGuardNetdev(in model.Interface, files Files) string
 	return b.String()
 }
 
-func renderTrunk(name string, vlans []string) string {
+func renderTrunk(name string, vlans []string, mtu int) string {
 	var b strings.Builder
 	b.WriteString(fileHeader)
-	fmt.Fprintf(&b, "[Match]\nName=%s\n\n[Network]\nDescription=VLAN trunk (managed by ostiole)\nLinkLocalAddressing=no\n", name)
+	fmt.Fprintf(&b, "[Match]\nName=%s\n", name)
+	if mtu > 0 {
+		fmt.Fprintf(&b, "\n[Link]\nMTUBytes=%d\n", mtu)
+	}
+	b.WriteString("\n[Network]\nDescription=VLAN trunk (managed by ostiole)\nLinkLocalAddressing=no\n")
 	writeVLANs(&b, vlans)
 	return b.String()
 }
@@ -858,6 +954,12 @@ func (n *Networkd) Apply(ctx context.Context, files Files) error {
 	if !changed {
 		return nil
 	}
+	// Raise existing lower links' MTUs bottom-up before reloading networkd:
+	// networkctl reconfigure triggers asynchronous link reconfiguration, so a
+	// VLAN raised before its parent finishes hits ERANGE in the kernel.
+	if err := n.raiseLowerMTUs(files); err != nil {
+		return err
+	}
 	// A .network for a device that is not there yet is left to networkd,
 	// which configures a link the moment it appears: hostapd and pppd
 	// create theirs after this, and networkctl refuses to reconfigure a
@@ -1088,6 +1190,144 @@ func (n *Networkd) heldAddrs(name string) ([]netip.Prefix, error) {
 		out = append(out, netip.PrefixFrom(ip.Unmap(), bits))
 	}
 	return out, nil
+}
+
+type mtuRaise struct {
+	name string
+	mtu  int
+}
+
+func (n *Networkd) raiseLowerMTUs(files Files) error {
+	for _, r := range n.lowerMTURaises(files) {
+		if !n.linkExists(r.name) {
+			continue
+		}
+		if err := n.raiseMTU(r.name, r.mtu); err != nil {
+			return fmt.Errorf("raise MTU on %s to %d: %w", r.name, r.mtu, err)
+		}
+	}
+	return nil
+}
+
+// lowerMTURaises lists the links in files that carry a VLAN, bridge or bond
+// above them and ask for an explicit MTU, ordered bottom-up so each lower
+// link is raised before any upper link that depends on it.
+func (n *Networkd) lowerMTURaises(files Files) []mtuRaise {
+	mtuByLink := map[string]int{}
+	uppers := map[string][]string{}
+	for name, unit := range files {
+		if name == n.catchAllFile() || !strings.HasPrefix(name, n.prefix()) || !strings.HasSuffix(name, ".network") {
+			continue
+		}
+		link := strings.TrimSuffix(strings.TrimPrefix(name, n.prefix()), ".network")
+		section := ""
+		for line := range strings.Lines(unit) {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+				section = trimmed
+				continue
+			}
+			key, val, ok := strings.Cut(trimmed, "=")
+			if !ok {
+				continue
+			}
+			switch section {
+			case "[Link]":
+				if key == "MTUBytes" {
+					if v, err := strconv.Atoi(val); err == nil {
+						mtuByLink[link] = v
+					}
+				}
+			case "[Network]":
+				if (key == "VLAN" || key == "Bridge" || key == "Bond") && val != "" {
+					uppers[link] = append(uppers[link], val)
+				}
+			}
+		}
+	}
+	candidates := map[string]bool{}
+	for link, mtu := range mtuByLink {
+		if mtu > 0 && len(uppers[link]) > 0 {
+			candidates[link] = true
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	indeg := make(map[string]int, len(candidates))
+	adj := make(map[string][]string, len(candidates))
+	for lower := range candidates {
+		indeg[lower] = 0
+	}
+	for lower := range candidates {
+		seen := map[string]bool{}
+		for _, upper := range uppers[lower] {
+			if upper == lower || !candidates[upper] || seen[upper] {
+				continue
+			}
+			seen[upper] = true
+			adj[lower] = append(adj[lower], upper)
+			indeg[upper]++
+		}
+	}
+	var ready []string
+	for link, d := range indeg {
+		if d == 0 {
+			ready = append(ready, link)
+		}
+	}
+	slices.Sort(ready)
+	out := make([]mtuRaise, 0, len(candidates))
+	emitted := make(map[string]bool, len(candidates))
+	for len(ready) > 0 {
+		cur := ready[0]
+		ready = ready[1:]
+		emitted[cur] = true
+		out = append(out, mtuRaise{name: cur, mtu: mtuByLink[cur]})
+		for _, next := range adj[cur] {
+			indeg[next]--
+			if indeg[next] == 0 {
+				ready = append(ready, next)
+				slices.Sort(ready)
+			}
+		}
+	}
+	if len(out) < len(candidates) {
+		var rest []string
+		for link := range candidates {
+			if !emitted[link] {
+				rest = append(rest, link)
+			}
+		}
+		slices.Sort(rest)
+		for _, link := range rest {
+			out = append(out, mtuRaise{name: link, mtu: mtuByLink[link]})
+		}
+	}
+	return out
+}
+
+func (n *Networkd) raiseMTU(name string, mtu int) error {
+	if n.RaiseMTU != nil {
+		return n.RaiseMTU(name, mtu)
+	}
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		if errors.Is(err, netlink.ErrLinkNotFound) {
+			return nil
+		}
+		return err
+	}
+	if link.MTU >= mtu {
+		return nil
+	}
+	if err := netlink.SetLinkMTU(link.Index, mtu); err != nil && !errors.Is(err, unix.ENODEV) {
+		return err
+	}
+	return nil
 }
 
 func (n *Networkd) delAddr(name string, p netip.Prefix) error {

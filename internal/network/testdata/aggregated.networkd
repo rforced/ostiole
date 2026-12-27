@@ -116,6 +116,9 @@ VLAN=br0.30
 [Match]
 Name=eth0
 
+[Link]
+MTUBytes=9000
+
 [Network]
 Description=Port on bond0 (managed by ostiole)
 LinkLocalAddressing=no

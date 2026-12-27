@@ -811,3 +811,31 @@ func TestSeedLinkShapeIgnoresAddressesAndRoutes(t *testing.T) {
 		t.Errorf("unaddressed bond0.10: %+v %v, want it shaped with bond0 under it", res, err)
 	}
 }
+
+// A seeded jumbo VLAN, bridge or bond renders its MTU on its unconfigured
+// physical parent or ports too, so the links do not boot capped at 1500.
+func TestSeedRendersJumboMTUOnUnconfiguredParentsAndPorts(t *testing.T) {
+	t.Parallel()
+	links := []network.Link{
+		{Name: "eth0", Kind: "ethernet", MTU: 9000},
+		{Name: "eth0.10", Kind: "vlan", Parent: "eth0", VLANID: 10, MTU: 9000, Addresses: []string{"192.0.2.1/24"}},
+		{Name: "eth1", Kind: "ethernet", MTU: 9000, Master: "br0"},
+		{Name: "br0", Kind: "bridge", MTU: 9000, Addresses: []string{"198.51.100.1/24"}},
+		{Name: "eth2", Kind: "ethernet", MTU: 9000, Master: "bond0"},
+		{Name: "bond0", Kind: "bond", BondMode: "802.3ad", MTU: 9000, Addresses: []string{"203.0.113.1/24"}},
+	}
+	cfg, err := seedConfig(links, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := network.NewNetworkd().Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lower := range []string{"eth0", "eth1", "eth2"} {
+		unit := files["00-ostiole-"+lower+".network"]
+		if !strings.Contains(unit, "\n[Link]\nMTUBytes=9000\n") {
+			t.Errorf("00-ostiole-%s.network lost jumbo MTU:\n%s", lower, unit)
+		}
+	}
+}
