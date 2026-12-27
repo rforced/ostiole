@@ -417,7 +417,8 @@ func (p *Proxy) siteSubroute(cfg *model.Config, site model.ProxySite) jsonMap {
 	}
 	// A WebSocket opened over HTTP/2 or HTTP/3 is a request whose body never
 	// ends: the WAF would wait for that end, and Caddy cuts the body once the
-	// client has been quiet for a minute.
+	// client has been quiet for a minute. For HTTP/1.1 WebSockets the same
+	// handler bounds hijacked writes so a stalled client cannot block a reload.
 	checks := []jsonMap{{"handler": "ostiole_websocket"}}
 	if profile, ok := pr.Profile(site.WAF); ok {
 		checks = append(checks, jsonMap{
