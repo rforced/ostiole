@@ -1,7 +1,6 @@
 package install
 
 import (
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -89,7 +88,7 @@ func seedConfig(links []network.Link, v4gw, v6gw map[string]netip.Addr) (*model.
 		cfg.Gateways = append(cfg.Gateways, gws...)
 	}
 	if len(cfg.Interfaces) == 0 {
-		return nil, errors.New("no interface on this router carries a global address")
+		return nil, refused("no interface on this router carries a global address")
 	}
 	seeded := map[string]bool{}
 	for _, in := range cfg.Interfaces {
@@ -180,32 +179,32 @@ func seedShape(l network.Link, in *model.Interface, byName map[string]network.Li
 		parent, ok := byName[l.Parent]
 		switch {
 		case !ok:
-			return fmt.Errorf("%s is a VLAN on a link outside this network namespace", l.Name)
+			return refused("%s is a VLAN on a link outside this network namespace", l.Name)
 		case stackedOnItself(l, byName):
-			return fmt.Errorf("%s is a VLAN stacked on itself", l.Name)
+			return refused("%s is a VLAN stacked on itself", l.Name)
 		case seedSkip[parent.Kind]:
-			return fmt.Errorf("%s is a VLAN on %s, a %s link Ostiole does not manage", l.Name, l.Parent, parent.Kind)
+			return refused("%s is a VLAN on %s, a %s link Ostiole does not manage", l.Name, l.Parent, parent.Kind)
 		case parent.Wireless:
-			return fmt.Errorf("%s is a VLAN on %s, a radio, which Ostiole attaches through its wireless networks", l.Name, l.Parent)
+			return refused("%s is a VLAN on %s, a radio, which Ostiole attaches through its wireless networks", l.Name, l.Parent)
 		case !vlanParentKinds[parent.Kind]:
-			return fmt.Errorf("%s is a VLAN on %s, a %s link, which Ostiole cannot make again after a reboot", l.Name, l.Parent, parent.Kind)
+			return refused("%s is a VLAN on %s, a %s link, which Ostiole cannot make again after a reboot", l.Name, l.Parent, parent.Kind)
 		case parent.Kind == "bridge" && len(bridgeHostPorts(parent.Name, links)) == 0:
-			return fmt.Errorf("%s is a VLAN on %s, a bridge with no host ports", l.Name, l.Parent)
+			return refused("%s is a VLAN on %s, a bridge with no host ports", l.Name, l.Parent)
 		case l.VLANID < 1 || l.VLANID > 4094:
-			return fmt.Errorf("%s has VLAN id %d, outside 1 to 4094", l.Name, l.VLANID)
+			return refused("%s has VLAN id %d, outside 1 to 4094", l.Name, l.VLANID)
 		case l.VLANProtocol == "802.1ad":
-			return fmt.Errorf("%s is an 802.1ad VLAN, which Ostiole cannot seed: it makes 802.1Q VLANs only", l.Name)
+			return refused("%s is an 802.1ad VLAN, which Ostiole cannot seed: it makes 802.1Q VLANs only", l.Name)
 		case parent.Master != "":
-			return fmt.Errorf("%s is a VLAN on %s, a port of %s, which Ostiole does not take over", l.Name, l.Parent, parent.Master)
+			return refused("%s is a VLAN on %s, a port of %s, which Ostiole does not take over", l.Name, l.Parent, parent.Master)
 		}
 		in.VLAN = &model.VLAN{Parent: l.Parent, ID: uint16(l.VLANID)}
 	case "bridge":
 		if l.BridgeVLANFiltering {
-			return fmt.Errorf("%s has VLAN filtering on, which Ostiole cannot seed without the bridge's per-port VLANs", l.Name)
+			return refused("%s has VLAN filtering on, which Ostiole cannot seed without the bridge's per-port VLANs", l.Name)
 		}
 		ports := bridgeHostPorts(l.Name, links)
 		if len(ports) == 0 {
-			return fmt.Errorf("%s is a bridge with no host ports", l.Name)
+			return refused("%s is a bridge with no host ports", l.Name)
 		}
 		names, err := portNames(l.Name, ports, bridgePortKinds)
 		if err != nil {
@@ -220,12 +219,12 @@ func seedShape(l network.Link, in *model.Interface, byName map[string]network.Li
 				continue
 			}
 			if p.Wireless {
-				return fmt.Errorf("%s is a port of %s, and a wireless link cannot be one", p.Name, l.Name)
+				return refused("%s is a port of %s, and a wireless link cannot be one", p.Name, l.Name)
 			}
 			ports = append(ports, p)
 		}
 		if len(ports) == 0 {
-			return fmt.Errorf("%s is a bond with no ports", l.Name)
+			return refused("%s is a bond with no ports", l.Name)
 		}
 		names, err := portNames(l.Name, ports, bondPortKinds)
 		if err != nil {
@@ -233,17 +232,17 @@ func seedShape(l network.Link, in *model.Interface, byName map[string]network.Li
 		}
 		switch {
 		case l.BondMode == "":
-			return fmt.Errorf("%s: its bond mode could not be read from the kernel", l.Name)
+			return refused("%s: its bond mode could not be read from the kernel", l.Name)
 		case !slices.Contains(model.BondModes, model.BondMode(l.BondMode)):
-			return fmt.Errorf("%s has bond mode %s, which Ostiole does not offer", l.Name, l.BondMode)
+			return refused("%s has bond mode %s, which Ostiole does not offer", l.Name, l.BondMode)
 		case l.BondMIIMonitorMS < 0 || l.BondMIIMonitorMS > 10000:
-			return fmt.Errorf("%s checks its ports every %d ms, outside 0 to 10000", l.Name, l.BondMIIMonitorMS)
+			return refused("%s checks its ports every %d ms, outside 0 to 10000", l.Name, l.BondMIIMonitorMS)
 		}
 		in.Bond = &model.Bond{Members: names, Mode: model.BondMode(l.BondMode), MIIMonitorMS: l.BondMIIMonitorMS}
 		in.MACAddress = pinnedMAC(l.MAC)
 	default:
 		if !plainKinds[l.Kind] {
-			return fmt.Errorf("%s is a %s link, which Ostiole cannot make again after a reboot", l.Name, l.Kind)
+			return refused("%s is a %s link, which Ostiole cannot make again after a reboot", l.Name, l.Kind)
 		}
 	}
 	return nil
@@ -255,7 +254,7 @@ func portNames(master string, ports []network.Link, kinds map[string]bool) ([]st
 	names := make([]string, 0, len(ports))
 	for _, p := range ports {
 		if !kinds[p.Kind] {
-			return nil, fmt.Errorf("%s, a port of %s, is a link of kind %s, which Ostiole cannot keep there", p.Name, master, p.Kind)
+			return nil, refused("%s, a port of %s, is a link of kind %s, which Ostiole cannot keep there", p.Name, master, p.Kind)
 		}
 		names = append(names, p.Name)
 	}
@@ -319,7 +318,7 @@ func collectSupporting(root network.Link, byName map[string]network.Link, links 
 			continue
 		}
 		if path[name] {
-			return nil, fmt.Errorf("%s is stacked on itself", name)
+			return nil, refused("%s is stacked on itself", name)
 		}
 		if done[name] {
 			continue
@@ -356,6 +355,17 @@ type UnseededError struct{ Reason string }
 
 // Error names the link and why it was not seeded.
 func (e *UnseededError) Error() string { return e.Reason }
+
+// RefusedError is a seed's refusal of a link whose shape or addressing
+// cannot be kept in a configuration.
+type RefusedError struct{ Reason string }
+
+// Error names the link and why it was refused.
+func (e *RefusedError) Error() string { return e.Reason }
+
+func refused(format string, args ...any) error {
+	return &RefusedError{Reason: fmt.Sprintf(format, args...)}
+}
 
 // SeededLink is one live link as a model.Interface, with the lower virtual
 // links networkd needs to make it, the gateways its default routes make, and
@@ -489,7 +499,7 @@ func seedRouted(l network.Link, v4gw, v6gw map[string]netip.Addr) (*model.Interf
 		{"IPv6", in.IPv6.Mode, v6gw},
 	} {
 		if gw, routed := f.routes[l.Name]; routed && !gw.IsValid() && f.mode == model.AddrStatic {
-			return nil, nil, fmt.Errorf("%s has a static %s address and a default route with no gateway, which a seeded configuration cannot keep", l.Name, f.family)
+			return nil, nil, refused("%s has a static %s address and a default route with no gateway, which a seeded configuration cannot keep", l.Name, f.family)
 		}
 	}
 	return in, gws, nil

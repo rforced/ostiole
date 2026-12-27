@@ -82,8 +82,9 @@ func TestSeedReadsVirtualLinksFromTheKernel(t *testing.T) {
 	}
 	for name, want := range map[string]string{"k4.30": "802.1ad", "kbr1": "VLAN filtering"} {
 		var unseeded *UnseededError
-		if _, _, err := seedLinkShape(links, name); err == nil || !strings.Contains(err.Error(), want) || errors.As(err, &unseeded) {
-			t.Errorf("%s: %v, want a refusal with %q", name, err, want)
+		var refusedErr *RefusedError
+		if _, _, err := seedLinkShape(links, name); err == nil || !strings.Contains(err.Error(), want) || errors.As(err, &unseeded) || !errors.As(err, &refusedErr) {
+			t.Errorf("%s: %v, want *RefusedError with %q", name, err, want)
 		}
 	}
 }

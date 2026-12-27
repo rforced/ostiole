@@ -237,9 +237,10 @@ func TestStarterSingleRefusals(t *testing.T) {
 		{"no wan", starterRequest{ManagementFromWAN: true}, nil, http.StatusBadRequest, "wan is required"},
 		{"management from the wan off", starterRequest{WAN: "eth0"}, nil, http.StatusBadRequest, "managementFromWan"},
 		{"a lan address without a lan", starterRequest{WAN: "eth0", ManagementFromWAN: true, LANAddress: "192.0.2.1/24"}, nil, http.StatusBadRequest, "lanAddress"},
-		{"a link with no global address", starterRequest{WAN: "eth0", ManagementFromWAN: true}, errors.New("eth0 carries no global address"), http.StatusBadRequest, "eth0 carries no global address"},
-		{"a link with no default route", starterRequest{WAN: "eth0", ManagementFromWAN: true}, errors.New("eth0 has no default route"), http.StatusBadRequest, "eth0 has no default route"},
-		{"a link that is not there", starterRequest{WAN: "eth9", ManagementFromWAN: true}, errors.New("no interface named eth9"), http.StatusBadRequest, "eth9"},
+		{"a link with no global address", starterRequest{WAN: "eth0", ManagementFromWAN: true}, &install.UnseededError{Reason: "eth0 carries no global address"}, http.StatusBadRequest, "eth0 carries no global address"},
+		{"a link with no default route", starterRequest{WAN: "eth0", ManagementFromWAN: true}, &install.RefusedError{Reason: "eth0 has no default route"}, http.StatusBadRequest, "eth0 has no default route"},
+		{"a link that is not there", starterRequest{WAN: "eth9", ManagementFromWAN: true}, &install.UnseededError{Reason: "no interface named eth9"}, http.StatusBadRequest, "eth9"},
+		{"a kernel read failure", starterRequest{WAN: "eth0", ManagementFromWAN: true}, errors.New("list links: permission denied"), http.StatusInternalServerError, "list links"},
 		{"an everywhere source", starterRequest{WAN: "eth0", ManagementFromWAN: true, ManagementSources: []string{"0.0.0.0/0"}}, nil, http.StatusUnprocessableEntity, "antiLockout"},
 		{"a mapped source", starterRequest{WAN: "eth0", ManagementFromWAN: true, ManagementSources: []string{"::ffff:198.51.100.7"}}, nil, http.StatusUnprocessableEntity, "antiLockout"},
 		{"a resolver that is no address", starterRequest{WAN: "eth0", ManagementFromWAN: true, DNSServers: []string{"resolver.example.com"}}, nil, http.StatusUnprocessableEntity, "dnsServers"},
@@ -320,6 +321,12 @@ func TestSeedSingleNeedsADefaultRoute(t *testing.T) {
 		if tc.ok != (err == nil) || (err != nil && (!strings.Contains(err.Error(), "eth0") || !strings.Contains(err.Error(), tc.text))) || (err == nil && got.Interface != tc.in) {
 			t.Errorf("%s: %v, want ok=%v and an error that names the link and says %q", tc.name, err, tc.ok, tc.text)
 		}
+		if err != nil {
+			var refused *install.RefusedError
+			if !errors.As(err, &refused) {
+				t.Errorf("%s: error %T, want *install.RefusedError", tc.name, err)
+			}
+		}
 		if got.Routed != tc.routed {
 			t.Errorf("%s: routed %+v, want %+v", tc.name, got.Routed, tc.routed)
 		}
@@ -349,10 +356,16 @@ func TestStarterWithALanKeepsAStaticWAN(t *testing.T) {
 		t.Errorf("gateways = %+v", cfg.Gateways)
 	}
 
-	refused := &seedStub{wanErr: errors.New("eth0 has a static IPv4 address and a default route with no gateway")}
+	refused := &seedStub{wanErr: &install.RefusedError{Reason: "eth0 has a static IPv4 address and a default route with no gateway"}}
 	resp, raw := do(t, starterServer(t, refused), http.MethodPost, "/api/v1/config/starter", starterRequest{LAN: "eth1", LANAddress: "192.168.1.1/24", WAN: "eth0"})
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "no gateway") {
 		t.Errorf("a WAN the seed cannot keep: %d %s, want 400 naming it", resp.StatusCode, raw)
+	}
+
+	readErr := &seedStub{wanErr: errors.New("list links: netlink failed")}
+	resp, raw = do(t, starterServer(t, readErr), http.MethodPost, "/api/v1/config/starter", starterRequest{LAN: "eth1", LANAddress: "192.168.1.1/24", WAN: "eth0"})
+	if resp.StatusCode != http.StatusInternalServerError || !strings.Contains(string(raw), "list links") {
+		t.Errorf("a WAN netlink read failure: %d %s, want 500", resp.StatusCode, raw)
 	}
 
 	none := &seedStub{}
@@ -387,9 +400,17 @@ func TestSeedWAN(t *testing.T) {
 	if got, err := seedWAN("bond0.10", shaped); err != nil || got == nil || got.Interface.VLAN == nil || len(got.Supporting) != 1 {
 		t.Errorf("a VLAN with no address = %+v, %v; want it seeded with bond0 under it", got, err)
 	}
-	refused := func(string) (install.SeededLink, error) { return install.SeededLink{}, errors.New("no gateway") }
-	if _, err := seedWAN("eth0", refused); err == nil {
-		t.Error("a refusal was dropped")
+	refused := func(string) (install.SeededLink, error) {
+		return install.SeededLink{}, &install.RefusedError{Reason: "no gateway"}
+	}
+	var refusedErr *install.RefusedError
+	if _, err := seedWAN("eth0", refused); !errors.As(err, &refusedErr) {
+		t.Errorf("a refusal = %v, want *install.RefusedError", err)
+	}
+	readErr := errors.New("list links: netlink failed")
+	failing := func(string) (install.SeededLink, error) { return install.SeededLink{}, readErr }
+	if _, err := seedWAN("eth0", failing); !errors.Is(err, readErr) || errors.As(err, &refusedErr) {
+		t.Errorf("a read failure = %v, want it unwrapped", err)
 	}
 }
 
@@ -398,20 +419,24 @@ func TestSeedWAN(t *testing.T) {
 func TestSeedLAN(t *testing.T) {
 	t.Parallel()
 	br0 := &model.Interface{Name: "br0", Bridge: &model.Bridge{Members: []string{"eth1"}}}
+	readErr := errors.New("list links: netlink failed")
 	for _, c := range []struct {
-		name string
-		in   *model.Interface
-		err  error
-		want bool
-		bad  bool
+		name    string
+		in      *model.Interface
+		err     error
+		want    bool
+		refused bool
+		read    bool
 	}{
-		{"a bridge", br0, nil, true, false},
-		{"a plain link", &model.Interface{Name: "eth1", MTU: 9000}, nil, false, false},
-		{"a link the seed skips", nil, &install.UnseededError{Reason: "docker0 is a bridge with no host ports"}, false, false},
-		{"a shape it cannot say", nil, errors.New("br0 has VLAN filtering on"), false, true},
+		{"a bridge", br0, nil, true, false, false},
+		{"a plain link", &model.Interface{Name: "eth1", MTU: 9000}, nil, false, false, false},
+		{"a link the seed skips", nil, &install.UnseededError{Reason: "docker0 is a bridge with no host ports"}, false, false, false},
+		{"a shape it cannot say", nil, &install.RefusedError{Reason: "br0 has VLAN filtering on"}, false, true, false},
+		{"a kernel read failure", nil, readErr, false, false, true},
 	} {
 		got, err := seedLAN("x", func(string) (*model.Interface, []model.Interface, error) { return c.in, nil, c.err })
-		if (got != nil) != c.want || (err != nil) != c.bad {
+		var refusedErr *install.RefusedError
+		if (got != nil) != c.want || errors.As(err, &refusedErr) != c.refused || errors.Is(err, readErr) != c.read || (!c.refused && !c.read && err != nil) {
 			t.Errorf("%s: %+v, %v", c.name, got, err)
 		}
 	}
@@ -453,10 +478,16 @@ func TestStarterWithALanKeepsVirtualLinks(t *testing.T) {
 		t.Errorf("the ruleset of a starter with a link under its WAN: %v", err)
 	}
 
-	refused := &seedStub{lanErr: errors.New("br0 has VLAN filtering on")}
+	refused := &seedStub{lanErr: &install.RefusedError{Reason: "br0 has VLAN filtering on"}}
 	resp, raw := do(t, starterServer(t, refused), http.MethodPost, "/api/v1/config/starter", starterRequest{LAN: "br0", LANAddress: "192.168.1.1/24"})
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "VLAN filtering") {
 		t.Errorf("a LAN the seed cannot keep: %d %s, want 400 naming it", resp.StatusCode, raw)
+	}
+
+	readErr := &seedStub{lanErr: errors.New("list links: netlink failed")}
+	resp, raw = do(t, starterServer(t, readErr), http.MethodPost, "/api/v1/config/starter", starterRequest{LAN: "br0", LANAddress: "192.168.1.1/24"})
+	if resp.StatusCode != http.StatusInternalServerError || !strings.Contains(string(raw), "list links") {
+		t.Errorf("a LAN netlink read failure: %d %s, want 500", resp.StatusCode, raw)
 	}
 }
 

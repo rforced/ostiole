@@ -341,11 +341,12 @@ func TestSeedRefusesAStaticAddressWithADefaultRouteThatNamesNoGateway(t *testing
 				}
 				return
 			}
-			if errLink == nil || !strings.Contains(errLink.Error(), c.want) {
-				t.Errorf("seedLink: %v, want it to refuse with %q", errLink, c.want)
+			var refusedErr *RefusedError
+			if errLink == nil || !strings.Contains(errLink.Error(), c.want) || !errors.As(errLink, &refusedErr) {
+				t.Errorf("seedLink: %v, want *RefusedError with %q", errLink, c.want)
 			}
-			if errConfig == nil || !strings.Contains(errConfig.Error(), c.want) || cfg != nil {
-				t.Errorf("seedConfig: %+v, %v, want it to refuse with %q", cfg, errConfig, c.want)
+			if errConfig == nil || !strings.Contains(errConfig.Error(), c.want) || !errors.As(errConfig, &refusedErr) || cfg != nil {
+				t.Errorf("seedConfig: %+v, %v, want *RefusedError with %q", cfg, errConfig, c.want)
 			}
 		})
 	}
@@ -689,15 +690,16 @@ func TestSeedRefusesAShapeItCannotKeep(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			var unseeded *UnseededError
+			var refusedErr *RefusedError
 			_, err := seedLink(c.links, nil, nil, "bond0", true)
-			if err == nil || !strings.Contains(err.Error(), c.want) || errors.As(err, &unseeded) {
-				t.Errorf("seedLink: %v, want a refusal with %q", err, c.want)
+			if err == nil || !strings.Contains(err.Error(), c.want) || errors.As(err, &unseeded) || !errors.As(err, &refusedErr) {
+				t.Errorf("seedLink: %v, want *RefusedError with %q", err, c.want)
 			}
-			if _, _, err := seedLinkShape(c.links, "bond0"); err == nil || !strings.Contains(err.Error(), c.want) {
-				t.Errorf("seedLinkShape: %v, want %q", err, c.want)
+			if _, _, err := seedLinkShape(c.links, "bond0"); err == nil || !strings.Contains(err.Error(), c.want) || !errors.As(err, &refusedErr) {
+				t.Errorf("seedLinkShape: %v, want *RefusedError with %q", err, c.want)
 			}
-			if cfg, err := seedConfig(c.links, nil, nil); err == nil || !strings.Contains(err.Error(), c.want) {
-				t.Errorf("seedConfig: %+v %v, want %q", cfg, err, c.want)
+			if cfg, err := seedConfig(c.links, nil, nil); err == nil || !strings.Contains(err.Error(), c.want) || !errors.As(err, &refusedErr) {
+				t.Errorf("seedConfig: %+v %v, want *RefusedError with %q", cfg, err, c.want)
 			}
 		})
 	}

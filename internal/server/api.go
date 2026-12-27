@@ -844,6 +844,8 @@ func statusFor(err error) int {
 	var ve *model.ValidationError
 	var ne *nft.Error
 	var be *badRequest
+	var ue *install.UnseededError
+	var re *install.RefusedError
 	var ua *unavailable
 	var up *upstream
 	var nf *notFound
@@ -853,7 +855,7 @@ func statusFor(err error) int {
 	switch {
 	case errors.Is(err, auth.ErrStoreUnsaved):
 		return http.StatusInternalServerError
-	case errors.As(err, &be):
+	case errors.As(err, &be), errors.As(err, &ue), errors.As(err, &re):
 		return http.StatusBadRequest
 	case errors.As(err, &nf):
 		return http.StatusNotFound
@@ -1216,7 +1218,7 @@ func (a *api) starter(w http.ResponseWriter, r *http.Request) error {
 	}
 	lan, err := seedLAN(req.LAN)
 	if err != nil {
-		return &badRequest{err}
+		return err
 	}
 	var wan *model.WANSeed
 	if req.WAN != "" {
@@ -1225,7 +1227,7 @@ func (a *api) starter(w http.ResponseWriter, r *http.Request) error {
 			seed = SeedWANLink
 		}
 		if wan, err = seed(req.WAN); err != nil {
-			return &badRequest{err}
+			return err
 		}
 	}
 	ssh := sshd.System{}.Read(r.Context())
@@ -1267,7 +1269,7 @@ func (a *api) starterSingle(w http.ResponseWriter, r *http.Request, req starterR
 	}
 	link, err := seed(req.WAN)
 	if err != nil {
-		return &badRequest{err}
+		return err
 	}
 	ssh := sshd.System{}.Read(r.Context())
 	cfg, err := model.StarterSingle(model.SingleOptions{
@@ -1332,9 +1334,9 @@ func seedSingle(name string, seed func(string) (install.SeededLink, error)) (Sin
 	case routes.IPv4 || routes.IPv6:
 		// The first configuration gives the link the addresses it has, so a
 		// route in the other family is one nothing sends traffic to.
-		return SingleSeed{}, fmt.Errorf("%s has a default route only in an address family it has no address in", name)
+		return SingleSeed{}, &install.RefusedError{Reason: fmt.Sprintf("%s has a default route only in an address family it has no address in", name)}
 	}
-	return SingleSeed{}, fmt.Errorf("%s has no default route", name)
+	return SingleSeed{}, &install.RefusedError{Reason: fmt.Sprintf("%s has no default route", name)}
 }
 
 // SeedWANLink describes a router's WAN as it is addressed and made now, so
