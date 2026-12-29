@@ -147,11 +147,7 @@ function edit(r: DDNSRecord) {
         provider only when an address changes.
       </template>
       <template #actions>
-        <RefreshButton
-          :busy="load.busy.value"
-          :updated-at="load.updatedAt.value"
-          @click="load.run"
-        />
+        <RefreshButton :busy="load.busy.value" @click="load.run" />
         <button v-if="!auth.readOnly" type="button" class="btn-secondary" @click="add">
           <Plus class="size-4" aria-hidden="true" /> Add record
         </button>

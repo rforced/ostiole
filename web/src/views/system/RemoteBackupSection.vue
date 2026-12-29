@@ -358,11 +358,7 @@ async function loadIntoDraft() {
       flush
     >
       <template v-if="!auth.readOnly" #actions>
-        <RefreshButton
-          :busy="loadCopies.busy.value"
-          :updated-at="loadCopies.updatedAt.value"
-          @click="loadCopies.run"
-        />
+        <RefreshButton :busy="loadCopies.busy.value" @click="loadCopies.run" />
         <ActionButton
           label="Back up now"
           busy-label="Uploading…"

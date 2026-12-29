@@ -256,7 +256,7 @@ onMounted(async () => {
         <LayoutGrid class="size-4" aria-hidden="true" />
         Layout
       </button>
-      <RefreshButton :busy="load.busy.value" :updated-at="load.updatedAt.value" @click="load.run" />
+      <RefreshButton :busy="load.busy.value" @click="load.run" />
     </PageHeader>
     <ErrorLine v-if="error" class="text-sm">
       {{ error }}

@@ -54,7 +54,7 @@ async function endOthers() {
   <SectionCard title="Sessions" :count="sessions.length" flush>
     <template #intro>Browsers signed in as you.</template>
     <template #actions>
-      <RefreshButton :busy="load.busy.value" :updated-at="load.updatedAt.value" @click="load.run" />
+      <RefreshButton :busy="load.busy.value" @click="load.run" />
       <ActionButton
         label="Sign out the others"
         busy-label="Signing out…"

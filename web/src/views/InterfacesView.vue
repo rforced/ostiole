@@ -236,12 +236,7 @@ function editZone(z: Zone | null) {
 <template>
   <div class="space-y-5">
     <PageHeader title="Interfaces">
-      <RefreshButton
-        v-if="config.draft"
-        :busy="live.busy.value"
-        :updated-at="live.updatedAt.value"
-        @click="refreshLive"
-      />
+      <RefreshButton v-if="config.draft" :busy="live.busy.value" @click="refreshLive" />
     </PageHeader>
     <ErrorLine v-if="config.error || live.error.value || renewError" class="text-sm">
       {{ config.error || live.error.value || renewError }}

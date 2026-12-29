@@ -47,11 +47,7 @@ onMounted(load.run)
   <div class="space-y-5">
     <SectionCard title="Logs" intro="What the router's units wrote to the journal.">
       <template #actions>
-        <RefreshButton
-          :busy="load.busy.value"
-          :updated-at="load.updatedAt.value"
-          @click="load.run()"
-        />
+        <RefreshButton :busy="load.busy.value" @click="load.run()" />
       </template>
       <div class="space-y-4">
         <!-- No submit button, so Enter in a field is wired by hand. -->

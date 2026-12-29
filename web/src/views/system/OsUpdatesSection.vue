@@ -146,7 +146,6 @@ async function reboot() {
       <template v-if="!auth.readOnly && !disabled" #actions>
         <RefreshButton
           :busy="check.busy.value"
-          :updated-at="check.updatedAt.value"
           :disabled="running || !status?.available"
           label="Check now"
           busy-label="Checking…"

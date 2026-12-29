@@ -88,7 +88,7 @@ async function deleteToken(id: string) {
       Sent as <span class="font-mono">Authorization: Bearer ost_…</span>.
     </template>
     <template #actions>
-      <RefreshButton :busy="load.busy.value" :updated-at="load.updatedAt.value" @click="load.run" />
+      <RefreshButton :busy="load.busy.value" @click="load.run" />
       <button type="button" class="btn-secondary" @click="adding = true">
         <Plus class="size-4" aria-hidden="true" /> Add token
       </button>

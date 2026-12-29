@@ -34,7 +34,7 @@ async function deleteToken(id: string) {
   <SectionCard title="API Tokens" :count="tokens.length" flush>
     <template #intro>Every account's tokens. New ones are made on the Account page.</template>
     <template #actions>
-      <RefreshButton :busy="load.busy.value" :updated-at="load.updatedAt.value" @click="load.run" />
+      <RefreshButton :busy="load.busy.value" @click="load.run" />
     </template>
 
     <div v-if="error" class="card-strip">

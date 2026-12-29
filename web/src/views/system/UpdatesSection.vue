@@ -160,7 +160,6 @@ onMounted(async () => {
     <template v-if="!auth.readOnly" #actions>
       <RefreshButton
         :busy="checking.busy.value"
-        :updated-at="checking.updatedAt.value"
         :disabled="running || !auth.isAdmin"
         label="Check now"
         busy-label="Checking…"

@@ -102,7 +102,7 @@ async function remove(p: Passkey) {
     <template v-if="intro" #intro>{{ intro }}</template>
     <template #actions>
       <StatusBadge v-if="state" :state="totp ? 'on' : 'off'" />
-      <RefreshButton :busy="load.busy.value" :updated-at="load.updatedAt.value" @click="load.run" />
+      <RefreshButton :busy="load.busy.value" @click="load.run" />
     </template>
 
     <div v-if="error || !state" class="card-strip">

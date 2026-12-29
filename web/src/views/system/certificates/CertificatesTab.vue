@@ -166,11 +166,7 @@ function remove(cert: Certificate) {
   <div class="space-y-5">
     <SectionCard title="Web UI">
       <template #actions>
-        <RefreshButton
-          :busy="load.busy.value"
-          :updated-at="load.updatedAt.value"
-          @click="load.run"
-        />
+        <RefreshButton :busy="load.busy.value" @click="load.run" />
         <ActionButton
           v-if="page.builtIn && !auth.readOnly"
           label="Regenerate self-signed"

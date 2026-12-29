@@ -182,11 +182,7 @@ const hasLBA = (drive: Drive) =>
 <template>
   <div class="space-y-5">
     <PageHeader>
-      <RefreshButton
-        :busy="load.busy.value"
-        :updated-at="load.updatedAt.value"
-        @click="load.run()"
-      />
+      <RefreshButton :busy="load.busy.value" @click="load.run()" />
     </PageHeader>
 
     <ErrorLine v-if="load.error.value || action.error.value" class="text-sm">

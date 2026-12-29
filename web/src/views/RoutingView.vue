@@ -60,11 +60,7 @@ onMounted(async () => {
 <template>
   <div class="space-y-5">
     <PageHeader title="Routing">
-      <RefreshButton
-        :busy="refresh.busy.value"
-        :updated-at="refresh.updatedAt.value"
-        @click="refresh.run"
-      />
+      <RefreshButton :busy="refresh.busy.value" @click="refresh.run" />
     </PageHeader>
     <ErrorLine v-if="config.error" class="text-sm">
       {{ config.error }}

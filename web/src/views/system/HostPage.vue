@@ -138,11 +138,7 @@ async function removeUnit(name: string) {
       <code class="font-mono text-code">ostiole repair</code> on the console.
     </template>
     <template #actions>
-      <RefreshButton
-        :busy="refresh.busy.value"
-        :updated-at="refresh.updatedAt.value"
-        @click="reload"
-      />
+      <RefreshButton :busy="refresh.busy.value" @click="reload" />
     </template>
     <div class="space-y-4">
       <p v-if="!report" class="text-ink-muted">Reading…</p>

@@ -54,11 +54,7 @@ async function flush(tables: string[]) {
     flush
   >
     <template #actions>
-      <RefreshButton
-        :busy="refresh.busy.value"
-        :updated-at="refresh.updatedAt.value"
-        @click="refresh.run"
-      />
+      <RefreshButton :busy="refresh.busy.value" @click="refresh.run" />
       <ConfirmButton
         v-if="root && sweepable.length"
         label="Clear leftovers"

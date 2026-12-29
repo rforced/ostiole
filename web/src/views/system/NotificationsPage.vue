@@ -427,11 +427,7 @@ const targetStates = computed(() =>
 
     <SectionCard title="Sent" :count="recent.length" flush>
       <template #actions>
-        <RefreshButton
-          :busy="load.busy.value"
-          :updated-at="load.updatedAt.value"
-          @click="load.run"
-        />
+        <RefreshButton :busy="load.busy.value" @click="load.run" />
         <ActionButton
           v-if="!auth.readOnly"
           label="Send a test"

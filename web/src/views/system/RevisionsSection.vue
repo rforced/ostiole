@@ -142,7 +142,7 @@ defineExpose({ refresh: load.run })
     flush
   >
     <template #actions>
-      <RefreshButton :busy="load.busy.value" :updated-at="load.updatedAt.value" @click="load.run" />
+      <RefreshButton :busy="load.busy.value" @click="load.run" />
     </template>
     <div class="card-strip space-y-3">
       <FormField

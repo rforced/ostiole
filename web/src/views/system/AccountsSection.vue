@@ -141,7 +141,7 @@ async function clearMFA(username: string) {
   <SectionCard v-if="available" title="Accounts" :count="users.length" flush>
     <template #intro>Roles decide what an account may do.</template>
     <template #actions>
-      <RefreshButton :busy="load.busy.value" :updated-at="load.updatedAt.value" @click="load.run" />
+      <RefreshButton :busy="load.busy.value" @click="load.run" />
       <button type="button" class="btn-secondary" @click="adding = true">
         <Plus class="size-4" aria-hidden="true" /> Add account
       </button>

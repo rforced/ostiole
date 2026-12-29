@@ -174,7 +174,6 @@ async function readEntries(q: string, offset: number, limit: number) {
           <RefreshButton
             v-if="anyFetched"
             :busy="refresh.busy.value"
-            :updated-at="refresh.updatedAt.value"
             label="Refresh lists"
             @click="refresh.run('')"
           />

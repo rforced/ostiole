@@ -268,7 +268,6 @@ const lists = sort.sorted
           <RefreshButton
             v-if="config.blockLists.some((l) => l.url)"
             :busy="refresh.busy.value"
-            :updated-at="refresh.updatedAt.value"
             label="Refresh lists"
             @click="refresh.run('')"
           />

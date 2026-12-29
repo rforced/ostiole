@@ -73,11 +73,7 @@ function edit(row: Row) {
   <div class="space-y-5">
     <SectionCard title="Radios" :count="rows.length" flush>
       <template #actions>
-        <RefreshButton
-          :busy="load.busy.value"
-          :updated-at="load.updatedAt.value"
-          @click="load.run()"
-        />
+        <RefreshButton :busy="load.busy.value" @click="load.run()" />
       </template>
       <div class="card-strip space-y-2">
         <FormField id="wifi-country" label="Country" hint="Every radio follows it.">

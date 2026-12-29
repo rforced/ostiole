@@ -99,7 +99,7 @@ const known = (u: ServiceUnit) => u.state === 'active' || u.state === 'inactive'
     flush
   >
     <template #actions>
-      <RefreshButton :busy="load.busy.value" :updated-at="load.updatedAt.value" @click="load.run" />
+      <RefreshButton :busy="load.busy.value" @click="load.run" />
     </template>
     <div v-if="error" class="card-strip">
       <ErrorLine>{{ error }}</ErrorLine>
