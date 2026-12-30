@@ -45,6 +45,7 @@ func pebbleClient(t *testing.T) (*Client, model.ACMEAccount) {
 	cfg := &model.Config{System: model.System{DNSServers: []string{"127.0.0.1:8053"}}}
 	c := NewClient(func() *model.Config { return cfg }, t.TempDir())
 	c.relaxPropagation = true
+	c.maxRetryWait = 25 * time.Millisecond
 	return c, account
 }
 
@@ -79,6 +80,7 @@ exec curl -sf -X POST -d "{\"host\":\"$2\",\"value\":\"$3\"}" %s$path
 }
 
 func TestPebbleIssuesOverDNS01(t *testing.T) {
+	t.Parallel()
 	c, account := pebbleClient(t)
 	provider := execProvider(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -170,6 +172,7 @@ func TestPebbleIssuesAnAddress(t *testing.T) {
 // together, so the challenge server has to keep both, and both are
 // checked before either comes down.
 func TestPebbleIssuesAWildcardWithItsApex(t *testing.T) {
+	t.Parallel()
 	c, account := pebbleClient(t)
 	provider := execProvider(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -237,6 +240,7 @@ func TestPebbleFindsTheAccountAgain(t *testing.T) {
 	}
 	fresh := NewClient(c.Config, t.TempDir())
 	fresh.Addr = c.Addr
+	fresh.maxRetryWait = c.maxRetryWait
 	if _, err := fresh.Issue(ctx, Request{Account: account, Names: []string{"cache3.example.test"}, Challenge: model.ChallengeHTTP}); err != nil {
 		t.Fatal(err)
 	}

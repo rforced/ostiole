@@ -36,10 +36,11 @@ type directory struct {
 // conn is one conversation with a CA: its directory, the nonces it has
 // handed out, and the account that signs.
 type conn struct {
-	http      *http.Client
-	userAgent string
-	dir       directory
-	signer    *signer
+	http         *http.Client
+	userAgent    string
+	dir          directory
+	signer       *signer
+	maxRetryWait time.Duration
 	// kid is the account's URL once it is known.
 	kid string
 
@@ -115,7 +116,7 @@ func (c *Client) dial(ctx context.Context, directoryURL, caCert string, s *signe
 	if err != nil {
 		return nil, err
 	}
-	cn := &conn{http: client, userAgent: c.UserAgent, signer: s}
+	cn := &conn{http: client, userAgent: c.UserAgent, signer: s, maxRetryWait: c.maxRetryWait}
 	a, err := cn.send(ctx, http.MethodGet, directoryURL, nil)
 	if err == nil && a.status != http.StatusOK {
 		err = problemIn(a)
@@ -156,13 +157,17 @@ func (cn *conn) post(ctx context.Context, url string, payload []byte) (*answer, 
 			return a, nil
 		}
 		err = problemIn(a)
-		if !is(err, "badNonce") || time.Now().Add(wait).After(give) {
+		sleepFor := wait
+		if cn.maxRetryWait > 0 {
+			sleepFor = min(sleepFor, cn.maxRetryWait)
+		}
+		if !is(err, "badNonce") || time.Now().Add(sleepFor).After(give) {
 			return a, err
 		}
 		select {
 		case <-ctx.Done():
 			return a, err
-		case <-time.After(wait):
+		case <-time.After(sleepFor):
 		}
 		wait = min(2*wait, 5*time.Second)
 	}

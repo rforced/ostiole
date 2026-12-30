@@ -96,6 +96,10 @@ type Client struct {
 	// zone's own nameservers. Only the test against pebble sets it: the
 	// challenge server it writes to is not a zone and answers no SOA.
 	relaxPropagation bool
+
+	// maxRetryWait caps poll and badNonce retry waits in tests. Zero keeps
+	// the production intervals unchanged.
+	maxRetryWait time.Duration
 }
 
 // NewClient returns a client that names itself Ostiole. RFC 8555 asks

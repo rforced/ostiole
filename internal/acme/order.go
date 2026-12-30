@@ -297,6 +297,9 @@ func (c *Client) check(ctx context.Context, cn *conn, ch challenger, p *pending)
 		if ra := a.retryAfter(); ra > 0 {
 			wait = min(ra, time.Minute)
 		}
+		if c.maxRetryWait > 0 {
+			wait = min(wait, c.maxRetryWait)
+		}
 		if time.Now().Add(wait).After(give) {
 			return fmt.Errorf("the CA had not checked %s after %s", name, validateTimeout)
 		}
@@ -378,6 +381,9 @@ func (c *Client) finalize(ctx context.Context, cn *conn, req Request, o *order, 
 		}
 		if ra := a.retryAfter(); ra > 0 {
 			wait = min(ra, 10*time.Second)
+		}
+		if c.maxRetryWait > 0 {
+			wait = min(wait, c.maxRetryWait)
 		}
 		if time.Now().Add(wait).After(give) {
 			return nil, fmt.Errorf("the CA had not issued the certificate after %s", finalizeTimeout)

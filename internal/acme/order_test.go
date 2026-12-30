@@ -33,6 +33,7 @@ func fakeClient(t *testing.T) *Client {
 	// The fake does not fetch the answer; the solver just needs a port.
 	c.Addr = func() string { return "127.0.0.1:0" }
 	c.Log = slog.New(slog.DiscardHandler)
+	c.maxRetryWait = 10 * time.Millisecond
 	return c
 }
 
