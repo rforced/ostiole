@@ -48,6 +48,8 @@ const showChanges = ref(false)
  * page. Kept a moment after it settles so the outcome can be read.
  */
 const pending = ref<{ deadline: string; noFirewallRollback?: boolean } | null>(null)
+/** Whether pending is only lingering to show an outcome after settling. */
+const lingering = ref(false)
 /** The draft as this tab applied it, until that apply settles. */
 let applied: Config | null = null
 /** Whether that apply was of the saved configuration, to bring in a drift. */
@@ -122,6 +124,7 @@ watch(
   ([deadline, noFirewallRollback, wizard]) => {
     if (deadline && !wizard) {
       if (pending.value?.deadline !== deadline) {
+        lingering.value = false
         pending.value = { deadline, noFirewallRollback }
       } else if (noFirewallRollback && !pending.value.noFirewallRollback) {
         pending.value = { deadline, noFirewallRollback }
@@ -180,6 +183,10 @@ watch(
     issues.value = []
     refused.value = false
     if (!dirty) showChanges.value = false
+    if (dirty && lingering.value) {
+      lingering.value = false
+      pending.value = null
+    }
   },
 )
 
@@ -221,6 +228,7 @@ async function apply() {
     const res = await applyWithConfirm(draft, config.base, CONFIRM_SECONDS)
     applied = draft
     driftApplied = ofDrift
+    lingering.value = false
     pending.value = {
       deadline: res.deadline ?? '',
       noFirewallRollback: Boolean(res.noFirewallRollback),
@@ -262,8 +270,12 @@ async function reload() {
 
 function linger() {
   const shown = pending.value
+  lingering.value = true
   window.setTimeout(() => {
-    if (pending.value === shown) pending.value = null
+    if (pending.value === shown) {
+      lingering.value = false
+      pending.value = null
+    }
   }, LINGER_MS)
 }
 
@@ -315,6 +327,7 @@ async function settle() {
             :deadline="pending.deadline"
             :no-firewall-rollback="pending.noFirewallRollback"
             :settle="settle"
+            :data-settled="lingering ? 'true' : undefined"
             @confirmed="confirmed"
             @reverted="reverted"
           />

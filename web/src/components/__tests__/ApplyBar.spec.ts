@@ -111,9 +111,16 @@ describe('ApplyBar', () => {
     await flushPromises()
 
     expect(w.text()).toContain('Confirmed and saved.')
+    expect(w.find('[role="status"]').attributes('data-settled')).toBe('true')
     const config = useConfigStore()
     expect(draft().system.hostname).toBe('new')
     expect(config.dirty).toBe(false)
+
+    // Starting a new edit replaces the lingering confirmation right away.
+    draft().system.hostname = 'newer'
+    await flushPromises()
+    expect(w.text()).toContain('Unapplied changes.')
+    expect(w.text()).not.toContain('Confirmed and saved.')
   })
 
   // Another tab confirmed it. The saved configuration changed, which only
