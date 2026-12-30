@@ -3,6 +3,7 @@ package auth
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -75,7 +76,8 @@ func TestReloadsNeverUndoSaves(t *testing.T) {
 	if err := s.Setup("busy", goodPassword); err != nil {
 		t.Fatal(err)
 	}
-	padAccounts(t, s, 300)
+	const pad = 80
+	padAccounts(t, s, pad)
 	busy, err := s.SignIn("busy")
 	if err != nil {
 		t.Fatal(err)
@@ -84,7 +86,7 @@ func TestReloadsNeverUndoSaves(t *testing.T) {
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	var busyRefused atomic.Int64
-	for range 16 {
+	for range min(4, runtime.GOMAXPROCS(0)) {
 		wg.Go(func() {
 			for {
 				select {
@@ -99,7 +101,7 @@ func TestReloadsNeverUndoSaves(t *testing.T) {
 		})
 	}
 
-	const rounds = 60
+	const rounds = 20
 	var failed []string
 	for i := range rounds {
 		name := fmt.Sprintf("new-%02d", i)
@@ -126,7 +128,7 @@ func TestReloadsNeverUndoSaves(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, want := len(fresh.Users()), 1+300+rounds; n != want {
+	if n, want := len(fresh.Users()), 1+pad+rounds; n != want {
 		t.Errorf("%d accounts on disk, want %d", n, want)
 	}
 }

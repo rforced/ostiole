@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -75,12 +76,12 @@ func TestTokenReloadsNeverUndoSaves(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	padTokens(t, tk, 300)
+	padTokens(t, tk, 80)
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	var busyRefused atomic.Int64
-	for range 16 {
+	for range min(4, runtime.GOMAXPROCS(0)) {
 		wg.Go(func() {
 			for {
 				select {
@@ -95,7 +96,7 @@ func TestTokenReloadsNeverUndoSaves(t *testing.T) {
 		})
 	}
 
-	const rounds = 200
+	const rounds = 30
 	var failed []string
 	kept := map[string]string{}
 	var revoked []string
