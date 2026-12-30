@@ -31,7 +31,7 @@ jobs:
           bun-version: 1.5.0
       - run: bun install --frozen-lockfile
         working-directory: web
-      - run: bun run build
+      - run: bun run bundle
         working-directory: web
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -87,7 +87,7 @@ jobs:
         with:
           bun-version: 1.5.0
       - run: bun install --frozen-lockfile
-      - run: bun run lint
+      - run: bun run lint -- --concurrency 2
       - run: bun run format:check
       - run: bun run typecheck
       # The QR code test reads back what the encoder drew with zbarimg, a
@@ -126,17 +126,17 @@ jobs:
             ~/.cache/go-build
             ~/go/pkg/mod
           key: ci-go-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            ci-go-${{ runner.os }}-
       # Go deletes build cache entries it has not used for five days, and
       # a restored cache keeps the times it was saved with: without this,
       # the first build empties most of a cache saved more than five days
       # ago.
       - name: Mark the restored cache as used
-        if: steps.go-cache.outputs.cache-hit == 'true'
-        run: find ~/.cache/go-build -type f -exec touch {} +
+        run: '[ ! -d ~/.cache/go-build ] || find ~/.cache/go-build -type f -exec touch {} +'
       - uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           version: v2.16.0
-      - run: go vet ./...
       - run: scripts/ci/check-imports.sh
       # What the tests need from the runner. The kernel tests run in an
       # unprivileged user and network namespace, which Ubuntu's AppArmor
@@ -166,7 +166,7 @@ jobs:
           CGO_ENABLED=0 go build -trimpath -o bin/ostiole-proxy ./cmd/ostiole-proxy
       # -count=1 runs every test every time, rather than reporting a
       # stored result for a package that has not changed.
-      - run: go test -race -cover -count=1 -p 2 ./...
+      - run: go test -race -count=1 -p 2 ./...
         env:
           TESTENV_REQUIRE: '1'
       # Under -race the read-back memory test cuts its entries to a tenth and
@@ -199,7 +199,17 @@ jobs:
         with:
           bun-version: 1.5.0
       - run: bun install --frozen-lockfile
-      - run: bunx playwright install --with-deps chromium
+      - id: pw-version
+        run: echo "version=$(jq -r '.devDependencies["@playwright/test"]' package.json)" >> "$GITHUB_OUTPUT"
+      - id: pw-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw-version.outputs.version }}
+      - if: steps.pw-cache.outputs.cache-hit != 'true'
+        run: bunx playwright install --with-deps chromium
+      - if: steps.pw-cache.outputs.cache-hit == 'true'
+        run: bunx playwright install-deps chromium
       - name: Give the tests what they need
         run: |
           sudo ip link add spare0 type dummy
@@ -284,20 +294,28 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-          key: ci-dist-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
+          key: ci-dist-amd64-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            ci-dist-amd64-${{ runner.os }}-
       # See the Go job.
       - name: Mark the restored cache as used
-        if: steps.go-cache.outputs.cache-hit == 'true'
-        run: find ~/.cache/go-build -type f -exec touch {} +
+        run: '[ ! -d ~/.cache/go-build ] || find ~/.cache/go-build -type f -exec touch {} +'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: web-dist
           path: internal/web/dist
+      # The test-system matrix only runs linux/amd64; filter arm64 out for
+      # CI snapshots so this job compiles and uploads half as much.
+      - name: Prepare amd64-only snapshot config
+        run: |
+          sed 's/goarch: \[amd64, arm64\]/goarch: [amd64]/' .goreleaser.yaml > /tmp/goreleaser-snapshot.yaml
+          grep -q 'goarch: \[amd64\]' /tmp/goreleaser-snapshot.yaml
+          ! grep -q 'arm64' /tmp/goreleaser-snapshot.yaml
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
           version: v2.20.6
-          args: release --snapshot --clean --skip=sign,publish,sbom,before
+          args: release --config /tmp/goreleaser-snapshot.yaml --snapshot --clean --skip=sign,publish,sbom,before,changelog
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: snapshot-dist
@@ -363,13 +381,31 @@ jobs:
           echo "$ordered"
           echo "UBUNTU_MIRROR=$ordered" >> "$GITHUB_ENV"
 
-      - name: The install script
+      - name: Install script and real install under systemd
         run: |
+          script_log=/tmp/install-script.log
+          dump_script_log() {
+            if [ -f "$script_log" ]; then
+              echo "::group::The install script"
+              cat "$script_log"
+              echo "::endgroup::"
+              rm -f "$script_log"
+            fi
+          }
+          trap dump_script_log EXIT
+
           docker run --rm --add-host=host.test:host-gateway --cap-add=NET_ADMIN \
             -e UBUNTU_MIRROR \
             -v "$PWD/scripts/ci:/ci:ro" \
             -v "$PWD/internal/nft/testdata:/testdata:ro" \
-            "$IMAGE" sh /ci/install-script-test.sh "http://host.test:$PORT" "$VERSION"
+            "$IMAGE" sh /ci/install-script-test.sh "http://host.test:$PORT" "$VERSION" \
+            >"$script_log" 2>&1 &
+          script_pid=$!
 
-      - name: A real install, under systemd
-        run: scripts/ci/run-systemd-test.sh "$IMAGE" "http://host.test:$PORT" "$VERSION"
+          systemd_rc=0
+          scripts/ci/run-systemd-test.sh "$IMAGE" "http://host.test:$PORT" "$VERSION" || systemd_rc=$?
+
+          script_rc=0
+          wait "$script_pid" || script_rc=$?
+          dump_script_log
+          [ "$script_rc" -eq 0 ] && [ "$systemd_rc" -eq 0 ]
