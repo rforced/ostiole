@@ -29,7 +29,7 @@ import (
 // same CONNECT, which Go's server only takes under a GODEBUG that this test
 // sets and the unit does not.
 func TestWebSocketsOpenThroughTheWAF(t *testing.T) {
-	t.Setenv("GODEBUG", "http2xconnect=1")
+	t.Parallel()
 	bin := sidecar(t)
 	const sqlLeak = "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version"
 	stray := make(chan string, 4)
@@ -76,7 +76,8 @@ func TestWebSocketsOpenThroughTheWAF(t *testing.T) {
 			{ID: "bare", Enabled: true, Hosts: []string{"bare.example.com"}, Pool: "app"},
 		},
 	}
-	_, secure, _ := runSidecar(t, bin, cfg, "", map[string][]string{model.SelfCertificate: {"*.example.com"}})
+	s := runSidecarWithEnv(t, bin, cfg, "", map[string][]string{model.SelfCertificate: {"*.example.com"}}, []string{"GODEBUG=http2xconnect=1"}, nil)
+	secure := s.secure
 
 	for proto, open := range map[string]openWebSocket{
 		"HTTP/1.1": upgradeWebSocket, "HTTP/2": connectOverHTTP2, "HTTP/3": connectOverHTTP3,
@@ -143,7 +144,7 @@ func TestWebSocketsOpenThroughTheWAF(t *testing.T) {
 // after read_idle_timeout without a byte from the client, whatever the backend
 // sends, and here that body is the tunnel.
 func TestAQuietClientKeepsItsWebSocket(t *testing.T) {
-	t.Setenv("GODEBUG", "http2xconnect=1")
+	t.Parallel()
 	bin := sidecar(t)
 	const lines = 25
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -172,7 +173,7 @@ func TestAQuietClientKeepsItsWebSocket(t *testing.T) {
 		},
 	}
 	const header = `"read_header_timeout": "` + proxyHeaderTimeout + `",`
-	s := runSidecarWith(t, bin, cfg, "", map[string][]string{model.SelfCertificate: {"*.example.com"}}, func(conf string) string {
+	s := runSidecarWithEnv(t, bin, cfg, "", map[string][]string{model.SelfCertificate: {"*.example.com"}}, []string{"GODEBUG=http2xconnect=1"}, func(conf string) string {
 		if !strings.Contains(conf, header) {
 			t.Fatal("the servers' read_header_timeout is not where it was")
 		}
@@ -181,6 +182,7 @@ func TestAQuietClientKeepsItsWebSocket(t *testing.T) {
 	for proto, open := range map[string]openWebSocket{"HTTP/2": connectOverHTTP2, "HTTP/3": connectOverHTTP3} {
 		for _, host := range []string{"block.example.com", "bare.example.com"} {
 			t.Run(proto+" "+host, func(t *testing.T) {
+				t.Parallel()
 				ws := open(t, s.secure, host, "/news")
 				if ws.status != ws.open {
 					t.Fatalf("status %d, want %d", ws.status, ws.open)
