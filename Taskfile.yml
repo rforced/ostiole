@@ -35,11 +35,27 @@ tasks:
       - node_modules/.bin/vite
 
   web:build:
-    desc: Build the Vue app into internal/web/dist (embedded by Go)
+    desc: Type-check and build the Vue app into internal/web/dist (embedded by Go)
     dir: web
     deps: [web:install]
     cmds:
       - bun run build
+    sources:
+      - index.html
+      - vite.config.ts
+      - tsconfig*.json
+      - package.json
+      - src/**/*
+      - public/**/*
+    generates:
+      - ../internal/web/dist/index.html
+
+  web:bundle:
+    desc: Build the Vue app into internal/web/dist without repeating typecheck
+    dir: web
+    deps: [web:install]
+    cmds:
+      - bun run bundle
     sources:
       - index.html
       - vite.config.ts
@@ -132,7 +148,7 @@ tasks:
   go:test:
     desc: Run Go tests with the race detector
     cmds:
-      - go test -race -cover -p 2 ./...
+      - go test -race -p 2 -parallel 4 ./...
 
   go:vuln:
     desc: Run govulncheck
@@ -158,11 +174,15 @@ tasks:
 
   lint:
     desc: Lint everything
-    deps: [go:lint, web:lint]
+    cmds:
+      - task: go:lint
+      - task: web:lint
 
   test:
     desc: Test everything
-    deps: [go:test, web:test]
+    cmds:
+      - task: go:test
+      - task: web:test
 
   e2e:
     desc: Build, then run the browser end-to-end tests
@@ -182,7 +202,8 @@ tasks:
       - task: lint
       - task: test
       - task: go:imports
-      - task: build
+      - task: web:bundle
+      - task: go:build
       - task: build:proxy
 
   clean:
