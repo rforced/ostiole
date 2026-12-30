@@ -130,7 +130,7 @@ func TestAStalledWebSocketDoesNotKeepOtherOldTunnelsOpen(t *testing.T) {
 				if !strings.Contains(conf, handler) {
 					t.Fatal("ostiole_websocket handler is not where it was")
 				}
-				return strings.ReplaceAll(conf, handler, handler+`, "write_timeout": "4s"`)
+				return strings.ReplaceAll(conf, handler, handler+`, "write_timeout": "3s"`)
 			})
 
 			open := func(target string) websocket {
@@ -163,7 +163,7 @@ func TestAStalledWebSocketDoesNotKeepOtherOldTunnelsOpen(t *testing.T) {
 				return websocket{status: resp.StatusCode, open: http.StatusSwitchingProtocols, header: resp.Header, r: r}
 			}
 
-			// Open live tunnels first so the 4s write_timeout clock on /stall
+			// Open live tunnels first so the 3s write_timeout clock on /stall
 			// starts right before reload and still overlaps closeConnections().
 			live := make([]websocket, liveCount)
 			for i := range live {
