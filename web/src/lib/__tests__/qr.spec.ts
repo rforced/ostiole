@@ -1,10 +1,13 @@
-import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFile, spawnSync } from 'node:child_process'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { env } from 'node:process'
+import { promisify } from 'node:util'
 
 import { describe, expect, it } from 'vitest'
+
+const execFileAsync = promisify(execFile)
 
 import {
   alignmentPositions,
@@ -98,21 +101,22 @@ const haveZbar = spawnSync('zbarimg', ['--version']).status === 0
 // ubuntu:24.04 container, since installing it here would change the
 // workstation.
 describe.skipIf(!haveZbar && env.TESTENV_REQUIRE !== '1')('qr round trip', () => {
-  it.each([1, 14, 15, 100, 213, 214, 300, 500, 1000, 1500, 2331])(
+  it.concurrent.each([1, 14, 15, 100, 213, 214, 300, 500, 1000, 1500, 2331])(
     'reads back %i bytes',
-    (length) => {
+    async (length) => {
       const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/= \n[]'
       let text = ''
       for (let i = 0; i < length; i += 1) text += alphabet[(i * 7 + length) % alphabet.length]
-      const dir = mkdtempSync(join(tmpdir(), 'qr-'))
+      const dir = await mkdtemp(join(tmpdir(), 'qr-'))
       try {
         const file = join(dir, 'code.pbm')
-        writeFileSync(file, pbm(encode(text)))
-        const out = spawnSync('zbarimg', ['--raw', '-q', file], { encoding: 'utf8' })
-        expect(out.status).toBe(0)
-        expect(out.stdout.replace(/\n$/, '')).toBe(text)
+        await writeFile(file, pbm(encode(text)))
+        const { stdout } = await execFileAsync('zbarimg', ['--raw', '-q', file], {
+          encoding: 'utf8',
+        })
+        expect(stdout.replace(/\n$/, '')).toBe(text)
       } finally {
-        rmSync(dir, { recursive: true, force: true })
+        await rm(dir, { recursive: true, force: true })
       }
     },
   )
