@@ -325,16 +325,16 @@ mask_units() {
 # for nine minutes.
 pkg_dnf() { dnf '--setopt=*.countme=0' --setopt=timeout=10 "$@"; }
 
-# On dnf a refresh is only noted, and the next install makes it. dnf 4's
-# makecache fetches every repository's metadata again however fresh it
-# is, and Rocky's mirrors do not all serve the same revision, so a repair
-# with nothing to install could spend minutes downloading all of it. A
-# run that installs nothing asks no mirror anything.
+# On apt and dnf a refresh is only noted, and the next install makes it.
+# dnf 4's makecache fetches every repository's metadata again however fresh it
+# is, and apt-get update hits every mirror on every plain repair even when
+# nothing is missing. A run that installs nothing asks no mirror anything.
+APT_REFRESH=0
 DNF_REFRESH=0
 
 pkg_refresh() {
 	case "$MANAGER" in
-	apt-get) DEBIAN_FRONTEND=noninteractive apt-get update -qq ;;
+	apt-get) APT_REFRESH=1 ;;
 	dnf) DNF_REFRESH=1 ;;
 	pacman) pacman -Sy --noconfirm >/dev/null ;;
 	esac
@@ -342,7 +342,13 @@ pkg_refresh() {
 
 pkg_install() {
 	case "$MANAGER" in
-	apt-get) DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@" ;;
+	apt-get)
+		if [ "$APT_REFRESH" -eq 1 ]; then
+			DEBIAN_FRONTEND=noninteractive apt-get update -qq || return 1
+			APT_REFRESH=0
+		fi
+		DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@"
+		;;
 	dnf)
 		if [ "$DNF_REFRESH" -eq 1 ]; then
 			DNF_REFRESH=0
