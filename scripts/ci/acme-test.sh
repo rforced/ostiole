@@ -28,6 +28,18 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 containers
+pulls=()
+for img in "$CHALLTESTSRV_IMAGE" "$PEBBLE_IMAGE" "$BIND_IMAGE"; do
+  if ! $CONTAINER image inspect "$img" >/dev/null 2>&1; then
+    $CONTAINER pull -q "$img" >/dev/null &
+    pulls+=("$!")
+  fi
+done
+rc=0
+for pid in "${pulls[@]}"; do
+  wait "$pid" || rc=1
+done
+[ "$rc" -eq 0 ]
 # The challenge server answers DNS only: our own solver wants port 5002.
 $CONTAINER run -d --name ostiole-challtestsrv --network host "$CHALLTESTSRV_IMAGE" \
   -dnsserver :8053 -management :8055 -http01 '' -https01 '' -tlsalpn01 '' -doh '' >/dev/null
