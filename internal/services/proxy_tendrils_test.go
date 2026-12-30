@@ -1,13 +1,12 @@
 package services
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"mime/multipart"
-	"net"
 	"net/http"
 	"net/textproto"
 	"net/url"
@@ -16,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"ostiole/internal/model"
 	"ostiole/internal/wafevent"
 )
 
@@ -716,9 +714,9 @@ func (g td) passwordRequests() []tdRequest {
 	}
 }
 
-// tdSend sends r to the Tendrils site at addr as the web client does,
+// tdSend sends r to the Tendrils site at target as the web client does,
 // signed in, and returns the status.
-func tdSend(t *testing.T, addr string, r tdRequest, cookie string) int {
+func tdSend(t *testing.T, target wafTarget, r tdRequest, cookie string) int {
 	t.Helper()
 	body, contentType := r.body, ""
 	if body != "" {
@@ -754,12 +752,7 @@ func tdSend(t *testing.T, addr string, r tdRequest, cookie string) int {
 		_ = w.Close()
 		body, contentType = b.String(), w.FormDataContentType()
 	}
-	tr := &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-		var d net.Dialer
-		return d.DialContext(ctx, network, addr)
-	}}
-	defer tr.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(t.Context(), r.method, "http://plan.example.com"+r.path, strings.NewReader(body))
+	req, err := http.NewRequestWithContext(t.Context(), r.method, "http://"+target.host+r.path, strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -782,32 +775,19 @@ func tdSend(t *testing.T, addr string, r tdRequest, cookie string) int {
 	if r.access != "" {
 		req.Header.Set("X-Share-Access", r.access)
 	}
-	resp, err := (&http.Client{Transport: tr, Timeout: time.Minute}).Do(req)
+	resp, err := target.client.Do(req)
 	if err != nil {
 		t.Fatalf("%s %s: %v", r.method, r.path, err)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	return resp.StatusCode
 }
 
-// planSite runs the sidecar with one Tendrils site at paranoia pl,
-// blocking, with the set loaded or not.
-func planSite(t *testing.T, pl int, set bool) (string, *lockedBuffer) {
+// planSite returns the Tendrils or bare-CRS site on the shared sidecar for paranoia pl.
+func planSite(t *testing.T, pl int, set bool) wafTarget {
 	t.Helper()
-	profile := model.WAFProfile{ID: "plan", Mode: "block", Paranoia: pl}
-	if set {
-		profile.Applications = []string{"tendrils"}
-	}
-	cfg := &model.Config{}
-	cfg.Services.Proxy = model.Proxy{
-		Enabled: true, HTTPPort: freePort(t), HTTPSPort: freePort(t),
-		Pools:    []model.ProxyPool{{ID: "tendrils", Upstreams: []model.ProxyUpstream{{Address: answer(t, "{}")}}}},
-		Profiles: []model.WAFProfile{profile},
-		Sites: []model.ProxySite{{ID: "plan", Enabled: true, Hosts: []string{"plan.example.com"}, Pool: "tendrils",
-			PlainHTTP: true, WAF: "plan"}},
-	}
-	plain, _, out := runSidecar(t, sidecar(t), cfg, "", map[string][]string{model.SelfCertificate: {"127.0.0.1"}})
-	return plain, out
+	return sharedWAFTarget(t, pl, set, "plan", "plan.example.com")
 }
 
 // What Tendrils' web client sends passes at every paranoia level with the
@@ -817,7 +797,7 @@ func TestTheTendrilsSetLetsItsClientThrough(t *testing.T) {
 	for pl := 1; pl <= 4; pl++ {
 		t.Run(fmt.Sprintf("paranoia %d", pl), func(t *testing.T) {
 			t.Parallel()
-			plain, out := planSite(t, pl, true)
+			plain := planSite(t, pl, true)
 			g := td{vw{rand.New(rand.NewPCG(uint64(pl), 22))}}
 			send := func(r tdRequest, what string) {
 				if status := tdSend(t, plain, r, g.token()); status != http.StatusOK {
@@ -1006,7 +986,7 @@ func TestTheTendrilsSetLetsItsClientThrough(t *testing.T) {
 			largest := []rune(strings.Repeat(strings.Join(tdAgentPages, "\n\n")+"\n\n", 1+262144/len(strings.Join(tdAgentPages, "\n\n"))))
 			send(h.tool(false, "add_attachment", map[string]any{"task_id": h.id(), "filename": "dump.log", "content": string(largest[:262144])}), " (256 KB)")
 			if t.Failed() {
-				t.Logf("events:\n%s", events(out))
+				t.Logf("events:\n%s", eventsFor(plain.out, plain.site))
 			}
 		})
 	}
@@ -1320,13 +1300,13 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 	for pl := 1; pl <= 4; pl++ {
 		t.Run(fmt.Sprintf("paranoia %d", pl), func(t *testing.T) {
 			t.Parallel()
-			bare, _ := planSite(t, pl, false)
+			bare := planSite(t, pl, false)
 			bareText := bare
 			if pl > 1 {
-				bareText, _ = planSite(t, 1, false)
+				bareText = planSite(t, 1, false)
 			}
-			plain, out := planSite(t, pl, true)
-			check := func(name, bare string, level int, as []tdAttack) {
+			plain := planSite(t, pl, true)
+			check := func(name string, bare wafTarget, level int, as []tdAttack) {
 				for i, a := range as {
 					r := a.r
 					checkAttack(t, pl, level, a.from, fmt.Sprintf("%s[%d] %s %s %.100q", name, i, r.method, r.path, r.body),
@@ -1343,8 +1323,8 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 			// 921130 reads "HTTP/1" too, so only the events say whether 921110
 			// still reads a non-text field.
 			waitFor(t, "the request line's event", func() bool {
-				_, ok := findEvent(out, func(e wafevent.Event) bool {
-					return slices.ContainsFunc(e.Rules, func(h wafevent.Hit) bool {
+				_, ok := findEvent(plain.out, func(e wafevent.Event) bool {
+					return e.Site == plain.site && slices.ContainsFunc(e.Rules, func(h wafevent.Hit) bool {
 						return h.ID == 921110 && strings.Contains(h.Data, "ARGS:json.color")
 					})
 				})
@@ -1374,8 +1354,8 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 				tdSend(t, plain, otherChallenge, session+"; __Host-tendril_mfa=a'b(c)d"+session[7:])
 				tdSend(t, plain, bothChallenges, session+"; __Host-tendril_mfa=a-b-c-"+session[6:]+"; tendril_mfa=a'b(c)d"+session[7:])
 				counted := func(uri string) bool {
-					_, ok := findEvent(out, func(e wafevent.Event) bool {
-						return e.URI == uri && slices.ContainsFunc(e.Rules, func(h wafevent.Hit) bool { return h.ID == 942421 })
+					_, ok := findEvent(plain.out, func(e wafevent.Event) bool {
+						return e.Site == plain.site && e.URI == uri && slices.ContainsFunc(e.Rules, func(h wafevent.Hit) bool { return h.ID == 942421 })
 					})
 					return ok
 				}
@@ -1407,8 +1387,8 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 					tdSend(t, plain, r, session)
 				}
 				noticed := func(r tdRequest) bool {
-					_, ok := findEvent(out, func(e wafevent.Event) bool {
-						return e.Method == r.method && e.URI == r.path && slices.ContainsFunc(e.Rules, func(h wafevent.Hit) bool { return h.ID == 920300 })
+					_, ok := findEvent(plain.out, func(e wafevent.Event) bool {
+						return e.Site == plain.site && e.Method == r.method && e.URI == r.path && slices.ContainsFunc(e.Rules, func(h wafevent.Hit) bool { return h.ID == 920300 })
 					})
 					return ok
 				}
@@ -1420,7 +1400,7 @@ func TestTheTendrilsSetKeepsTheAttacks(t *testing.T) {
 				}
 			}
 			if t.Failed() {
-				t.Logf("events:\n%s", events(out))
+				t.Logf("events:\n%s", eventsFor(plain.out, plain.site))
 			}
 		})
 	}

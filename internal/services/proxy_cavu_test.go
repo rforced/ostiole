@@ -1,19 +1,16 @@
 package services
 
 import (
-	"context"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"math/rand/v2"
-	"net"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
-	"ostiole/internal/model"
 	"ostiole/internal/wafevent"
 )
 
@@ -315,18 +312,13 @@ func (g cv) requests() []cvRequest {
 	}
 }
 
-func cvSend(t *testing.T, addr string, r cvRequest) int {
+func cvSend(t *testing.T, target wafTarget, r cvRequest) int {
 	t.Helper()
 	contentType := r.contentType
 	if contentType == "" && r.body != "" {
 		contentType = "application/json"
 	}
-	tr := &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-		var d net.Dialer
-		return d.DialContext(ctx, network, addr)
-	}}
-	defer tr.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(t.Context(), r.method, "http://media.example.com"+r.path, strings.NewReader(r.body))
+	req, err := http.NewRequestWithContext(t.Context(), r.method, "http://"+target.host+r.path, strings.NewReader(r.body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,10 +334,11 @@ func cvSend(t *testing.T, addr string, r cvRequest) int {
 	for _, v := range r.referers {
 		req.Header.Add("Referer", v)
 	}
-	resp, err := (&http.Client{Transport: tr, Timeout: time.Minute}).Do(req)
+	resp, err := target.client.Do(req)
 	if err != nil {
 		t.Fatalf("%s %s: %v", r.method, r.path, err)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	return resp.StatusCode
 }
@@ -353,24 +346,10 @@ func cvSend(t *testing.T, addr string, r cvRequest) int {
 // base64URL32 is a session token whose base64url spells nothing.
 const base64URL32 = "Zq3vH8pLmN2xR7tYwK5cB9dF4gJ6sA1eQ0uIoPzXyWv"
 
-// cavuSite runs the sidecar with one Cavu site at paranoia pl, blocking,
-// with the set loaded or not.
-func cavuSite(t *testing.T, pl int, set bool) (string, *lockedBuffer) {
+// cavuSite returns the Cavu or bare-CRS site on the shared sidecar for paranoia pl.
+func cavuSite(t *testing.T, pl int, set bool) wafTarget {
 	t.Helper()
-	profile := model.WAFProfile{ID: "media", Mode: "block", Paranoia: pl}
-	if set {
-		profile.Applications = []string{"cavu"}
-	}
-	cfg := &model.Config{}
-	cfg.Services.Proxy = model.Proxy{
-		Enabled: true, HTTPPort: freePort(t), HTTPSPort: freePort(t),
-		Pools:    []model.ProxyPool{{ID: "cavu", Upstreams: []model.ProxyUpstream{{Address: answer(t, "{}")}}}},
-		Profiles: []model.WAFProfile{profile},
-		Sites: []model.ProxySite{{ID: "media", Enabled: true, Hosts: []string{"media.example.com"}, Pool: "cavu",
-			PlainHTTP: true, WAF: "media"}},
-	}
-	plain, _, out := runSidecar(t, sidecar(t), cfg, "", map[string][]string{model.SelfCertificate: {"127.0.0.1"}})
-	return plain, out
+	return sharedWAFTarget(t, pl, set, "media", "media.example.com")
 }
 
 // What Cavu's web client sends passes at every paranoia level with the set
@@ -380,7 +359,7 @@ func TestTheCavuSetLetsItsClientThrough(t *testing.T) {
 	for pl := 1; pl <= 4; pl++ {
 		t.Run(fmt.Sprintf("paranoia %d", pl), func(t *testing.T) {
 			t.Parallel()
-			plain, out := cavuSite(t, pl, true)
+			plain := cavuSite(t, pl, true)
 			g := cv{td{vw{rand.New(rand.NewPCG(uint64(pl), 23))}}}
 			send := func(r cvRequest, what string) {
 				if status := cvSend(t, plain, r); status != http.StatusOK {
@@ -479,7 +458,7 @@ func TestTheCavuSetLetsItsClientThrough(t *testing.T) {
 			send(cvGet("/api/v1/me").from("https://media.example.com/libraries/"+scrolledLib+"?genre=History&letter=L&pages=2"), " (History + letter L)")
 			send(cvGet("/api/v1/me").from("https://media.example.com/libraries/"+scrolledLib+"?genre=Science+Fiction&letter=L&pages=2"), " (Science Fiction + letter L)")
 			if t.Failed() {
-				t.Logf("events:\n%s", events(out))
+				t.Logf("events:\n%s", eventsFor(plain.out, plain.site))
 			}
 		})
 	}
@@ -673,13 +652,13 @@ func TestTheCavuSetKeepsTheAttacks(t *testing.T) {
 	for pl := 1; pl <= 4; pl++ {
 		t.Run(fmt.Sprintf("paranoia %d", pl), func(t *testing.T) {
 			t.Parallel()
-			bare, _ := cavuSite(t, pl, false)
+			bare := cavuSite(t, pl, false)
 			bareText := bare
 			if pl > 1 {
-				bareText, _ = cavuSite(t, 1, false)
+				bareText = cavuSite(t, 1, false)
 			}
-			plain, out := cavuSite(t, pl, true)
-			check := func(name, bare string, level int, as []cvAttack) {
+			plain := cavuSite(t, pl, true)
+			check := func(name string, bare wafTarget, level int, as []cvAttack) {
 				for i, a := range as {
 					r := a.r
 					checkAttack(t, pl, level, a.from, fmt.Sprintf("%s[%d] %s %s %.100q", name, i, r.method, r.path, r.body),
@@ -698,8 +677,8 @@ func TestTheCavuSetKeepsTheAttacks(t *testing.T) {
 			// reads a log line's other fields.
 			if pl >= 2 {
 				waitFor(t, "the pipe's event", func() bool {
-					_, ok := findEvent(out, func(e wafevent.Event) bool {
-						return slices.ContainsFunc(e.Rules, func(h wafevent.Hit) bool {
+					_, ok := findEvent(plain.out, func(e wafevent.Event) bool {
+						return e.Site == plain.site && slices.ContainsFunc(e.Rules, func(h wafevent.Hit) bool {
 							return h.ID == 932220 && strings.Contains(h.Data, "ARGS:json.entries.0.src")
 						})
 					})
@@ -727,8 +706,8 @@ func TestTheCavuSetKeepsTheAttacks(t *testing.T) {
 					cvSend(t, plain, r)
 				}
 				counted := func(r cvRequest) bool {
-					_, ok := findEvent(out, func(e wafevent.Event) bool {
-						return e.URI == r.path && slices.ContainsFunc(e.Rules, func(h wafevent.Hit) bool { return h.ID == 942421 })
+					_, ok := findEvent(plain.out, func(e wafevent.Event) bool {
+						return e.Site == plain.site && e.URI == r.path && slices.ContainsFunc(e.Rules, func(h wafevent.Hit) bool { return h.ID == 942421 })
 					})
 					return ok
 				}
@@ -750,7 +729,7 @@ func TestTheCavuSetKeepsTheAttacks(t *testing.T) {
 				}
 			}
 			if t.Failed() {
-				t.Logf("events:\n%s", events(out))
+				t.Logf("events:\n%s", eventsFor(plain.out, plain.site))
 			}
 		})
 	}

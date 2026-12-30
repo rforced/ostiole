@@ -1,13 +1,12 @@
 package services
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"maps"
 	"math/rand/v2"
-	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -16,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"ostiole/internal/model"
 	"ostiole/internal/wafevent"
 )
 
@@ -482,22 +480,17 @@ func (g jf) requests(c jfClient) []jfRequest {
 	return rs
 }
 
-// jfSend sends r to the Jellyfin site at addr as r's client does, and
+// jfSend sends r to the Jellyfin site at target as r's client does, and
 // returns the status.
-func jfSend(t *testing.T, addr string, r jfRequest) int {
+func jfSend(t *testing.T, target wafTarget, r jfRequest) int {
 	t.Helper()
-	return jfSendWith(t, addr, r, nil)
+	return jfSendWith(t, target, r, nil)
 }
 
 // jfSendWith is jfSend with headers added or replaced.
-func jfSendWith(t *testing.T, addr string, r jfRequest, headers map[string]string) int {
+func jfSendWith(t *testing.T, target wafTarget, r jfRequest, headers map[string]string) int {
 	t.Helper()
-	tr := &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-		var d net.Dialer
-		return d.DialContext(ctx, network, addr)
-	}}
-	defer tr.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(t.Context(), r.method, "http://watch.example.com"+r.path, strings.NewReader(r.body))
+	req, err := http.NewRequestWithContext(t.Context(), r.method, "http://"+target.host+r.path, strings.NewReader(r.body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -519,32 +512,19 @@ func jfSendWith(t *testing.T, addr string, r jfRequest, headers map[string]strin
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := (&http.Client{Transport: tr, Timeout: 10 * time.Second}).Do(req)
+	resp, err := target.client.Do(req)
 	if err != nil {
 		t.Fatalf("%s %s: %v", r.method, r.path, err)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	return resp.StatusCode
 }
 
-// watchSite runs the sidecar with one Jellyfin site at paranoia pl,
-// blocking, with the set loaded or not.
-func watchSite(t *testing.T, pl int, set bool) (string, *lockedBuffer) {
+// watchSite returns the Jellyfin or bare-CRS site on the shared sidecar for paranoia pl.
+func watchSite(t *testing.T, pl int, set bool) wafTarget {
 	t.Helper()
-	profile := model.WAFProfile{ID: "watch", Mode: "block", Paranoia: pl}
-	if set {
-		profile.Applications = []string{"jellyfin"}
-	}
-	cfg := &model.Config{}
-	cfg.Services.Proxy = model.Proxy{
-		Enabled: true, HTTPPort: freePort(t), HTTPSPort: freePort(t),
-		Pools:    []model.ProxyPool{{ID: "jellyfin", Upstreams: []model.ProxyUpstream{{Address: answer(t, "{}")}}}},
-		Profiles: []model.WAFProfile{profile},
-		Sites: []model.ProxySite{{ID: "watch", Enabled: true, Hosts: []string{"watch.example.com"}, Pool: "jellyfin",
-			PlainHTTP: true, WAF: "watch"}},
-	}
-	plain, _, out := runSidecar(t, sidecar(t), cfg, "", map[string][]string{model.SelfCertificate: {"127.0.0.1"}})
-	return plain, out
+	return sharedWAFTarget(t, pl, set, "watch", "watch.example.com")
 }
 
 // What Jellyfin's clients send passes at every paranoia level with the set
@@ -554,7 +534,7 @@ func TestTheJellyfinSetLetsItsClientsThrough(t *testing.T) {
 	for pl := 1; pl <= 4; pl++ {
 		t.Run(fmt.Sprintf("paranoia %d", pl), func(t *testing.T) {
 			t.Parallel()
-			plain, out := watchSite(t, pl, true)
+			plain := watchSite(t, pl, true)
 			g := jf{vw{rand.New(rand.NewPCG(uint64(pl), 2))}}
 			for _, term := range jfSearches {
 				r := jfRequest{"GET", "/Items?userId=" + g.id() + "&searchTerm=" + url.QueryEscape(term) + "&recursive=true", "", "", false, g.client(g.r.IntN(jfClients))}
@@ -736,7 +716,7 @@ func TestTheJellyfinSetLetsItsClientsThrough(t *testing.T) {
 				}
 			}
 			if t.Failed() {
-				t.Logf("events:\n%s", events(out))
+				t.Logf("events:\n%s", eventsFor(plain.out, plain.site))
 			}
 		})
 	}
@@ -913,16 +893,16 @@ func TestTheJellyfinSetKeepsTheAttacks(t *testing.T) {
 	for pl := 1; pl <= 4; pl++ {
 		t.Run(fmt.Sprintf("paranoia %d", pl), func(t *testing.T) {
 			t.Parallel()
-			bare, _ := watchSite(t, pl, false)
+			bare := watchSite(t, pl, false)
 			bareText, bareProse := bare, bare
 			if pl > 2 {
-				bareText, _ = watchSite(t, 2, false)
+				bareText = watchSite(t, 2, false)
 			}
 			if pl > 1 {
-				bareProse, _ = watchSite(t, 1, false)
+				bareProse = watchSite(t, 1, false)
 			}
-			plain, out := watchSite(t, pl, true)
-			check := func(name, bare string, level int, as []jfAttack) {
+			plain := watchSite(t, pl, true)
+			check := func(name string, bare wafTarget, level int, as []jfAttack) {
 				for i, a := range as {
 					r := a.r
 					checkAttack(t, pl, level, a.from, fmt.Sprintf("%s[%d] %s %s with %.80q (%s)", name, i, r.method, r.path, r.body+r.client.auth, r.client.userAgent),
@@ -954,14 +934,14 @@ func TestTheJellyfinSetKeepsTheAttacks(t *testing.T) {
 			var ev wafevent.Event
 			waitFor(t, "the rename's event", func() bool {
 				var ok bool
-				ev, ok = findEvent(out, func(e wafevent.Event) bool { return e.URI == rename.path })
+				ev, ok = findEvent(plain.out, func(e wafevent.Event) bool { return e.Site == plain.site && e.URI == rename.path })
 				return ok
 			})
 			if !slices.ContainsFunc(ev.Rules, func(h wafevent.Hit) bool { return h.ID == 941100 }) {
 				t.Errorf("markup in a device's new name tripped %v, not 941100", ev.Rules)
 			}
 			if t.Failed() {
-				t.Logf("events:\n%s", events(out))
+				t.Logf("events:\n%s", eventsFor(plain.out, plain.site))
 			}
 		})
 	}

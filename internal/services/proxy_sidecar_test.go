@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"ostiole/internal/certs"
 	"ostiole/internal/model"
 	"ostiole/internal/requestlog"
 	"ostiole/internal/testenv"
@@ -1373,9 +1374,10 @@ func TestAReloadReadsAChangedSet(t *testing.T) {
 		return strings.ReplaceAll(conf, now, empty)
 	}
 	s := runSidecarWith(t, bin, cfg, "", map[string][]string{model.SelfCertificate: {"127.0.0.1"}}, older)
+	target := plainTarget(t, s.plain, "watch", "watch.example.com", s.out)
 	g := jf{vw{rand.New(rand.NewPCG(5, 6))}}
 	r := jfRequest{"GET", "/UserViews?userId=" + g.uuid(), "", "", false, g.client(jfClients - 1)}
-	if status := jfSend(t, s.plain, r); status != http.StatusForbidden {
+	if status := jfSend(t, target, r); status != http.StatusForbidden {
 		t.Fatalf("with the set empty the client got %d, want 403", status)
 	}
 
@@ -1384,7 +1386,7 @@ func TestAReloadReadsAChangedSet(t *testing.T) {
 		t.Fatal(err)
 	}
 	reloadSidecar(t, bin, s.path)
-	if status := jfSend(t, s.plain, r); status != http.StatusForbidden {
+	if status := jfSend(t, target, r); status != http.StatusForbidden {
 		t.Fatalf("a reload with the same directives read the new set (%d): coraza-caddy no longer keeps its WAFs", status)
 	}
 
@@ -1393,8 +1395,8 @@ func TestAReloadReadsAChangedSet(t *testing.T) {
 		t.Fatal(err)
 	}
 	reloadSidecar(t, bin, s.path)
-	if status := jfSend(t, s.plain, r); status != http.StatusOK {
-		t.Errorf("after the reload the client got %d, want 200\n%s", status, events(s.out))
+	if status := jfSend(t, target, r); status != http.StatusOK {
+		t.Errorf("after the reload the client got %d, want 200\n%s", status, eventsFor(s.out, "watch"))
 	}
 }
 
@@ -1571,10 +1573,7 @@ func TestConcurrentExclusionsKeepTheirOwnTargets(t *testing.T) {
 func TestAStalledDownloadHoldsAStopOnlyTheGracePeriod(t *testing.T) {
 	t.Parallel()
 	bin := sidecar(t)
-	grace, err := time.ParseDuration(proxyGracePeriod)
-	if err != nil {
-		t.Fatal(err)
-	}
+	const grace = time.Second
 	var sent atomic.Int64
 	film := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		chunk := make([]byte, 32<<10)
@@ -1594,7 +1593,13 @@ func TestAStalledDownloadHoldsAStopOnlyTheGracePeriod(t *testing.T) {
 		Sites: []model.ProxySite{{ID: "watch", Enabled: true, Hosts: []string{"watch.example.com"}, Pool: "films",
 			PlainHTTP: true}},
 	}
-	s := runSidecarWith(t, bin, cfg, "", map[string][]string{model.SelfCertificate: {"127.0.0.1"}}, nil)
+	const wantGrace = `"grace_period": "` + proxyGracePeriod + `"`
+	s := runSidecarWith(t, bin, cfg, "", map[string][]string{model.SelfCertificate: {"127.0.0.1"}}, func(conf string) string {
+		if !strings.Contains(conf, wantGrace) {
+			t.Fatal("grace_period is not rendered with proxyGracePeriod")
+		}
+		return strings.ReplaceAll(conf, wantGrace, `"grace_period": "1s"`)
+	})
 
 	// download starts one and waits until every buffer between the film
 	// and the client is full.
@@ -1614,7 +1619,7 @@ func TestAStalledDownloadHoldsAStopOnlyTheGracePeriod(t *testing.T) {
 	before := download()
 
 	reloadSidecar(t, bin, s.path)
-	time.Sleep(grace + time.Second)
+	time.Sleep(grace + 500*time.Millisecond)
 	// More than the kernel holds for the client, so some of it left the
 	// film after the reload.
 	_ = before.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -1746,6 +1751,15 @@ func runSidecarWith(t *testing.T, bin string, cfg *model.Config, solver string, 
 	edit func(conf string) string,
 ) *runningSidecar {
 	t.Helper()
+	return runSidecarWithEnv(t, bin, cfg, solver, pairs, nil, edit)
+}
+
+// runSidecarWithEnv is runSidecarWith with extra environment variables passed
+// only to the sidecar process, so callers can stay parallel.
+func runSidecarWithEnv(t *testing.T, bin string, cfg *model.Config, solver string, pairs map[string][]string,
+	extraEnv []string, edit func(conf string) string,
+) *runningSidecar {
+	t.Helper()
 	dir := t.TempDir()
 	files, err := (&Proxy{Dir: dir}).Render(cfg)
 	if err != nil {
@@ -1777,7 +1791,7 @@ func runSidecarWith(t *testing.T, bin string, cfg *model.Config, solver string, 
 	}
 
 	cmd := exec.CommandContext(t.Context(), bin, "run", "--config", path)
-	cmd.Env = append(os.Environ(), "XDG_DATA_HOME="+dir, "XDG_CONFIG_HOME="+dir)
+	cmd.Env = append(append(os.Environ(), "XDG_DATA_HOME="+dir, "XDG_CONFIG_HOME="+dir), extraEnv...)
 	out := &lockedBuffer{}
 	cmd.Stdout, cmd.Stderr = out, out
 	if err := cmd.Start(); err != nil {
@@ -1814,11 +1828,236 @@ func runSidecarWith(t *testing.T, bin string, cfg *model.Config, solver string, 
 				<-exited
 				t.Fatalf("nothing listens on %s: %v\n%s", addr, err, out)
 			}
-			time.Sleep(50 * time.Millisecond)
+			time.Sleep(20 * time.Millisecond)
 		}
 	}
 	run.plain, run.secure = plain, secure
 	return run
+}
+
+// wafTarget routes an app WAF test's requests to one site on the shared
+// paranoia-level sidecar over a persistent keep-alive client.
+type wafTarget struct {
+	client *http.Client
+	host   string
+	site   string
+	out    *lockedBuffer
+}
+
+func plainTarget(t *testing.T, addr, site, host string, out *lockedBuffer) wafTarget {
+	t.Helper()
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	return wafTarget{client: &http.Client{Transport: tr, Timeout: time.Minute}, host: host, site: site, out: out}
+}
+
+type sharedWAF struct {
+	once   sync.Once
+	client *http.Client
+	out    *lockedBuffer
+	stop   func()
+	err    error
+}
+
+var sharedWAFs [2][5]sharedWAF
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	for i := range sharedWAFs {
+		for j := range sharedWAFs[i] {
+			if sharedWAFs[i][j].stop != nil {
+				sharedWAFs[i][j].stop()
+			}
+		}
+	}
+	os.Exit(code)
+}
+
+// sharedWAFTarget returns one site on the lazy shared sidecar for paranoia
+// level pl (1..4) and whether app exclusion sets are loaded, keeping each
+// app's real Host header intact while sharing at most 8 processes across all
+// 60+ app corpus subtests.
+func sharedWAFTarget(t *testing.T, pl int, set bool, site, host string) wafTarget {
+	t.Helper()
+	bin := sidecar(t)
+	kind := 0
+	if set {
+		kind = 1
+	} else {
+		site = "bare"
+	}
+	slot := &sharedWAFs[kind][pl]
+	slot.once.Do(func() {
+		slot.client, slot.out, slot.stop, slot.err = startSharedWAF(bin, pl, set)
+	})
+	if slot.err != nil {
+		t.Fatal(slot.err)
+	}
+	return wafTarget{client: slot.client, host: host, site: site, out: slot.out}
+}
+
+func startSharedWAF(bin string, pl int, set bool) (*http.Client, *lockedBuffer, func(), error) {
+	dir, err := os.MkdirTemp("", "ostiole-waf-*")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	httpPort, err := allocFreePort()
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, nil, nil, err
+	}
+	httpsPort, err := allocFreePort()
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, nil, nil, err
+	}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = io.WriteString(w, "{}")
+	}))
+	var profiles []model.WAFProfile
+	var sites []model.ProxySite
+	if !set {
+		profiles = []model.WAFProfile{{ID: "bare", Mode: "block", Paranoia: pl}}
+		sites = []model.ProxySite{{
+			ID: "bare", Enabled: true,
+			Hosts:     []string{"media.example.com", "watch.example.com", "plan.example.com", "vault.example.com"},
+			Pool:      "app",
+			PlainHTTP: true,
+			WAF:       "bare",
+		}}
+	} else {
+		apps := []struct {
+			id, host, app string
+		}{
+			{"media", "media.example.com", "cavu"},
+			{"watch", "watch.example.com", "jellyfin"},
+			{"plan", "plan.example.com", "tendrils"},
+			{"vault", "vault.example.com", "vaultwarden"},
+		}
+		for _, a := range apps {
+			profiles = append(profiles, model.WAFProfile{ID: a.id, Mode: "block", Paranoia: pl, Applications: []string{a.app}})
+			sites = append(sites, model.ProxySite{
+				ID: a.id, Enabled: true, Hosts: []string{a.host}, Pool: "app", PlainHTTP: true, WAF: a.id,
+			})
+		}
+	}
+	cfg := &model.Config{}
+	cfg.Services.Proxy = model.Proxy{
+		Enabled: true, HTTPPort: httpPort, HTTPSPort: httpsPort,
+		Pools:    []model.ProxyPool{{ID: "app", Upstreams: []model.ProxyUpstream{{Address: backend.Listener.Addr().String()}}}},
+		Profiles: profiles,
+		Sites:    sites,
+	}
+	cleanupFail := func() {
+		backend.Close()
+		_ = os.RemoveAll(dir)
+	}
+	files, err := (&Proxy{Dir: dir}).Render(cfg)
+	if err != nil {
+		cleanupFail()
+		return nil, nil, nil, err
+	}
+	for _, id := range certIDs(files[proxyCertList]) {
+		cert, key, err := certs.GenerateSelfSigned([]string{"127.0.0.1"})
+		if err != nil {
+			cleanupFail()
+			return nil, nil, nil, err
+		}
+		cd := filepath.Join(dir, proxyCertsDir, id)
+		if err := os.MkdirAll(cd, 0o755); err != nil {
+			cleanupFail()
+			return nil, nil, nil, err
+		}
+		if err := os.WriteFile(filepath.Join(cd, "fullchain.pem"), cert, 0o644); err != nil {
+			cleanupFail()
+			return nil, nil, nil, err
+		}
+		if err := os.WriteFile(filepath.Join(cd, "key.pem"), key, 0o600); err != nil {
+			cleanupFail()
+			return nil, nil, nil, err
+		}
+	}
+	for name, content := range crsFiles() {
+		if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(name)), 0o755); err != nil {
+			cleanupFail()
+			return nil, nil, nil, err
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			cleanupFail()
+			return nil, nil, nil, err
+		}
+	}
+	conf := strings.Replace(files[proxyConfName], "unix/"+ProxyAdminSocket, "unix/"+filepath.Join(dir, "admin.sock"), 1)
+	path := filepath.Join(dir, proxyConfName)
+	if err := os.WriteFile(path, []byte(conf), 0o644); err != nil {
+		cleanupFail()
+		return nil, nil, nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ctx, bin, "run", "--config", path)
+	cmd.Env = append(os.Environ(), "XDG_DATA_HOME="+dir, "XDG_CONFIG_HOME="+dir)
+	out := &lockedBuffer{}
+	cmd.Stdout, cmd.Stderr = out, out
+	if err := cmd.Start(); err != nil {
+		cancel()
+		cleanupFail()
+		return nil, nil, nil, err
+	}
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
+	plain := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(httpPort)))
+	secure := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(httpsPort)))
+	deadline := time.Now().Add(30 * time.Second)
+	for _, addr := range []string{plain, secure} {
+		for {
+			conn, err := net.DialTimeout("tcp", addr, time.Second)
+			if err == nil {
+				_ = conn.Close()
+				break
+			}
+			select {
+			case <-exited:
+				cancel()
+				cleanupFail()
+				return nil, nil, nil, fmt.Errorf("shared WAF sidecar (pl %d) exited:\n%s", pl, out)
+			default:
+			}
+			if time.Now().After(deadline) {
+				cancel()
+				_ = cmd.Process.Kill()
+				<-exited
+				cleanupFail()
+				return nil, nil, nil, fmt.Errorf("shared WAF sidecar (pl %d) not listening on %s: %w\n%s", pl, addr, err, out)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, plain)
+		},
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 32,
+	}
+	client := &http.Client{Transport: tr, Timeout: time.Minute}
+	stop := func() {
+		tr.CloseIdleConnections()
+		cancel()
+		<-exited
+		backend.Close()
+		_ = os.RemoveAll(dir)
+	}
+	return client, out, stop, nil
 }
 
 // reloadSidecar loads the configuration at path into the sidecar
@@ -1861,8 +2100,7 @@ var (
 // server listening on port 0 could be given it: so it comes from below the
 // kernel's ephemeral range, which starts at 32768, where no such server
 // lands.
-func freePort(t *testing.T) uint16 {
-	t.Helper()
+func allocFreePort() (uint16, error) {
 	portsMu.Lock()
 	defer portsMu.Unlock()
 	for range 1000 {
@@ -1876,10 +2114,18 @@ func freePort(t *testing.T) uint16 {
 		}
 		_ = l.Close()
 		ports[port] = true
-		return port
+		return port, nil
 	}
-	t.Fatal("no free port")
-	return 0
+	return 0, errors.New("no free port")
+}
+
+func freePort(t *testing.T) uint16 {
+	t.Helper()
+	port, err := allocFreePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return port
 }
 
 // answer is an HTTP server that reads each request's body and says body

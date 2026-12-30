@@ -1,14 +1,13 @@
 package services
 
 import (
-	"context"
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"mime/multipart"
-	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -16,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"ostiole/internal/model"
 	"ostiole/internal/wafevent"
 )
 
@@ -211,8 +209,8 @@ func (g vw) requests() []vwRequest {
 	}
 }
 
-// vwSend sends r to the vault site at addr and returns the status.
-func vwSend(t *testing.T, addr string, r vwRequest) int {
+// vwSend sends r to the vault site at target and returns the status.
+func vwSend(t *testing.T, target wafTarget, r vwRequest) int {
 	t.Helper()
 	body, contentType := r.body, r.contentType
 	if r.upload != "" {
@@ -226,12 +224,7 @@ func vwSend(t *testing.T, addr string, r vwRequest) int {
 		_ = w.Close()
 		body, contentType = b.String(), w.FormDataContentType()
 	}
-	tr := &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-		var d net.Dialer
-		return d.DialContext(ctx, network, addr)
-	}}
-	defer tr.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(t.Context(), r.method, "http://vault.example.com"+r.path, strings.NewReader(body))
+	req, err := http.NewRequestWithContext(t.Context(), r.method, "http://"+target.host+r.path, strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,39 +234,26 @@ func vwSend(t *testing.T, addr string, r vwRequest) int {
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Bitwarden-Client-Name", "web")
 	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:143.0) Gecko/20100101 Firefox/143.0")
-	resp, err := (&http.Client{Transport: tr, Timeout: time.Minute}).Do(req)
+	resp, err := target.client.Do(req)
 	if err != nil {
 		t.Fatalf("%s %s: %v", r.method, r.path, err)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	return resp.StatusCode
 }
 
-// vaultSite runs the sidecar with one Vaultwarden site at paranoia pl,
-// blocking, with the set loaded or not.
-func vaultSite(t *testing.T, pl int, set bool) (string, *lockedBuffer) {
+// vaultSite returns the Vaultwarden or bare-CRS site on the shared sidecar for paranoia pl.
+func vaultSite(t *testing.T, pl int, set bool) wafTarget {
 	t.Helper()
-	profile := model.WAFProfile{ID: "vault", Mode: "block", Paranoia: pl}
-	if set {
-		profile.Applications = []string{"vaultwarden"}
-	}
-	cfg := &model.Config{}
-	cfg.Services.Proxy = model.Proxy{
-		Enabled: true, HTTPPort: freePort(t), HTTPSPort: freePort(t),
-		Pools:    []model.ProxyPool{{ID: "vw", Upstreams: []model.ProxyUpstream{{Address: answer(t, "{}")}}}},
-		Profiles: []model.WAFProfile{profile},
-		Sites: []model.ProxySite{{ID: "vault", Enabled: true, Hosts: []string{"vault.example.com"}, Pool: "vw",
-			PlainHTTP: true, WAF: "vault"}},
-	}
-	plain, _, out := runSidecar(t, sidecar(t), cfg, "", map[string][]string{model.SelfCertificate: {"127.0.0.1"}})
-	return plain, out
+	return sharedWAFTarget(t, pl, set, "vault", "vault.example.com")
 }
 
-// events is what the WAF wrote, a line an event.
-func events(out *lockedBuffer) string {
+// eventsFor is what the WAF wrote for site, a line an event.
+func eventsFor(out *lockedBuffer, site string) string {
 	var b strings.Builder
 	for line := range strings.SplitSeq(out.String(), "\n") {
-		if ev, ok := wafevent.Parse(line); ok {
+		if ev, ok := wafevent.Parse(line); ok && ev.Site == site {
 			fmt.Fprintf(&b, "%s %s:", ev.Method, ev.URI)
 			for _, h := range ev.Rules {
 				fmt.Fprintf(&b, " %d", h.ID)
@@ -297,7 +277,7 @@ func TestTheVaultwardenSetLetsItsClientsThrough(t *testing.T) {
 	for pl := 1; pl <= 4; pl++ {
 		t.Run(fmt.Sprintf("paranoia %d", pl), func(t *testing.T) {
 			t.Parallel()
-			plain, out := vaultSite(t, pl, true)
+			plain := vaultSite(t, pl, true)
 			g := vw{rand.New(rand.NewPCG(uint64(pl), 1))}
 			for range 8 {
 				for _, r := range g.requests() {
@@ -313,7 +293,7 @@ func TestTheVaultwardenSetLetsItsClientsThrough(t *testing.T) {
 				}
 			}
 			if t.Failed() {
-				t.Logf("events:\n%s", events(out))
+				t.Logf("events:\n%s", eventsFor(plain.out, plain.site))
 			}
 		})
 	}
@@ -371,14 +351,14 @@ func TestTheVaultwardenSetKeepsTheAttacks(t *testing.T) {
 	for pl := 1; pl <= 4; pl++ {
 		t.Run(fmt.Sprintf("paranoia %d", pl), func(t *testing.T) {
 			t.Parallel()
-			plain, out := vaultSite(t, pl, true)
+			plain := vaultSite(t, pl, true)
 			for _, r := range attacks {
 				if status := vwSend(t, plain, r); status != http.StatusForbidden {
 					t.Errorf("%s %s with %.60q: %d", r.method, r.path, r.body+r.upload, status)
 				}
 			}
 			if t.Failed() {
-				t.Logf("events:\n%s", events(out))
+				t.Logf("events:\n%s", eventsFor(plain.out, plain.site))
 			}
 		})
 	}
@@ -416,26 +396,26 @@ func TestTheVaultwardenSetLetsAWholeVaultThrough(t *testing.T) {
 	for pl := 1; pl <= 4; pl++ {
 		t.Run(fmt.Sprintf("paranoia %d", pl), func(t *testing.T) {
 			t.Parallel()
-			plain, out := vaultSite(t, pl, true)
+			plain := vaultSite(t, pl, true)
 			for _, r := range whole {
 				if status := vwSend(t, plain, r); status != http.StatusOK {
 					t.Errorf("%s %s: %d", r.method, r.path, status)
 				}
 			}
 			if t.Failed() {
-				t.Logf("events:\n%s", events(out))
+				t.Logf("events:\n%s", eventsFor(plain.out, plain.site))
 			}
 		})
 	}
 	refused := func(t *testing.T, set bool, r vwRequest, rule int) {
 		t.Helper()
-		plain, out := vaultSite(t, 1, set)
+		plain := vaultSite(t, 1, set)
 		if status := vwSend(t, plain, r); status != http.StatusForbidden {
 			t.Errorf("%s %s: %d", r.method, r.path, status)
 		}
 		waitFor(t, "the refusal", func() bool {
-			_, ok := findEvent(out, func(ev wafevent.Event) bool {
-				return slices.ContainsFunc(ev.Rules, func(h wafevent.Hit) bool { return h.ID == rule })
+			_, ok := findEvent(plain.out, func(ev wafevent.Event) bool {
+				return ev.Site == plain.site && ev.URI == r.path && slices.ContainsFunc(ev.Rules, func(h wafevent.Hit) bool { return h.ID == rule })
 			})
 			return ok
 		})
