@@ -1,4 +1,4 @@
-import { test as base } from '@playwright/test'
+import { test as base, type Page } from '@playwright/test'
 
 import { startServer, type FakeFirewallLog, type FakeLogSeed, type RunningServer } from './server'
 
@@ -6,6 +6,21 @@ interface Worker {
   port: number
   file: string
   server: RunningServer | null
+}
+
+const keepScreenshots = process.env.E2E_SCREENSHOTS === '1'
+const patchedPages = new WeakSet<Page>()
+
+// File-writing screenshots are for manual visual review; skipping them unless
+// E2E_SCREENSHOTS=1 avoids 100+ full-page rasterizations during test runs.
+function patchScreenshots(page: Page) {
+  if (keepScreenshots || patchedPages.has(page)) return
+  patchedPages.add(page)
+  const real = page.screenshot.bind(page)
+  page.screenshot = (options?: Parameters<Page['screenshot']>[0]) => {
+    if (options?.path) return Promise.resolve(Buffer.alloc(0))
+    return real(options)
+  }
 }
 
 export { expect } from '@playwright/test'
@@ -62,5 +77,13 @@ export const test = base.extend<
   ],
   baseURL: async ({ server }, use) => {
     await use(server.url)
+  },
+  context: async ({ context }, use) => {
+    if (!keepScreenshots) context.on('page', patchScreenshots)
+    await use(context)
+  },
+  page: async ({ page }, use) => {
+    patchScreenshots(page)
+    await use(page)
   },
 })
