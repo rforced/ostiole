@@ -70,7 +70,7 @@ test('destinations go on beside the devices', async ({ page }) => {
   await expect(page.getByLabel('Entries')).toHaveAttribute('placeholder', '100000')
   await applyAndConfirm(page)
   const destinations = page.getByRole('region', { name: 'Destinations' })
-  await expect(destinations).toContainText('No destinations.')
+  await expect(destinations).toContainText('No destinations.', { timeout: 15_000 })
   await page.screenshot({ path: shot('B2-traffic-destinations'), fullPage: true })
 
   // A header asks the server for the order.

@@ -23,6 +23,7 @@ test('the bar offers what this version would apply differently', async ({ page, 
   await expect(page.getByText("firewall: # an older release's line")).toBeVisible()
 
   await applyAndConfirm(page)
+  await expect(page.getByRole('status')).toHaveCount(0, { timeout: 10_000 })
   await expect(bar).toHaveCount(0)
   expect(await readFile(path, 'utf8')).not.toContain("an older release's line")
 })

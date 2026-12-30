@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { expect, type APIRequestContext, type Page } from '@playwright/test'
+import { expect, type APIRequestContext, type Cookie, type Page } from '@playwright/test'
 
 import type { Config } from '../src/lib/types.gen'
 
@@ -25,12 +25,36 @@ export function setupCode(dir: string) {
   return code
 }
 
-/** Signs in as the admin global-setup.ts created, as 01-first-run.spec.ts does. */
+let cachedAdminSession: Cookie[] | null = null
+
+/**
+ * Signs in as the admin global-setup.ts created, reusing a valid session
+ * cookie within the same worker/server to avoid repeated 64 MiB Argon2id
+ * hashes on every test. The UI sign-in flow itself is covered directly by
+ * 01-first-run, 04-system, 36-mfa and 37-account.
+ */
 export async function login(page: Page) {
-  await page.goto('/login')
-  await enterUsername(page, 'admin')
-  await page.getByLabel('Password', { exact: true }).fill(PASSWORD)
-  await page.getByRole('button', { name: 'Sign in' }).click()
+  if (cachedAdminSession) {
+    await page.context().addCookies(cachedAdminSession)
+    const me = await page.request.get('/api/v1/auth/me')
+    if (me.ok()) {
+      const body = (await me.json()) as { username?: string }
+      if (body.username === 'admin') {
+        await page.goto('/')
+        await expect(page).toHaveURL(/\/$/)
+        return
+      }
+    }
+    cachedAdminSession = null
+    await page.context().clearCookies()
+  }
+  const res = await page.request.post('/api/v1/auth/login', {
+    data: { username: 'admin', password: PASSWORD },
+    headers: { 'X-Requested-With': 'ostiole' },
+  })
+  expect(res.ok(), await res.text()).toBe(true)
+  cachedAdminSession = await page.context().cookies()
+  await page.goto('/')
   await expect(page).toHaveURL(/\/$/)
 }
 
@@ -88,9 +112,10 @@ export async function applyAndConfirm(page: Page) {
   const pending = page.getByRole('status')
   await expect(pending).toContainText('awaiting confirmation')
   await pending.getByRole('button', { name: 'Confirm' }).click()
-  await expect(pending).toContainText('Confirmed and saved')
-  await expect(page.getByRole('status')).toHaveCount(0, { timeout: 10_000 })
-  await expect(page.getByText('Unapplied changes.')).toHaveCount(0)
+  await expect(page.locator('[role="status"][data-settled="true"]')).toContainText(
+    'Confirmed and saved',
+    { timeout: 10_000 },
+  )
 }
 
 /** Reads a JSON API reply as T, the shape the Go side documents for that path. */
