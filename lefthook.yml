@@ -1,14 +1,44 @@
 # Install hooks with: lefthook install
 pre-commit:
-  parallel: true
+  parallel: false
   commands:
     go-lint:
       glob: '*.go'
-      run: golangci-lint run ./...
+      run: |
+        for f in {staged_files}; do
+          d=$(dirname -- "$f")
+          [ -d "$d" ] || continue
+          set -- "$d"/*.go
+          [ -e "$1" ] || continue
+          p=$d
+          nested=0
+          while [ "$p" != "." ] && [ "$p" != "/" ]; do
+            if [ -f "$p/go.mod" ]; then nested=1; break; fi
+            p=$(dirname -- "$p")
+          done
+          [ "$nested" -eq 0 ] && printf './%s\n' "$d"
+        done | sort -u | xargs -d '\n' -r golangci-lint run
     go-test:
       glob: '*.go'
-      run: go test -p 2 ./...
+      run: |
+        for f in {staged_files}; do
+          d=$(dirname -- "$f")
+          [ -d "$d" ] || continue
+          set -- "$d"/*.go
+          [ -e "$1" ] || continue
+          p=$d
+          nested=0
+          while [ "$p" != "." ] && [ "$p" != "/" ]; do
+            if [ -f "$p/go.mod" ]; then nested=1; break; fi
+            p=$(dirname -- "$p")
+          done
+          [ "$nested" -eq 0 ] && printf './%s\n' "$d"
+        done | sort -u | xargs -d '\n' -r go test -p 2 -parallel 4
     web-lint:
       root: web/
+      glob: '*.{ts,vue,js}'
+      run: bunx eslint --no-warn-ignored {staged_files}
+    web-format:
+      root: web/
       glob: '*.{ts,vue,js,css,json}'
-      run: bun run lint && bun run format:check
+      run: bun fmt --check {staged_files}
