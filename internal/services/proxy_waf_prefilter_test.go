@@ -7,9 +7,12 @@ import (
 	"math/rand/v2"
 	"regexp"
 	"regexp/syntax"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"unicode"
 	"unicode/utf8"
@@ -307,57 +310,74 @@ func TestThePreFilterPassesWhatEachPatternMatches(t *testing.T) {
 	patterns = append(patterns, `(^Upload$)`, `(?i)(^union$)`, `(?i)\pZ?task`, `(?i)\pZ?(?:mask|kill|sleep)`, `(?i)^\pZ?desk$`,
 		`^a\x{fffd}b$`, `(?:qr|a\x{fffd}b)c`)
 
-	unmatched := 0
-	for _, pattern := range patterns {
-		parsed, err := syntax.Parse("(?s)"+pattern, syntax.Perl)
-		if err != nil {
-			t.Errorf("%s: %v", pattern, err)
-			continue
-		}
-		load := func(preFilter string) coraza.WAF {
-			waf, err := coraza.NewWAF(coraza.NewWAFConfig().WithDirectives("SecRuleEngine On\nSecRxPreFilter " + preFilter +
-				"\nSecRule ARGS_GET \"@rx " + pattern + "\" \"id:1,phase:1,pass,nolog,capture\"\n"))
-			if err != nil {
-				t.Fatalf("%s: %v", pattern, err)
-			}
-			return waf
-		}
-		on, off := load("On"), load("Off")
-		run := func(waf coraza.WAF, value string) (bool, string) {
-			tx := waf.NewTransaction()
-			defer func() { _ = tx.Close() }()
-			tx.AddGetRequestArgument("a", value)
-			tx.ProcessRequestHeaders()
-			fields := tx.(plugintypes.TransactionState).Variables().TX()
-			var b strings.Builder
-			for i := range 10 {
-				fmt.Fprintf(&b, " %d=%q", i, fields.Get(strconv.Itoa(i)))
-			}
-			return len(tx.MatchedRules()) > 0, b.String()
-		}
-		r := rand.New(rand.NewPCG(1, 2))
-		matches := 0
-	texts:
-		for range 24 {
-			var b strings.Builder
-			writeMatch(r, &b, parsed)
-			for _, value := range []string{b.String(), alter(r, b.String())} {
-				want, wantFields := run(off, value)
-				if want {
-					matches++
-				}
-				if got, gotFields := run(on, value); got != want || gotFields != wantFields {
-					t.Errorf("%s\non %q: with the pre-filter %v%s, without %v%s", pattern, value, got, gotFields, want, wantFields)
-					break texts
-				}
-			}
-		}
-		if matches == 0 {
-			unmatched++
-			t.Logf("no text matches %s", pattern)
-		}
+	var unmatched atomic.Int64
+	workers := min(runtime.GOMAXPROCS(0), 8)
+	jobs := make(chan string, len(patterns))
+	for _, p := range patterns {
+		jobs <- p
 	}
-	if unmatched > loaded/20 {
-		t.Errorf("no text written for %d of %d patterns matches them", unmatched, loaded)
+	close(jobs)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for pattern := range jobs {
+				parsed, err := syntax.Parse("(?s)"+pattern, syntax.Perl)
+				if err != nil {
+					t.Errorf("%s: %v", pattern, err)
+					continue
+				}
+				load := func(preFilter string) (coraza.WAF, error) {
+					return coraza.NewWAF(coraza.NewWAFConfig().WithDirectives("SecRuleEngine On\nSecRxPreFilter " + preFilter +
+						"\nSecRule ARGS_GET \"@rx " + pattern + "\" \"id:1,phase:1,pass,nolog,capture\"\n"))
+				}
+				on, err := load("On")
+				if err != nil {
+					t.Errorf("%s: %v", pattern, err)
+					continue
+				}
+				off, err := load("Off")
+				if err != nil {
+					t.Errorf("%s: %v", pattern, err)
+					continue
+				}
+				run := func(waf coraza.WAF, value string) (bool, string) {
+					tx := waf.NewTransaction()
+					defer func() { _ = tx.Close() }()
+					tx.AddGetRequestArgument("a", value)
+					tx.ProcessRequestHeaders()
+					fields := tx.(plugintypes.TransactionState).Variables().TX()
+					var b strings.Builder
+					for i := range 10 {
+						fmt.Fprintf(&b, " %d=%q", i, fields.Get(strconv.Itoa(i)))
+					}
+					return len(tx.MatchedRules()) > 0, b.String()
+				}
+				r := rand.New(rand.NewPCG(1, 2))
+				matches := 0
+			texts:
+				for range 24 {
+					var b strings.Builder
+					writeMatch(r, &b, parsed)
+					for _, value := range []string{b.String(), alter(r, b.String())} {
+						want, wantFields := run(off, value)
+						if want {
+							matches++
+						}
+						if got, gotFields := run(on, value); got != want || gotFields != wantFields {
+							t.Errorf("%s\non %q: with the pre-filter %v%s, without %v%s", pattern, value, got, gotFields, want, wantFields)
+							break texts
+						}
+					}
+				}
+				if matches == 0 {
+					unmatched.Add(1)
+					t.Logf("no text matches %s", pattern)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if got := int(unmatched.Load()); got > loaded/20 {
+		t.Errorf("no text written for %d of %d patterns matches them", got, loaded)
 	}
 }
