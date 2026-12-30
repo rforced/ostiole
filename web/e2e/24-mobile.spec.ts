@@ -1,6 +1,6 @@
 import { createPrivateKey, createPublicKey } from 'node:crypto'
 
-import type { Locator, Page } from '@playwright/test'
+import type { Locator, Page, Request } from '@playwright/test'
 
 import type { Config } from '../src/lib/types.gen'
 
@@ -16,9 +16,65 @@ const shot = (name: string) => `e2e/screenshots/mobile/${name}.png`
 const overflow = (page: Page) =>
   page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
 
-/** Some pages stream and never go quiet; they get the cap. */
-const settle = (page: Page) =>
-  page.waitForLoadState('networkidle', { timeout: 2000 }).catch(() => {})
+const pendingApiRequests = new WeakMap<Page, Set<Request>>()
+
+function trackApi(page: Page) {
+  let active = pendingApiRequests.get(page)
+  if (active) return active
+  active = new Set<Request>()
+  pendingApiRequests.set(page, active)
+  const isTracked = (req: Request) => {
+    if (!req.url().includes('/api/')) return false
+    if (req.resourceType() === 'eventsource') return false
+    const accept = req.headers().accept ?? ''
+    return !accept.includes('text/event-stream')
+  }
+  page.on('framenavigated', (frame) => {
+    if (frame === page.mainFrame()) active.clear()
+  })
+  page.on('request', (req) => {
+    if (isTracked(req)) active.add(req)
+  })
+  const done = (req: Request) => {
+    active.delete(req)
+  }
+  page.on('requestfinished', done)
+  page.on('requestfailed', done)
+  return active
+}
+
+/**
+ * Waits for every non-streaming /api/ request triggered by the page or tab to
+ * finish and for Vue to flush two frames, without networkidle's 500ms-2s stall
+ * on SSE streams.
+ */
+async function settle(page: Page) {
+  const active = trackApi(page)
+  await page
+    .locator('main h1')
+    .first()
+    .waitFor({ state: 'visible', timeout: 5000 })
+    .catch(() => {})
+  const deadline = Date.now() + 2000
+  let quietSince = 0
+  while (Date.now() < deadline) {
+    if (active.size === 0) {
+      if (quietSince === 0) quietSince = Date.now()
+      if (Date.now() - quietSince >= 50) break
+    } else {
+      quietSince = 0
+    }
+    await page.waitForTimeout(20)
+  }
+  await page
+    .locator('main [aria-busy="true"]')
+    .first()
+    .waitFor({ state: 'hidden', timeout: 1000 })
+    .catch(() => {})
+  await page.evaluate(
+    () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+  )
+}
 
 /** Waits out whatever is sliding in; a spinner or a skeleton never ends. */
 const still = (page: Page) =>
@@ -283,6 +339,7 @@ test.beforeEach(async ({ page, playwright, baseURL }) => {
 
 test('no page or tab scrolls sideways at 360px', async ({ page }) => {
   test.setTimeout(300_000)
+  trackApi(page)
   await page.setViewportSize({ width: 360, height: 640 })
   for (const path of await pages(page)) {
     await page.goto(path)
@@ -425,6 +482,7 @@ test('a tab strip keeps the open tab in view', async ({ page }) => {
 })
 
 test('the main pages in both themes', async ({ page }) => {
+  trackApi(page)
   for (const theme of ['light', 'dark']) {
     await page.evaluate((t) => localStorage.setItem('ostiole.theme', t), theme)
     for (const [name, path] of [
