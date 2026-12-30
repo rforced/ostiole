@@ -689,7 +689,7 @@ apt-get)
 	fake=/var/tmp/fake-tailscale
 	mkdir -p "$fake/pkg/DEBIAN" "$fake/repo"
 	printf 'Package: tailscale\nVersion: 9.9.9\nArchitecture: all\nMaintainer: test <test@example.com>\nDescription: stand-in\n' >"$fake/pkg/DEBIAN/control"
-	dpkg-deb --build "$fake/pkg" "$fake/repo/tailscale_9.9.9_all.deb" >/dev/null
+	dpkg-deb -Znone --build "$fake/pkg" "$fake/repo/tailscale_9.9.9_all.deb" >/dev/null
 	printf 'Package: tailscale\nVersion: 9.9.9\nArchitecture: all\nMaintainer: test <test@example.com>\nFilename: ./tailscale_9.9.9_all.deb\nSize: %s\nSHA256: %s\nDescription: stand-in\n' \
 		"$(stat -c %s "$fake/repo/tailscale_9.9.9_all.deb")" \
 		"$(sha256sum "$fake/repo/tailscale_9.9.9_all.deb" | cut -d' ' -f1)" >"$fake/repo/Packages"
@@ -1040,19 +1040,20 @@ apt-get)
 	tailscale_script install || { cat /tmp/tailscale-script.log; fail "the install did not recover once the package could configure"; }
 	[ "$(dpkg-query -W -f '${db:Status-Status}' tailscale)" = installed ] || fail "tailscale is not configured after the recovery"
 
-	# dpkg_killed runs dpkg and kills it once it has an unapplied journal, as a
-	# reboot does.
+	# dpkg_killed runs dpkg and kills it once it has entered its stalled
+	# maintainer script with an unapplied journal, as a reboot does.
 	dpkg_killed() {
+		rm -f /var/tmp/dpkg-cut-ready
 		setsid dpkg "$@" >/dev/null 2>&1 &
 		cut_pid=$!
 		n=0
-		while [ -z "$(ls -A /var/lib/dpkg/updates)" ] && [ "$n" -lt 30 ]; do
-			sleep 1
+		while { [ ! -e /var/tmp/dpkg-cut-ready ] || [ -z "$(ls -A /var/lib/dpkg/updates)" ]; } && [ "$n" -lt 150 ]; do
+			sleep 0.2
 			n=$((n + 1))
 		done
-		sleep 2
 		kill -s KILL -- "-$cut_pid"
 		wait "$cut_pid" 2>/dev/null || true
+		rm -f /var/tmp/dpkg-cut-ready
 		[ -n "$(ls -A /var/lib/dpkg/updates)" ] || fail "dpkg left no journal behind, so it was not cut short"
 	}
 	# dpkg_cut kills dpkg while a maintainer script of tailscale runs, as a
@@ -1062,7 +1063,7 @@ apt-get)
 		cut_script=/var/lib/dpkg/info/tailscale.$1
 		shift
 		cp -p "$cut_script" /tmp/tailscale.maint
-		printf '#!/bin/sh\nsleep 600\n' >"$cut_script"
+		printf '#!/bin/sh\ntouch /var/tmp/dpkg-cut-ready\nsleep 600\n' >"$cut_script"
 		dpkg_killed "$@"
 		cp -p /tmp/tailscale.maint "$cut_script"
 	}
@@ -1074,20 +1075,22 @@ apt-get)
 	dpkg_cut postinst --configure tailscale
 	[ "$(tailscale_state)" = half-configured ] || fail "tailscale is $(tailscale_state), want half-configured"
 	# Another run of dpkg's, as a held fcntl lock: dpkg does not wait for it,
-	# and flock(1) cannot take one. It lets go after 15 seconds.
+	# and flock(1) cannot take one. It lets go after 7 seconds so install.sh
+	# hits the held lock and retries after 5 seconds.
 	rm -f /tmp/dpkg-lock-held
 	perl -e 'use Fcntl; sysopen(F, "/var/lib/dpkg/lock-frontend", O_RDWR | O_CREAT) or die "open: $!";
 		my $l = pack("s s x4 q q l x4", F_WRLCK, 0, 0, 0, 0);
 		fcntl(F, F_SETLK, $l) or die "lock: $!";
-		print "held\n"; $| = 1; sleep 15' >/tmp/dpkg-lock-held &
+		print "held\n"; $| = 1; sleep 7' >/tmp/dpkg-lock-held &
 	lock_pid=$!
 	n=0
-	while [ ! -s /tmp/dpkg-lock-held ] && [ "$n" -lt 10 ]; do
-		sleep 1
+	while [ ! -s /tmp/dpkg-lock-held ] && [ "$n" -lt 50 ]; do
+		sleep 0.2
 		n=$((n + 1))
 	done
 	[ -s /tmp/dpkg-lock-held ] || fail "could not hold dpkg's lock"
 	tailscale_script install || { cat /tmp/tailscale-script.log; fail "the install did not wait for dpkg's lock"; }
+	grep -q ' locked by ' /tmp/tailscale-script.log || { cat /tmp/tailscale-script.log; fail "the install never hit dpkg's held lock"; }
 	wait "$lock_pid" || true
 	[ "$(tailscale_state)" = installed ] || fail "tailscale is $(tailscale_state) after the install, want installed"
 
@@ -1121,9 +1124,9 @@ apt-get)
 		cd "$half_dir" &&
 			apt-get download tailscale >/dev/null 2>&1 &&
 			dpkg-deb -R tailscale_*.deb pkg &&
-			printf '#!/bin/sh\nsleep 600\n' >pkg/DEBIAN/preinst &&
+			printf '#!/bin/sh\ntouch /var/tmp/dpkg-cut-ready\nsleep 600\n' >pkg/DEBIAN/preinst &&
 			chmod 755 pkg/DEBIAN/preinst &&
-			dpkg-deb -b pkg stuck.deb >/dev/null
+			dpkg-deb -Znone -b pkg stuck.deb >/dev/null
 	) || fail "could not make a package that stops in its preinst"
 	dpkg_killed -i "$half_dir/stuck.deb"
 	[ "$(tailscale_state)" = half-installed ] || fail "tailscale is $(tailscale_state), want half-installed"
@@ -1144,9 +1147,9 @@ apt-get)
 	stub_dir=$(mktemp -d /var/tmp/stub.XXXXXX)
 	mkdir "$stub_dir/pkg" "$stub_dir/pkg/DEBIAN"
 	printf 'Package: ostiole-ci-stub\nVersion: 1\nArchitecture: all\nMaintainer: test <test@example.com>\nDescription: stand-in\n' >"$stub_dir/pkg/DEBIAN/control"
-	printf '#!/bin/sh\n[ -e /var/tmp/ostiole-ci-stub-done ] && exit 0\ntouch /var/tmp/ostiole-ci-stub-done\nsleep 600\n' >"$stub_dir/pkg/DEBIAN/postinst"
+	printf '#!/bin/sh\n[ -e /var/tmp/ostiole-ci-stub-done ] && exit 0\ntouch /var/tmp/ostiole-ci-stub-done /var/tmp/dpkg-cut-ready\nsleep 600\n' >"$stub_dir/pkg/DEBIAN/postinst"
 	chmod 755 "$stub_dir/pkg/DEBIAN/postinst"
-	dpkg-deb -b "$stub_dir/pkg" "$stub_dir/stub.deb" >/dev/null
+	dpkg-deb -Znone -b "$stub_dir/pkg" "$stub_dir/stub.deb" >/dev/null
 	stub_cut() {
 		rm -f /var/tmp/ostiole-ci-stub-done
 		dpkg_killed -i "$stub_dir/stub.deb"
