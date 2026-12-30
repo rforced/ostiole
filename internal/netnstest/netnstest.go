@@ -26,14 +26,17 @@ const env = "OSTIOLE_NETNS"
 
 // Enter re-runs the calling test inside a new namespace and returns false,
 // because the copy inside has done the test. In that copy it returns true.
-// It skips when unshare or a command the test needs is missing, and where
-// the sandbox forbids namespaces, as Ubuntu's AppArmor does by default;
+// Because each run is isolated in its own process and namespace, Enter calls
+// t.Parallel on the outer test so callers do not need to. It skips when
+// unshare or a command the test needs is missing, and where the sandbox
+// forbids namespaces, as Ubuntu's AppArmor does by default;
 // testenv.Unavailable fails the test instead where every test must run.
 func Enter(t *testing.T, needs ...string) bool {
 	t.Helper()
 	if os.Getenv(env) != "" {
 		return true
 	}
+	t.Parallel()
 	for _, bin := range append([]string{"unshare"}, needs...) {
 		if _, err := exec.LookPath(bin); err != nil {
 			testenv.Unavailable(t, "%s not installed", bin)

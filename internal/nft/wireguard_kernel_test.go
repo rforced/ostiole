@@ -446,6 +446,7 @@ func siteConfig(router, cabin *ecdh.PrivateKey, dial, translate bool) *model.Con
 // listing only this router's tunnel address, the LAN still reaches the
 // cabin, from that address, and the cabin cannot open a connection back.
 func TestTwoSitesReachEachOtherAsTheirRulesAllowInKernel(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name            string
 		dial, translate bool

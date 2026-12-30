@@ -386,44 +386,42 @@ func TestInternalZoneRefusesTCPUDPAndPingInKernel(t *testing.T) {
 	}
 
 	silentCap := capture(t, eth3)
-	for _, target := range []string{"192.0.2.129:7000", "[2001:db8:3::1]:7000", "192.0.2.70:7000", "[2001:db8:2::10]:7000"} {
-		err := dial(t, silentNS, target, 300*time.Millisecond)
-		if err == nil || errors.Is(err, syscall.ECONNREFUSED) {
-			t.Errorf("silent zone to %s: err = %v, want timeout", target, err)
+	wanCap := capture(t, eth0)
+	unassignedCap := capture(t, eth4)
+	beforeUnassigned := readCounters(ctx, t, x)
+	t.Run("silent drops", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			ns     *os.File
+			target string
+		}{
+			{"silent/v4-router", silentNS, "192.0.2.129:7000"},
+			{"silent/v6-router", silentNS, "[2001:db8:3::1]:7000"},
+			{"silent/v4-fwd", silentNS, "192.0.2.70:7000"},
+			{"silent/v6-fwd", silentNS, "[2001:db8:2::10]:7000"},
+			{"wan/v4-router", wanNS, "198.51.100.2:7000"},
+			{"wan/v6-router", wanNS, "[2001:db8:ff::2]:7000"},
+			{"wan/v4-fwd", wanNS, "192.0.2.70:7000"},
+			{"wan/v6-fwd", wanNS, "[2001:db8:2::10]:7000"},
+			{"unassigned/v4-router", unassignedNS, "192.0.2.193:7000"},
+			{"unassigned/v6-router", unassignedNS, "[2001:db8:4::1]:7000"},
+			{"unassigned/v4-fwd", unassignedNS, "192.0.2.70:7000"},
+			{"unassigned/v6-fwd", unassignedNS, "[2001:db8:2::10]:7000"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				err := dial(t, tc.ns, tc.target, 300*time.Millisecond)
+				if err == nil || errors.Is(err, syscall.ECONNREFUSED) {
+					t.Errorf("%s to %s: err = %v, want timeout", tc.name, tc.target, err)
+				}
+			})
 		}
-	}
+	})
 	if n := waitForCounter(ctx, t, x, "zone_silent/zone-unmatched", 4); n < 4 {
 		t.Errorf("zone_silent/zone-unmatched = %d, want >= 4", n)
 	}
-	for _, f := range drainFrames(t, silentCap, 200*time.Millisecond) {
-		if isAnswerOrProbe(f, eth3.HardwareAddr, net.ParseIP("192.0.2.130"), net.ParseIP("2001:db8:3::10")) {
-			t.Errorf("silent zone sent an answer or probe back (%d bytes)", len(f))
-		}
-	}
-
-	wanCap := capture(t, eth0)
-	for _, target := range []string{"198.51.100.2:7000", "[2001:db8:ff::2]:7000", "192.0.2.70:7000", "[2001:db8:2::10]:7000"} {
-		err := dial(t, wanNS, target, 300*time.Millisecond)
-		if err == nil || errors.Is(err, syscall.ECONNREFUSED) {
-			t.Errorf("external zone to %s: err = %v, want timeout", target, err)
-		}
-	}
 	if n := waitForCounter(ctx, t, x, "zone_wan/zone-unmatched", 4); n < 4 {
 		t.Errorf("zone_wan/zone-unmatched = %d, want >= 4", n)
-	}
-	for _, f := range drainFrames(t, wanCap, 200*time.Millisecond) {
-		if isAnswerOrProbe(f, eth0.HardwareAddr, net.ParseIP("198.51.100.1"), net.ParseIP("2001:db8:ff::1")) {
-			t.Errorf("external zone sent an answer or probe back (%d bytes)", len(f))
-		}
-	}
-
-	unassignedCap := capture(t, eth4)
-	beforeUnassigned := readCounters(ctx, t, x)
-	for _, target := range []string{"192.0.2.193:7000", "[2001:db8:4::1]:7000", "192.0.2.70:7000", "[2001:db8:2::10]:7000"} {
-		err := dial(t, unassignedNS, target, 300*time.Millisecond)
-		if err == nil || errors.Is(err, syscall.ECONNREFUSED) {
-			t.Errorf("unassigned interface to %s: err = %v, want timeout", target, err)
-		}
 	}
 	wantIn := beforeUnassigned["input/default-drop"].Packets + 2
 	if n := waitForCounter(ctx, t, x, "input/default-drop", wantIn); n < wantIn {
@@ -433,17 +431,28 @@ func TestInternalZoneRefusesTCPUDPAndPingInKernel(t *testing.T) {
 	if n := waitForCounter(ctx, t, x, "forward/default-drop", wantFwd); n < wantFwd {
 		t.Errorf("forward/default-drop = %d, want >= %d", n, wantFwd)
 	}
-	for _, f := range drainFrames(t, unassignedCap, 200*time.Millisecond) {
-		if isAnswerOrProbe(f, eth4.HardwareAddr, net.ParseIP("192.0.2.194"), net.ParseIP("2001:db8:4::10")) {
-			t.Errorf("unassigned interface sent an answer or probe back (%d bytes)", len(f))
+	t.Run("no answers on silent links", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			fd   int
+			mac  net.HardwareAddr
+			ips  []net.IP
+		}{
+			{"silent", silentCap, eth3.HardwareAddr, []net.IP{net.ParseIP("192.0.2.130"), net.ParseIP("2001:db8:3::10")}},
+			{"wan", wanCap, eth0.HardwareAddr, []net.IP{net.ParseIP("198.51.100.1"), net.ParseIP("2001:db8:ff::1")}},
+			{"unassigned", unassignedCap, eth4.HardwareAddr, []net.IP{net.ParseIP("192.0.2.194"), net.ParseIP("2001:db8:4::10")}},
+			{"far", farCap, eth2.HardwareAddr, []net.IP{net.ParseIP("192.0.2.70"), net.ParseIP("2001:db8:2::10")}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				for _, f := range drainFrames(t, tc.fd, 200*time.Millisecond) {
+					if isAnswerOrProbe(f, tc.mac, tc.ips...) {
+						t.Errorf("%s saw an answer or probe (%d bytes)", tc.name, len(f))
+					}
+				}
+			})
 		}
-	}
-
-	for _, f := range drainFrames(t, farCap, 200*time.Millisecond) {
-		if isAnswerOrProbe(f, eth2.HardwareAddr, net.ParseIP("192.0.2.70"), net.ParseIP("2001:db8:2::10")) {
-			t.Errorf("a refused packet reached the far link eth2 (%d bytes)", len(f))
-		}
-	}
+	})
 	for _, s := range append(routerRefused, dmzRefused...) {
 		if got := s.seen(); len(got) != 0 {
 			t.Errorf("a refused listener accepted connections from %v", got)

@@ -188,6 +188,7 @@ func runRouter(ctx context.Context, t *testing.T, cfg *model.Config) *gateway.Mo
 // the second line's prefix. The first line's answers are the control:
 // they took the default route before and still do.
 func TestRepliesLeaveByTheLineTheirConnectionCameInOnInKernel(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		oneZone bool
