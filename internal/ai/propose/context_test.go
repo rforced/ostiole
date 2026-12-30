@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -789,6 +790,7 @@ func bigDraft(t *testing.T) (*model.Config, []Device) {
 }
 
 func TestContextOfABigDraftEndsAtTheCapWithItsCounts(t *testing.T) {
+	t.Parallel()
 	cfg, devs := bigDraft(t)
 	text, _, truncated := Context(cfg, devs)
 	t.Logf("the big draft is %d bytes", len(text))
@@ -843,107 +845,127 @@ func cutOrder(p parsedContext) []struct {
 }
 
 func TestContextCutsInTheFixedOrder(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
 	cuts := map[string]int{}
-	defer func() {
-		if !t.Failed() {
-			for _, step := range []string{"leases", "aliasEntries", "descriptions", "rules", "staticDevices"} {
-				if cuts[step] == 0 {
-					t.Errorf("no scenario cut %s: the check says nothing about it (%v)", step, cuts)
-				}
+	t.Run("scenarios", func(t *testing.T) {
+		for _, rules := range []int{0, 50, 150, 300, 600, 1200} {
+			for _, leases := range []int{0, 200, 1000, 4000} {
+				t.Run(fmt.Sprintf("r%d_l%d", rules, leases), func(t *testing.T) {
+					t.Parallel()
+					cfg, devs := bigDraft(t)
+					cfg.Rules = cfg.Rules[:min(rules+3, len(cfg.Rules))]
+					for len(cfg.Rules) < rules+3 {
+						cfg.Rules = append(cfg.Rules, model.Rule{ID: fmt.Sprintf("x%d", len(cfg.Rules)), Description: strings.Repeat("e", 150), Enabled: true, Zone: "lan", Action: model.ActionDrop, Protocol: model.ProtocolAny})
+					}
+					devs = devs[:6]
+					devs = append(devs, manyLeases(leases, "eth1", time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))...)
+					text, _, _ := Context(cfg, devs)
+					if len(text) > MaxContext {
+						return
+					}
+					p := parse(t, text)
+					mu.Lock()
+					for k := range p.LeftOut {
+						cuts[k]++
+					}
+					mu.Unlock()
+					steps := cutOrder(p)
+					for i, s := range steps {
+						if p.LeftOut[s.name] == 0 {
+							continue
+						}
+						for _, earlier := range steps[:i] {
+							if earlier.shown {
+								t.Errorf("%d rules, %d leases: %s was cut while %s is still shown (left out %v)", rules, leases, s.name, earlier.name, p.LeftOut)
+							}
+						}
+					}
+				})
 			}
 		}
-	}()
-	for _, rules := range []int{0, 50, 150, 300, 600, 1200} {
-		for _, leases := range []int{0, 200, 1000, 4000} {
-			cfg, devs := bigDraft(t)
-			cfg.Rules = cfg.Rules[:min(rules+3, len(cfg.Rules))]
-			for len(cfg.Rules) < rules+3 {
-				cfg.Rules = append(cfg.Rules, model.Rule{ID: fmt.Sprintf("x%d", len(cfg.Rules)), Description: strings.Repeat("e", 150), Enabled: true, Zone: "lan", Action: model.ActionDrop, Protocol: model.ProtocolAny})
-			}
-			devs = devs[:6]
-			devs = append(devs, manyLeases(leases, "eth1", time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))...)
-			text, _, _ := Context(cfg, devs)
-			if len(text) > MaxContext {
-				continue
-			}
-			p := parse(t, text)
-			for k := range p.LeftOut {
-				cuts[k]++
-			}
-			steps := cutOrder(p)
-			for i, s := range steps {
-				if p.LeftOut[s.name] == 0 {
-					continue
-				}
-				for _, earlier := range steps[:i] {
-					if earlier.shown {
-						t.Errorf("%d rules, %d leases: %s was cut while %s is still shown (left out %v)", rules, leases, s.name, earlier.name, p.LeftOut)
-					}
-				}
+	})
+	if !t.Failed() {
+		for _, step := range []string{"leases", "aliasEntries", "descriptions", "rules", "staticDevices"} {
+			if cuts[step] == 0 {
+				t.Errorf("no scenario cut %s: the check says nothing about it (%v)", step, cuts)
 			}
 		}
 	}
 }
 
 func TestContextCutsPeersThenAliasesAndSchedules(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
 	cuts := map[string]int{}
-	for _, peers := range []int{0, 100, 300, 700} {
-		for _, aliases := range []int{0, 300, 1200, 2500} {
-			cfg, devs := fixture(t)
-			wg := model.Interface{Name: "wg0", Zone: "lan", Enabled: true, WireGuard: &model.WireGuard{}}
-			for i := range peers {
-				allowed := make([]string, 6)
-				for j := range allowed {
-					allowed[j] = fmt.Sprintf("10.%d.%d.%d/32", 100+i/250, i%250, j+1)
-				}
-				wg.WireGuard.Peers = append(wg.WireGuard.Peers, model.WireGuardPeer{Name: fmt.Sprintf("peer%04d", i), AllowedIPs: allowed})
-			}
-			cfg.Interfaces = append(cfg.Interfaces, wg)
-			for i := range aliases {
-				cfg.Aliases = append(cfg.Aliases, model.Alias{Name: fmt.Sprintf("a%04d", i), Type: model.AliasHosts})
-				if i%4 == 0 {
-					cfg.Schedules = append(cfg.Schedules, model.Schedule{Name: fmt.Sprintf("s%04d", i), Start: "08:00", End: "09:00"})
-				}
-			}
-			text, _, truncated := Context(cfg, devs)
-			if len(text) > MaxContext {
-				t.Fatalf("%d peers, %d aliases: %d bytes, over the cap", peers, aliases, len(text))
-			}
-			p := parse(t, text)
-			if want := len(p.LeftOut) > 0; truncated != want {
-				t.Errorf("%d peers, %d aliases: truncated = %v, left out %v", peers, aliases, truncated, p.LeftOut)
-			}
-			for k := range p.LeftOut {
-				cuts[k]++
-			}
-			steps := cutOrder(p)
-			for i, s := range steps {
-				if p.LeftOut[s.name] == 0 {
-					continue
-				}
-				for _, earlier := range steps[:i] {
-					if earlier.shown {
-						t.Errorf("%d peers, %d aliases: %s was cut while %s is still shown (left out %v)", peers, aliases, s.name, earlier.name, p.LeftOut)
+	t.Run("scenarios", func(t *testing.T) {
+		for _, peers := range []int{0, 100, 300, 700} {
+			for _, aliases := range []int{0, 300, 1200, 2500} {
+				t.Run(fmt.Sprintf("p%d_a%d", peers, aliases), func(t *testing.T) {
+					t.Parallel()
+					cfg, devs := fixture(t)
+					wg := model.Interface{Name: "wg0", Zone: "lan", Enabled: true, WireGuard: &model.WireGuard{}}
+					for i := range peers {
+						allowed := make([]string, 6)
+						for j := range allowed {
+							allowed[j] = fmt.Sprintf("10.%d.%d.%d/32", 100+i/250, i%250, j+1)
+						}
+						wg.WireGuard.Peers = append(wg.WireGuard.Peers, model.WireGuardPeer{Name: fmt.Sprintf("peer%04d", i), AllowedIPs: allowed})
 					}
-				}
-			}
-			if p.LeftOut["aliases"] > 0 {
-				cuts["aliases after every peer"]++
-				if p.LeftOut["peers"] != peers || len(p.Peers) != 0 {
-					t.Errorf("%d peers, %d aliases: aliases were cut with peers left: %v, %d shown", peers, aliases, p.LeftOut, len(p.Peers))
-				}
-				if p.LeftOut["schedules"] == 0 {
-					t.Errorf("%d peers, %d aliases: schedules were not cut with the aliases: %v", peers, aliases, p.LeftOut)
-				}
-			}
-			if p.LeftOut["peers"] > 0 && p.LeftOut["peers"] < peers {
-				cuts["some peers"]++
-				if len(p.Aliases) != len(cfg.Aliases) || len(p.Schedules) != len(cfg.Schedules) {
-					t.Errorf("%d peers, %d aliases: peers were cut, yet %d aliases and %d schedules are shown", peers, aliases, len(p.Aliases), len(p.Schedules))
-				}
+					cfg.Interfaces = append(cfg.Interfaces, wg)
+					for i := range aliases {
+						cfg.Aliases = append(cfg.Aliases, model.Alias{Name: fmt.Sprintf("a%04d", i), Type: model.AliasHosts})
+						if i%4 == 0 {
+							cfg.Schedules = append(cfg.Schedules, model.Schedule{Name: fmt.Sprintf("s%04d", i), Start: "08:00", End: "09:00"})
+						}
+					}
+					text, _, truncated := Context(cfg, devs)
+					if len(text) > MaxContext {
+						t.Fatalf("%d peers, %d aliases: %d bytes, over the cap", peers, aliases, len(text))
+					}
+					p := parse(t, text)
+					if want := len(p.LeftOut) > 0; truncated != want {
+						t.Errorf("%d peers, %d aliases: truncated = %v, left out %v", peers, aliases, truncated, p.LeftOut)
+					}
+					mu.Lock()
+					for k := range p.LeftOut {
+						cuts[k]++
+					}
+					mu.Unlock()
+					steps := cutOrder(p)
+					for i, s := range steps {
+						if p.LeftOut[s.name] == 0 {
+							continue
+						}
+						for _, earlier := range steps[:i] {
+							if earlier.shown {
+								t.Errorf("%d peers, %d aliases: %s was cut while %s is still shown (left out %v)", peers, aliases, s.name, earlier.name, p.LeftOut)
+							}
+						}
+					}
+					if p.LeftOut["aliases"] > 0 {
+						mu.Lock()
+						cuts["aliases after every peer"]++
+						mu.Unlock()
+						if p.LeftOut["peers"] != peers || len(p.Peers) != 0 {
+							t.Errorf("%d peers, %d aliases: aliases were cut with peers left: %v, %d shown", peers, aliases, p.LeftOut, len(p.Peers))
+						}
+						if p.LeftOut["schedules"] == 0 {
+							t.Errorf("%d peers, %d aliases: schedules were not cut with the aliases: %v", peers, aliases, p.LeftOut)
+						}
+					}
+					if p.LeftOut["peers"] > 0 && p.LeftOut["peers"] < peers {
+						mu.Lock()
+						cuts["some peers"]++
+						mu.Unlock()
+						if len(p.Aliases) != len(cfg.Aliases) || len(p.Schedules) != len(cfg.Schedules) {
+							t.Errorf("%d peers, %d aliases: peers were cut, yet %d aliases and %d schedules are shown", peers, aliases, len(p.Aliases), len(p.Schedules))
+						}
+					}
+				})
 			}
 		}
-	}
+	})
 	for _, step := range []string{"peers", "aliases", "schedules", "some peers", "aliases after every peer"} {
 		if cuts[step] == 0 {
 			t.Errorf("no scenario cut %s: the check says nothing about it (%v)", step, cuts)
@@ -952,6 +974,7 @@ func TestContextCutsPeersThenAliasesAndSchedules(t *testing.T) {
 }
 
 func TestContextCutsOnlyLeasesWhenOnlyTheyAreTooMany(t *testing.T) {
+	t.Parallel()
 	cfg, _ := fixture(t)
 	text, _, truncated := Context(cfg, manyLeases(1000, "eth1", time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)))
 	p := parse(t, text)
@@ -964,6 +987,7 @@ func TestContextCutsOnlyLeasesWhenOnlyTheyAreTooMany(t *testing.T) {
 }
 
 func TestContextFloodOnOneInterfaceLeavesTheOthers(t *testing.T) {
+	t.Parallel()
 	cfg, _ := fixture(t)
 	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	flood := manyLeases(3000, "eth2", base.Add(time.Hour))
@@ -986,6 +1010,7 @@ func TestContextFloodOnOneInterfaceLeavesTheOthers(t *testing.T) {
 }
 
 func TestContextKeepsLongestTheLeasesAnAddressFieldNames(t *testing.T) {
+	t.Parallel()
 	cfg, _ := fixture(t)
 	devs := manyLeases(3000, "eth1", time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 	oldest := devs[0].Addrs[0].String()
@@ -1011,6 +1036,7 @@ func TestContextKeepsLongestTheLeasesAnAddressFieldNames(t *testing.T) {
 }
 
 func TestContextThatIsStillOverAfterEveryCutIsSentTruncated(t *testing.T) {
+	t.Parallel()
 	cfg, devs := fixture(t)
 	for i := range 800 {
 		cfg.Zones = append(cfg.Zones, model.Zone{Name: fmt.Sprintf("zone_%04d_%s", i, strings.Repeat("z", 40))})
@@ -1063,6 +1089,7 @@ func FuzzQuestionAddrs(f *testing.F) {
 // Alias entries go before descriptions: when cutting the entries is enough,
 // every description is still there.
 func TestContextCutsAliasEntriesBeforeDescriptions(t *testing.T) {
+	t.Parallel()
 	cfg, devs := fixture(t)
 	for i := range 40 {
 		entries := make([]string, 100)

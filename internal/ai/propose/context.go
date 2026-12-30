@@ -189,17 +189,20 @@ func Context(cfg *model.Config, devs []Device) (text string, addrs AddrSet, trun
 	t := b.fullTrim()
 	named := false
 	for {
-		view := b.render(t)
-		text = marshalView(view)
-		if len(text) <= MaxContext {
-			return text, view.addrSet(true), len(view.LeftOut) > 0
+		if b.minBytes(t) <= MaxContext {
+			view := b.render(t)
+			text = marshalView(view)
+			if len(text) <= MaxContext {
+				return text, view.addrSet(true), len(view.LeftOut) > 0
+			}
 		}
 		if !named {
 			named = true
-			b.markNamed(t, view.addrSet(false))
+			b.markNamed(t, b.fieldAddrs())
 		}
 		if !b.cut(t) {
-			return text, view.addrSet(true), true
+			view := b.render(t)
+			return marshalView(view), view.addrSet(true), true
 		}
 	}
 }
@@ -219,22 +222,39 @@ func marshalView(v ContextView) string {
 	return strings.TrimSuffix(buf.String(), "\n")
 }
 
+type deviceEntry struct {
+	view  DeviceView
+	first netip.Addr
+}
+
 type leaseEntry struct {
 	view  DeviceView
+	first netip.Addr
 	addrs []netip.Addr
 	iface string
 	seen  time.Time
 	named bool
 }
 
-// builder holds what the trim loop renders again and again: the redacted
-// draft and the devices, with the leases kept apart since they are cut by
-// their own rule.
+// builder holds pre-parsed sections of the redacted draft and devices so the
+// trim loop slices cached views instead of re-parsing every entry on each cut.
 type builder struct {
-	cfg    *model.Config
-	static []DeviceView
-	leases []leaseEntry
-	peers  int
+	zones            []ZoneView
+	interfaces       []InterfaceView
+	aliases          []AliasView
+	schedules        []ScheduleView
+	gateways         []GatewayView
+	gatewayGroups    []GroupView
+	peers            []PeerView
+	rules            []RuleView
+	forwards         []ForwardView
+	outboundMode     model.OutboundMode
+	outboundUnparsed int
+	outboundRules    []OutboundRuleView
+	oneToOne         []OneToOneView
+	management       ManagementView
+	static           []deviceEntry
+	leases           []leaseEntry
 }
 
 // trim says how much of each part a render keeps.
@@ -256,11 +276,83 @@ func newBuilder(cfg *model.Config, devs []Device) *builder {
 	if cfg == nil {
 		cfg = &model.Config{}
 	}
-	b := &builder{cfg: cfg}
-	for _, in := range cfg.Interfaces {
-		if in.WireGuard != nil {
-			b.peers += len(in.WireGuard.Peers)
+	b := &builder{
+		zones:      make([]ZoneView, 0, len(cfg.Zones)),
+		interfaces: make([]InterfaceView, 0, len(cfg.Interfaces)),
+		management: ManagementView{WebPort: cfg.System.Management.WebPort, SSHPort: cfg.System.Management.SSHPort},
+	}
+	desc := func(s string) string { return bound(s, maxDescription) }
+	var out reader
+	b.outboundMode = keyword(&out, cfg.NAT.Outbound.Mode, model.OutboundModes)
+	b.outboundUnparsed = out.unparsed
+	for _, z := range cfg.Zones {
+		var rd reader
+		zv := ZoneView{Name: rd.name(z.Name), External: z.External, AntiLockout: z.AntiLockout.Enabled, DropSilently: z.DropSilently, Description: desc(z.Description)}
+		for _, in := range cfg.Interfaces {
+			if in.Zone == z.Name {
+				if n := rd.name(in.Name); n != "" {
+					zv.Interfaces = append(zv.Interfaces, n)
+				}
+			}
 		}
+		zv.Unparsed = rd.unparsed
+		b.zones = append(b.zones, zv)
+	}
+	for _, in := range cfg.Interfaces {
+		var rd reader
+		iv := InterfaceView{Name: rd.name(in.Name), Zone: rd.name(in.Zone), Type: ifaceType(in), Description: desc(in.Description)}
+		for _, a := range []struct {
+			mode model.AddrMode
+			text string
+		}{{in.IPv4.Mode, in.IPv4.Address}, {in.IPv6.Mode, in.IPv6.Address}} {
+			if a.mode != model.AddrStatic {
+				continue
+			}
+			if s := rd.addr(a.text); s != "" {
+				iv.Addresses = append(iv.Addresses, s)
+			}
+		}
+		iv.Unparsed = rd.unparsed
+		b.interfaces = append(b.interfaces, iv)
+		if in.WireGuard != nil {
+			for _, p := range in.WireGuard.Peers {
+				var prd reader
+				b.peers = append(b.peers, PeerView{ID: prd.peer(in.Name + "/" + p.Name), AllowedAddresses: prd.addrs(p.AllowedIPs), lost: lost{prd.unparsed}})
+			}
+		}
+	}
+	for _, a := range cfg.Aliases {
+		b.aliases = append(b.aliases, parseAlias(a, desc))
+	}
+	for _, s := range cfg.Schedules {
+		b.schedules = append(b.schedules, scheduleOf(s, desc))
+	}
+	for _, g := range cfg.Gateways {
+		var rd reader
+		b.gateways = append(b.gateways, GatewayView{Name: rd.name(g.Name), Interface: rd.name(g.Interface), Address: rd.addr(g.Address), lost: lost{rd.unparsed}})
+	}
+	for _, g := range cfg.GatewayGroups {
+		var rd reader
+		gv := GroupView{Name: rd.name(g.Name), Members: []string{}}
+		for _, m := range g.Members {
+			if n := rd.name(m.Gateway); n != "" {
+				gv.Members = append(gv.Members, n)
+			}
+		}
+		gv.Unparsed = rd.unparsed
+		b.gatewayGroups = append(b.gatewayGroups, gv)
+	}
+	for _, r := range cfg.Rules {
+		b.rules = append(b.rules, ruleOf(r, desc))
+	}
+	for _, f := range cfg.NAT.PortForwards {
+		b.forwards = append(b.forwards, forwardOf(f, desc))
+	}
+	for _, o := range cfg.NAT.Outbound.Rules {
+		b.outboundRules = append(b.outboundRules, outboundRuleOf(o, desc))
+	}
+	for _, o := range cfg.NAT.OneToOne {
+		b.oneToOne = append(b.oneToOne, oneToOneOf(o, desc))
 	}
 	held := map[netip.Addr]bool{}
 	local := model.NormalizeDomain(cfg.Services.DNS.Domain)
@@ -279,7 +371,8 @@ func newBuilder(cfg *model.Config, devs []Device) *builder {
 			addrs = append(addrs, a.Unmap())
 		}
 		v.Unparsed = rd.unparsed
-		b.static = append(b.static, finishDevice(v, addrs, namedByAdmin, held))
+		v = finishDevice(v, addrs, namedByAdmin, held)
+		b.static = append(b.static, deviceEntry{view: v, first: firstAddr(v)})
 	}
 	for _, h := range cfg.Services.DNS.HostOverrides {
 		v := DeviceView{Source: sourceOverride, Name: bound(h.FQDN(local), maxDeviceName)}
@@ -287,7 +380,8 @@ func newBuilder(cfg *model.Config, devs []Device) *builder {
 		if a, err := netip.ParseAddr(strings.TrimSpace(h.IP)); err == nil && a.Zone() == "" {
 			addrs = append(addrs, a.Unmap())
 		}
-		b.static = append(b.static, finishDevice(v, addrs, namedByAdmin, held))
+		v = finishDevice(v, addrs, namedByAdmin, held)
+		b.static = append(b.static, deviceEntry{view: v, first: firstAddr(v)})
 	}
 	for _, d := range devs {
 		var rest []netip.Addr
@@ -306,7 +400,12 @@ func newBuilder(cfg *model.Config, devs []Device) *builder {
 		v := DeviceView{Source: sourceLease, Name: bound(d.Name, maxDeviceName), MAC: macText(d.MAC), Interface: rd.name(d.Iface)}
 		v.Unparsed = rd.unparsed
 		v = finishDevice(v, rest, namedByDevice, nil)
-		b.leases = append(b.leases, leaseEntry{view: v, addrs: parseAddrs(v.Addresses), iface: v.Interface, seen: d.Seen})
+		parsed := parseAddrs(v.Addresses)
+		var first netip.Addr
+		if len(parsed) > 0 {
+			first = parsed[0]
+		}
+		b.leases = append(b.leases, leaseEntry{view: v, first: first, addrs: parsed, iface: v.Interface, seen: d.Seen})
 	}
 	return b
 }
@@ -351,14 +450,14 @@ func (b *builder) fullTrim() *trim {
 	return &trim{
 		leases:       slices.Clone(b.leases),
 		aliasEntries: -1,
-		rules:        len(b.cfg.Rules),
-		forwards:     len(b.cfg.NAT.PortForwards),
-		outbound:     len(b.cfg.NAT.Outbound.Rules),
-		oneToOne:     len(b.cfg.NAT.OneToOne),
+		rules:        len(b.rules),
+		forwards:     len(b.forwards),
+		outbound:     len(b.outboundRules),
+		oneToOne:     len(b.oneToOne),
 		static:       len(b.static),
-		peers:        b.peers,
-		aliases:      len(b.cfg.Aliases),
-		schedules:    len(b.cfg.Schedules),
+		peers:        len(b.peers),
+		aliases:      len(b.aliases),
+		schedules:    len(b.schedules),
 	}
 }
 
@@ -407,115 +506,162 @@ func bound(s string, n int) string {
 // render builds the view the trim keeps. A count of what it left out goes in
 // the view.
 func (b *builder) render(t *trim) ContextView {
-	cfg := b.cfg
 	left := map[string]int{}
-	desc := func(s string) string {
-		s = bound(s, maxDescription)
-		if t.noDesc && s != "" {
-			left["descriptions"]++
-			return ""
-		}
-		return s
-	}
 	v := ContextView{
-		Zones:      []ZoneView{},
-		Interfaces: []InterfaceView{},
-		Management: ManagementView{WebPort: cfg.System.Management.WebPort, SSHPort: cfg.System.Management.SSHPort},
+		Zones:         b.zones,
+		Interfaces:    b.interfaces,
+		Gateways:      b.gateways,
+		GatewayGroups: b.gatewayGroups,
+		Outbound:      OutboundView{Mode: b.outboundMode, lost: lost{b.outboundUnparsed}},
+		Management:    b.management,
 	}
-	var out reader
-	v.Outbound = OutboundView{Mode: keyword(&out, cfg.NAT.Outbound.Mode, model.OutboundModes)}
-	v.Outbound.Unparsed = out.unparsed
-	for _, z := range cfg.Zones {
-		var rd reader
-		zv := ZoneView{Name: rd.name(z.Name), External: z.External, AntiLockout: z.AntiLockout.Enabled, DropSilently: z.DropSilently, Description: desc(z.Description)}
-		for _, in := range cfg.Interfaces {
-			if in.Zone == z.Name {
-				if n := rd.name(in.Name); n != "" {
-					zv.Interfaces = append(zv.Interfaces, n)
+	if t.noDesc {
+		zones := slices.Clone(b.zones)
+		for i := range zones {
+			if zones[i].Description != "" {
+				left["descriptions"]++
+				zones[i].Description = ""
+			}
+		}
+		v.Zones = zones
+		ifaces := slices.Clone(b.interfaces)
+		for i := range ifaces {
+			if ifaces[i].Description != "" {
+				left["descriptions"]++
+				ifaces[i].Description = ""
+			}
+		}
+		v.Interfaces = ifaces
+	}
+	if n := min(t.aliases, len(b.aliases)); n > 0 {
+		keep := b.aliases[:n]
+		if !t.noDesc && t.aliasEntries < 0 {
+			v.Aliases = keep
+		} else {
+			out := slices.Clone(keep)
+			for i := range out {
+				if t.noDesc && out[i].Description != "" {
+					left["descriptions"]++
+					out[i].Description = ""
+				}
+				if lim := t.aliasEntries; lim >= 0 {
+					left["aliasEntries"] += max(len(out[i].Entries)-lim, 0) + max(len(out[i].ListsFrom)-lim, 0)
+					out[i].Entries = out[i].Entries[:min(lim, len(out[i].Entries))]
+					if len(out[i].ListsFrom) > lim {
+						out[i].ListsFrom = out[i].ListsFrom[:lim]
+					}
 				}
 			}
-		}
-		zv.Unparsed = rd.unparsed
-		v.Zones = append(v.Zones, zv)
-	}
-	for _, in := range cfg.Interfaces {
-		var rd reader
-		iv := InterfaceView{Name: rd.name(in.Name), Zone: rd.name(in.Zone), Type: ifaceType(in), Description: desc(in.Description)}
-		for _, a := range []struct {
-			mode model.AddrMode
-			text string
-		}{{in.IPv4.Mode, in.IPv4.Address}, {in.IPv6.Mode, in.IPv6.Address}} {
-			if a.mode != model.AddrStatic {
-				continue
-			}
-			if s := rd.addr(a.text); s != "" {
-				iv.Addresses = append(iv.Addresses, s)
-			}
-		}
-		iv.Unparsed = rd.unparsed
-		v.Interfaces = append(v.Interfaces, iv)
-	}
-	for _, a := range cfg.Aliases[:min(t.aliases, len(cfg.Aliases))] {
-		v.Aliases = append(v.Aliases, aliasOfView(a, t, desc, left))
-	}
-	left["aliases"] = len(cfg.Aliases) - len(v.Aliases)
-	for _, s := range cfg.Schedules[:min(t.schedules, len(cfg.Schedules))] {
-		v.Schedules = append(v.Schedules, scheduleOf(s, desc))
-	}
-	left["schedules"] = len(cfg.Schedules) - len(v.Schedules)
-	for _, g := range cfg.Gateways {
-		var rd reader
-		v.Gateways = append(v.Gateways, GatewayView{Name: rd.name(g.Name), Interface: rd.name(g.Interface), Address: rd.addr(g.Address), lost: lost{rd.unparsed}})
-	}
-	for _, g := range cfg.GatewayGroups {
-		var rd reader
-		gv := GroupView{Name: rd.name(g.Name), Members: []string{}}
-		for _, m := range g.Members {
-			if n := rd.name(m.Gateway); n != "" {
-				gv.Members = append(gv.Members, n)
-			}
-		}
-		gv.Unparsed = rd.unparsed
-		v.GatewayGroups = append(v.GatewayGroups, gv)
-	}
-	peers := 0
-	for _, in := range cfg.Interfaces {
-		if in.WireGuard == nil {
-			continue
-		}
-		for _, p := range in.WireGuard.Peers {
-			if peers++; peers > t.peers {
-				continue
-			}
-			var rd reader
-			v.Peers = append(v.Peers, PeerView{ID: rd.peer(in.Name + "/" + p.Name), AllowedAddresses: rd.addrs(p.AllowedIPs), lost: lost{rd.unparsed}})
+			v.Aliases = out
 		}
 	}
-	left["peers"] = peers - len(v.Peers)
-	for _, r := range cfg.Rules[:min(t.rules, len(cfg.Rules))] {
-		v.Rules = append(v.Rules, ruleOf(r, desc))
-	}
-	left["rules"] = len(cfg.Rules) - len(v.Rules)
-	for _, f := range cfg.NAT.PortForwards[:min(t.forwards, len(cfg.NAT.PortForwards))] {
-		v.PortForwards = append(v.PortForwards, forwardOf(f, desc))
-	}
-	left["portForwards"] = len(cfg.NAT.PortForwards) - len(v.PortForwards)
-	for _, o := range cfg.NAT.Outbound.Rules[:min(t.outbound, len(cfg.NAT.Outbound.Rules))] {
-		v.Outbound.Rules = append(v.Outbound.Rules, outboundRuleOf(o, desc))
-	}
-	left["outboundRules"] = len(cfg.NAT.Outbound.Rules) - len(v.Outbound.Rules)
-	for _, o := range cfg.NAT.OneToOne[:min(t.oneToOne, len(cfg.NAT.OneToOne))] {
-		v.OneToOne = append(v.OneToOne, oneToOneOf(o, desc))
-	}
-	left["oneToOneRules"] = len(cfg.NAT.OneToOne) - len(v.OneToOne)
+	left["aliases"] = len(b.aliases) - len(v.Aliases)
 
-	v.Devices = slices.Clone(b.static[:min(t.static, len(b.static))])
-	left["staticDevices"] = len(b.static) - len(v.Devices)
-	for _, l := range t.leases {
-		v.Devices = append(v.Devices, l.view)
+	if n := min(t.schedules, len(b.schedules)); n > 0 {
+		keep := b.schedules[:n]
+		if !t.noDesc {
+			v.Schedules = keep
+		} else {
+			out := slices.Clone(keep)
+			for i := range out {
+				if out[i].Description != "" {
+					left["descriptions"]++
+					out[i].Description = ""
+				}
+			}
+			v.Schedules = out
+		}
 	}
+	left["schedules"] = len(b.schedules) - len(v.Schedules)
+
+	if n := min(t.peers, len(b.peers)); n > 0 {
+		v.Peers = b.peers[:n]
+	}
+	left["peers"] = len(b.peers) - len(v.Peers)
+
+	if n := min(t.rules, len(b.rules)); n > 0 {
+		keep := b.rules[:n]
+		if !t.noDesc {
+			v.Rules = keep
+		} else {
+			out := slices.Clone(keep)
+			for i := range out {
+				if out[i].Description != "" {
+					left["descriptions"]++
+					out[i].Description = ""
+				}
+			}
+			v.Rules = out
+		}
+	}
+	left["rules"] = len(b.rules) - len(v.Rules)
+
+	if n := min(t.forwards, len(b.forwards)); n > 0 {
+		keep := b.forwards[:n]
+		if !t.noDesc {
+			v.PortForwards = keep
+		} else {
+			out := slices.Clone(keep)
+			for i := range out {
+				if out[i].Description != "" {
+					left["descriptions"]++
+					out[i].Description = ""
+				}
+			}
+			v.PortForwards = out
+		}
+	}
+	left["portForwards"] = len(b.forwards) - len(v.PortForwards)
+
+	if n := min(t.outbound, len(b.outboundRules)); n > 0 {
+		keep := b.outboundRules[:n]
+		if !t.noDesc {
+			v.Outbound.Rules = keep
+		} else {
+			out := slices.Clone(keep)
+			for i := range out {
+				if out[i].Description != "" {
+					left["descriptions"]++
+					out[i].Description = ""
+				}
+			}
+			v.Outbound.Rules = out
+		}
+	}
+	left["outboundRules"] = len(b.outboundRules) - len(v.Outbound.Rules)
+
+	if n := min(t.oneToOne, len(b.oneToOne)); n > 0 {
+		keep := b.oneToOne[:n]
+		if !t.noDesc {
+			v.OneToOne = keep
+		} else {
+			out := slices.Clone(keep)
+			for i := range out {
+				if out[i].Description != "" {
+					left["descriptions"]++
+					out[i].Description = ""
+				}
+			}
+			v.OneToOne = out
+		}
+	}
+	left["oneToOneRules"] = len(b.oneToOne) - len(v.OneToOne)
+
+	nStatic := min(t.static, len(b.static))
+	left["staticDevices"] = len(b.static) - nStatic
 	left["leases"] = len(b.leases) - len(t.leases)
-	slices.SortStableFunc(v.Devices, compareDevices)
+	if total := nStatic + len(t.leases); total > 0 {
+		entries := make([]deviceEntry, 0, total)
+		entries = append(entries, b.static[:nStatic]...)
+		for _, l := range t.leases {
+			entries = append(entries, deviceEntry{view: l.view, first: l.first})
+		}
+		slices.SortStableFunc(entries, compareDeviceEntry)
+		v.Devices = make([]DeviceView, len(entries))
+		for i, e := range entries {
+			v.Devices[i] = e.view
+		}
+	}
 
 	for k, n := range left {
 		if n > 0 {
@@ -526,6 +672,108 @@ func (b *builder) render(t *trim) ContextView {
 		}
 	}
 	return v
+}
+
+// fieldAddrs is the AddrSet of the untrimmed draft's own address fields,
+// matching b.render(b.fullTrim()).addrSet(false) without cloning or sorting
+// devices.
+func (b *builder) fieldAddrs() AddrSet {
+	return ContextView{
+		Interfaces:   b.interfaces,
+		Gateways:     b.gateways,
+		Aliases:      b.aliases,
+		Peers:        b.peers,
+		Rules:        b.rules,
+		PortForwards: b.forwards,
+		Outbound:     OutboundView{Rules: b.outboundRules},
+		OneToOne:     b.oneToOne,
+	}.addrSet(false)
+}
+
+// minBytes returns a strict lower bound on len(marshalView(b.render(t))) so
+// the trim loop skips cloning, sorting and JSON-encoding oversized views.
+func (b *builder) minBytes(t *trim) int {
+	n := 0
+	for _, z := range b.zones {
+		n += 2 + len(z.Name)
+		if !t.noDesc {
+			n += len(z.Description)
+		}
+	}
+	for _, in := range b.interfaces {
+		n += 2 + len(in.Name)
+		if !t.noDesc {
+			n += len(in.Description)
+		}
+	}
+	for _, a := range b.aliases[:min(t.aliases, len(b.aliases))] {
+		n += 2 + len(a.Name)
+		if !t.noDesc {
+			n += len(a.Description)
+		}
+		entries, lists := a.Entries, a.ListsFrom
+		if lim := t.aliasEntries; lim >= 0 {
+			entries = entries[:min(lim, len(entries))]
+			if len(lists) > lim {
+				lists = lists[:lim]
+			}
+		}
+		for _, e := range entries {
+			n += len(e) + 2
+		}
+		for _, h := range lists {
+			n += len(h) + 2
+		}
+	}
+	for _, s := range b.schedules[:min(t.schedules, len(b.schedules))] {
+		n += 2 + len(s.Name)
+		if !t.noDesc {
+			n += len(s.Description)
+		}
+	}
+	for _, p := range b.peers[:min(t.peers, len(b.peers))] {
+		n += 2 + len(p.ID)
+		for _, a := range p.AllowedAddresses {
+			n += len(a) + 2
+		}
+	}
+	for _, r := range b.rules[:min(t.rules, len(b.rules))] {
+		n += 2 + len(r.ID)
+		if !t.noDesc {
+			n += len(r.Description)
+		}
+	}
+	for _, f := range b.forwards[:min(t.forwards, len(b.forwards))] {
+		n += 2 + len(f.ID)
+		if !t.noDesc {
+			n += len(f.Description)
+		}
+	}
+	for _, o := range b.outboundRules[:min(t.outbound, len(b.outboundRules))] {
+		n += 2 + len(o.ID)
+		if !t.noDesc {
+			n += len(o.Description)
+		}
+	}
+	for _, o := range b.oneToOne[:min(t.oneToOne, len(b.oneToOne))] {
+		n += 2 + len(o.ID)
+		if !t.noDesc {
+			n += len(o.Description)
+		}
+	}
+	for _, s := range b.static[:min(t.static, len(b.static))] {
+		n += 2 + len(s.view.Source) + len(s.view.Name)
+		for _, a := range s.view.Addresses {
+			n += len(a) + 2
+		}
+	}
+	for _, l := range t.leases {
+		n += 2 + len(l.view.Source) + len(l.view.Name)
+		for _, a := range l.view.Addresses {
+			n += len(a) + 2
+		}
+	}
+	return n
 }
 
 // reader reads the values of one row by the parser of their kind and counts
@@ -700,10 +948,10 @@ func scheduleOf(s model.Schedule, desc func(string) string) ScheduleView {
 	return ScheduleView{Schedule: s, lost: lost{rd.unparsed}}
 }
 
-// aliasOfView reads each entry of an alias by the parser of its kind. An
+// parseAlias reads each entry of an alias by the parser of its kind. An
 // entry that is a URL gives its host and nothing else; any other entry that
 // is no value of its kind is counted and not sent.
-func aliasOfView(a model.Alias, t *trim, desc func(string) string, left map[string]int) AliasView {
+func parseAlias(a model.Alias, desc func(string) string) AliasView {
 	var rd reader
 	v := AliasView{Name: rd.name(a.Name), Type: keyword(&rd, a.Type, aliasTypes), Description: desc(a.Description), Entries: []string{}}
 	for _, e := range a.Entries {
@@ -721,13 +969,6 @@ func aliasOfView(a model.Alias, t *trim, desc func(string) string, left map[stri
 		}
 	}
 	v.Unparsed = rd.unparsed
-	if n := t.aliasEntries; n >= 0 {
-		left["aliasEntries"] += max(len(v.Entries)-n, 0) + max(len(v.ListsFrom)-n, 0)
-		v.Entries = v.Entries[:min(n, len(v.Entries))]
-		if len(v.ListsFrom) > n {
-			v.ListsFrom = v.ListsFrom[:n]
-		}
-	}
 	return v
 }
 
@@ -777,15 +1018,14 @@ func ListHost(entry string) string {
 	return host
 }
 
-func compareDevices(a, b DeviceView) int {
-	aa, ab := firstAddr(a), firstAddr(b)
+func compareDeviceEntry(a, b deviceEntry) int {
 	switch {
-	case aa.IsValid() && !ab.IsValid():
+	case a.first.IsValid() && !b.first.IsValid():
 		return -1
-	case !aa.IsValid() && ab.IsValid():
+	case !a.first.IsValid() && b.first.IsValid():
 		return 1
 	}
-	return cmp.Or(aa.Compare(ab), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Source, b.Source), cmp.Compare(a.MAC, b.MAC))
+	return cmp.Or(a.first.Compare(b.first), cmp.Compare(a.view.Name, b.view.Name), cmp.Compare(a.view.Source, b.view.Source), cmp.Compare(a.view.MAC, b.view.MAC))
 }
 
 func firstAddr(d DeviceView) netip.Addr {
@@ -843,7 +1083,10 @@ func (v ContextView) addrSet(devices bool) AddrSet {
 		add(f.Target)
 	}
 	for _, o := range v.Outbound.Rules {
-		for _, s := range append(slices.Clone(o.Source), o.Destination...) {
+		for _, s := range o.Source {
+			add(s)
+		}
+		for _, s := range o.Destination {
 			add(s)
 		}
 		add(o.Address)
