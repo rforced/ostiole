@@ -60,6 +60,7 @@ type rx struct {
 	prefilter    func(string) bool // returns true if regex might match; nil = no prefilter
 	exactMatch   string            // non-empty: pattern is ^literal$; skip NFA entirely
 	exactMatchCI bool              // true when exactMatch uses case-insensitive comparison
+	dfa          *rxDFA            // shared lazy DFA; nil when disabled or skipped
 	bytewise     bool              // true: retry non-ASCII values with each byte as a character
 }
 
@@ -72,6 +73,7 @@ type rxCompiled struct {
 	prefilter    func(string) bool
 	exactMatch   string
 	exactMatchCI bool
+	dfa          *rxDFA
 	bytewise     bool
 }
 
@@ -102,7 +104,7 @@ func (o *rxMacro) Evaluate(tx plugintypes.TransactionState, value string) bool {
 		opts := o.options
 		opts.Arguments = expanded
 		opts.Memoizer = nil // expanded text can be client controlled, do not keep it forever
-		op, _ = newStaticRX(opts)
+		op, _ = newStaticRX(opts, false)
 		if c, ok := op.(*rx); ok && o.charOnly {
 			c.CharMatchOnly()
 		}
@@ -127,10 +129,10 @@ func newRX(options plugintypes.OperatorOptions) (plugintypes.Operator, error) {
 			return &rxMacro{macro: m, options: options, cache: map[string]plugintypes.Operator{}}, nil
 		}
 	}
-	return newStaticRX(options)
+	return newStaticRX(options, true)
 }
 
-func newStaticRX(options plugintypes.OperatorOptions) (plugintypes.Operator, error) {
+func newStaticRX(options plugintypes.OperatorOptions, allowDFA bool) (plugintypes.Operator, error) {
 	options.Arguments = pcreSpaceClasses(options.Arguments)
 	options.Arguments = asciiFold(options.Arguments)
 
@@ -150,17 +152,19 @@ func newStaticRX(options plugintypes.OperatorOptions) (plugintypes.Operator, err
 		// Use binary regex matcher if expression matches non-utf8 bytes. The binary matcher does
 		// not match unicode, meaning we cannot support expressions with both unicode and non-utf8
 		// matches. This should not be commonly needed.
-		return newBinaryRX(data, options)
+		return newBinaryRX(data, options, allowDFA)
 	}
 
 	// Compile regex + prefilter together so memoize caches all artifacts as one
 	// unit. This avoids re-parsing the AST for minMatchLength/prefilterFunc when
 	// the same pattern appears in multiple rules.
 	//
-	// The prefilter flag is part of the key because the global cache is shared
-	// across all WAF instances: two WAFs with different SecRxPreFilter settings
-	// must not share a compiled artifact.
-	cacheKey := fmt.Sprintf("rx:%v:%s", options.RxPreFilterEnabled, data)
+	// The prefilter and DFA flags are part of the key because the global cache is
+	// shared across all WAF instances: two WAFs with different settings must not
+	// share a compiled artifact.
+	// Changed by Ostiole: attach a shared lazy DFA when SecRxPreFilter is on.
+	useDFA := options.RxPreFilterEnabled && allowDFA
+	cacheKey := fmt.Sprintf("rx:%v:%v:%s", options.RxPreFilterEnabled, useDFA, data)
 	compiled, err := memoizeDo(options.Memoizer, cacheKey, func() (any, error) {
 		re, err := regexp.Compile(data)
 		if err != nil {
@@ -170,6 +174,9 @@ func newStaticRX(options plugintypes.OperatorOptions) (plugintypes.Operator, err
 		if options.RxPreFilterEnabled {
 			c.minLen = minMatchLength(data)
 			c.prefilter = prefilterFunc(data)
+			if useDFA {
+				c.dfa = newRXDFA(data, c.bytewise)
+			}
 			// Gap 2: detect pure ^literal$ patterns and bypass the NFA entirely.
 			// Parse options.Arguments (the original, un-wrapped pattern) so that
 			// ^ is OpBeginText and $ is OpEndText — without the (?m) flag that
@@ -194,6 +201,7 @@ func newStaticRX(options plugintypes.OperatorOptions) (plugintypes.Operator, err
 		prefilter:    c.prefilter,
 		exactMatch:   c.exactMatch,
 		exactMatchCI: c.exactMatchCI,
+		dfa:          c.dfa,
 		bytewise:     c.bytewise,
 	}, nil
 }
@@ -229,6 +237,31 @@ func (o *rx) Evaluate(tx plugintypes.TransactionState, value string) bool {
 			tx.CaptureField(0, value)
 		}
 		return ok
+	}
+
+	if o.dfa != nil {
+		matched, ok, multi := o.dfa.matchUTF8(value)
+		if ok {
+			if matched {
+				if !tx.Capturing() {
+					return true
+				}
+				return o.match(tx, value, false)
+			}
+			if !o.bytewise || !multi {
+				return false
+			}
+			m2, ok2 := o.dfa.matchBytes(value)
+			if ok2 {
+				if !m2 {
+					return false
+				}
+				if !tx.Capturing() {
+					return true
+				}
+			}
+			return o.match(tx, bytesAsRunes(value), true)
+		}
 	}
 
 	if o.match(tx, value, false) {
@@ -276,38 +309,73 @@ func (o *rx) match(tx plugintypes.TransactionState, value string, asRunes bool) 
 	}
 }
 
-// binaryRx is exactly the same as rx, but using the binaryregexp package for matching
-// arbitrary bytes.
+// binaryRX is like rx, using the binaryregexp package for matching arbitrary
+// bytes.
 type binaryRX struct {
-	re *binaryregexp.Regexp
+	re     *binaryregexp.Regexp
+	minLen int
+	dfa    *rxDFA
+}
+
+type binaryRXCompiled struct {
+	re     *binaryregexp.Regexp
+	minLen int
+	dfa    *rxDFA
 }
 
 var _ plugintypes.Operator = (*binaryRX)(nil)
 
-func newBinaryRX(data string, options plugintypes.OperatorOptions) (plugintypes.Operator, error) {
-	re, err := memoizeDo(options.Memoizer, memoizeKey("binaryrx", data), func() (any, error) { return binaryregexp.Compile(data) })
+func newBinaryRX(data string, options plugintypes.OperatorOptions, allowDFA bool) (plugintypes.Operator, error) {
+	useDFA := options.RxPreFilterEnabled && allowDFA
+	cacheKey := memoizeKey("binaryrx", strconv.FormatBool(options.RxPreFilterEnabled), strconv.FormatBool(useDFA), data)
+	compiled, err := memoizeDo(options.Memoizer, cacheKey, func() (any, error) {
+		re, err := binaryregexp.Compile(data)
+		if err != nil {
+			return nil, err
+		}
+		c := &binaryRXCompiled{re: re}
+		if options.RxPreFilterEnabled {
+			c.minLen = binaryMinMatchLength(data)
+			if useDFA {
+				c.dfa = newBinaryRXDFA(data)
+			}
+		}
+		return c, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	return &binaryRX{re: re.(*binaryregexp.Regexp)}, nil
+	c := compiled.(*binaryRXCompiled)
+	return &binaryRX{re: c.re, minLen: c.minLen, dfa: c.dfa}, nil
 }
 
 func (o *binaryRX) Evaluate(tx plugintypes.TransactionState, value string) bool {
+	if len(value) < o.minLen {
+		return false
+	}
+	if o.dfa != nil {
+		if m, ok := o.dfa.matchBytes(value); ok && (!m || !tx.Capturing()) {
+			return m
+		}
+	}
 	if tx.Capturing() {
-		match := o.re.FindStringSubmatch(value)
-		if len(match) == 0 {
+		match := o.re.FindStringSubmatchIndex(value)
+		if match == nil {
 			return false
 		}
-		for i, c := range match {
+		for i := 0; i < len(match)/2; i++ {
 			if i == 10 {
 				return true
 			}
-			tx.CaptureField(i, c)
+			if match[2*i] >= 0 {
+				tx.CaptureField(i, value[match[2*i]:match[2*i+1]])
+			} else {
+				tx.CaptureField(i, "")
+			}
 		}
 		return true
-	} else {
-		return o.re.MatchString(value)
 	}
+	return o.re.MatchString(value)
 }
 
 func init() {

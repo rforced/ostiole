@@ -93,6 +93,16 @@
 #   len(re.Rune) < 2, check re.Rune[len-2] <= utf8.RuneSelf when last is
 #   MaxRune, and propagate loop through OpCapture. No CRS rule is affected.
 #   Upstream: none.
+# - internal/operators/rx.go, rx_dfa.go, rx_dfa_cleanup.go and
+#   rx_dfa_cleanup_tinygo.go: when SecRxPreFilter is on, run a shared
+#   lock-free lazy DFA over the compiled syntax.Prog for both @rx and
+#   binaryRX before falling back to Go's regexp for captures or on bail.
+#   Uses paged atomic transition tables bounded per pattern (256 KiB),
+#   process-wide (24 MiB via CAS and GC cleanup), per call (32 cold misses),
+#   and with a 60 s monotonic cooldown on epoch resets. Eliminates
+#   bytesAsRunes allocations on non-matching bytewise rules and uses
+#   FindStringSubmatchIndex on binaryRX.
+#   Upstream: none.
 # - internal/operators/rxprefilter.go: with SecRxPreFilter on, (^Upload$) was
 #   compared without the regexp, which stored TX:0 but not TX:1. A pattern
 #   with a capture group no longer takes that way. No CRS rule is affected.
