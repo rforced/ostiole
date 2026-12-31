@@ -3,15 +3,22 @@ package server
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"ostiole/internal/audit"
 	"ostiole/internal/engine"
 	"ostiole/internal/install"
+	"ostiole/internal/model"
+	"ostiole/internal/nft/nfttest"
+	"ostiole/internal/notify"
 	"ostiole/internal/services"
+	"ostiole/internal/store"
 	"ostiole/internal/tailscale"
+	"ostiole/internal/tspkg"
 )
 
 type stubTSWatch struct {
@@ -109,7 +116,7 @@ func TestTailscaleOverviewTileAndServices(t *testing.T) {
 		if tile.State != stateActive || tile.Trouble != tc.trouble || tile.Detail != tc.detail {
 			t.Errorf("%s active tile = %+v", tc.state, tile)
 		}
-		ws := a.warnings(context.Background(), cfg, engine.Status{}, svcs, nil, activeUnits)
+		ws := a.warnings(context.Background(), cfg, engine.Status{}, svcs, nil, activeUnits, link)
 		for _, w := range ws {
 			if w.Kind == "service-down" {
 				t.Errorf("%s emitted unexpected service-down warning: %+v", tc.state, w)
@@ -131,4 +138,175 @@ func TestTailscaleOverviewTileAndServices(t *testing.T) {
 			t.Errorf("ServiceUnit.Detail = %q, want empty", u.Detail)
 		}
 	}
+}
+
+func TestTailscaleLinkWarningThresholdAndKey(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 12, 12, 10, 0, 0, time.UTC)
+
+	young := now.Add(-4*time.Minute - 59*time.Second)
+	if w, ok := tailscaleLinkWarning(tailscale.Link{State: tailscale.LinkCutOff, Since: &young}, now); ok {
+		t.Errorf("warning before 5m: %+v", w)
+	}
+
+	old := now.Add(-5 * time.Minute)
+	cases := []struct {
+		state string
+		title string
+	}{
+		{tailscale.LinkCutOff, "Tailscale is not connected to its servers"},
+		{tailscale.LinkRemoved, "This router was removed from the tailnet"},
+		{tailscale.LinkNeedsLogin, "Tailscale needs a login"},
+	}
+	tr := &notify.Tracker{}
+	for i, tc := range cases {
+		w, ok := tailscaleLinkWarning(tailscale.Link{State: tc.state, Since: &old}, now)
+		if !ok || w.Kind != "tailscale-link" || w.Level != "warn" || w.Key != "link" ||
+			w.Title != tc.title || w.Detail != "Details under VPN › Tailscale." {
+			t.Fatalf("%s: warning = %+v, %v", tc.state, w, ok)
+		}
+		conds := warningConditions([]Warning{w})
+		events := tr.Observe(conds, now)
+		if i == 0 {
+			events = append(events, tr.Observe(conds, now.Add(time.Minute))...)
+			if len(events) != 1 || events[0].Title != tc.title {
+				t.Fatalf("first trouble events = %+v", events)
+			}
+		} else if len(events) != 0 {
+			t.Errorf("title change to %s emitted extra events: %+v", tc.state, events)
+		}
+	}
+
+	a := &api{}
+	offCfg := starter()
+	if a.tailscaleInPlay(offCfg) {
+		t.Fatal("starter config unexpectedly in play")
+	}
+	since := time.Now().Add(-6 * time.Minute)
+	ws := a.warnings(context.Background(), offCfg, engine.Status{}, nil, nil, install.UnitStates{},
+		tailscale.Link{State: tailscale.LinkCutOff, Since: &since})
+	if w := warning(Overview{Warnings: ws}, "tailscale-link"); w == nil || w.Key != "link" {
+		t.Errorf("unconfirmed turn-off warnings = %+v, want tailscale-link warning kept", ws)
+	}
+}
+
+func TestTailscaleLinkGoneConditionsAndSingleRead(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	buildAPI := func(t *testing.T, cfg *model.Config, watch *stubTSWatch) *api {
+		t.Helper()
+		dir := t.TempDir()
+		st := store.New(dir)
+		if _, err := st.Save(cfg, "table inet ostiole {}\n", store.Author{}); err != nil {
+			t.Fatal(err)
+		}
+		eng := engine.New(st, &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
+		_, a := build(Deps{Engine: eng, TSWatch: watch})
+		return a
+	}
+
+	hasGone := func(conds []notify.Condition) bool {
+		for _, c := range conds {
+			if c.Kind == "tailscale-link" && c.Key == "link" && c.Gone {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("saved without Tailscale and watcher off emits Gone and reads Link once", func(t *testing.T) {
+		t.Parallel()
+		watch := &stubTSWatch{link: tailscale.Link{State: tailscale.LinkOff}}
+		cfg := starter()
+		a := buildAPI(t, cfg, watch)
+		conds, ok := a.conditions(ctx, cfg)
+		if !ok {
+			t.Fatal("conditions returned not ok")
+		}
+		if !hasGone(conds) {
+			t.Errorf("missing Gone condition in %+v", conds)
+		}
+		if got := watch.linkCalls.Load(); got != 1 {
+			t.Errorf("Link() called %d times in one look, want 1", got)
+		}
+	})
+
+	t.Run("saved without Tailscale but watcher empty emits no Gone", func(t *testing.T) {
+		t.Parallel()
+		watch := &stubTSWatch{link: tailscale.Link{}}
+		cfg := starter()
+		a := buildAPI(t, cfg, watch)
+		conds, ok := a.conditions(ctx, cfg)
+		if !ok {
+			t.Fatal("conditions returned not ok")
+		}
+		if hasGone(conds) {
+			t.Errorf("unexpected Gone while watcher empty: %+v", conds)
+		}
+		if got := watch.linkCalls.Load(); got != 1 {
+			t.Errorf("Link() called %d times, want 1", got)
+		}
+	})
+
+	t.Run("saved with Tailscale enabled and watcher off alone emits no Gone", func(t *testing.T) {
+		t.Parallel()
+		watch := &stubTSWatch{link: tailscale.Link{State: tailscale.LinkOff}}
+		cfg := tailscaleConfig()
+		a := buildAPI(t, cfg, watch)
+		conds, ok := a.conditions(ctx, cfg)
+		if !ok {
+			t.Fatal("conditions returned not ok")
+		}
+		if hasGone(conds) {
+			t.Errorf("unexpected Gone when saved config still enables Tailscale: %+v", conds)
+		}
+	})
+
+	t.Run("tailscaleLinkGone never fires beside a tailscale-link warning", func(t *testing.T) {
+		t.Parallel()
+		watch := &stubTSWatch{link: tailscale.Link{State: tailscale.LinkOff}}
+		cfg := starter()
+		a := buildAPI(t, cfg, watch)
+		ws := []Warning{{Kind: "tailscale-link", Level: "warn", Key: "link", Title: "x"}}
+		if a.tailscaleLinkGone(ctx, tailscale.Link{State: tailscale.LinkOff}, ws) {
+			t.Error("tailscaleLinkGone returned true beside a tailscale-link warning")
+		}
+	})
+
+	t.Run("package StateMissing emits Gone while StateWaitingConfirmOff holds", func(t *testing.T) {
+		t.Parallel()
+		rigMissing := newPkgRig(t, pkgOptions{cfg: tailscaleConfig(), unit: tsUnit{installed: false}})
+		markApplied(t, rigMissing.backend, tailscaleConfig())
+		if got := rigMissing.runner.Status(ctx).State; got != tspkg.StateMissing {
+			t.Fatalf("package state = %q, want %q", got, tspkg.StateMissing)
+		}
+		_, aMissing := build(Deps{
+			Engine:    rigMissing.eng,
+			TSPackage: rigMissing.runner,
+			TSWatch:   &stubTSWatch{link: tailscale.Link{State: tailscale.LinkOff}},
+		})
+		conds, ok := aMissing.conditions(ctx, tailscaleConfig())
+		if !ok || !hasGone(conds) {
+			t.Errorf("StateMissing conditions = %+v (ok=%v), want Gone", conds, ok)
+		}
+
+		rigHold := newPkgRig(t, pkgOptions{cfg: tailscaleConfig(), unit: tsUnit{installed: true}})
+		if _, err := rigHold.eng.Apply(ctx, starter(), engine.ApplyOptions{ConfirmTimeout: time.Minute}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rigHold.eng.Revert(context.Background(), audit.Actor{}) })
+		if got := rigHold.runner.Status(ctx).State; got != tspkg.StateWaitingConfirmOff {
+			t.Fatalf("package state = %q, want %q", got, tspkg.StateWaitingConfirmOff)
+		}
+		_, aHold := build(Deps{
+			Engine:    rigHold.eng,
+			TSPackage: rigHold.runner,
+			TSWatch:   &stubTSWatch{link: tailscale.Link{State: tailscale.LinkOff}},
+		})
+		conds, ok = aHold.conditions(ctx, starter())
+		if !ok || hasGone(conds) {
+			t.Errorf("StateWaitingConfirmOff conditions = %+v (ok=%v), want no Gone", conds, ok)
+		}
+	})
 }

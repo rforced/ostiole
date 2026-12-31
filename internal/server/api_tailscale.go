@@ -556,6 +556,8 @@ func tailscalePackageWarnings(st tspkg.Status) []Warning {
 	return nil
 }
 
+const tailscaleWarnAfter = 5 * time.Minute
+
 // tailscaleLinkTile maps a watcher link trouble state to the Overview tile's
 // badge word and detail sentence.
 func tailscaleLinkTile(link tailscale.Link) (trouble, detail string) {
@@ -568,4 +570,30 @@ func tailscaleLinkTile(link tailscale.Link) (trouble, detail string) {
 		return "needs a login", "Log in under VPN › Tailscale."
 	}
 	return "", ""
+}
+
+// tailscaleLinkWarning returns the dashboard warning once a trouble run has
+// lasted at least tailscaleWarnAfter.
+func tailscaleLinkWarning(link tailscale.Link, now time.Time) (Warning, bool) {
+	if link.Since == nil || now.Sub(*link.Since) < tailscaleWarnAfter {
+		return Warning{}, false
+	}
+	var title string
+	switch link.State {
+	case tailscale.LinkCutOff:
+		title = "Tailscale is not connected to its servers"
+	case tailscale.LinkRemoved:
+		title = "This router was removed from the tailnet"
+	case tailscale.LinkNeedsLogin:
+		title = "Tailscale needs a login"
+	default:
+		return Warning{}, false
+	}
+	return Warning{
+		Kind:   "tailscale-link",
+		Level:  "warn",
+		Key:    "link",
+		Title:  title,
+		Detail: "Details under VPN › Tailscale.",
+	}, true
 }

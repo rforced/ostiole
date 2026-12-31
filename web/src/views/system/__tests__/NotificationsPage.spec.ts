@@ -82,6 +82,11 @@ describe('NotificationsPage', () => {
     expect(must(draftOf(store).notifications).mute).toEqual(['waf'])
     await waf.setValue(true)
     expect(must(draftOf(store).notifications).mute).toBeUndefined()
+
+    const tsLink = toggle(wrapper, 'Tailscale loses its connection')
+    expect(tsLink.element.checked).toBe(true)
+    await tsLink.setValue(false)
+    expect(must(draftOf(store).notifications).mute).toEqual(['tailscale-link'])
   })
 
   // The test goes to what the form says, before anything is applied.

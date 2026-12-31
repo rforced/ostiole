@@ -16,6 +16,7 @@ import (
 	"ostiole/internal/install"
 	"ostiole/internal/logfile"
 	"ostiole/internal/model"
+	"ostiole/internal/tailscale"
 )
 
 // fakeRelay is a relay as the API reads it.
@@ -152,7 +153,7 @@ func TestOverviewWarnsWhenDiscoveryDropsPackets(t *testing.T) {
 	relay := &fakeRelay{status: discovery.Status{Running: true, Overrun: []string{"eth1", "eth1.30"}}}
 	a := &api{discovery: relay}
 	warnings := func() []Warning {
-		return a.warnings(context.Background(), starter(), engine.Status{}, nil, nil, install.UnitStates{})
+		return a.warnings(context.Background(), starter(), engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{})
 	}
 	for _, name := range []string{"eth1", "eth1.30"} {
 		if w := warningKeyed(warnings(), name); w == nil || w.Kind != "discovery-overrun" || w.Level != "warn" ||

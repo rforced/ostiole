@@ -307,8 +307,9 @@ func (a *api) overview(w http.ResponseWriter, r *http.Request) error {
 		ov.Wireless = a.wirelessSummary(ctx, cfg)
 	}
 	units := a.readUnits(ctx, cfg)
-	ov.Services = a.serviceStates(ctx, cfg, units, a.tailscaleLink())
-	ov.Warnings = a.forReader(r, a.warnings(ctx, cfg, st, ov.Services, ov.Interfaces, units))
+	tsLink := a.tailscaleLink()
+	ov.Services = a.serviceStates(ctx, cfg, units, tsLink)
+	ov.Warnings = a.forReader(r, a.warnings(ctx, cfg, st, ov.Services, ov.Interfaces, units, tsLink))
 	writeJSON(w, http.StatusOK, ov)
 	return nil
 }
@@ -845,7 +846,7 @@ func (a *api) forReader(r *http.Request, ws []Warning) []Warning {
 // warnings collects everything the admin should look at: rulesets and
 // services that compete with Ostiole, interfaces that went missing, and
 // services the configuration asks for but the router is not running.
-func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status, svcs []ServiceState, links []LinkSummary, units install.UnitStates) []Warning {
+func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status, svcs []ServiceState, links []LinkSummary, units install.UnitStates, tsLink tailscale.Link) []Warning {
 	out := []Warning{}
 	if st.Configured && !st.TableLoaded {
 		out = append(out, Warning{
@@ -968,6 +969,9 @@ func (a *api) warnings(ctx context.Context, cfg *model.Config, st engine.Status,
 	if a.tailscaleInPlay(cfg) {
 		tsPackage = a.tsPackage.Status(ctx)
 		out = append(out, tailscalePackageWarnings(tsPackage)...)
+	}
+	if w, ok := tailscaleLinkWarning(tsLink, time.Now()); ok {
+		out = append(out, w)
 	}
 	for _, s := range svcs {
 		if s.Want && s.State != stateActive && s.State != stateUnknown {

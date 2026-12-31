@@ -16,6 +16,7 @@ import (
 	"ostiole/internal/notify"
 	"ostiole/internal/store"
 	"ostiole/internal/sysupdate"
+	"ostiole/internal/tailscale"
 	"ostiole/internal/update"
 )
 
@@ -330,7 +331,7 @@ func TestReleaseSecurityWarning(t *testing.T) {
 	t.Run("a rollback keeps its own warning", func(t *testing.T) {
 		t.Parallel()
 		_, a := build(Deps{Updater: withRelease(t, true, "0.4.0")})
-		ws := a.warnings(context.Background(), starter(), engine.Status{}, nil, nil, install.UnitStates{})
+		ws := a.warnings(context.Background(), starter(), engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{})
 		if w := withTitle(ws, notify.KindUpdate, releaseTitle); w == nil || w.Level != "warn" {
 			t.Errorf("security warning = %+v", w)
 		}
@@ -347,7 +348,7 @@ func TestSecurityWarningsAreOnTheDashboard(t *testing.T) {
 	_, a := build(Deps{Packages: withWaiting(t, nil), Updater: withRelease(t, true, "")})
 	cfg := starter()
 	cfg.Updates.System.Mode = model.UpdateManual
-	ws := a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{})
+	ws := a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{})
 	if w := withTitle(ws, notify.KindOSUpdates, packagesTitle); w == nil || w.Level != "warn" {
 		t.Errorf("packages = %+v", w)
 	}
@@ -383,7 +384,7 @@ func TestSecurityWarningKeepsAnOldNoticeQuiet(t *testing.T) {
 // would say about the updates.
 func observe(t *testing.T, a *api, cfg *model.Config, tracker *notify.Tracker) []notify.Event {
 	t.Helper()
-	ws := a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{})
+	ws := a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{})
 	var conds []notify.Condition
 	for _, c := range warningConditions(ws) {
 		if c.Kind == notify.KindOSUpdates || c.Kind == notify.KindUpdate {

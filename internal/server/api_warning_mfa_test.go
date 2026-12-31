@@ -12,6 +12,7 @@ import (
 	"ostiole/internal/engine"
 	"ostiole/internal/install"
 	"ostiole/internal/model"
+	"ostiole/internal/tailscale"
 )
 
 // publicSite is accounts and a configuration whose wan zone answers the
@@ -41,7 +42,7 @@ func newPublicSite(t *testing.T) *publicSite {
 
 func (s *publicSite) warning() *Warning {
 	a := &api{auth: s.as}
-	ws := a.warnings(context.Background(), s.cfg, engine.Status{}, nil, nil, install.UnitStates{})
+	ws := a.warnings(context.Background(), s.cfg, engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{})
 	return warning(Overview{Warnings: ws}, "management-public-no-mfa")
 }
 
@@ -139,7 +140,7 @@ func TestPublicNoSecondStepWarningNeedsAWebPort(t *testing.T) {
 func TestPublicNoSecondStepWarningNeedsAccounts(t *testing.T) {
 	t.Parallel()
 	s := newPublicSite(t)
-	ws := (&api{}).warnings(context.Background(), s.cfg, engine.Status{}, nil, nil, install.UnitStates{})
+	ws := (&api{}).warnings(context.Background(), s.cfg, engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{})
 	if w := warning(Overview{Warnings: ws}, "management-public-no-mfa"); w != nil {
 		t.Errorf("an api without accounts warned: %+v", w)
 	}

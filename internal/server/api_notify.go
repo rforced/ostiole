@@ -15,6 +15,7 @@ import (
 	"ostiole/internal/model"
 	"ostiole/internal/network"
 	"ostiole/internal/notify"
+	"ostiole/internal/tailscale"
 )
 
 func (a *api) registerNotify(mux *router) {
@@ -126,13 +127,39 @@ func (a *api) conditions(ctx context.Context, cfg *model.Config) ([]notify.Condi
 		return nil, false
 	}
 	units := a.readUnits(ctx, cfg)
-	out := warningConditions(a.warnings(ctx, cfg, st, a.serviceStates(ctx, cfg, units, a.tailscaleLink()), summarizeLinks(cfg, links), units))
+	tsLink := a.tailscaleLink()
+	ws := a.warnings(ctx, cfg, st, a.serviceStates(ctx, cfg, units, tsLink), summarizeLinks(cfg, links), units, tsLink)
+	out := warningConditions(ws)
+	if a.tailscaleLinkGone(ctx, tsLink, ws) {
+		out = append(out, notify.Condition{Kind: "tailscale-link", Key: "link", Gone: true})
+	}
 	if c, ok := a.releaseCondition(cfg, time.Now()); ok {
 		out = append(out, c)
 	}
 	out = append(out, a.packageConditions(cfg)...)
 	out = append(out, a.feedConditions(cfg)...)
 	return out, true
+}
+
+// tailscaleLinkGone reports whether the tailscale-link condition should end
+// without a Resolved notice: the server's own saved configuration or package
+// state agrees Tailscale is off for good, the watcher reads off, and this look
+// produced no tailscale-link warning.
+func (a *api) tailscaleLinkGone(ctx context.Context, tsLink tailscale.Link, ws []Warning) bool {
+	if tsLink.State != tailscale.LinkOff {
+		return false
+	}
+	for _, w := range ws {
+		if w.Kind == "tailscale-link" {
+			return false
+		}
+	}
+	if a.engine != nil {
+		if saved := a.engine.Glance().Saved; saved != nil && !saved.TailscaleEnabled() {
+			return true
+		}
+	}
+	return a.tsPackage != nil && a.tsPackage.Status(ctx).Expect() == tailscale.ExpectNo
 }
 
 // releaseCondition is a release of Ostiole waiting to be installed. A

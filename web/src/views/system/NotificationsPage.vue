@@ -136,6 +136,7 @@ const KINDS = [
     group: 'Services',
     kinds: [
       { value: 'service-down', label: 'A service stops running' },
+      { value: 'tailscale-link', label: 'Tailscale loses its connection' },
       { value: 'conflicting-services', label: 'A conflicting service runs' },
       { value: 'tc-missing', label: 'Traffic shaping cannot run' },
       { value: 'feed-stale', label: 'A list stops refreshing' },

@@ -20,6 +20,7 @@ import (
 	"ostiole/internal/notify"
 	"ostiole/internal/store"
 	"ostiole/internal/sysupdate"
+	"ostiole/internal/tailscale"
 )
 
 // outbox is a sender that keeps what it is given, and refuses the
@@ -219,7 +220,7 @@ func TestPackageNoticesFollowTheMode(t *testing.T) {
 		_, a := build(Deps{Packages: packages})
 		cfg := starter()
 		cfg.Updates.System.Mode = mode
-		ws := a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{})
+		ws := a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{})
 		conds := append(warningConditions(ws), a.packageConditions(cfg)...)
 		var got []string
 		for _, c := range conds {

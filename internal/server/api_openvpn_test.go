@@ -142,7 +142,7 @@ func TestOpenVPNTiles(t *testing.T) {
 		t.Errorf("tiles = %+v", tiles)
 	}
 	ws := a.warnings(context.Background(), cfg, engine.Status{}, a.serviceStates(context.Background(), cfg, units, tailscale.Link{}),
-		[]LinkSummary{{Name: "ovpn0", Configured: true, Enabled: true}}, units)
+		[]LinkSummary{{Name: "ovpn0", Configured: true, Enabled: true}}, units, tailscale.Link{})
 	if w := warningIn(ws, "interface-missing"); w != nil {
 		t.Errorf("a tunnel's own device is reported missing: %+v", w)
 	}

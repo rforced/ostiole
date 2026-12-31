@@ -42,6 +42,7 @@ import (
 	"ostiole/internal/smart"
 	"ostiole/internal/store"
 	"ostiole/internal/sysupdate"
+	"ostiole/internal/tailscale"
 	"ostiole/internal/traffic"
 	"ostiole/internal/update"
 )
@@ -1106,7 +1107,7 @@ func TestTheDashboardWarnsOfAListNotLoaded(t *testing.T) {
 	}
 	r := &feeds.Refresher{Cache: cache, Sets: refusingSets{cfg}, Source: func() *model.Config { return cfg }, Log: slog.New(slog.DiscardHandler)}
 	r.Push(context.Background())
-	ws := (&api{feedCache: cache}).warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{})
+	ws := (&api{feedCache: cache}).warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{})
 	if w := warning(Overview{Warnings: ws}, "alias-not-loaded"); w == nil || w.Title != "Alias drop could not be updated in the firewall" {
 		t.Errorf("warning = %+v in %+v", w, ws)
 	}
@@ -1128,7 +1129,7 @@ func TestWarnsWhenEnforcementExemptsNoClient(t *testing.T) {
 	}
 	find := func(alias string) *Warning {
 		cfg.Blocking.Enforce.ExemptClients = alias
-		ws := (&api{}).warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{})
+		ws := (&api{}).warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{})
 		return warning(Overview{Warnings: ws}, "enforce-exempt-outside")
 	}
 	for _, alias := range []string{"cloud", "transit", "list"} {
@@ -1165,7 +1166,7 @@ func TestWarnsWhenAntiLockoutBlocksPrivateSources(t *testing.T) {
 	wanZone.AntiLockout.Enabled = true
 	wan.BlockPrivate = true
 	find := func() *Warning {
-		ws := (&api{}).warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{})
+		ws := (&api{}).warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{})
 		return warning(Overview{Warnings: ws}, "anti-lockout-block-private")
 	}
 	w := find()
@@ -1194,7 +1195,7 @@ func TestWarnsWhenCertificateChecksAreLimited(t *testing.T) {
 			Ports: []string{model.ProxyPortHTTP, model.ProxyPortHTTPS}, Source: model.Endpoint{Alias: "us"}}},
 	}
 	find := func() *Warning {
-		ws := (&api{}).warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{})
+		ws := (&api{}).warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{})
 		return warning(Overview{Warnings: ws}, "challenges-limited")
 	}
 	if w := find(); w == nil || !strings.HasSuffix(w.Detail, ". Details under Services › Reverse proxy › Settings.") {
@@ -1216,7 +1217,7 @@ func TestWarnsWhenTheLogsCouldOutgrowTheirMemory(t *testing.T) {
 	cfg.Services.DNS.QueryLog.Enabled = true // 15 MB more, so the two outgrow 875 MB at the peak
 	find := func(mem uint64) *Warning {
 		a := &api{memTotal: func() uint64 { return mem }}
-		return warningKeyed(a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}), "logs-memory")
+		return warningKeyed(a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{}), "logs-memory")
 	}
 	w := find(1_400_000_000)
 	if w == nil || w.Kind != "logs" || w.Title != "The logs could take more memory than this router has for them" ||
@@ -1249,7 +1250,7 @@ func TestWarnsWhenALogKeepsFewerThanSet(t *testing.T) {
 	cfg.Services.DNS.QueryLog.Entries = 5_000_000
 	find := func(mem uint64) *Warning {
 		a := &api{memTotal: func() uint64 { return mem }}
-		return warningKeyed(a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}), "logs-clamped")
+		return warningKeyed(a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{}), "logs-clamped")
 	}
 	w := find(950_000_000)
 	if w == nil || w.Kind != "logs" || w.Title != "A log keeps fewer entries than set" ||
@@ -1296,12 +1297,12 @@ func TestWarnsWhenTheLogsWereNotReadBack(t *testing.T) {
 	t.Parallel()
 	cfg := starter()
 	a := &api{readBackSkipped: true}
-	w := warningKeyed(a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}), "logs-skipped")
+	w := warningKeyed(a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{}), "logs-skipped")
 	if w == nil || w.Kind != "logs" || w.Title != "The logs were not read back" {
 		t.Errorf("warning = %+v", w)
 	}
 	a = &api{}
-	if w := warningKeyed(a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}), "logs-skipped"); w != nil {
+	if w := warningKeyed(a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{}), "logs-skipped"); w != nil {
 		t.Errorf("warned without a skipped read-back: %+v", w)
 	}
 }
@@ -1312,7 +1313,7 @@ func TestWarnsWhenKernelSettingsCouldNotBeWritten(t *testing.T) {
 	t.Parallel()
 	a := &api{memTotal: func() uint64 { return 8 << 30 }}
 	find := func(st engine.Status) *Warning {
-		for _, w := range a.warnings(context.Background(), starter(), st, nil, nil, install.UnitStates{}) {
+		for _, w := range a.warnings(context.Background(), starter(), st, nil, nil, install.UnitStates{}, tailscale.Link{}) {
 			if w.Kind == "kernel-settings" {
 				return &w
 			}
@@ -1339,7 +1340,7 @@ func TestWarnsWhenRemoteCopiesCanExpireBetweenRuns(t *testing.T) {
 	cfg.Backup.Remote = model.RemoteBackup{Enabled: true, Schedule: "0 3 * * 3", Days: 7}
 	a := &api{}
 	find := func() *Warning {
-		ws := a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{})
+		ws := a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{})
 		return warning(Overview{Warnings: ws}, "remote-backup-expiry")
 	}
 	w := find()
@@ -1368,7 +1369,7 @@ func TestWarnsWhenTheRouterWantsAReboot(t *testing.T) {
 	_, a := build(Deps{Packages: packages})
 	cfg := starter()
 	find := func() *Warning {
-		ws := a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{})
+		ws := a.warnings(context.Background(), cfg, engine.Status{}, nil, nil, install.UnitStates{}, tailscale.Link{})
 		return warning(Overview{Warnings: ws}, notify.KindOSUpdates)
 	}
 	if w := find(); w != nil {
@@ -1421,7 +1422,7 @@ func TestWarnsOnApplyUndoneAndApplyUndoFailed(t *testing.T) {
 	ws := a.warnings(context.Background(), cfg, engine.Status{
 		Recovered:   &engine.Recovered{Since: t1, At: t1.Add(time.Minute)},
 		Unrecovered: &engine.Unrecovered{ID: "rec-42", Since: t1, Error: "firewall: nft failed"},
-	}, nil, nil, install.UnitStates{})
+	}, nil, nil, install.UnitStates{}, tailscale.Link{})
 
 	undone := warning(Overview{Warnings: ws}, "apply-undone")
 	if undone == nil || undone.Level != "warn" || undone.Key != t1.Format(time.RFC3339) ||
@@ -1456,7 +1457,7 @@ func TestWarnsOnApplyUndoneAndApplyUndoFailed(t *testing.T) {
 	}
 	ws2 := a.warnings(context.Background(), cfg, engine.Status{
 		Recovered: &engine.Recovered{Since: t2, At: t2.Add(time.Minute)},
-	}, nil, nil, install.UnitStates{})
+	}, nil, nil, install.UnitStates{}, tailscale.Link{})
 	conds2 := warningConditions([]Warning{*warning(Overview{Warnings: ws2}, "apply-undone")})
 	var notified []notify.Event
 	for range 2 {
@@ -1567,7 +1568,7 @@ func TestOverviewConfigUnappliedWarningNoticeAndSuppression(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, a := build(Deps{Engine: eng})
-	ws := a.warnings(t.Context(), initCfg, engSt, nil, nil, install.UnitStates{})
+	ws := a.warnings(t.Context(), initCfg, engSt, nil, nil, install.UnitStates{}, tailscale.Link{})
 	var rawWarn *Warning
 	for i := range ws {
 		if ws[i].Kind == "config-unapplied" {
@@ -1618,7 +1619,7 @@ func TestOverviewConfigUnappliedWarningNoticeAndSuppression(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	withCopyWarn := warning(Overview{Warnings: a.warnings(t.Context(), initCfg, withCopySt, nil, nil, install.UnitStates{})}, "config-unapplied")
+	withCopyWarn := warning(Overview{Warnings: a.warnings(t.Context(), initCfg, withCopySt, nil, nil, install.UnitStates{}, tailscale.Link{})}, "config-unapplied")
 	if err := os.Remove(filepath.Join(st.Dir, store.ConfirmedFile)); err != nil {
 		t.Fatal(err)
 	}
@@ -1631,7 +1632,7 @@ func TestOverviewConfigUnappliedWarningNoticeAndSuppression(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	noCopyRaw := warning(Overview{Warnings: a.warnings(t.Context(), initCfg, noCopySt, nil, nil, install.UnitStates{})}, "config-unapplied")
+	noCopyRaw := warning(Overview{Warnings: a.warnings(t.Context(), initCfg, noCopySt, nil, nil, install.UnitStates{}, tailscale.Link{})}, "config-unapplied")
 	if withCopyWarn == nil || noCopyRaw == nil || !strings.HasSuffix(noCopyRaw.Key, ":nocopy") || noCopyRaw.Key == withCopyWarn.Key {
 		t.Fatalf("copy-loss re-key: with=%+v without=%+v", withCopyWarn, noCopyRaw)
 	}

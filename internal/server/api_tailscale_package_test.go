@@ -555,7 +555,7 @@ func TestTailscalePackageWarnings(t *testing.T) {
 	run := func(t *testing.T, rig *pkgRig, svcs []ServiceState) []Warning {
 		t.Helper()
 		a := &api{engine: rig.eng, tsPackage: rig.runner, audit: rig.log}
-		return onlyServiceDown(a.warnings(context.Background(), tailscaleConfig(), engine.Status{}, svcs, nil, down))
+		return onlyServiceDown(a.warnings(context.Background(), tailscaleConfig(), engine.Status{}, svcs, nil, down, tailscale.Link{}))
 	}
 
 	t.Run("an install under way", func(t *testing.T) {
@@ -640,7 +640,7 @@ func TestTailscalePackageWarnings(t *testing.T) {
 	t.Run("no runner", func(t *testing.T) {
 		t.Parallel()
 		a := &api{}
-		got := titles(onlyServiceDown(a.warnings(context.Background(), tailscaleConfig(), engine.Status{}, tile(), nil, down)))
+		got := titles(onlyServiceDown(a.warnings(context.Background(), tailscaleConfig(), engine.Status{}, tile(), nil, down, tailscale.Link{})))
 		if len(got) != 0 {
 			t.Errorf("warnings = %q, want none from a router that cannot run the package", got)
 		}
@@ -686,7 +686,7 @@ func TestTailscalePackageIsAskedOnlyWhereTailscaleIsInPlay(t *testing.T) {
 				rig.order(t, *tc.order)
 			}
 			a := &api{engine: rig.eng, tsPackage: rig.runner, audit: rig.log, tailscale: &services.Tailscale{Dir: services.TailscaleDir(rig.dir)}}
-			a.warnings(context.Background(), tc.cfg, engine.Status{}, nil, nil, units)
+			a.warnings(context.Background(), tc.cfg, engine.Status{}, nil, nil, units, tailscale.Link{})
 			if got := asked.Load() > 0; got != tc.asked {
 				t.Errorf("the package was asked = %v, want %v", got, tc.asked)
 			}
