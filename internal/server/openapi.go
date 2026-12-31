@@ -240,6 +240,7 @@ var routeDocs = map[string]routeDoc{
 	"POST /api/v1/system/updates/check":         {summary: "Ask the distro package manager what is waiting.", role: auth.RoleOperator},
 
 	"POST /api/v1/tailscale/login":                 {summary: "Log this router into its tailnet, with an auth key or a browser.", role: auth.RoleAdmin},
+	"POST /api/v1/tailscale/relogin":               {summary: "Log this router into its tailnet again with a new machine key after it was removed from the tailnet, with an auth key or a browser.", role: auth.RoleAdmin},
 	"POST /api/v1/tailscale/logout":                {summary: "Drop this router's tailnet key. The node stays in the admin console.", role: auth.RoleAdmin},
 	"POST /api/v1/tailscale/package/retry":         {summary: "Try Tailscale's package install or removal again now, or install the package when it went missing. Refused with 400 while an apply awaits confirmation. Answers with the status as GET /api/v1/tailscale/status gives it.", role: auth.RoleAdmin},
 	"POST /api/v1/config/backup":                   {summary: "Download the configuration as a backup file. Unless it is redacted it also holds the AI assistant's settings and API key, when it has any.", role: auth.RoleAdmin},

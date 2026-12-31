@@ -155,7 +155,18 @@ func skipToBrace(r io.Reader) error {
 // and the file is removed once up has exited. Every error Login hands back has
 // the key struck out.
 func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey, keyDir string) (string, <-chan error, error) {
+	return c.up(ctx, args, loginServer, authKey, keyDir)
+}
+
+// Relogin runs `tailscale up --force-reauth` to register this router again
+// after it was removed from the tailnet.
+func (c *Client) Relogin(ctx context.Context, args []string, loginServer, authKey, keyDir string) (string, <-chan error, error) {
+	return c.up(ctx, args, loginServer, authKey, keyDir, "--force-reauth", "--accept-risk=lose-ssh")
+}
+
+func (c *Client) up(ctx context.Context, args []string, loginServer, authKey, keyDir string, extra ...string) (string, <-chan error, error) {
 	argv := append([]string{"up", "--reset", "--json", "--timeout=" + UpTimeout.String()}, args...)
+	argv = append(argv, extra...)
 	if loginServer != "" {
 		argv = append(argv, "--login-server="+loginServer)
 	}

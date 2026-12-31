@@ -41,9 +41,11 @@ func viaTailnet(r *http.Request) bool {
 	return false
 }
 
-// TailscaleWatcher reports the router's link to its coordination server.
+// TailscaleWatcher reports the router's link to its coordination server and
+// gates a forced re-authentication on the link reading removed.
 type TailscaleWatcher interface {
 	Link() tailscale.Link
+	Relogin() (settle func(started bool), ok bool)
 }
 
 // tailscaleStatus is what the page shows. A router that has not joined a
@@ -103,6 +105,7 @@ type tailscalePeer struct {
 func (a *api) registerTailscale(mux *router) {
 	mux.HandleFunc("GET /api/v1/tailscale/status", a.readNoEngine(a.tailscaleStatus))
 	mux.HandleFunc("POST /api/v1/tailscale/login", a.admin(a.needEngine(a.tailscaleLogin)))
+	mux.HandleFunc("POST /api/v1/tailscale/relogin", a.admin(a.needEngine(a.tailscaleRelogin)))
 	mux.HandleFunc("POST /api/v1/tailscale/logout", a.admin(a.tailscaleLogout))
 	mux.HandleFunc("POST /api/v1/tailscale/package/retry", a.admin(a.tailscalePackageRetry))
 }
@@ -267,6 +270,16 @@ type tailscaleLoginReply struct {
 // browser is needed. The auth key, when there is one, is read from the body
 // so it never reaches a URL or the request log.
 func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
+	return a.startTailscaleLogin(w, r, false)
+}
+
+// tailscaleRelogin starts a forced re-authentication when the watcher reports
+// that this router was removed from its tailnet.
+func (a *api) tailscaleRelogin(w http.ResponseWriter, r *http.Request) error {
+	return a.startTailscaleLogin(w, r, true)
+}
+
+func (a *api) startTailscaleLogin(w http.ResponseWriter, r *http.Request, relogin bool) error {
 	var body tailscaleLoginRequest
 	if err := decodeJSON(r, &body); err != nil {
 		return err
@@ -282,8 +295,24 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	if !ok || a.tailscale == nil || !a.tailscale.Applied() {
 		return &badRequest{errors.New("apply the Tailscale interface first")}
 	}
+	if relogin && viaTailnet(r) {
+		return &badRequest{errTailscaleReloginViaTailnet}
+	}
 	if !a.tryBeginTSLogin() {
 		return &badRequest{errTailscaleLoginBusy}
+	}
+	settle := func(bool) {}
+	if relogin {
+		if a.tsWatch == nil {
+			a.endTSLogin()
+			return &badRequest{errTailscaleNotRemoved}
+		}
+		var ok bool
+		settle, ok = a.tsWatch.Relogin()
+		if !ok {
+			a.endTSLogin()
+			return &badRequest{errTailscaleNotRemoved}
+		}
 	}
 
 	// The login is the operator's, not the request's: a browser that gives
@@ -295,6 +324,7 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	exited, err := a.tailscale.BeginLogin(r.Context(), func() { turnedOff.Store(true); end() })
 	if err != nil {
 		end()
+		settle(false)
 		a.endTSLogin()
 		if errors.Is(err, services.ErrTailscaleOff) {
 			return &badRequest{errors.New("apply the Tailscale interface first")}
@@ -303,7 +333,20 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	}
 	ctx, stopTimer := context.WithTimeout(base, tailscale.UpTimeout+15*time.Second)
 	cancel := func() { stopTimer(); end() }
-	url, done, err := a.tsClient.Login(ctx, tailscale.UpArgs(settings, exitNode), settings.LoginServer, authKey, a.tailscale.Dir)
+
+	action := audit.TailscaleLogin
+	var (
+		url  string
+		done <-chan error
+	)
+	if relogin {
+		action = audit.TailscaleRelogin
+		url, done, err = a.tsClient.Relogin(ctx, tailscale.UpArgs(settings, exitNode), settings.LoginServer, authKey, a.tailscale.Dir)
+	} else {
+		url, done, err = a.tsClient.Login(ctx, tailscale.UpArgs(settings, exitNode), settings.LoginServer, authKey, a.tailscale.Dir)
+	}
+	settle(done != nil && !turnedOff.Load())
+
 	// A login a turn-off ended failed for that reason, whatever the kill said.
 	detail := func(why error) string {
 		if why != nil && turnedOff.Load() {
@@ -320,7 +363,7 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	waiting := err == nil && (url != "" || state == tailscale.StateNeedsMachineAuth)
 	by := a.actor(r)
 	if !waiting {
-		a.audit.Add(audit.Event{Action: audit.TailscaleLogin, By: by, Detail: detail(err)})
+		a.audit.Add(audit.Event{Action: action, By: by, Detail: detail(err)})
 	}
 	answer := err
 	if err != nil && turnedOff.Load() {
@@ -341,7 +384,7 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 		upErr := <-done
 		exited()
 		if waiting {
-			a.audit.Add(audit.Event{Action: audit.TailscaleLogin, By: by, Detail: detail(upErr)})
+			a.audit.Add(audit.Event{Action: action, By: by, Detail: detail(upErr)})
 		}
 		if err == nil && upErr != nil {
 			slog.Warn("tailscale login", "err", upErr)
@@ -409,15 +452,17 @@ func (a *api) restoreTailscalePrefs(ctx context.Context, worked bool) {
 //
 //nolint:staticcheck,revive // the page's sentences start with capitals and end with full stops
 var (
-	errTailscaleInstalling = errors.New("Tailscale is still being installed")
-	errTailscaleRemoving   = errors.New("Tailscale is being removed; try again in a minute")
-	errTailscaleWaitOn     = errors.New("Tailscale is installed once the apply is confirmed")
-	errTailscaleWaitOff    = errors.New("Tailscale is waiting to be removed")
-	errTailscaleMissing    = errors.New("Tailscale is on in the configuration, and its package is not on this router")
-	errTailscaleCannot     = errors.New("This router cannot install Tailscale from here")
-	errTailscaleNotHere    = errors.New("Tailscale is not on this router")
-	errTailscaleTurnedOff  = errors.New("Tailscale was turned off")
-	errTailscaleLoginBusy  = errors.New("A login is already running. Open its link, or wait up to 3 minutes.")
+	errTailscaleInstalling        = errors.New("Tailscale is still being installed")
+	errTailscaleRemoving          = errors.New("Tailscale is being removed; try again in a minute")
+	errTailscaleWaitOn            = errors.New("Tailscale is installed once the apply is confirmed")
+	errTailscaleWaitOff           = errors.New("Tailscale is waiting to be removed")
+	errTailscaleMissing           = errors.New("Tailscale is on in the configuration, and its package is not on this router")
+	errTailscaleCannot            = errors.New("This router cannot install Tailscale from here")
+	errTailscaleNotHere           = errors.New("Tailscale is not on this router")
+	errTailscaleTurnedOff         = errors.New("Tailscale was turned off")
+	errTailscaleReloginViaTailnet = errors.New("You are connected through Tailscale. Logging in again would cut this session. Use another address.")
+	errTailscaleLoginBusy         = errors.New("A login is already running. Open its link, or wait up to 3 minutes.")
+	errTailscaleNotRemoved        = errors.New("This router is still in the tailnet. Log in again is only for a router that was removed from it.")
 )
 
 // tailscaleLoginRefusal says why a login cannot go on, from where the

@@ -21,7 +21,15 @@ import SettingsTab from '@/views/vpn/tailscale/SettingsTab.vue'
 import TailscaleStatus from '@/views/vpn/tailscale/TailscaleStatus.vue'
 
 vi.mock('@/lib/api', () => ({
-  api: { tailscale: { status: vi.fn(), login: vi.fn(), logout: vi.fn(), retryPackage: vi.fn() } },
+  api: {
+    tailscale: {
+      status: vi.fn(),
+      login: vi.fn(),
+      relogin: vi.fn(),
+      logout: vi.fn(),
+      retryPackage: vi.fn(),
+    },
+  },
   ApiError: class ApiError extends Error {},
 }))
 
@@ -350,6 +358,63 @@ describe('TailscaleStatus', () => {
       })
       expect(wrapper.find(`a[href="${link}"]`).exists()).toBe(shown)
       expect(wrapper.text().includes('Waiting for the login.')).toBe(shown)
+    })
+
+    it('runs relogin from the removed stage with link and with key', async () => {
+      const both = on()
+      const wrapper = await strip(status({ state: 'Running', link: 'removed' }), {
+        draft: both,
+        saved: both,
+      })
+      expect(wrapper.text()).toContain('The router joins as a new machine.')
+      expect(wrapper.findComponent(ConfirmButton).exists()).toBe(false)
+
+      const authUrl = 'https://login.tailscale.com/a/reauth'
+      vi.mocked(api.tailscale.relogin).mockResolvedValue(fixture<TailscaleLoginReply>({ authUrl }))
+      vi.mocked(api.tailscale.status).mockResolvedValue(
+        status({ state: 'Starting', link: 'removed', authUrl }),
+      )
+      await must(wrapper.findAll('button').find((b) => b.text() === 'Log in again')).trigger(
+        'click',
+      )
+      await flushPromises()
+      expect(api.tailscale.relogin).toHaveBeenCalledWith('')
+      expect(wrapper.find(`a[href="${authUrl}"]`).exists()).toBe(true)
+
+      vi.mocked(api.tailscale.relogin).mockResolvedValue(
+        fixture<TailscaleLoginReply>({ state: 'Running' }),
+      )
+      vi.mocked(api.tailscale.status).mockResolvedValue(status({ state: 'Running', link: 'ok' }))
+      await wrapper.find('#ts-auth-key').setValue('tskey-auth-re')
+      await wrapper.find('form').trigger('submit')
+      await flushPromises()
+      expect(api.tailscale.relogin).toHaveBeenCalledWith('tskey-auth-re')
+    })
+
+    it('hides Log in again for viewer and disables it for operator', async () => {
+      const both = on()
+      useAuthStore().user = { username: 'view', role: 'viewer' } as Session
+      const viewer = await strip(status({ state: 'Running', link: 'removed' }), {
+        draft: both,
+        saved: both,
+      })
+      expect(viewer.find('#ts-auth-key').exists()).toBe(false)
+      expect(viewer.findAll('button').find((b) => b.text() === 'Log in again')).toBeUndefined()
+
+      useAuthStore().user = { username: 'ops', role: 'operator' } as Session
+      const operator = await strip(status({ state: 'Running', link: 'removed' }), {
+        draft: both,
+        saved: both,
+      })
+      const denied = 'Only an admin can log the router in again.'
+      for (const label of ['Log in again', 'Log in with key']) {
+        const b = must(operator.findAll('button').find((x) => x.text() === label))
+        expect(b.attributes('disabled'), label).toBeDefined()
+        expect(b.attributes('title'), label).toBe(denied)
+      }
+      expect(operator.get('#ts-auth-key').attributes('disabled')).toBeDefined()
+      expect(operator.get('#ts-auth-key').attributes('title')).toBe(denied)
+      expect(api.tailscale.relogin).not.toHaveBeenCalled()
     })
   })
 })

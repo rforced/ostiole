@@ -661,3 +661,35 @@ func (b *blockingStreamRunner) Stream(context.Context, string, ...string) (io.Re
 		return nil
 	}, nil
 }
+
+func TestReloginAppendsForceReauthAndAcceptRisk(t *testing.T) {
+	t.Parallel()
+	run := &fakeRunner{stream: `{"AuthURL":"https://login.tailscale.com/a/reauth"}` + "\n"}
+	c := &Client{Bin: "tailscale", Run: run}
+	url, done, err := c.Relogin(t.Context(), []string{"--hostname=gw"}, "https://control.example", "tskey-secret", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if url != "https://login.tailscale.com/a/reauth" {
+		t.Errorf("auth URL = %q", url)
+	}
+	if err := <-done; err != nil {
+		t.Errorf("done = %v", err)
+	}
+	argv := strings.Join(run.calls[0], " ")
+	for _, want := range []string{
+		"up --reset --json",
+		"--accept-risk=lose-ssh",
+		"--hostname=gw",
+		"--force-reauth",
+		"--login-server=https://control.example",
+		"--auth-key=file:",
+	} {
+		if !strings.Contains(argv, want) {
+			t.Errorf("missing %s in %s", want, argv)
+		}
+	}
+	if strings.Contains(argv, "tskey-secret") {
+		t.Errorf("argv leaks auth key: %s", argv)
+	}
+}

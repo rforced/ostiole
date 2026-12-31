@@ -86,6 +86,7 @@ func newTSFixture(t *testing.T) *tsFixture {
 		spawn:         f.spawn,
 		shieldsUp:     func() bool { return !f.shieldsDown },
 		forgetShields: f.ts.ForgetShields,
+		forgetRelogin: f.ts.ForgetRelogin,
 		now:           func() time.Time { return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC) },
 
 		stateDir: filepath.Join(tmp, "lib"), cacheDir: filepath.Join(tmp, "cache"), runDir: filepath.Join(tmp, "run"),
@@ -284,11 +285,17 @@ func TestTailscalePackageRemoveDropsTheShieldsRecord(t *testing.T) {
 		f := newTSFixture(t)
 		f.writeState()
 		record(t, f)
+		if err := os.WriteFile(filepath.Join(f.ts.Dir, "relogin.json"), []byte(`{"invocation":"inv-1","key":"k1"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if err := f.p.remove(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		if f.ts.ShieldsUp() {
 			t.Error("the record outlived the state it described")
+		}
+		if _, err := os.Stat(filepath.Join(f.ts.Dir, "relogin.json")); !os.IsNotExist(err) {
+			t.Errorf("relogin.json outlived the removal: %v", err)
 		}
 	})
 	t.Run("on a retry with no state", func(t *testing.T) {

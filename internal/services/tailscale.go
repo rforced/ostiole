@@ -280,6 +280,9 @@ func (t *Tailscale) withdraw(ctx context.Context) error {
 		defer unlock()
 	}
 	ended := t.endLogins(ctx)
+	// Remove relogin.json after endLogins while holding prefs.lock so no
+	// in-flight relogin can settle after the removal and no new one can begin.
+	t.forgetRelogin()
 	sure := lockErr == nil && ended
 	if t.unitExists(ctx) {
 		shieldsUp := false

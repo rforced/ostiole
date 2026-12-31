@@ -39,6 +39,13 @@ const login = useAsync(async (key?: string) => {
   await read.run()
 })
 
+const relogin = useAsync(async (key?: string) => {
+  const out = await api.tailscale.relogin(key)
+  authUrl.value = out.authUrl ?? ''
+  authKey.value = ''
+  await read.run()
+})
+
 /** Which way the login in flight went: 'link', 'key' or ''. */
 const via = ref('')
 
@@ -48,8 +55,15 @@ async function logIn(key?: string) {
   via.value = ''
 }
 
+async function logInAgain(key?: string) {
+  via.value = key ? 'key' : 'link'
+  await relogin.run(key)
+  via.value = ''
+}
+
 /** Why the login form is off to an operator. */
 const LOGIN_DENIED = adminOnly('log', 'the router in')
+const RELOGIN_DENIED = adminOnly('log', 'the router in again')
 
 const cutOffNotice = computed(() => {
   const when = status.value?.linkSince ? ` since ${formatWhen(status.value.linkSince)}` : ''
@@ -248,7 +262,8 @@ const removalWord = computed(() => {
       <div class="space-y-3">
         <AppNotice v-if="stage === 'cut-off'" kind="warn">{{ cutOffNotice }}</AppNotice>
         <AppNotice v-else-if="stage === 'removed'" kind="warn">
-          This router was removed from the tailnet.
+          This router was removed from the tailnet. Log in again to put it back; it joins as a new
+          machine.
         </AppNotice>
 
         <template v-if="showFacts">
@@ -278,7 +293,46 @@ const removalWord = computed(() => {
           <AppNotice v-for="h in status.health" :key="h">{{ h }}</AppNotice>
         </template>
 
-        <p v-if="stage === 'needs-approval'" class="text-ink-muted">
+        <template v-if="stage === 'removed' && !auth.readOnly && !leaving">
+          <p class="text-ink-muted">
+            The router joins as a new machine. Its address can change, and routes and exit node use
+            need approving again in the admin console.
+          </p>
+          <form class="flex flex-wrap items-center gap-3" @submit.prevent="logInAgain(authKey)">
+            <ActionButton
+              kind="primary"
+              label="Log in again"
+              busy-label="Logging in…"
+              :busy="via === 'link'"
+              :disabled="!auth.isAdmin || relogin.busy.value"
+              :title="auth.isAdmin ? undefined : RELOGIN_DENIED"
+              @click="logInAgain('')"
+            />
+            <label for="ts-auth-key" class="text-ink-muted">or with an auth key</label>
+            <input
+              id="ts-auth-key"
+              v-model="authKey"
+              type="password"
+              class="input w-48 font-mono max-sm:w-full"
+              autocomplete="off"
+              spellcheck="false"
+              :disabled="!auth.isAdmin"
+              :title="auth.isAdmin ? undefined : RELOGIN_DENIED"
+            />
+            <ActionButton
+              type="submit"
+              label="Log in with key"
+              busy-label="Logging in…"
+              :busy="via === 'key'"
+              :disabled="!auth.isAdmin || !authKey || relogin.busy.value"
+              :title="auth.isAdmin ? undefined : RELOGIN_DENIED"
+            />
+          </form>
+          <p class="text-ink-muted">A key is used once and not kept.</p>
+          <ErrorLine v-if="relogin.error.value">{{ relogin.error.value }}</ErrorLine>
+        </template>
+
+        <p v-else-if="stage === 'needs-approval'" class="text-ink-muted">
           Approve this router in the admin console.
         </p>
         <p v-else-if="stage === 'starting'" class="text-ink-muted">Starting.</p>

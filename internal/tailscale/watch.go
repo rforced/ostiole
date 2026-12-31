@@ -48,6 +48,20 @@ const (
 	ExpectNo
 )
 
+// Pending records an admin-initiated relogin for one tailscaled run and node
+// key so it outlives an Ostiole restart.
+type Pending struct {
+	Invocation string `json:"invocation"`
+	Key        string `json:"key"`
+}
+
+// PendingStore keeps the pending relogin across a restart of Ostiole.
+type PendingStore interface {
+	Load() (Pending, bool)
+	Save(Pending) error
+	Forget() error
+}
+
 // Watcher polls tailscaled's local status and checks cursor-scoped journal
 // lines during an offline stretch to notice a node cut off or removed from
 // its tailnet.
@@ -55,17 +69,21 @@ type Watcher struct {
 	Client  *Client
 	Config  func() Expect
 	Package func(ctx context.Context) Expect
-	Unit    string // services.TailscaleUnit, passed in
-	Cmd     Runner // systemctl and journalctl; nil execs
+	Unit    string       // services.TailscaleUnit, passed in
+	Cmd     Runner       // systemctl and journalctl; nil execs
+	Pending PendingStore // nil keeps it in memory only
 	Now     func() time.Time
 	Log     *slog.Logger
 
 	// cmdTimeout overrides execTimeout in tests; zero uses execTimeout.
 	cmdTimeout time.Duration
 
-	mu    sync.Mutex
-	link  Link
-	state watchState
+	loadOnce sync.Once
+	// Lock order: storeMu before mu. Link only takes mu.
+	storeMu sync.Mutex
+	mu      sync.Mutex
+	link    Link
+	state   watchState
 }
 
 type watchState struct {
@@ -77,6 +95,10 @@ type watchState struct {
 	pkgNoCount int
 
 	stretch stretch
+
+	pending    Pending
+	pendingID  uint64
+	pendingSet bool
 }
 
 type stretch struct {
@@ -190,8 +212,26 @@ func (w *Watcher) timeout() time.Duration {
 	return execTimeout
 }
 
+func (w *Watcher) loadPending() {
+	if w.Pending == nil {
+		return
+	}
+	p, ok := w.Pending.Load()
+	if !ok || p.Invocation == "" {
+		return
+	}
+	w.mu.Lock()
+	if w.state.pending.Invocation == "" {
+		w.state.pending = p
+		w.state.pendingID++
+		w.state.pendingSet = true
+	}
+	w.mu.Unlock()
+}
+
 // Run polls tailscaled until ctx is cancelled.
 func (w *Watcher) Run(ctx context.Context) {
+	w.loadOnce.Do(w.loadPending)
 	tick := time.NewTicker(pollEvery)
 	defer tick.Stop()
 	for {
@@ -211,7 +251,92 @@ func (w *Watcher) Link() Link {
 	return w.link
 }
 
+// Relogin answers whether the link reads removed and, if so, takes pending in
+// memory in one locked step. settle(true) keeps and stores it; settle(false)
+// drops a pending that this call took.
+func (w *Watcher) Relogin() (settle func(started bool), ok bool) {
+	w.mu.Lock()
+	if w.link.State != LinkRemoved {
+		w.mu.Unlock()
+		return nil, false
+	}
+	tookNew := false
+	p := w.state.pending
+	if p.Invocation == "" {
+		if w.state.stretch.invocation == "" {
+			w.mu.Unlock()
+			return nil, false
+		}
+		p = Pending{Invocation: w.state.stretch.invocation, Key: w.state.lastKey}
+		w.state.pending = p
+		w.state.pendingID++
+		tookNew = true
+	}
+	id := w.state.pendingID
+	w.mu.Unlock()
+
+	var once sync.Once
+	return func(started bool) {
+		once.Do(func() {
+			if !started {
+				var (
+					downgraded bool
+					since      time.Time
+				)
+				w.mu.Lock()
+				if tookNew && w.state.pendingID == id {
+					w.state.pending = Pending{}
+					w.state.pendingID++
+					if !w.state.proofValid(w.now()) && w.link.State == LinkRemoved {
+						since = w.state.runSince
+						s := since
+						w.link = Link{State: LinkCutOff, Since: &s}
+						downgraded = true
+					}
+				}
+				w.mu.Unlock()
+				if downgraded {
+					w.log().Warn("tailscale link", "state", LinkCutOff, "since", since.UTC().Format(time.RFC3339))
+				}
+				return
+			}
+			w.storeMu.Lock()
+			defer w.storeMu.Unlock()
+			w.mu.Lock()
+			current := w.state.pendingID == id && w.state.pending == p
+			if current {
+				w.state.pendingSet = true
+			}
+			w.mu.Unlock()
+			if !current || w.Pending == nil {
+				return
+			}
+			if err := w.Pending.Save(p); err != nil {
+				w.log().Warn("could not save pending Tailscale relogin", "err", err)
+			}
+		})
+	}, true
+}
+
+func (w *Watcher) forgetPendingFile() {
+	if w.Pending == nil {
+		return
+	}
+	w.storeMu.Lock()
+	defer w.storeMu.Unlock()
+	w.mu.Lock()
+	empty := w.state.pending.Invocation == ""
+	w.mu.Unlock()
+	if !empty {
+		return
+	}
+	if err := w.Pending.Forget(); err != nil {
+		w.log().Warn("could not remove pending Tailscale relogin", "err", err)
+	}
+}
+
 func (w *Watcher) poll(ctx context.Context) {
+	w.loadOnce.Do(w.loadPending)
 	now := w.now()
 
 	cfg := ExpectYes
@@ -279,10 +404,11 @@ func (w *Watcher) poll(ctx context.Context) {
 	isOffline := err == nil && st != nil && st.BackendState == StateRunning
 	polledKey := peerKey(st, err)
 	keyChanged := polledKey != "" && snap.lastKey != "" && polledKey != snap.lastKey
+	needPendingInv := snap.pending.Invocation != "" && (err != nil || st == nil || st.BackendState != StateNeedsLogin)
 	needMark := isOffline && willBeInRun && (!snap.stretch.active || keyChanged || snap.stretch.mark == "")
 	needPass := isOffline && willBeInRun && !needMark && now.Sub(snap.stretch.lastRead) >= journalEvery
 
-	if needMark || needPass {
+	if needPendingInv || needMark || needPass {
 		inv, invOK, invTimeout := w.readInvocation(ctx)
 		if ctx.Err() != nil {
 			return
@@ -305,6 +431,8 @@ func (w *Watcher) poll(ctx context.Context) {
 			default:
 				in.journal = w.readPass(ctx, inv, snap.stretch.read)
 			}
+		case isOffline && willBeInRun && invOK && inv != snap.stretch.invocation:
+			in.journal = w.takeMark(ctx, inv)
 		}
 	}
 	if ctx.Err() != nil {
@@ -317,10 +445,13 @@ func (w *Watcher) poll(ctx context.Context) {
 func (w *Watcher) apply(in pollInput, now time.Time) {
 	w.mu.Lock()
 	prev := w.link
-	next := w.state.step(prev, in, now)
+	next, forget := w.state.step(prev, in, now)
 	w.link = next
 	w.mu.Unlock()
 
+	if forget {
+		w.forgetPendingFile()
+	}
 	if next.State != prev.State && (isTrouble(next.State) || isTrouble(prev.State)) {
 		if next.Since != nil {
 			w.log().Warn("tailscale link", "state", next.State, "since", next.Since.UTC().Format(time.RFC3339))
@@ -475,23 +606,43 @@ func classifyPoll(st *Status, err error, pkg Expect) pollClass {
 	}
 }
 
+func (s *watchState) clearPending() bool {
+	if s.pending.Invocation == "" && !s.pendingSet {
+		return false
+	}
+	forget := s.pendingSet
+	s.pending = Pending{}
+	s.pendingID++
+	s.pendingSet = false
+	return forget
+}
+
+func (s *watchState) clearAll() bool {
+	forget := s.clearPending()
+	id := s.pendingID
+	*s = watchState{pendingID: id}
+	return forget
+}
+
 func (s *watchState) proofValid(now time.Time) bool {
 	return s.stretch.active && !s.stretch.proof.IsZero() && now.Sub(s.stretch.proof) <= evidenceFor
 }
 
-// step advances the watcher state machine by one poll and returns the new Link.
-func (s *watchState) step(prev Link, in pollInput, now time.Time) Link {
+// step advances the watcher state machine by one poll and returns the new Link
+// and whether a stored pending relogin file should be removed.
+func (s *watchState) step(prev Link, in pollInput, now time.Time) (Link, bool) {
 	switch in.cfg {
 	case ExpectHold:
-		return prev
+		return prev, false
 	case ExpectNo:
-		*s = watchState{}
-		return Link{State: LinkOff}
+		forget := s.clearAll()
+		return Link{State: LinkOff}, forget
 	}
 
 	if isOnline(in.status, in.statusErr) {
 		s.pkgNoCount = 0
 		s.stretch = stretch{}
+		forget := s.clearPending()
 		if s.inRun {
 			if s.onlineAt.IsZero() {
 				s.onlineAt = now
@@ -504,7 +655,7 @@ func (s *watchState) step(prev Link, in pollInput, now time.Time) Link {
 				s.lastKey = ""
 			}
 		}
-		return Link{State: LinkOK}
+		return Link{State: LinkOK}, forget
 	}
 
 	s.onlineAt = time.Time{}
@@ -512,8 +663,8 @@ func (s *watchState) step(prev Link, in pollInput, now time.Time) Link {
 	if in.pkg == ExpectNo {
 		s.pkgNoCount++
 		if s.pkgNoCount >= 2 {
-			*s = watchState{}
-			return Link{State: LinkOff}
+			forget := s.clearAll()
+			return Link{State: LinkOff}, forget
 		}
 		effPkg = ExpectHold
 	} else {
@@ -523,11 +674,24 @@ func (s *watchState) step(prev Link, in pollInput, now time.Time) Link {
 	polledKey := peerKey(in.status, in.statusErr)
 	keyChanged := polledKey != "" && s.lastKey != "" && polledKey != s.lastKey
 
+	// Evaluate pending relogin clear rules (3.2.1).
+	forget := false
+	if s.pending.Invocation != "" {
+		switch {
+		case in.statusErr == nil && in.status != nil && in.status.BackendState == StateNeedsLogin:
+			forget = s.clearPending()
+		case polledKey != "" && polledKey != s.pending.Key:
+			forget = s.clearPending()
+		case in.invOK && in.inv != s.pending.Invocation:
+			forget = s.clearPending()
+		}
+	}
+
 	class := classifyPoll(in.status, in.statusErr, effPkg)
 	if !s.inRun {
 		if class == classQuiet {
 			s.stretch = stretch{}
-			return Link{}
+			return Link{}, forget
 		}
 		s.inRun = true
 		s.runSince = now
@@ -551,17 +715,27 @@ func (s *watchState) step(prev Link, in pollInput, now time.Time) Link {
 		s.applyJournal(in.journal, now)
 	}
 
+	pendingHolds := s.pending.Invocation != "" &&
+		in.statusErr == nil && in.status != nil &&
+		(in.status.BackendState == StateRunning || in.status.BackendState == StateStarting || in.status.BackendState == StateNoState) &&
+		in.invOK && in.inv == s.pending.Invocation &&
+		(polledKey == "" || polledKey == s.pending.Key)
+
+	if pendingHolds {
+		since := s.runSince
+		return Link{State: LinkRemoved, Since: &since}, forget
+	}
 	if now.Sub(s.runSince) < cutOffGrace {
-		return s.beforeRun
+		return s.beforeRun, forget
 	}
 	since := s.runSince
 	if class == classLogin {
-		return Link{State: LinkNeedsLogin, Since: &since}
+		return Link{State: LinkNeedsLogin, Since: &since}, forget
 	}
 	if s.proofValid(now) {
-		return Link{State: LinkRemoved, Since: &since}
+		return Link{State: LinkRemoved, Since: &since}, forget
 	}
-	return Link{State: LinkCutOff, Since: &since}
+	return Link{State: LinkCutOff, Since: &since}, forget
 }
 
 func (s *watchState) applyJournal(j journalOutcome, now time.Time) {

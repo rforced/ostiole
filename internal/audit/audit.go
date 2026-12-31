@@ -98,8 +98,9 @@ const (
 	Backup            = "backup"        // Detail: "with accounts" or "without secrets"
 	RemoteDelete      = "remote-delete" // Target: the copy
 	RemoteDeleteAll   = "remote-delete-all"
-	Capture           = "capture"         // Target: the interface
-	TailscaleLogin    = "tailscale-login" // Detail: empty once signed in, or "error: " and why not; a login that needs a browser is recorded when it ends
+	Capture           = "capture"           // Target: the interface
+	TailscaleLogin    = "tailscale-login"   // Detail: empty once signed in, or "error: " and why not; a login that needs a browser is recorded when it ends
+	TailscaleRelogin  = "tailscale-relogin" // Detail: as TailscaleLogin
 	TailscaleLogout   = "tailscale-logout"
 	TailscaleInstall  = "tailscale-install"    // Actor: the router; Target: who made the apply that ordered it; Detail: "ok", or "error: " and why not
 	TailscaleRemove   = "tailscale-remove"     // Actor: the router; Target: as above; Detail: the logout's word ("ok", "skipped", "not attempted", "failed: " and why), or "error: " and why the removal failed
@@ -323,6 +324,11 @@ func (e *Event) Sentence() string {
 			return "Could not sign the router in to Tailscale: " + why
 		}
 		return "Signed the router in to Tailscale"
+	case TailscaleRelogin:
+		if why, failed := strings.CutPrefix(d, "error: "); failed {
+			return "Could not sign the router in to Tailscale again: " + why
+		}
+		return "Signed the router in to Tailscale again"
 	case TailscaleLogout:
 		return "Signed the router out of Tailscale"
 	case TailscaleInstall:

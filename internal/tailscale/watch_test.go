@@ -1,6 +1,7 @@
 package tailscale
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -111,7 +112,42 @@ type watchRig struct {
 
 	calls [][]string
 
+	pending *memPendingStore
 	watcher *Watcher
+}
+
+type memPendingStore struct {
+	mu     sync.Mutex
+	p      Pending
+	has    bool
+	saves  []Pending
+	forget int
+	saveEr error
+}
+
+func (m *memPendingStore) Load() (Pending, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.p, m.has
+}
+
+func (m *memPendingStore) Save(p Pending) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.saveEr != nil {
+		return m.saveEr
+	}
+	m.p, m.has = p, true
+	m.saves = append(m.saves, p)
+	return nil
+}
+
+func (m *memPendingStore) Forget() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.p, m.has = Pending{}, false
+	m.forget++
+	return nil
 }
 
 func newWatchRig() *watchRig {
@@ -121,6 +157,7 @@ func newWatchRig() *watchRig {
 		pkg:     ExpectYes,
 		inv:     "inv-1",
 		journal: map[string][]fakeJournalLine{"inv-1": {{cursor: "c0", message: "started"}}},
+		pending: &memPendingStore{},
 	}
 	r.watcher = &Watcher{
 		Client:  &Client{Bin: "tailscale", Run: r},
@@ -128,6 +165,7 @@ func newWatchRig() *watchRig {
 		Package: func(context.Context) Expect { r.mu.Lock(); defer r.mu.Unlock(); return r.pkg },
 		Unit:    "ostiole-tailscaled.service",
 		Cmd:     r,
+		Pending: r.pending,
 		Now:     func() time.Time { r.mu.Lock(); defer r.mu.Unlock(); return r.now },
 		Log:     slog.New(slog.DiscardHandler),
 	}
@@ -928,4 +966,210 @@ func (d deadlineCheckRunner) Run(ctx context.Context, name string, args ...strin
 func (d deadlineCheckRunner) Stream(ctx context.Context, name string, args ...string) (io.ReadCloser, func() error, error) {
 	d.onCall(ctx)
 	return d.inner.Stream(ctx, name, args...)
+}
+
+func TestWatcherReloginAndPendingLifecycle(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Relogin refused when not removed; settle(false) drops; settle(true) persists", func(t *testing.T) {
+		t.Parallel()
+		r := newWatchRig()
+		r.status = offlineStatus("k1")
+		r.poll(t)
+		r.advance(30 * time.Second)
+		if got := r.poll(t); got.State != LinkCutOff {
+			t.Fatalf("cut-off = %+v", got)
+		}
+		if settle, ok := r.watcher.Relogin(); ok || settle != nil {
+			t.Fatalf("Relogin on cut-off = %v, want false", ok)
+		}
+
+		// Reach removed.
+		r.appendLine("c1", msg404)
+		r.advance(30 * time.Second)
+		if got := r.poll(t); got.State != LinkRemoved {
+			t.Fatalf("removed = %+v", got)
+		}
+
+		// settle(false) drops pending and writes nothing.
+		settle, ok := r.watcher.Relogin()
+		if !ok {
+			t.Fatal("Relogin on removed = false")
+		}
+		settle(false)
+		if len(r.pending.saves) != 0 {
+			t.Errorf("settle(false) saved: %+v", r.pending.saves)
+		}
+
+		// settle(true) saves pending.
+		settle, ok = r.watcher.Relogin()
+		if !ok {
+			t.Fatal("second Relogin on removed = false")
+		}
+		settle(true)
+		if len(r.pending.saves) != 1 || r.pending.saves[0] != (Pending{Invocation: "inv-1", Key: "k1"}) {
+			t.Fatalf("saved = %+v", r.pending.saves)
+		}
+
+		// RegisterReq + Switching ipn state void proof, then NoState & Starting:
+		// pending keeps removed until new key or online.
+		r.appendLine("c2", "control: RegisterReq: start")
+		r.appendLine("c3", "Switching ipn state NoState -> Starting")
+		r.advance(30 * time.Second)
+		if got := r.poll(t); got.State != LinkRemoved {
+			t.Fatalf("after RegisterReq with pending = %+v, want removed", got)
+		}
+		r.status = stateStatus(StateNoState, "")
+		r.advance(10 * time.Second)
+		if got := r.poll(t); got.State != LinkRemoved {
+			t.Fatalf("NoState with pending = %+v, want removed", got)
+		}
+		r.status = stateStatus(StateStarting, "k1")
+		r.advance(10 * time.Second)
+		if got := r.poll(t); got.State != LinkRemoved {
+			t.Fatalf("Starting with pending = %+v, want removed", got)
+		}
+		// Unanswered poll never yields removed from pending, and keeps pending.
+		r.statErr = errors.New("socket closed")
+		r.advance(10 * time.Second)
+		if got := r.poll(t); got.State != LinkCutOff {
+			t.Fatalf("unanswered with pending = %+v, want cut-off", got)
+		}
+		if !r.pending.has {
+			t.Error("unanswered poll cleared pending on disk")
+		}
+		// Back to Starting -> removed again.
+		r.statErr = nil
+		r.status = stateStatus(StateStarting, "")
+		r.advance(10 * time.Second)
+		if got := r.poll(t); got.State != LinkRemoved {
+			t.Fatalf("Starting after unanswered = %+v, want removed", got)
+		}
+	})
+
+	t.Run("settle(false) after proof expires downgrades to cut-off and logs", func(t *testing.T) {
+		t.Parallel()
+		var buf bytes.Buffer
+		r := newWatchRig()
+		r.watcher.Log = slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		r.status = offlineStatus("k1")
+		dropAt := r.now
+		r.poll(t)
+		r.appendLine("c1", msg404)
+		r.advance(30 * time.Second)
+		if got := r.poll(t); got.State != LinkRemoved {
+			t.Fatalf("removed = %+v", got)
+		}
+		settle, ok := r.watcher.Relogin()
+		if !ok {
+			t.Fatal("Relogin failed")
+		}
+		// Move into Starting so proof is cleared and only uncommitted pending holds removed.
+		r.status = stateStatus(StateStarting, "")
+		r.advance(10 * time.Second)
+		if got := r.poll(t); got.State != LinkRemoved {
+			t.Fatalf("Starting with pending = %+v, want removed", got)
+		}
+		buf.Reset()
+		settle(false)
+		got := r.watcher.Link()
+		if got.State != LinkCutOff || got.Since == nil || !got.Since.Equal(dropAt) {
+			t.Fatalf("after settle(false) = %+v, want cut-off since %v", got, dropAt)
+		}
+		if !strings.Contains(buf.String(), `msg="tailscale link"`) || !strings.Contains(buf.String(), "state=cut-off") {
+			t.Errorf("missing downgrade log:\n%s", buf.String())
+		}
+	})
+
+	t.Run("pending cleared in memory and on disk by each trigger", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name      string
+			trigger   func(r *watchRig)
+			wantState string
+		}{
+			{"new key", func(r *watchRig) { r.status = offlineStatus("k2") }, LinkCutOff},
+			{"new invocation", func(r *watchRig) { r.inv = "inv-2" }, LinkCutOff},
+			{"NeedsLogin", func(r *watchRig) { r.status = stateStatus(StateNeedsLogin, "") }, LinkNeedsLogin},
+			{"online", func(r *watchRig) { r.status = onlineStatus() }, LinkOK},
+			{"off", func(r *watchRig) { r.cfg = ExpectNo }, LinkOff},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				r := newWatchRig()
+				r.status = offlineStatus("k1")
+				r.poll(t)
+				r.appendLine("c1", msg404)
+				r.advance(30 * time.Second)
+				r.poll(t)
+				settle, ok := r.watcher.Relogin()
+				if !ok {
+					t.Fatal("Relogin failed")
+				}
+				settle(true)
+				// Move to Starting so proof is cleared and only pending holds removed.
+				r.status = stateStatus(StateStarting, "")
+				r.advance(10 * time.Second)
+				if got := r.poll(t); got.State != LinkRemoved {
+					t.Fatalf("with pending = %+v", got)
+				}
+
+				tc.trigger(r)
+				r.advance(10 * time.Second)
+				if got := r.poll(t); got.State != tc.wantState {
+					t.Fatalf("after %s = %+v, want %q", tc.name, got, tc.wantState)
+				}
+				if r.pending.has || r.pending.forget == 0 {
+					t.Errorf("pending not forgotten on disk: has=%v forget=%d", r.pending.has, r.pending.forget)
+				}
+			})
+		}
+	})
+
+	t.Run("fresh watcher loading stored pending", func(t *testing.T) {
+		t.Parallel()
+		t.Run("same invocation and key gives removed at first poll", func(t *testing.T) {
+			t.Parallel()
+			r := newWatchRig()
+			r.pending.p = Pending{Invocation: "inv-1", Key: "k1"}
+			r.pending.has = true
+			r.status = offlineStatus("k1")
+			if got := r.poll(t); got.State != LinkRemoved || got.Since == nil {
+				t.Fatalf("first poll = %+v, want removed immediately", got)
+			}
+			if !r.pending.has {
+				t.Error("matching pending was removed")
+			}
+		})
+		t.Run("different invocation gives cut-off and removes file", func(t *testing.T) {
+			t.Parallel()
+			r := newWatchRig()
+			r.pending.p = Pending{Invocation: "inv-old", Key: "k1"}
+			r.pending.has = true
+			r.status = offlineStatus("k1")
+			r.poll(t)
+			if r.pending.has || r.pending.forget == 0 {
+				t.Errorf("stale invocation pending not removed: has=%v forget=%d", r.pending.has, r.pending.forget)
+			}
+			r.advance(30 * time.Second)
+			if got := r.poll(t); got.State != LinkCutOff {
+				t.Fatalf("after grace = %+v, want cut-off", got)
+			}
+		})
+		t.Run("different key gives cut-off and removes file", func(t *testing.T) {
+			t.Parallel()
+			r := newWatchRig()
+			r.pending.p = Pending{Invocation: "inv-1", Key: "k-old"}
+			r.pending.has = true
+			r.status = offlineStatus("k-new")
+			r.poll(t)
+			if r.pending.has || r.pending.forget == 0 {
+				t.Errorf("stale key pending not removed: has=%v forget=%d", r.pending.has, r.pending.forget)
+			}
+			r.advance(30 * time.Second)
+			if got := r.poll(t); got.State != LinkCutOff {
+				t.Fatalf("after grace = %+v, want cut-off", got)
+			}
+		})
+	})
 }

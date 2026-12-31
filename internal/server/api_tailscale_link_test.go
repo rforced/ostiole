@@ -20,6 +20,7 @@ import (
 	"ostiole/internal/engine"
 	"ostiole/internal/install"
 	"ostiole/internal/model"
+	"ostiole/internal/network"
 	"ostiole/internal/nft/nfttest"
 	"ostiole/internal/notify"
 	"ostiole/internal/services"
@@ -29,9 +30,12 @@ import (
 )
 
 type stubTSWatch struct {
-	mu        sync.Mutex
-	link      tailscale.Link
-	linkCalls atomic.Int32
+	mu           sync.Mutex
+	link         tailscale.Link
+	linkCalls    atomic.Int32
+	reloginOK    bool
+	reloginCalls atomic.Int32
+	settled      []bool
 }
 
 func (s *stubTSWatch) Link() tailscale.Link {
@@ -39,6 +43,56 @@ func (s *stubTSWatch) Link() tailscale.Link {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.link
+}
+
+func (s *stubTSWatch) Relogin() (func(bool), bool) {
+	s.reloginCalls.Add(1)
+	s.mu.Lock()
+	ok := s.reloginOK
+	s.mu.Unlock()
+	if !ok {
+		return nil, false
+	}
+	return func(started bool) {
+		s.mu.Lock()
+		s.settled = append(s.settled, started)
+		s.mu.Unlock()
+	}, true
+}
+
+func (s *stubTSWatch) settledList() []bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]bool(nil), s.settled...)
+}
+
+// blockingSetCLI extends tsCLI so tests can block `tailscale set` and fail `Stream`.
+type blockingSetCLI struct {
+	tsCLI
+	streamErr error
+	setGate   chan struct{}
+	setCalled chan struct{}
+	setOnce   sync.Once
+}
+
+func (b *blockingSetCLI) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if len(args) > 0 && args[0] == "set" && b.setGate != nil {
+		b.setOnce.Do(func() {
+			if b.setCalled != nil {
+				close(b.setCalled)
+			}
+		})
+		<-b.setGate
+	}
+	return b.tsCLI.Run(ctx, name, args...)
+}
+
+func (b *blockingSetCLI) Stream(ctx context.Context, name string, args ...string) (io.ReadCloser, func() error, error) {
+	if b.streamErr != nil {
+		b.note(name, args)
+		return nil, nil, b.streamErr
+	}
+	return b.tsCLI.Stream(ctx, name, args...)
 }
 
 func TestTailscaleStatusReportsLinkFields(t *testing.T) {
@@ -108,6 +162,7 @@ func TestTailscaleOverviewTileAndServices(t *testing.T) {
 		return ServiceState{}
 	}
 
+	// Active unit gets trouble + detail, keeps state "active", and emits no service-down warning.
 	for _, tc := range []struct {
 		state   string
 		trouble string
@@ -131,12 +186,14 @@ func TestTailscaleOverviewTileAndServices(t *testing.T) {
 		}
 	}
 
+	// Stopped unit gets no trouble and keeps empty detail.
 	svcs := a.serviceStates(context.Background(), cfg, stoppedUnits, tailscale.Link{State: tailscale.LinkCutOff, Since: &since})
 	tile := findTS(svcs)
 	if tile.State != stateInactive || tile.Trouble != "" || tile.Detail != "" {
 		t.Errorf("stopped tile = %+v, want empty trouble/detail", tile)
 	}
 
+	// System › Services does not set trouble or trouble detail on an active unit.
 	a.units = fakeUnits{state: map[string][2]string{
 		services.TailscaleUnit: {"active", "enabled"},
 	}}
@@ -180,10 +237,12 @@ func TestTailscaleLinkWarningThresholdAndKey(t *testing.T) {
 				t.Fatalf("first trouble events = %+v", events)
 			}
 		} else if len(events) != 0 {
+			// Fixed key keeps a title change as one condition with no second notice.
 			t.Errorf("title change to %s emitted extra events: %+v", tc.state, events)
 		}
 	}
-
+	// Warning stays up during an unconfirmed turn-off when effective config has
+	// Tailscale disabled and tailscaleInPlay(cfg) is false.
 	a := &api{}
 	offCfg := starter()
 	if a.tailscaleInPlay(offCfg) {
@@ -283,6 +342,7 @@ func TestTailscaleLinkGoneConditionsAndSingleRead(t *testing.T) {
 
 	t.Run("package StateMissing emits Gone while StateWaitingConfirmOff holds", func(t *testing.T) {
 		t.Parallel()
+		// Package removed by hand while saved config still enables Tailscale -> StateMissing (ExpectNo) -> Gone.
 		rigMissing := newPkgRig(t, pkgOptions{cfg: tailscaleConfig(), unit: tsUnit{installed: false}})
 		markApplied(t, rigMissing.backend, tailscaleConfig())
 		if got := rigMissing.runner.Status(ctx).State; got != tspkg.StateMissing {
@@ -298,6 +358,7 @@ func TestTailscaleLinkGoneConditionsAndSingleRead(t *testing.T) {
 			t.Errorf("StateMissing conditions = %+v (ok=%v), want Gone", conds, ok)
 		}
 
+		// Unconfirmed turn-off -> StateWaitingConfirmOff (ExpectHold) -> no Gone.
 		rigHold := newPkgRig(t, pkgOptions{cfg: tailscaleConfig(), unit: tsUnit{installed: true}})
 		if _, err := rigHold.eng.Apply(ctx, starter(), engine.ApplyOptions{ConfirmTimeout: time.Minute}); err != nil {
 			t.Fatal(err)
@@ -316,34 +377,6 @@ func TestTailscaleLinkGoneConditionsAndSingleRead(t *testing.T) {
 			t.Errorf("StateWaitingConfirmOff conditions = %+v (ok=%v), want no Gone", conds, ok)
 		}
 	})
-}
-
-type blockingSetCLI struct {
-	tsCLI
-	streamErr error
-	setGate   chan struct{}
-	setCalled chan struct{}
-	setOnce   sync.Once
-}
-
-func (b *blockingSetCLI) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
-	if len(args) > 0 && args[0] == "set" && b.setGate != nil {
-		b.setOnce.Do(func() {
-			if b.setCalled != nil {
-				close(b.setCalled)
-			}
-		})
-		<-b.setGate
-	}
-	return b.tsCLI.Run(ctx, name, args...)
-}
-
-func (b *blockingSetCLI) Stream(ctx context.Context, name string, args ...string) (io.ReadCloser, func() error, error) {
-	if b.streamErr != nil {
-		b.note(name, args)
-		return nil, nil, b.streamErr
-	}
-	return b.tsCLI.Stream(ctx, name, args...)
 }
 
 func TestTailscaleLoginSingleFlightAndHeldLink(t *testing.T) {
@@ -376,9 +409,12 @@ func TestTailscaleLoginSingleFlightAndHeldLink(t *testing.T) {
 			t.Fatalf("first login: %d %s", resp.StatusCode, raw)
 		}
 
+		// While up runs: admin gets held authUrl even though daemon status is Starting with no AuthURL.
 		if got := getTailscaleStatus(t, srv); got.AuthURL != "https://login.tailscale.com/a/held" {
 			t.Errorf("admin authUrl while running = %q, want held link", got.AuthURL)
 		}
+		// Once the daemon reaches NeedsMachineAuth or online Running, held authUrl is omitted
+		// even though up / restoreTailscalePrefs still holds the single-flight guard.
 		cli.status = `{"BackendState":"NeedsMachineAuth"}`
 		if got := getTailscaleStatus(t, srv); got.AuthURL != "" {
 			t.Errorf("admin authUrl in NeedsMachineAuth = %q, want empty", got.AuthURL)
@@ -392,7 +428,7 @@ func TestTailscaleLoginSingleFlightAndHeldLink(t *testing.T) {
 			t.Errorf("admin authUrl in offline Running = %q, want held link", got.AuthURL)
 		}
 		cli.status = `{"BackendState":"Starting"}`
-
+		// Operator and viewer get no link.
 		for _, who := range []string{"hand", "look"} {
 			c := loginAsClient(t, srv, who)
 			req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/tailscale/status", nil)
@@ -408,11 +444,13 @@ func TestTailscaleLoginSingleFlightAndHeldLink(t *testing.T) {
 			}
 		}
 
+		// Second login while up runs is refused.
 		resp, raw = do(t, srv, http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
 		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "A login is already running") {
 			t.Fatalf("second login while up runs: %d %s", resp.StatusCode, raw)
 		}
 
+		// Let up finish; set is blocked by setGate -> guard MUST still be held!
 		close(hold)
 		select {
 		case <-setCalled:
@@ -424,6 +462,7 @@ func TestTailscaleLoginSingleFlightAndHeldLink(t *testing.T) {
 			t.Fatalf("second login during prefs push: %d %s", resp.StatusCode, raw)
 		}
 
+		// Let set finish -> guard is freed, and stale daemon AuthURL is not sent outside NeedsLogin.
 		cli.status = `{"BackendState":"Starting","AuthURL":"https://login.tailscale.com/a/stale"}`
 		close(setGate)
 		cli.loginEnded(t)
@@ -431,6 +470,7 @@ func TestTailscaleLoginSingleFlightAndHeldLink(t *testing.T) {
 			t.Errorf("authUrl after login ended in Starting = %q, want empty", got.AuthURL)
 		}
 
+		// A fresh login is accepted now.
 		cli.hold = nil
 		cli.setGate = nil
 		resp, raw = do(t, srv, http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
@@ -457,6 +497,223 @@ func TestTailscaleLoginSingleFlightAndHeldLink(t *testing.T) {
 			t.Fatalf("retry after failed start: %d %s", resp.StatusCode, raw)
 		}
 		cli.loginEnded(t)
+	})
+}
+
+func TestTailscaleReloginEndpoint(t *testing.T) {
+	t.Parallel()
+	since := time.Now().Add(-2 * time.Minute)
+
+	t.Run("admin only", func(t *testing.T) {
+		t.Parallel()
+		watch := &stubTSWatch{link: tailscale.Link{State: tailscale.LinkRemoved, Since: &since}, reloginOK: true}
+		cli := &tsCLI{status: tsRunningStatus, stream: `{"AuthURL":"https://login.tailscale.com/a/re"}` + "\n"}
+		rig := newPkgRigWithWatch(t, pkgOptions{cfg: tailscaleConfig(), cli: cli, unit: tsUnit{installed: true, active: true}}, watch)
+		markApplied(t, rig.backend, tailscaleConfig())
+
+		rec := rig.send("carol", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/relogin", map[string]string{})
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("operator relogin = %d %s, want 403", rec.Code, rec.Body)
+		}
+		if watch.reloginCalls.Load() != 0 {
+			t.Error("operator relogin reached watcher")
+		}
+	})
+
+	t.Run("needs engine", func(t *testing.T) {
+		t.Parallel()
+		watch := &stubTSWatch{link: tailscale.Link{State: tailscale.LinkRemoved, Since: &since}, reloginOK: true}
+		srv := newTestServerWith(t, func(d *Deps) {
+			d.Engine = nil
+			d.TSWatch = watch
+		})
+		resp, raw := do(t, srv, http.MethodPost, "/api/v1/tailscale/relogin", map[string]string{})
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("relogin without engine = %d %s, want 503", resp.StatusCode, raw)
+		}
+	})
+
+	t.Run("refused when not removed leaves guard free and never calls settle", func(t *testing.T) {
+		t.Parallel()
+		watch := &stubTSWatch{link: tailscale.Link{State: tailscale.LinkCutOff, Since: &since}, reloginOK: false}
+		cli := &tsCLI{status: tsRunningStatus, stream: `{"AuthURL":"https://login.tailscale.com/a/re"}` + "\n"}
+		rig := newPkgRigWithWatch(t, pkgOptions{cfg: tailscaleConfig(), cli: cli, unit: tsUnit{installed: true, active: true}}, watch)
+		markApplied(t, rig.backend, tailscaleConfig())
+
+		rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/relogin", map[string]string{})
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "still in the tailnet") {
+			t.Fatalf("not removed relogin = %d %s", rec.Code, rec.Body)
+		}
+		if got := watch.settledList(); len(got) != 0 {
+			t.Errorf("settle called on refused relogin: %v", got)
+		}
+		// Guard was freed: a subsequent accepted relogin proceeds.
+		watch.mu.Lock()
+		watch.reloginOK = true
+		watch.link = tailscale.Link{State: tailscale.LinkRemoved, Since: &since}
+		watch.mu.Unlock()
+		rec = rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/relogin", map[string]string{})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("accepted relogin after refusal = %d %s", rec.Code, rec.Body)
+		}
+		cli.loginEnded(t)
+	})
+
+	t.Run("refused over tailnet address", func(t *testing.T) {
+		t.Parallel()
+		watch := &stubTSWatch{link: tailscale.Link{State: tailscale.LinkRemoved, Since: &since}, reloginOK: true}
+		cli := &tsCLI{status: tsRunningStatus, stream: `{"AuthURL":"https://login.tailscale.com/a/re"}` + "\n"}
+		rig := newPkgRigWithWatch(t, pkgOptions{cfg: tailscaleConfig(), cli: cli, unit: tsUnit{installed: true, active: true}}, watch)
+		markApplied(t, rig.backend, tailscaleConfig())
+
+		for _, addr := range []string{"100.64.0.10", "[fd7a:115c:a1e0::10]"} {
+			rec := rig.send("alice", addr, http.MethodPost, "/api/v1/tailscale/relogin", map[string]string{})
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "connected through Tailscale") {
+				t.Errorf("%s: relogin = %d %s", addr, rec.Code, rec.Body)
+			}
+		}
+		if watch.reloginCalls.Load() != 0 {
+			t.Error("tailnet refusal reached watcher.Relogin")
+		}
+	})
+
+	t.Run("force-reauth, settle(true), prefs push and audited error without auth key", func(t *testing.T) {
+		t.Parallel()
+		watch := &stubTSWatch{link: tailscale.Link{State: tailscale.LinkRemoved, Since: &since}, reloginOK: true}
+		cli := &tsCLI{
+			status: tsRunningStatus,
+			stream: `{"Error":"invalid key tskey-secret-relogin: not found"}` + "\n",
+			upErr:  errors.New("exit status 1"),
+		}
+		rig := newPkgRigWithWatch(t, pkgOptions{cfg: tailscaleConfig(), cli: cli, unit: tsUnit{installed: true, active: true}}, watch)
+		markApplied(t, rig.backend, tailscaleConfig())
+
+		rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/relogin", map[string]string{"authKey": "tskey-secret-relogin"})
+		if rec.Code == http.StatusOK {
+			t.Fatalf("failed relogin returned 200: %s", rec.Body)
+		}
+		argv, ok := cli.ran("up")
+		if !ok || !strings.Contains(argv, "--force-reauth") || !strings.Contains(argv, "--accept-risk=lose-ssh") {
+			t.Errorf("relogin argv = %q", argv)
+		}
+		if got := watch.settledList(); len(got) != 1 || !got[0] {
+			t.Errorf("settled = %v, want [true]", got)
+		}
+		pushed(t, cli)
+		events, err := rig.log.Events()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found *audit.Event
+		for i := range events {
+			if events[i].Action == audit.TailscaleRelogin {
+				found = &events[i]
+			}
+		}
+		if found == nil || !strings.HasPrefix(found.Detail, "error: ") || strings.Contains(found.Detail, "tskey-secret-relogin") {
+			t.Errorf("relogin audit = %+v, want error without key", found)
+		}
+	})
+
+	t.Run("settle(false) when command fails to start", func(t *testing.T) {
+		t.Parallel()
+		watch := &stubTSWatch{link: tailscale.Link{State: tailscale.LinkRemoved, Since: &since}, reloginOK: true}
+		cli := &blockingSetCLI{
+			tsCLI:     tsCLI{status: tsRunningStatus},
+			streamErr: errors.New("exec: no such file"),
+		}
+		srv, _ := newTailscaleServerWithCLI(t, tsUnit{installed: true, active: true}, cli, tailscaleConfig(), watch)
+		resp, raw := do(t, srv, http.MethodPost, "/api/v1/tailscale/relogin", map[string]string{})
+		if resp.StatusCode == http.StatusOK {
+			t.Fatalf("failed start returned 200: %s", raw)
+		}
+		if got := watch.settledList(); len(got) != 1 || got[0] {
+			t.Errorf("settled = %v, want [false]", got)
+		}
+	})
+
+	t.Run("turn-off ending an in-flight relogin settles false and leaves no relogin.json", func(t *testing.T) {
+		t.Parallel()
+		hold := make(chan struct{})
+		t.Cleanup(sync.OnceFunc(func() { close(hold) }))
+		watch := &stubTSWatch{link: tailscale.Link{State: tailscale.LinkRemoved, Since: &since}, reloginOK: true}
+		cli := &tsCLI{status: tsRunningStatus, hold: hold, endOnCancel: true}
+		rig := newPkgRigWithWatch(t, pkgOptions{cfg: tailscaleConfig(), cli: cli, unit: tsUnit{installed: true, active: true}}, watch)
+		markApplied(t, rig.backend, tailscaleConfig())
+
+		replied := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			replied <- rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/relogin", map[string]string{})
+		}()
+		waitFor(t, func() bool { _, ok := cli.ran("up"); return ok }, "relogin up never ran")
+
+		off := &services.Tailscale{
+			Dir: rig.backend.Dir, Cmd: tsUnit{installed: true, active: true},
+			Client:   &tailscale.Client{Bin: "tailscale", Run: cli},
+			LookPath: func(string) string { return "/usr/sbin/tailscaled" },
+		}
+		if err := off.Apply(t.Context(), network.Files{}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case rec := <-replied:
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "Tailscale was turned off") {
+				t.Errorf("relogin reply = %d %s", rec.Code, rec.Body)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("relogin never answered")
+		}
+		if got := watch.settledList(); len(got) != 1 || got[0] {
+			t.Errorf("settled = %v, want [false] when ended by turn-off", got)
+		}
+		if _, ok := rig.backend.ReloginStore().Load(); ok {
+			t.Error("relogin.json left behind after turn-off")
+		}
+	})
+
+	t.Run("auth-key relogin waiting for NeedsMachineAuth audits final outcome on exit", func(t *testing.T) {
+		t.Parallel()
+		hold := make(chan struct{})
+		release := sync.OnceFunc(func() { close(hold) })
+		t.Cleanup(release)
+		watch := &stubTSWatch{link: tailscale.Link{State: tailscale.LinkRemoved, Since: &since}, reloginOK: true}
+		cli := &tsCLI{
+			status: `{"BackendState":"NeedsMachineAuth"}`,
+			stream: `{"BackendState":"NeedsMachineAuth"}` + "\n",
+			hold:   hold,
+			upErr:  errors.New("timeout waiting for approval"),
+		}
+		rig := newPkgRigWithWatch(t, pkgOptions{cfg: tailscaleConfig(), cli: cli, unit: tsUnit{installed: true, active: true}}, watch)
+		markApplied(t, rig.backend, tailscaleConfig())
+
+		rec := rig.send("alice", "192.0.2.1", http.MethodPost, "/api/v1/tailscale/relogin", map[string]string{"authKey": "tskey-auth-wait"})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("relogin = %d %s", rec.Code, rec.Body)
+		}
+		events, err := rig.log.Events()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range events {
+			if ev.Action == audit.TailscaleRelogin {
+				t.Fatalf("audited before NeedsMachineAuth resolved: %+v", ev)
+			}
+		}
+		release()
+		cli.loginEnded(t)
+		events, err = rig.log.Events()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found *audit.Event
+		for i := range events {
+			if events[i].Action == audit.TailscaleRelogin {
+				found = &events[i]
+			}
+		}
+		if found == nil || found.Detail != "error: timeout waiting for approval" {
+			t.Errorf("audit = %+v, want error: timeout waiting for approval", found)
+		}
 	})
 }
 
@@ -527,4 +784,10 @@ func (c cookieRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 		clone.AddCookie(ck)
 	}
 	return c.base.RoundTrip(clone)
+}
+
+func newPkgRigWithWatch(t *testing.T, o pkgOptions, watch TailscaleWatcher) *pkgRig {
+	t.Helper()
+	o.watch = watch
+	return newPkgRig(t, o)
 }

@@ -469,8 +469,9 @@ at your own.`,
 					Package: func(ctx context.Context) tailscale.Expect {
 						return tsPackage.Status(ctx).Expect()
 					},
-					Unit: services.TailscaleUnit,
-					Log:  log,
+					Unit:    services.TailscaleUnit,
+					Pending: deps.Tailscale.ReloginStore(),
+					Log:     log,
 				}
 				go panics.Loop(ctx, log, "tailscale watcher", tsWatch.Run)
 				deps.TSWatch = tsWatch

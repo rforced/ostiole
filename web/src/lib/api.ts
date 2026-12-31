@@ -1014,6 +1014,11 @@ export const api = {
       post<TailscaleLoginReply>('/tailscale/login', {
         authKey: authKey ?? '',
       } satisfies TailscaleLoginRequest),
+    /** Start a forced re-authentication after this router was removed from its tailnet. */
+    relogin: (authKey?: string) =>
+      post<TailscaleLoginReply>('/tailscale/relogin', {
+        authKey: authKey ?? '',
+      } satisfies TailscaleLoginRequest),
     logout: () => post<TailscaleStatus>('/tailscale/logout'),
     /** Try the package's install or removal again, or install it when it went missing. */
     retryPackage: () => post<TailscaleStatus>('/tailscale/package/retry'),
