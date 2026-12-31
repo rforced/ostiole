@@ -25,6 +25,7 @@ import (
 	"ostiole/internal/nft"
 	"ostiole/internal/notify"
 	"ostiole/internal/services"
+	"ostiole/internal/tailscale"
 	"ostiole/internal/traffic"
 	"ostiole/internal/tspkg"
 )
@@ -214,11 +215,12 @@ type QueryTotals struct {
 
 // ServiceState is the unit state of something Ostiole drives.
 type ServiceState struct {
-	Name   string `json:"name"`
-	Unit   string `json:"unit,omitempty"`
-	State  string `json:"state"` // active, inactive, missing, unknown
-	Want   bool   `json:"want"`  // the configuration expects it to run
-	Detail string `json:"detail,omitempty"`
+	Name    string `json:"name"`
+	Unit    string `json:"unit,omitempty"`
+	State   string `json:"state"` // active, inactive, missing, unknown
+	Want    bool   `json:"want"`  // the configuration expects it to run
+	Trouble string `json:"trouble,omitempty"`
+	Detail  string `json:"detail,omitempty"`
 }
 
 // Warning is something on the router that needs the admin's attention.
@@ -305,7 +307,7 @@ func (a *api) overview(w http.ResponseWriter, r *http.Request) error {
 		ov.Wireless = a.wirelessSummary(ctx, cfg)
 	}
 	units := a.readUnits(ctx, cfg)
-	ov.Services = a.serviceStates(ctx, cfg, units)
+	ov.Services = a.serviceStates(ctx, cfg, units, a.tailscaleLink())
 	ov.Warnings = a.forReader(r, a.warnings(ctx, cfg, st, ov.Services, ov.Interfaces, units))
 	writeJSON(w, http.StatusOK, ov)
 	return nil
@@ -564,7 +566,7 @@ func poolSize(start, end string) int {
 // serviceStates reports the units Ostiole drives, from what readUnits
 // said about them. Without a systemctl the states stay unknown, which is
 // what a non-root dev run sees.
-func (a *api) serviceStates(ctx context.Context, cfg *model.Config, units install.UnitStates) []ServiceState {
+func (a *api) serviceStates(ctx context.Context, cfg *model.Config, units install.UnitStates, tsLink tailscale.Link) []ServiceState {
 	wantServices := cfg != nil && services.Enabled(cfg)
 	dnsmasq := ServiceState{Name: "DHCP and DNS", Unit: services.Unit, State: stateUnknown, Want: wantServices}
 	if a.services != nil {
@@ -608,6 +610,8 @@ func (a *api) serviceStates(ctx context.Context, cfg *model.Config, units instal
 		fillTile(&ts, units, services.TailscaleUnit, "")
 		if ts.State == stateMissing && tsConfigured {
 			ts.Detail = tailscalePackageNote(a.tsPackage.Status(ctx))
+		} else if ts.State == stateActive {
+			ts.Trouble, ts.Detail = tailscaleLinkTile(tsLink)
 		}
 	}
 

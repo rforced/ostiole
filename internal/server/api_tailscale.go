@@ -41,6 +41,11 @@ func viaTailnet(r *http.Request) bool {
 	return false
 }
 
+// TailscaleWatcher reports the router's link to its coordination server.
+type TailscaleWatcher interface {
+	Link() tailscale.Link
+}
+
 // tailscaleStatus is what the page shows. A router that has not joined a
 // tailnet, or whose daemon is stopped, answers with the flags false and
 // the rest empty: "not set up" is a state of the page, not an error.
@@ -48,6 +53,11 @@ type tailscaleStatus struct {
 	SetUp   bool   `json:"setUp"`
 	Running bool   `json:"running"`
 	State   string `json:"state,omitempty"`
+	// Link is the watcher's verdict on the node's link to its coordination
+	// server: "ok", "cut-off", "removed", "needs-login", or empty.
+	Link string `json:"link,omitempty"`
+	// LinkSince is when the current trouble run began, in RFC 3339.
+	LinkSince string `json:"linkSince,omitempty"`
 	// AuthURL is the link to open to log this router in. It signs the node in
 	// as whoever opens it, so only an administrator is given it.
 	AuthURL        string          `json:"authUrl,omitempty"`
@@ -97,6 +107,13 @@ func (a *api) registerTailscale(mux *router) {
 	mux.HandleFunc("POST /api/v1/tailscale/package/retry", a.admin(a.tailscalePackageRetry))
 }
 
+func (a *api) tailscaleLink() tailscale.Link {
+	if a.tsWatch == nil {
+		return tailscale.Link{}
+	}
+	return a.tsWatch.Link()
+}
+
 // tailscaleStatus asks the daemon what it is doing. Every way of having
 // nothing to say — no unit, no daemon running, a daemon that will not
 // answer — is a status with the flags false rather than an error, because
@@ -116,6 +133,12 @@ func (a *api) readTailscale(r *http.Request) tailscaleStatus {
 		return out
 	}
 	out.SetUp = true
+	if l := a.tailscaleLink(); l.State != "" && l.State != tailscale.LinkOff {
+		out.Link = l.State
+		if l.Since != nil && (l.State == tailscale.LinkCutOff || l.State == tailscale.LinkRemoved || l.State == tailscale.LinkNeedsLogin) {
+			out.LinkSince = l.Since.UTC().Format(time.RFC3339)
+		}
+	}
 	if !a.tailscale.Active(ctx) || a.tsClient == nil {
 		return out
 	}
@@ -531,4 +554,18 @@ func tailscalePackageWarnings(st tspkg.Status) []Warning {
 		}}
 	}
 	return nil
+}
+
+// tailscaleLinkTile maps a watcher link trouble state to the Overview tile's
+// badge word and detail sentence.
+func tailscaleLinkTile(link tailscale.Link) (trouble, detail string) {
+	switch link.State {
+	case tailscale.LinkCutOff:
+		return "not connected", "Not connected to Tailscale's servers."
+	case tailscale.LinkRemoved:
+		return "removed", "Removed from the tailnet."
+	case tailscale.LinkNeedsLogin:
+		return "needs a login", "Log in under VPN › Tailscale."
+	}
+	return "", ""
 }

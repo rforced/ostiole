@@ -17,6 +17,7 @@ import (
 	"ostiole/internal/nft/nfttest"
 	"ostiole/internal/openvpn"
 	"ostiole/internal/store"
+	"ostiole/internal/tailscale"
 )
 
 type fakeTunnels struct{ asked []string }
@@ -131,7 +132,7 @@ func TestOpenVPNTiles(t *testing.T) {
 		"ostiole-openvpn@ovpn0.service": {"failed", "enabled"},
 	}}, "ostiole-openvpn@.service", "ostiole-openvpn@ovpn0.service", "ostiole-openvpn@ovpn1.service")
 	var tiles []ServiceState
-	for _, s := range a.serviceStates(context.Background(), cfg, units) {
+	for _, s := range a.serviceStates(context.Background(), cfg, units, tailscale.Link{}) {
 		if strings.HasPrefix(s.Name, "OpenVPN") {
 			tiles = append(tiles, s)
 		}
@@ -140,7 +141,7 @@ func TestOpenVPNTiles(t *testing.T) {
 		tiles[1].Want {
 		t.Errorf("tiles = %+v", tiles)
 	}
-	ws := a.warnings(context.Background(), cfg, engine.Status{}, a.serviceStates(context.Background(), cfg, units),
+	ws := a.warnings(context.Background(), cfg, engine.Status{}, a.serviceStates(context.Background(), cfg, units, tailscale.Link{}),
 		[]LinkSummary{{Name: "ovpn0", Configured: true, Enabled: true}}, units)
 	if w := warningIn(ws, "interface-missing"); w != nil {
 		t.Errorf("a tunnel's own device is reported missing: %+v", w)

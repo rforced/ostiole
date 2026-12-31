@@ -20,6 +20,8 @@ const authUrl = ref('')
  */
 const STATE = {
   running: 'connected',
+  'cut-off': 'not connected',
+  removed: 'removed',
   'needs-login': 'disconnected',
   'needs-approval': 'waiting for approval',
   starting: 'starting',
@@ -71,16 +73,12 @@ export function useTailscaleStatus({ poll = false } = {}) {
     if (!status.value.setUp) return 'missing'
     if (!inSaved.value) return inDraft.value ? 'unapplied' : 'unjoined'
     if (!status.value.running || status.value.state === 'Stopped') return 'stopped'
-    switch (status.value.state) {
-      case 'Running':
-        return 'running'
-      case 'NeedsLogin':
-        return 'needs-login'
-      case 'NeedsMachineAuth':
-        return 'needs-approval'
-      default:
-        return 'starting'
-    }
+    if (status.value.state === 'NeedsLogin') return 'needs-login'
+    if (status.value.state === 'NeedsMachineAuth') return 'needs-approval'
+    if (status.value.link === 'removed') return 'removed'
+    if (status.value.link === 'cut-off') return 'cut-off'
+    if (status.value.state === 'Running') return 'running'
+    return 'starting'
   })
 
   const state = computed(() => STATE[stage.value] ?? '')

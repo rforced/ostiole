@@ -454,6 +454,26 @@ at your own.`,
 				deps.UPnP = services.NewUPnP()
 				deps.Tailscale = services.NewTailscale(g.configDir)
 				deps.TSClient = tailscale.New()
+				tsWatch := &tailscale.Watcher{
+					Client: deps.TSClient,
+					Config: func() tailscale.Expect {
+						saved := eng.Glance().Saved
+						if saved == nil {
+							return tailscale.ExpectHold
+						}
+						if saved.TailscaleEnabled() {
+							return tailscale.ExpectYes
+						}
+						return tailscale.ExpectNo
+					},
+					Package: func(ctx context.Context) tailscale.Expect {
+						return tsPackage.Status(ctx).Expect()
+					},
+					Unit: services.TailscaleUnit,
+					Log:  log,
+				}
+				go panics.Loop(ctx, log, "tailscale watcher", tsWatch.Run)
+				deps.TSWatch = tsWatch
 				proxy := services.NewProxy(g.configDir, certStore)
 				proxy.Log = slog.Default()
 				if cfg.TLSCert != "" && cfg.TLSKey != "" {

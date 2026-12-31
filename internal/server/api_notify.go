@@ -126,7 +126,7 @@ func (a *api) conditions(ctx context.Context, cfg *model.Config) ([]notify.Condi
 		return nil, false
 	}
 	units := a.readUnits(ctx, cfg)
-	out := warningConditions(a.warnings(ctx, cfg, st, a.serviceStates(ctx, cfg, units), summarizeLinks(cfg, links), units))
+	out := warningConditions(a.warnings(ctx, cfg, st, a.serviceStates(ctx, cfg, units, a.tailscaleLink()), summarizeLinks(cfg, links), units))
 	if c, ok := a.releaseCondition(cfg, time.Now()); ok {
 		out = append(out, c)
 	}

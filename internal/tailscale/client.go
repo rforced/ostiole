@@ -66,6 +66,15 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 	return ParseStatus(out)
 }
 
+// SelfStatus asks the daemon about this node without listing its peers.
+func (c *Client) SelfStatus(ctx context.Context) (*Status, error) {
+	out, err := c.runner().Run(ctx, c.bin(), "status", "--json", "--peers=false")
+	if err != nil {
+		return nil, fmt.Errorf("tailscale status: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return ParseStatus(out)
+}
+
 // Set pushes the preferences. It works before a login, so an apply does not
 // have to wait for one.
 func (c *Client) Set(ctx context.Context, args []string) error {

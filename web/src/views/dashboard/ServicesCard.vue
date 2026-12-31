@@ -44,7 +44,7 @@ defineProps({
         <dt>{{ s.name }}</dt>
         <dd>
           <StatusBadge :state="stateWord(s)" />
-          <span v-if="s.detail && s.state !== 'active'" class="ml-2 text-ink-muted">
+          <span v-if="s.detail && (s.state !== 'active' || s.trouble)" class="ml-2 text-ink-muted">
             {{ s.detail }}
           </span>
         </dd>

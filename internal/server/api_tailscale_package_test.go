@@ -74,6 +74,7 @@ type pkgOptions struct {
 	host  pkgHost
 	jobs  tspkg.Jobs
 	noPkg bool
+	watch TailscaleWatcher
 }
 
 func newPkgRig(t *testing.T, o pkgOptions) *pkgRig {
@@ -109,7 +110,7 @@ func newPkgRig(t *testing.T, o pkgOptions) *pkgRig {
 		Engine: eng, Store: st, Backend: backend, Jobs: o.jobs, Host: o.host, Audit: log,
 		Interval: 10 * time.Millisecond, Log: slog.New(slog.DiscardHandler),
 	}
-	deps := Deps{Engine: eng, Auth: as, Audit: log, Tailscale: backend, Units: o.unit.systemd()}
+	deps := Deps{Engine: eng, Auth: as, Audit: log, Tailscale: backend, Units: o.unit.systemd(), TSWatch: o.watch}
 	if !o.noPkg {
 		deps.TSPackage = rig.runner
 	}
@@ -707,7 +708,7 @@ func TestTailscalePackageIsAskedOnlyWhereTailscaleIsInPlay(t *testing.T) {
 			asked := &atomic.Int32{}
 			rig.runner.Host = countHost{pkgHost: pkgHost{}, asked: asked}
 			a := &api{engine: rig.eng, tsPackage: rig.runner, audit: rig.log, tailscale: &services.Tailscale{Dir: services.TailscaleDir(rig.dir)}}
-			a.serviceStates(context.Background(), tc.cfg, units)
+			a.serviceStates(context.Background(), tc.cfg, units, tailscale.Link{})
 			if got := asked.Load() > 0; got != tc.asked {
 				t.Errorf("the package was asked = %v, want %v", got, tc.asked)
 			}
@@ -749,7 +750,7 @@ func TestTailscaleTileNamesThePackageNotTheRepairCommand(t *testing.T) {
 	units := install.ReadUnits(context.Background(), fakeUnits{state: map[string][2]string{
 		services.Unit: {"active", "enabled"},
 	}}, services.Unit, services.TailscaleUnit)
-	for _, s := range a.serviceStates(context.Background(), tailscaleConfig(), units) {
+	for _, s := range a.serviceStates(context.Background(), tailscaleConfig(), units, tailscale.Link{}) {
 		if s.Unit != services.TailscaleUnit {
 			continue
 		}

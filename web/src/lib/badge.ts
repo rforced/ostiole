@@ -39,6 +39,9 @@ const WARN = new Set([
   'expired',
   'expires soon',
   'no address',
+  'not connected',
+  'removed',
+  'needs a login',
 ])
 const BAD = new Set(['failed', 'failing', 'error', 'wrong time'])
 

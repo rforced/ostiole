@@ -38,6 +38,7 @@ const login = useAsync(async (key?: string) => {
   authKey.value = ''
   await read.run()
 })
+
 /** Which way the login in flight went: 'link', 'key' or ''. */
 const via = ref('')
 
@@ -49,6 +50,17 @@ async function logIn(key?: string) {
 
 /** Why the login form is off to an operator. */
 const LOGIN_DENIED = adminOnly('log', 'the router in')
+
+const cutOffNotice = computed(() => {
+  const when = status.value?.linkSince ? ` since ${formatWhen(status.value.linkSince)}` : ''
+  return `Not connected to Tailscale's servers${when}. Devices already connected may keep working. This can be an outage at Tailscale or on the way to it.`
+})
+
+const showFacts = computed(
+  () =>
+    stage.value === 'running' ||
+    ((stage.value === 'cut-off' || stage.value === 'removed') && status.value?.state === 'Running'),
+)
 
 const logout = useAsync(async () => {
   status.value = await api.tailscale.logout()
@@ -234,7 +246,12 @@ const removalWord = computed(() => {
       </template>
 
       <div class="space-y-3">
-        <template v-if="stage === 'running'">
+        <AppNotice v-if="stage === 'cut-off'" kind="warn">{{ cutOffNotice }}</AppNotice>
+        <AppNotice v-else-if="stage === 'removed'" kind="warn">
+          This router was removed from the tailnet.
+        </AppNotice>
+
+        <template v-if="showFacts">
           <dl class="kv">
             <dt>Name</dt>
             <dd class="font-mono">{{ name }}</dd>
@@ -261,7 +278,7 @@ const removalWord = computed(() => {
           <AppNotice v-for="h in status.health" :key="h">{{ h }}</AppNotice>
         </template>
 
-        <p v-else-if="stage === 'needs-approval'" class="text-ink-muted">
+        <p v-if="stage === 'needs-approval'" class="text-ink-muted">
           Approve this router in the admin console.
         </p>
         <p v-else-if="stage === 'starting'" class="text-ink-muted">Starting.</p>

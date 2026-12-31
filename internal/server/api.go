@@ -75,6 +75,7 @@ type api struct {
 	upnp      *services.UPnP
 	tailscale *services.Tailscale
 	tsClient  *tailscale.Client
+	tsWatch   TailscaleWatcher
 	tsPackage *tspkg.Runner
 	// ovpn reads the OpenVPN tunnels; nil reads this router's.
 	ovpn openvpnReader

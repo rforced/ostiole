@@ -533,6 +533,38 @@ describe('ServicesCard', () => {
     expect(links('operator')).toContain('/system/services')
     expect(links('viewer')).not.toContain('/system/services')
   })
+
+  it('shows the trouble badge word and detail on an active unit', () => {
+    const w = mount(ServicesCard, {
+      props: {
+        services: [
+          {
+            name: 'Tailscale',
+            unit: 'ostiole-tailscaled.service',
+            state: 'active',
+            want: true,
+            trouble: 'removed',
+            detail: 'Removed from the tailnet.',
+          },
+          {
+            name: 'DHCP and DNS',
+            unit: 'ostiole-dnsmasq.service',
+            state: 'active',
+            want: true,
+            detail: 'ignored on healthy active unit',
+          },
+        ],
+      },
+      global: { stubs },
+    })
+    const dd = (term: string) =>
+      must(must(w.findAll('dt').find((dt) => dt.text() === term)).element.nextElementSibling)
+    expect(dd('Tailscale').textContent).toContain('removed')
+    expect(dd('Tailscale').textContent).toContain('Removed from the tailnet.')
+    expect(dd('Tailscale').querySelector('.badge-warn')).not.toBeNull()
+    expect(dd('DHCP and DNS').textContent).toContain('running')
+    expect(dd('DHCP and DNS').textContent).not.toContain('ignored on healthy active unit')
+  })
 })
 
 describe('InterfaceSummary', () => {

@@ -15,6 +15,7 @@ import (
 	"ostiole/internal/install"
 	"ostiole/internal/model"
 	"ostiole/internal/services"
+	"ostiole/internal/tailscale"
 )
 
 // Actions on System › Services.
@@ -92,7 +93,7 @@ func (a *api) glanceConfig() *model.Config {
 func (a *api) serviceUnits(ctx context.Context, cfg *model.Config) []ServiceUnit {
 	units := a.readUnits(ctx, cfg)
 	out := []ServiceUnit{{Name: "Ostiole", Unit: install.DaemonUnit, State: stateActive, Want: true}}
-	for _, s := range a.serviceStates(ctx, cfg, units) {
+	for _, s := range a.serviceStates(ctx, cfg, units, tailscale.Link{}) {
 		switch s.Unit {
 		case "":
 			continue

@@ -90,6 +90,9 @@ type Deps struct {
 	// TSClient drives the tailscale command line; nil leaves the status
 	// empty and refuses a login.
 	TSClient *tailscale.Client
+	// TSWatch watches tailscaled's link to its coordination server; nil
+	// reports no link state and refuses a relogin.
+	TSWatch TailscaleWatcher
 	// TSPackage runs the install and the removal of Tailscale's package and
 	// reports where it stands; nil reports "unavailable".
 	TSPackage *tspkg.Runner
@@ -248,6 +251,7 @@ func build(d Deps) (http.Handler, *api) {
 		upnp:            d.UPnP,
 		tailscale:       d.Tailscale,
 		tsClient:        d.TSClient,
+		tsWatch:         d.TSWatch,
 		tsPackage:       d.TSPackage,
 		wireless:        d.Wireless,
 		wgDevice:        d.WireGuard,

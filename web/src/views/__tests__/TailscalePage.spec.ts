@@ -144,14 +144,14 @@ describe('TailscaleStatus', () => {
     const wrapper = await strip(status({ state: 'NeedsLogin' }), { draft: both, saved: both })
     expect(wrapper.find('#ts-auth-key').exists()).toBe(true)
 
-    vi.mocked(api.tailscale.login).mockResolvedValue(
-      fixture<TailscaleLoginReply>({ authUrl: 'https://login.tailscale.com/a/abc' }),
-    )
+    const authUrl = 'https://login.tailscale.com/a/abc'
+    vi.mocked(api.tailscale.login).mockResolvedValue(fixture<TailscaleLoginReply>({ authUrl }))
+    vi.mocked(api.tailscale.status).mockResolvedValue(status({ state: 'NeedsLogin', authUrl }))
     await must(wrapper.findAll('button').find((b) => b.text() === 'Log in')).trigger('click')
     await flushPromises()
     expect(api.tailscale.login).toHaveBeenCalledWith('')
     const link = wrapper.find('a')
-    expect(link.attributes('href')).toBe('https://login.tailscale.com/a/abc')
+    expect(link.attributes('href')).toBe(authUrl)
     expect(wrapper.text()).toContain('Waiting for the login.')
   })
 
@@ -257,6 +257,66 @@ describe('TailscaleStatus', () => {
       { draft: both, saved: both },
     )
     expect(wrapper.text()).not.toContain('expires')
+  })
+
+  describe('cut-off and removed link states', () => {
+    const on = () => config({ interfaces: [node()] })
+
+    it.each([
+      ['Starting', 'cut-off', 'cut-off', 'not connected'],
+      ['NoState', 'cut-off', 'cut-off', 'not connected'],
+      ['Starting', 'removed', 'removed', 'removed'],
+      ['NoState', 'removed', 'removed', 'removed'],
+      ['NeedsLogin', 'removed', 'needs-login', 'disconnected'],
+      ['NeedsLogin', 'cut-off', 'needs-login', 'disconnected'],
+      ['NeedsMachineAuth', 'removed', 'needs-approval', 'waiting for approval'],
+      ['NeedsMachineAuth', 'cut-off', 'needs-approval', 'waiting for approval'],
+      ['Stopped', 'removed', 'stopped', 'stopped'],
+    ] as const)(
+      'precedence: %s with link %s -> stage %s (%s)',
+      async (daemonState, link, wantStage, wantWord) => {
+        const both = on()
+        await strip(status({ state: daemonState, link }), { draft: both, saved: both })
+        const { stage, state } = useTailscaleStatus()
+        expect(stage.value).toBe(wantStage)
+        expect(state.value).toBe(wantWord)
+      },
+    )
+
+    it('shows the cut-off notice and hides Log out and Log in again', async () => {
+      const both = on()
+      const wrapper = await strip(
+        status({
+          state: 'Running',
+          link: 'cut-off',
+          linkSince: '2026-12-12T12:00:00Z',
+          dnsName: 'fw.tail1.ts.net.',
+          ips: ['100.101.102.103'],
+        }),
+        { draft: both, saved: both },
+      )
+      expect(wrapper.text()).toContain("Not connected to Tailscale's servers since")
+      expect(wrapper.text()).toContain('Devices already connected may keep working.')
+      expect(wrapper.text()).toContain('fw.tail1.ts.net')
+      expect(wrapper.findComponent(ConfirmButton).exists()).toBe(false)
+      expect(wrapper.find('#ts-auth-key').exists()).toBe(false)
+    })
+
+    it('hides node facts when cut-off or removed in Starting', async () => {
+      const both = on()
+      const wrapper = await strip(
+        status({
+          state: 'Starting',
+          link: 'removed',
+          dnsName: 'fw.tail1.ts.net.',
+          ips: ['100.101.102.103'],
+        }),
+        { draft: both, saved: both },
+      )
+      expect(wrapper.text()).toContain('This router was removed from the tailnet.')
+      expect(wrapper.text()).not.toContain('fw.tail1.ts.net')
+      expect(wrapper.findComponent(ConfirmButton).exists()).toBe(false)
+    })
   })
 })
 

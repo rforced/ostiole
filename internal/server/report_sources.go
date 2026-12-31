@@ -80,7 +80,7 @@ func (a *api) reportWarnings(ctx context.Context, cfg *model.Config, in *report.
 		return err
 	}
 	units := a.readUnits(ctx, cfg)
-	for _, w := range a.warnings(ctx, cfg, st, a.serviceStates(ctx, cfg, units), summarizeLinks(cfg, links), units) {
+	for _, w := range a.warnings(ctx, cfg, st, a.serviceStates(ctx, cfg, units, a.tailscaleLink()), summarizeLinks(cfg, links), units) {
 		in.Warnings = append(in.Warnings, report.Warning{Kind: w.Kind, Level: w.Level, Title: w.Title, Detail: w.Detail})
 	}
 	return nil

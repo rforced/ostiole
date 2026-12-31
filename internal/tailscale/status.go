@@ -46,6 +46,7 @@ type ExitNodeStatus struct {
 // Peer is one node on the tailnet, this router included: Self has the same
 // shape.
 type Peer struct {
+	PublicKey      string     `json:"PublicKey"`
 	HostName       string     `json:"HostName"`
 	DNSName        string     `json:"DNSName"`
 	OS             string     `json:"OS"`

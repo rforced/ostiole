@@ -10,6 +10,9 @@ describe('tone', () => {
     expect(tone('down')).toBe('badge-warn')
     expect(tone('stale')).toBe('badge-warn')
     expect(tone('no address')).toBe('badge-warn')
+    expect(tone('not connected')).toBe('badge-warn')
+    expect(tone('removed')).toBe('badge-warn')
+    expect(tone('needs a login')).toBe('badge-warn')
     expect(tone('failed')).toBe('badge-bad')
   })
 

@@ -1479,6 +1479,7 @@ export interface ServiceState {
   unit?: string
   state: string
   want: boolean
+  trouble?: string
   detail?: string
 }
 
@@ -3207,6 +3208,8 @@ export interface TailscaleStatus {
   setUp: boolean
   running: boolean
   state?: string
+  link?: string
+  linkSince?: string
   authUrl?: string
   ips: string[] | null
   hostName?: string

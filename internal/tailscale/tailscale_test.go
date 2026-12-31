@@ -593,3 +593,19 @@ func TestStatusExitNodeHelpers(t *testing.T) {
 		t.Errorf("ExitNodeIPv4 while Stopped = %q, true; want false", ip)
 	}
 }
+
+func TestSelfStatusPassesPeersFalseAndReadsPublicKey(t *testing.T) {
+	t.Parallel()
+	run := &fakeRunner{out: []byte(`{"BackendState":"Running","Self":{"PublicKey":"nodekey:abc123","Online":false}}`)}
+	c := &Client{Bin: "tailscale", Run: run}
+	st, err := c.SelfStatus(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(run.calls[0], " "); got != "tailscale status --json --peers=false" {
+		t.Errorf("argv = %q", got)
+	}
+	if st.Self == nil || st.Self.PublicKey != "nodekey:abc123" || st.Self.Online {
+		t.Errorf("Self = %+v", st.Self)
+	}
+}
