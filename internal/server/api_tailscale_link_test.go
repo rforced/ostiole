@@ -2,14 +2,21 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"ostiole/internal/audit"
+	"ostiole/internal/auth"
 	"ostiole/internal/engine"
 	"ostiole/internal/install"
 	"ostiole/internal/model"
@@ -309,4 +316,215 @@ func TestTailscaleLinkGoneConditionsAndSingleRead(t *testing.T) {
 			t.Errorf("StateWaitingConfirmOff conditions = %+v (ok=%v), want no Gone", conds, ok)
 		}
 	})
+}
+
+type blockingSetCLI struct {
+	tsCLI
+	streamErr error
+	setGate   chan struct{}
+	setCalled chan struct{}
+	setOnce   sync.Once
+}
+
+func (b *blockingSetCLI) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if len(args) > 0 && args[0] == "set" && b.setGate != nil {
+		b.setOnce.Do(func() {
+			if b.setCalled != nil {
+				close(b.setCalled)
+			}
+		})
+		<-b.setGate
+	}
+	return b.tsCLI.Run(ctx, name, args...)
+}
+
+func (b *blockingSetCLI) Stream(ctx context.Context, name string, args ...string) (io.ReadCloser, func() error, error) {
+	if b.streamErr != nil {
+		b.note(name, args)
+		return nil, nil, b.streamErr
+	}
+	return b.tsCLI.Stream(ctx, name, args...)
+}
+
+func TestTailscaleLoginSingleFlightAndHeldLink(t *testing.T) {
+	t.Parallel()
+
+	t.Run("second login refused while up runs and while prefs push runs, then accepted", func(t *testing.T) {
+		t.Parallel()
+		hold := make(chan struct{})
+		setGate := make(chan struct{})
+		setCalled := make(chan struct{})
+		cli := &blockingSetCLI{
+			tsCLI: tsCLI{
+				status: `{"BackendState":"Starting"}`,
+				stream: `{"AuthURL":"https://login.tailscale.com/a/held"}` + "\n",
+				hold:   hold,
+			},
+			setGate:   setGate,
+			setCalled: setCalled,
+		}
+		srv, as := newTailscaleServerWithCLI(t, tsUnit{installed: true, active: true}, cli, tailscaleConfig(), nil)
+		if err := as.CreateUser("hand", testPassword, auth.RoleOperator); err != nil {
+			t.Fatal(err)
+		}
+		if err := as.CreateUser("look", testPassword, auth.RoleViewer); err != nil {
+			t.Fatal(err)
+		}
+
+		resp, raw := do(t, srv, http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("first login: %d %s", resp.StatusCode, raw)
+		}
+
+		if got := getTailscaleStatus(t, srv); got.AuthURL != "https://login.tailscale.com/a/held" {
+			t.Errorf("admin authUrl while running = %q, want held link", got.AuthURL)
+		}
+		cli.status = `{"BackendState":"NeedsMachineAuth"}`
+		if got := getTailscaleStatus(t, srv); got.AuthURL != "" {
+			t.Errorf("admin authUrl in NeedsMachineAuth = %q, want empty", got.AuthURL)
+		}
+		cli.status = `{"BackendState":"Running","Self":{"Online":true}}`
+		if got := getTailscaleStatus(t, srv); got.AuthURL != "" {
+			t.Errorf("admin authUrl in online Running = %q, want empty", got.AuthURL)
+		}
+		cli.status = `{"BackendState":"Running","Self":{"Online":false}}`
+		if got := getTailscaleStatus(t, srv); got.AuthURL != "https://login.tailscale.com/a/held" {
+			t.Errorf("admin authUrl in offline Running = %q, want held link", got.AuthURL)
+		}
+		cli.status = `{"BackendState":"Starting"}`
+
+		for _, who := range []string{"hand", "look"} {
+			c := loginAsClient(t, srv, who)
+			req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/tailscale/status", nil)
+			r, err := c.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var st tailscaleStatus
+			_ = json.NewDecoder(r.Body).Decode(&st)
+			_ = r.Body.Close()
+			if st.AuthURL != "" {
+				t.Errorf("%s got authUrl %q while login running", who, st.AuthURL)
+			}
+		}
+
+		resp, raw = do(t, srv, http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "A login is already running") {
+			t.Fatalf("second login while up runs: %d %s", resp.StatusCode, raw)
+		}
+
+		close(hold)
+		select {
+		case <-setCalled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("restoreTailscalePrefs never reached set")
+		}
+		resp, raw = do(t, srv, http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "A login is already running") {
+			t.Fatalf("second login during prefs push: %d %s", resp.StatusCode, raw)
+		}
+
+		cli.status = `{"BackendState":"Starting","AuthURL":"https://login.tailscale.com/a/stale"}`
+		close(setGate)
+		cli.loginEnded(t)
+		if got := getTailscaleStatus(t, srv); got.AuthURL != "" {
+			t.Errorf("authUrl after login ended in Starting = %q, want empty", got.AuthURL)
+		}
+
+		cli.hold = nil
+		cli.setGate = nil
+		resp, raw = do(t, srv, http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("login after guard freed: %d %s", resp.StatusCode, raw)
+		}
+		cli.loginEnded(t)
+	})
+
+	t.Run("command that did not start frees guard immediately", func(t *testing.T) {
+		t.Parallel()
+		cli := &blockingSetCLI{
+			tsCLI:     tsCLI{status: tsRunningStatus, stream: `{"BackendState":"Running"}` + "\n"},
+			streamErr: errors.New("exec: not found"),
+		}
+		srv, _ := newTailscaleServerWithCLI(t, tsUnit{installed: true, active: true}, cli, tailscaleConfig(), nil)
+		resp, _ := do(t, srv, http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
+		if resp.StatusCode == http.StatusOK {
+			t.Fatal("expected start failure")
+		}
+		cli.streamErr = nil
+		resp, raw := do(t, srv, http.MethodPost, "/api/v1/tailscale/login", map[string]string{})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("retry after failed start: %d %s", resp.StatusCode, raw)
+		}
+		cli.loginEnded(t)
+	})
+}
+
+func newTailscaleServerWithCLI(t *testing.T, unit tsUnit, cli tailscale.Runner, cfg *model.Config, watch TailscaleWatcher) (*httptest.Server, *auth.Service) {
+	t.Helper()
+	dir := t.TempDir()
+	st := store.New(dir)
+	if cfg != nil {
+		if _, err := st.Save(cfg, "table inet ostiole {}\n", store.Author{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eng := engine.New(st, &nfttest.Fake{}, nil, slog.New(slog.DiscardHandler))
+	as, err := auth.NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := &services.Tailscale{Dir: dir, Cmd: unit, LookPath: func(string) string { return "/usr/sbin/tailscaled" }}
+	if cfg != nil && cfg.TailscaleEnabled() {
+		markApplied(t, ts, cfg)
+	}
+	deps := Deps{Engine: eng, Auth: as, Tailscale: ts, Units: unit.systemd(), TSWatch: watch}
+	if cli != nil {
+		deps.TSClient = &tailscale.Client{Bin: "tailscale", Run: cli}
+	}
+	srv := httptest.NewServer(Handler(deps))
+	jar, _ := cookiejar.New(nil)
+	srv.Client().Jar = jar
+	t.Cleanup(srv.Close)
+	if resp, raw := do(t, srv, http.MethodPost, "/api/v1/setup", setupBody(t, dir)); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup: %d %s", resp.StatusCode, raw)
+	}
+	return srv, as
+}
+
+func loginAsClient(t *testing.T, srv *httptest.Server, user string) *http.Client {
+	t.Helper()
+	c := &http.Client{}
+	body, _ := json.Marshal(credentials{Username: user, Password: testPassword})
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/auth/login", strings.NewReader(string(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(RequestHeader, RequestHeaderValue)
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login %s: %d", user, resp.StatusCode)
+	}
+	cookies := resp.Cookies()
+	return &http.Client{
+		Transport: cookieRoundTripper{base: http.DefaultTransport, cookies: cookies},
+	}
+}
+
+type cookieRoundTripper struct {
+	base    http.RoundTripper
+	cookies []*http.Cookie
+}
+
+func (c cookieRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	clone := r.Clone(r.Context())
+	for _, ck := range c.cookies {
+		clone.AddCookie(ck)
+	}
+	return c.base.RoundTrip(clone)
 }

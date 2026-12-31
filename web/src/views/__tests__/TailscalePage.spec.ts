@@ -317,6 +317,40 @@ describe('TailscaleStatus', () => {
       expect(wrapper.text()).not.toContain('fw.tail1.ts.net')
       expect(wrapper.findComponent(ConfirmButton).exists()).toBe(false)
     })
+
+    it('clears authUrl when a status read carries none in any state', async () => {
+      const both = on()
+      const authUrl = 'https://login.tailscale.com/a/abc'
+      const wrapper = await strip(status({ state: 'Starting', link: 'removed', authUrl }), {
+        draft: both,
+        saved: both,
+      })
+      expect(wrapper.find(`a[href="${authUrl}"]`).exists()).toBe(true)
+
+      vi.mocked(api.tailscale.status).mockResolvedValue(
+        status({ state: 'Starting', link: 'removed' }),
+      )
+      await useTailscaleStatus().read.run()
+      await flushPromises()
+      expect(wrapper.find(`a[href="${authUrl}"]`).exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('Waiting for the login.')
+    })
+
+    it.each([
+      ['admin', true],
+      ['operator', false],
+      ['viewer', false],
+    ] as const)('shows the link block in removed stage for %s: %s', async (role, shown) => {
+      useAuthStore().user = { username: 'who', role } as Session
+      const link = 'https://login.tailscale.com/a/reauth'
+      const both = on()
+      const wrapper = await strip(status({ state: 'Running', link: 'removed', authUrl: link }), {
+        draft: both,
+        saved: both,
+      })
+      expect(wrapper.find(`a[href="${link}"]`).exists()).toBe(shown)
+      expect(wrapper.text().includes('Waiting for the login.')).toBe(shown)
+    })
   })
 })
 

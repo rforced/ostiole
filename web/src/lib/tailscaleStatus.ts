@@ -54,10 +54,9 @@ export function useTailscaleStatus({ poll = false } = {}) {
   const read = useAsync(
     async () => {
       status.value = await api.tailscale.status()
-      // The daemon's own link replaces ours as soon as it has one, and goes
-      // away when the login is through.
-      if (status.value.authUrl) authUrl.value = status.value.authUrl
-      else if (status.value.state === 'Running') authUrl.value = ''
+      // The server sends authUrl only while NeedsLogin or while a login it
+      // started is still running; an empty field clears any earlier link.
+      authUrl.value = status.value.authUrl ?? ''
     },
     poll ? { interval: POLL_MS, immediate: true } : {},
   )

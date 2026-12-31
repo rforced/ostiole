@@ -319,16 +319,17 @@ const removalWord = computed(() => {
             />
           </form>
           <p class="text-ink-muted">A key is used once and not kept.</p>
-          <p v-if="authUrl && auth.isAdmin">
-            Open
-            <a :href="authUrl" target="_blank" rel="noreferrer" class="link">{{ authUrl }}</a>
-            <span class="ml-1 text-ink-muted">
-              <LoaderCircle class="mr-1 inline size-4 animate-spin" aria-hidden="true" />Waiting for
-              the login.
-            </span>
-          </p>
           <ErrorLine v-if="login.error.value">{{ login.error.value }}</ErrorLine>
         </template>
+
+        <p v-if="authUrl && auth.isAdmin">
+          Open
+          <a :href="authUrl" target="_blank" rel="noreferrer" class="link">{{ authUrl }}</a>
+          <span class="ml-1 text-ink-muted">
+            <LoaderCircle class="mr-1 inline size-4 animate-spin" aria-hidden="true" />Waiting for
+            the login.
+          </span>
+        </p>
       </div>
     </SectionCard>
     <p v-if="origin" class="text-sm text-ink-muted">{{ origin }}</p>

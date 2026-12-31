@@ -114,6 +114,38 @@ func (a *api) tailscaleLink() tailscale.Link {
 	return a.tsWatch.Link()
 }
 
+func (a *api) tryBeginTSLogin() bool {
+	a.tsLogin.mu.Lock()
+	defer a.tsLogin.mu.Unlock()
+	if a.tsLogin.busy {
+		return false
+	}
+	a.tsLogin.busy = true
+	a.tsLogin.authURL = ""
+	return true
+}
+
+func (a *api) setTSLoginURL(url string) {
+	a.tsLogin.mu.Lock()
+	defer a.tsLogin.mu.Unlock()
+	if a.tsLogin.busy {
+		a.tsLogin.authURL = url
+	}
+}
+
+func (a *api) endTSLogin() {
+	a.tsLogin.mu.Lock()
+	defer a.tsLogin.mu.Unlock()
+	a.tsLogin.busy = false
+	a.tsLogin.authURL = ""
+}
+
+func (a *api) tsLoginState() (busy bool, authURL string) {
+	a.tsLogin.mu.Lock()
+	defer a.tsLogin.mu.Unlock()
+	return a.tsLogin.busy, a.tsLogin.authURL
+}
+
 // tailscaleStatus asks the daemon what it is doing. Every way of having
 // nothing to say — no unit, no daemon running, a daemon that will not
 // answer — is a status with the flags false rather than an error, because
@@ -149,7 +181,15 @@ func (a *api) readTailscale(r *http.Request) tailscaleStatus {
 	out.Running = true
 	out.State = st.BackendState
 	if a.isAdmin(r) {
-		out.AuthURL = st.AuthURL
+		busy, held := a.tsLoginState()
+		settled := st.BackendState == tailscale.StateNeedsMachineAuth ||
+			(st.BackendState == tailscale.StateRunning && st.Self != nil && st.Self.Online)
+		if st.BackendState == tailscale.StateNeedsLogin || (busy && !settled) {
+			out.AuthURL = st.AuthURL
+			if out.AuthURL == "" {
+				out.AuthURL = held
+			}
+		}
 	}
 	out.Version = st.Version
 	if name, ok := st.ActiveExitNode(); ok {
@@ -239,8 +279,11 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	settings, exitNode, ok := a.tailscaleSettings()
-	if !ok {
+	if !ok || a.tailscale == nil || !a.tailscale.Applied() {
 		return &badRequest{errors.New("apply the Tailscale interface first")}
+	}
+	if !a.tryBeginTSLogin() {
+		return &badRequest{errTailscaleLoginBusy}
 	}
 
 	// The login is the operator's, not the request's: a browser that gives
@@ -252,6 +295,7 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	exited, err := a.tailscale.BeginLogin(r.Context(), func() { turnedOff.Store(true); end() })
 	if err != nil {
 		end()
+		a.endTSLogin()
 		if errors.Is(err, services.ErrTailscaleOff) {
 			return &badRequest{errors.New("apply the Tailscale interface first")}
 		}
@@ -281,10 +325,15 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 	if done == nil {
 		exited()
 		cancel()
+		a.endTSLogin()
 		return answer
+	}
+	if url != "" {
+		a.setTSLoginURL(url)
 	}
 	go func() {
 		defer cancel()
+		defer a.endTSLogin()
 		upErr := <-done
 		exited()
 		if browser {
@@ -354,7 +403,7 @@ func (a *api) restoreTailscalePrefs(ctx context.Context, worked bool) {
 
 // What a login and a retry are told, in the page's own words.
 //
-//nolint:staticcheck // the page's sentences start with the product's name, and this package has no identifier of that name
+//nolint:staticcheck,revive // the page's sentences start with capitals and end with full stops
 var (
 	errTailscaleInstalling = errors.New("Tailscale is still being installed")
 	errTailscaleRemoving   = errors.New("Tailscale is being removed; try again in a minute")
@@ -364,6 +413,7 @@ var (
 	errTailscaleCannot     = errors.New("This router cannot install Tailscale from here")
 	errTailscaleNotHere    = errors.New("Tailscale is not on this router")
 	errTailscaleTurnedOff  = errors.New("Tailscale was turned off")
+	errTailscaleLoginBusy  = errors.New("A login is already running. Open its link, or wait up to 3 minutes.")
 )
 
 // tailscaleLoginRefusal says why a login cannot go on, from where the

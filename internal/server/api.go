@@ -77,6 +77,13 @@ type api struct {
 	tsClient  *tailscale.Client
 	tsWatch   TailscaleWatcher
 	tsPackage *tspkg.Runner
+	// tsLogin keeps at most one Tailscale login or relogin in flight and holds
+	// the link it returned until it ends.
+	tsLogin struct {
+		mu      sync.Mutex
+		busy    bool
+		authURL string
+	}
 	// ovpn reads the OpenVPN tunnels; nil reads this router's.
 	ovpn openvpnReader
 	// secureBootSkipped reports the kernel's data channel left out for
