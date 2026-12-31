@@ -429,6 +429,9 @@ type Monitor struct {
 	// ExitNodes, when set, resolves Tailscale exit-node peers and keeps
 	// tailscaled pointed at the configured exit node.
 	ExitNodes ExitNodes
+	// TailnetRemoved, when set, reports that this router was removed from its
+	// tailnet, so an exit node gateway cannot work.
+	TailnetRemoved func() bool
 	// Shaping, when set, puts back any queue that has gone missing since
 	// the last apply: a dialled session that has only now come up, a link
 	// that was unplugged, a helper device somebody removed by hand.
@@ -699,7 +702,6 @@ func (m *Monitor) tick(ctx context.Context, all bool) {
 	now := m.now()
 	m.mu.Lock()
 	states := make([]*state, 0, len(m.order))
-	var due []*state
 	var exitGW *model.Gateway
 	for _, name := range m.order {
 		st := m.states[name]
@@ -708,7 +710,16 @@ func (m *Monitor) tick(ctx context.Context, all bool) {
 			gw := st.gw
 			exitGW = &gw
 		}
-		if all || st.next.IsZero() || !now.Before(st.next) {
+	}
+	m.mu.Unlock()
+
+	gone := exitGW != nil && m.TailnetRemoved != nil && m.TailnetRemoved()
+
+	m.mu.Lock()
+	var due []*state
+	for _, st := range states {
+		forceGone := gone && st.gw.ExitNode != "" && (st.online || st.unknown)
+		if all || forceGone || st.next.IsZero() || !now.Before(st.next) {
 			due = append(due, st)
 			st.next = nextProbe(st.next, now, m.interval(st.gw))
 		}
@@ -727,12 +738,12 @@ func (m *Monitor) tick(ctx context.Context, all bool) {
 	}
 
 	var exitIP string
-	if resync {
+	if resync && !gone {
 		exitIP = m.syncExitNode(ctx, exitGW)
 	}
 
 	for _, st := range due {
-		m.probe(ctx, st, timeout, exitIP)
+		m.probe(ctx, st, timeout, exitIP, gone && st.gw.ExitNode != "")
 	}
 	m.mark(states)
 	if !resync {
@@ -1072,20 +1083,25 @@ func (m *Monitor) missing(st *state, family string) error {
 	return errNoAddress
 }
 
-func (m *Monitor) probe(ctx context.Context, st *state, timeout time.Duration, exitIP string) {
+var errTailnetRemoved = errors.New("removed from the tailnet")
+
+func (m *Monitor) probe(ctx context.Context, st *state, timeout time.Duration, exitIP string, removed bool) {
 	gw, targets, hop, hops := m.targets(st, exitIP)
 	results := make([]result, 0, len(targets))
 	for _, t := range targets {
 		var rtt time.Duration
 		var err error
-		if t.addr != "" {
+		switch {
+		case removed:
+			err = errTailnetRemoved
+		case t.addr != "":
 			rtt, err = m.Prober.Probe(ctx, t.addr, gw.Interface, timeout)
-		} else {
+		default:
 			err = m.missing(st, t.family)
 		}
 		results = append(results, result{target: t, rtt: rtt, err: err, at: m.now()})
 	}
-	if m.History != nil {
+	if m.History != nil && !removed {
 		for _, r := range results {
 			if r.family != "" {
 				m.History.Probe(gw.Name, r.family, gw.Monitor, r.at, r.rtt, r.err == nil)
@@ -1130,7 +1146,11 @@ func (m *Monitor) probe(ctx context.Context, st *state, timeout time.Duration, e
 			l.timedOut = r.hop != "" && isProbeTimeout(r.err)
 		}
 		was, since := l.state(), l.since
-		l.record(r.rtt, r.err, now, gw.DownAfter(), gw.UpAfter())
+		failAfter := gw.DownAfter()
+		if removed {
+			failAfter = 1
+		}
+		l.record(r.rtt, r.err, now, failAfter, gw.UpAfter())
 		if l.state() != was {
 			changes = append(changes, legChange{family: r.family, was: was, now: l.state(), since: since, err: l.lastError})
 		}

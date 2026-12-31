@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1046,17 +1047,19 @@ func TestAnUnpluggedLearningBackupDoesNotSilenceStaticENETUNREACH(t *testing.T) 
 
 // fakeExitNodes stands in for tailscaled in monitor tests.
 type fakeExitNodes struct {
-	mu      sync.Mutex
-	ipv4    string
-	running bool
-	active  bool
-	setErr  error
-	sets    []string
+	mu       sync.Mutex
+	ipv4     string
+	running  bool
+	active   bool
+	setErr   error
+	sets     []string
+	resolves int
 }
 
 func (f *fakeExitNodes) Resolve(_ context.Context, _ string) (string, bool, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.resolves++
 	return f.ipv4, f.running, f.active
 }
 
@@ -1162,6 +1165,134 @@ func TestExitNodeGatewayResolvesSetsAndProbes(t *testing.T) {
 	if len(demoted) != 0 || slices.Contains(restored, "amsterdam") {
 		t.Errorf("demoted %v, restored %v; exit-node gateway must never move default routes", demoted, restored)
 	}
+}
+
+func TestExitNodeGatewayFailsDownImmediatelyWhenTailnetRemoved(t *testing.T) {
+	t.Parallel()
+	cfg := &model.Config{
+		Version: model.SchemaVersion,
+		Interfaces: []model.Interface{{
+			Name: model.TailscaleDevice, Enabled: true, Tailscale: &model.Tailscale{Port: 41641},
+		}},
+		Gateways: []model.Gateway{
+			{Name: "wan", Enabled: true, Interface: "eth0", Address: "203.0.113.1"},
+			{
+				Name:              "amsterdam",
+				Enabled:           true,
+				Interface:         model.TailscaleDevice,
+				ExitNode:          "ams-1",
+				Monitor:           "1.1.1.1",
+				ProbeEverySeconds: 60,
+				DownAfterProbes:   3,
+				UpAfterProbes:     2,
+			},
+		},
+	}
+	var logBuf bytes.Buffer
+	prober := &strictProber{rtt: 10 * time.Millisecond}
+	router := &fakeRouter{}
+	pol := &fakePolicy{}
+	exits := &fakeExitNodes{ipv4: "100.64.0.9", running: true}
+	hist := NewHistory()
+	clock := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	var removed atomic.Bool
+
+	m := &Monitor{
+		Prober:         prober,
+		Router:         router,
+		Policy:         pol,
+		ExitNodes:      exits,
+		TailnetRemoved: removed.Load,
+		History:        hist,
+		Log:            slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})),
+		Source:         func() *model.Config { return cfg },
+		Now:            func() time.Time { return clock },
+		NeighbourAlive: noNeighbour,
+	}
+
+	// Bring the exit node gateway online first.
+	for range 2 {
+		m.tick(context.Background(), false)
+		clock = clock.Add(60 * time.Second)
+	}
+	if ams := statusOf(t, m, "amsterdam"); !ams.Online {
+		t.Fatalf("expected online before removal: %+v", ams)
+	}
+
+	// Advance only 1 second (next probe is 59s away) and mark the router removed
+	// while tailscaled still reports running=true, active=false (no peers).
+	exits.mu.Lock()
+	exits.ipv4 = ""
+	exits.active = false
+	exits.resolves = 0
+	exits.sets = nil
+	exits.mu.Unlock()
+	prober.mu.Lock()
+	prober.probed = nil
+	prober.mu.Unlock()
+	logBuf.Reset()
+	removed.Store(true)
+
+	// One tick takes it down immediately without waiting for DownAfter (3) or next probe (59s),
+	// without calling Resolve, Set, or Prober, and without recording a probe in History.
+	clock = clock.Add(time.Second)
+	m.tick(context.Background(), false)
+	ams := statusOf(t, m, "amsterdam")
+	if ams.Online || ams.Unknown || ams.LastError != "removed from the tailnet" {
+		t.Fatalf("after 1 removed tick = %+v, want down with removed error", ams)
+	}
+	if !strings.Contains(logBuf.String(), `err="removed from the tailnet"`) {
+		t.Errorf("log missing removed error:\n%s", logBuf.String())
+	}
+	// Policy target marks exit node down on the same tick.
+	if target := targetOf(t, pol.last(t), "amsterdam"); target.Tiers[0][0].Online {
+		t.Errorf("policy target still online on removed tick: %+v", target)
+	}
+
+	// Two more ticks while still removed (including a scheduled probe tick): still no Resolve/Set/Probe.
+	clock = clock.Add(60 * time.Second)
+	m.tick(context.Background(), false)
+	clock = clock.Add(60 * time.Second)
+	m.tick(context.Background(), false)
+
+	exits.mu.Lock()
+	gotResolves, gotSets := exits.resolves, len(exits.sets)
+	exits.mu.Unlock()
+	if gotResolves != 0 || gotSets != 0 {
+		t.Errorf("while removed: Resolve=%d, Set=%d; want 0, 0", gotResolves, gotSets)
+	}
+	prober.mu.Lock()
+	gotProbed := append([]string(nil), prober.probed...)
+	prober.mu.Unlock()
+	if slices.Contains(gotProbed, "1.1.1.1") {
+		t.Errorf("monitor 1.1.1.1 was probed while removed: %v", gotProbed)
+	}
+
+	// Probe history recorded no loss for the forced removed failures (only the 2 initial successes).
+	if answered, lost, ok := hist.Probes("amsterdam", FamilyIPv4); !ok || answered != 2 || lost != 0 {
+		t.Errorf("history Probes = (%d, %d, %v), want (2, 0, true)", answered, lost, ok)
+	}
+
+	// Once no longer removed, Resolve, Set and probing resume and UpAfter (2) answers bring it back.
+	removed.Store(false)
+	exits.mu.Lock()
+	exits.ipv4 = "100.64.0.9"
+	exits.mu.Unlock()
+	clock = clock.Add(60 * time.Second)
+	m.tick(context.Background(), false)
+	if statusOf(t, m, "amsterdam").Online {
+		t.Error("came back online after 1 answer, want UpAfter=2")
+	}
+	clock = clock.Add(60 * time.Second)
+	m.tick(context.Background(), false)
+	if !statusOf(t, m, "amsterdam").Online {
+		t.Error("did not come back online after UpAfter=2 answers")
+	}
+	exits.mu.Lock()
+	if exits.resolves == 0 || len(exits.sets) == 0 {
+		t.Errorf("Resolve=%d Set=%v after recovery, want both resumed", exits.resolves, exits.sets)
+	}
+	exits.mu.Unlock()
 }
 
 type strictProber struct {

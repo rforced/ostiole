@@ -513,6 +513,9 @@ at your own.`,
 				mon.Source = eng.Effective
 				mon.Policy = policy.NewInstaller(slog.Default())
 				mon.ExitNodes = gateway.NewTailscaleExitNodes(deps.TSClient)
+				mon.TailnetRemoved = func() bool {
+					return tsWatch.Link().State == tailscale.LinkRemoved
+				}
 				mon.Removed = policy.WatchRemoved
 				// The same tick puts back a queue whose link has only just
 				// come up, which is the boot and redial case.
