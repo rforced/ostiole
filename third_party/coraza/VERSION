@@ -112,6 +112,15 @@
 #   without (?i). Walk by byte so ASCII letters fold and non-ASCII bytes stay
 #   intact. No CRS rule is affected.
 #   Upstream: none.
+# - internal/operators/rxprefilter.go: asciiFold turns (?i)s and (?i)k into
+#   [sS] and [kK], which syntax.Parse kept as OpCharClass, splitting literals
+#   across 150 of 168 (?i) CRS rules and disabling every (?i) pre-filter on
+#   any non-ASCII input. Coalesce [sS]/[kK] and adjacent pure-ASCII literals
+#   with copy-on-write DAG passes, lowercase ASCII only, narrow the !isASCII
+#   guard to literals that genuinely fold outside ASCII, handle nested
+#   combinedRequired in OpConcat/OpAlternate, reduce anyRequired in
+#   buildCombinedPF, and clamp indexedMatcher shifts at 255.
+#   Upstream: none.
 # - internal/operators/rx_space.go: pcreSpaceClasses read "[:]" as an empty
 #   class name, which left the class open, so a \s after it was rewritten as
 #   text for inside a class: [[:]\s+x did not match ": x". No rule Ostiole

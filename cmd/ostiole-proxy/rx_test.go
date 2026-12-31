@@ -255,3 +255,52 @@ func TestCorazaFoldsQuotedRawBytes(t *testing.T) {
 		}
 	}
 }
+
+// Coalescing [sS]/[kK] and adjacent ASCII literals must preserve Simplify()'s
+// shared DAG nodes, respect case-sensitive non-ASCII literals, keep the
+// non-ASCII guard when Go's Unicode (?i) stays active, and handle long
+// needles (>= 257 bytes) and nested combinedRequired groups.
+// scripts/coraza/rx-prefilter-ascii-fold.patch.
+func TestCorazaPreFilterASCIIFoldEdgeCases(t *testing.T) {
+	longA := "x" + strings.Repeat("a", 259)
+	longB := "y" + strings.Repeat("b", 259)
+	cases := []struct {
+		pattern string
+		inputs  []string
+	}{
+		{`(?i)a{3}`, []string{"aaa", "AAA", "aa", "aaaa", "éaaa"}},
+		{`(?i)a{40}`, []string{strings.Repeat("a", 40), strings.Repeat("A", 40), strings.Repeat("a", 39)}},
+		{`(?i)(?:[sS]a){3}`, []string{"sasasa", "SaSaSa", "sasa", "éSASASA"}},
+		{`(?i)a{2,4}`, []string{"aa", "aaa", "aaaa", "a", "éAA"}},
+		{`(?i)((a{4}){4}){2}`, []string{strings.Repeat("a", 32), strings.Repeat("A", 32), strings.Repeat("a", 31)}},
+		{`(?i)(?:select|sleep|system|base64_decode|task)`, []string{"éSELECT", "ébase64_decode", "éTASK", "éhello", "taſK"}},
+		{`(?i)\pZ?task`, []string{"task", "TASK", "taſK", " taſK", "taks"}},
+		{`^É(?i:foo)`, []string{"Éfoo", "ÉFOO", "éfoo", "éFOO", "xÉfoo"}},
+		{`^foo[sS]É$`, []string{"foosÉ", "fooSÉ", "foosé", "FOOSÉ"}},
+		{`(?:foo.*(?:bar|xyz))+`, []string{"fooxbar", "fooxxyz", "fooxqux", "bar"}},
+		{`(?:foo.*(?:bar|xyz))+.*qux`, []string{"fooxbarzqux", "fooxxyzzqux", "fooxbar", "qux"}},
+		{`(?:foo.*(?:bar|xyz)|qux)`, []string{"fooxbar", "fooxxyz", "qux", "foox"}},
+		{`(?:` + longA + `|` + longB + `)`, []string{longA, longB, "x" + strings.Repeat("a", 258), "z" + longA, "z" + longB + "z"}},
+		{`(?i)(?:` + longA + `|` + longB + `)`, []string{strings.ToUpper(longA), longB, "é" + longB, "y" + strings.Repeat("b", 258)}},
+	}
+	for _, tc := range cases {
+		run := func(pre string) []string {
+			var rules strings.Builder
+			rules.WriteString("SecRxPreFilter " + pre + "\n")
+			for i := range tc.inputs {
+				fmt.Fprintf(&rules, "SecRule ARGS_GET:%d \"@rx %s\" \"id:%d,phase:1,pass,capture,log,logdata:'0=%%{TX.0}|1=%%{TX.1}'\"\n", i, tc.pattern, i+1)
+			}
+			out := make([]string, len(tc.inputs))
+			for _, mr := range corazaMatches(t, rules.String(), tc.inputs...) {
+				out[mr.Rule().ID()-1] = mr.MatchedDatas()[0].Data()
+			}
+			return out
+		}
+		on, off := run("On"), run("Off")
+		for i, in := range tc.inputs {
+			if on[i] != off[i] {
+				t.Errorf("%s on %q: On=%q Off=%q", tc.pattern, in, on[i], off[i])
+			}
+		}
+	}
+}

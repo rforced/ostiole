@@ -161,19 +161,16 @@ func prefilterFunc(pattern string) func(string) bool {
 	}
 	re = re.Simplify()
 
-	caseInsensitive := hasFlag(re, syntax.FoldCase)
-
-	// Compute the minimum byte length any matching input must have.
-	// We use this in two ways:
-	//   1. Prepended to every prefilter as a free O(1) guard that rejects
-	//      inputs shorter than the pattern's minimum match length before
-	//      spending O(H) on a string scan.
-	//   2. As a standalone prefilter when extractLiterals returns nil but
-	//      the minimum length is large enough to be useful (≥ minUsefulMML).
-	//
-	// re is already parsed and simplified above — call minLen directly to
-	// avoid a second syntax.Parse + Simplify call on the same pattern.
+	// Changed by Ostiole: compute the non-ASCII folding guard before coalescing
+	// asciiFold's [sS]/[kK] classes, then coalesce those classes and adjacent
+	// pure-ASCII literals so (?i) needles stay whole and work on non-ASCII text.
+	nonASCIIGuard := needsNonASCIIGuard(re)
 	mml := minLen(re)
+	re = coalesceASCIIFoldClasses(re)
+	caseInsensitive := hasFlag(re, syntax.FoldCase)
+	if caseInsensitive {
+		re = mergeASCIILiterals(re)
+	}
 
 	// lengthOnly is the prefilter when no usable literal set exists: either
 	// extractLiterals found none, or the set it found cannot be matched
@@ -317,7 +314,7 @@ func prefilterFunc(pattern string) func(string) bool {
 	// ("maybe match") and let the full regex engine decide. This ensures we
 	// never produce a false negative from Unicode folding mismatches.
 	// In practice, 99%+ of WAF traffic is ASCII, so this rarely triggers.
-	if caseInsensitive {
+	if nonASCIIGuard {
 		inner := pf
 		return func(s string) bool {
 			if !isASCII(s) {
@@ -365,7 +362,7 @@ func extractLiterals(re *syntax.Regexp, ci bool) any {
 		}
 		s := string(re.Rune)
 		if ci {
-			s = strings.ToLower(s)
+			s = toLowerASCII(s)
 		}
 		// Single-byte literals are too common and not selective enough to filter on.
 		if len(s) < 2 {
@@ -411,6 +408,11 @@ func extractLiterals(re *syntax.Regexp, ci bool) any {
 			case anyRequired:
 				if bestAny == nil || len(v) < len(bestAny) {
 					bestAny = v
+				}
+			case combinedRequired:
+				all = append(all, v.all...)
+				if bestAny == nil || len(v.any) < len(bestAny) {
+					bestAny = v.any
 				}
 			}
 		}
@@ -496,14 +498,9 @@ func extractLiterals(re *syntax.Regexp, ci bool) any {
 				// if we only kept "10" we'd miss input "00".
 				branchLits = append(branchLits, v...)
 			case combinedRequired:
-				// combinedRequired means every element of .all AND at least one
-				// element of .any must be present when this branch fires.
-				// For the parent anyRequired we need at least one guaranteed literal
-				// per branch. The .any elements satisfy exactly that — when this
-				// branch fires, at least one of .any is guaranteed to be present.
-				// Mirror the anyRequired case: merge all .any elements so no branch
-				// representative is accidentally omitted.
-				branchLits = append(branchLits, []string(v.any)...)
+				// Every match of this branch contains every element of .all,
+				// so its longest required literal is a single sound representative.
+				branchLits = append(branchLits, longest(v.all))
 			}
 		}
 		if len(branchLits) == 0 {
@@ -754,24 +751,218 @@ func rawLiteral(re *syntax.Regexp, ci bool) string {
 	}
 	s := string(re.Rune)
 	if ci {
-		s = strings.ToLower(s)
+		s = toLowerASCII(s)
 	}
 	return s
 }
 
-// hasFlag reports whether the flag is set on any node in the regex tree.
+// toLowerASCII lowercases ASCII A-Z only, leaving non-ASCII bytes verbatim so
+// equalFoldASCIIBytes matches case-sensitive non-ASCII literals accurately.
+func toLowerASCII(s string) string {
+	hasUpper := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			hasUpper = true
+			break
+		}
+	}
+	if !hasUpper {
+		return s
+	}
+	b := []byte(s)
+	for i := range b {
+		if b[i] >= 'A' && b[i] <= 'Z' {
+			b[i] += 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
+// needsNonASCIIGuard reports whether re has any FoldCase OpLiteral whose rune
+// can simple-fold to or from a non-ASCII code point (any non-ASCII rune, or
+// ASCII s/S/k/K). Uses a visited map because Simplify() returns a DAG.
+func needsNonASCIIGuard(re *syntax.Regexp) bool {
+	seen := map[*syntax.Regexp]bool{}
+	var walk func(*syntax.Regexp) bool
+	walk = func(n *syntax.Regexp) bool {
+		if n == nil || seen[n] {
+			return false
+		}
+		seen[n] = true
+		if n.Op == syntax.OpLiteral && n.Flags&syntax.FoldCase != 0 {
+			for _, r := range n.Rune {
+				if r >= utf8.RuneSelf || r == 's' || r == 'S' || r == 'k' || r == 'K' {
+					return true
+				}
+			}
+		}
+		for _, sub := range n.Sub {
+			if walk(sub) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(re)
+}
+
+// coalesceASCIIFoldClasses rewrites [sS] and [kK] character classes (left as
+// OpCharClass by syntax.Parse after asciiFold) into FoldCase OpLiteral nodes.
+// Pure copy-on-write and memoized because Simplify() returns a DAG.
+func coalesceASCIIFoldClasses(re *syntax.Regexp) *syntax.Regexp {
+	memo := map[*syntax.Regexp]*syntax.Regexp{}
+	var walk func(*syntax.Regexp) *syntax.Regexp
+	walk = func(n *syntax.Regexp) *syntax.Regexp {
+		if n == nil {
+			return nil
+		}
+		if out, ok := memo[n]; ok {
+			return out
+		}
+		if n.Op == syntax.OpCharClass && len(n.Rune) == 4 &&
+			n.Rune[0] == n.Rune[1] && n.Rune[2] == n.Rune[3] {
+			switch {
+			case n.Rune[0] == 'S' && n.Rune[2] == 's':
+				out := &syntax.Regexp{Op: syntax.OpLiteral, Rune: []rune{'s'}, Flags: syntax.FoldCase}
+				memo[n] = out
+				return out
+			case n.Rune[0] == 'K' && n.Rune[2] == 'k':
+				out := &syntax.Regexp{Op: syntax.OpLiteral, Rune: []rune{'k'}, Flags: syntax.FoldCase}
+				memo[n] = out
+				return out
+			}
+		}
+		out := n
+		if len(n.Sub) > 0 {
+			changed := false
+			subs := make([]*syntax.Regexp, len(n.Sub))
+			for i, sub := range n.Sub {
+				ns := walk(sub)
+				subs[i] = ns
+				if ns != sub {
+					changed = true
+				}
+			}
+			if changed {
+				cp := *n
+				cp.Sub = subs
+				out = &cp
+			}
+		}
+		memo[n] = out
+		return out
+	}
+	return walk(re)
+}
+
+const maxMergedLiteralLen = 256
+
+func isMergeableASCIILiteral(n *syntax.Regexp) bool {
+	if n == nil || n.Op != syntax.OpLiteral || len(n.Rune) == 0 {
+		return false
+	}
+	for _, r := range n.Rune {
+		if r >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+// mergeASCIILiterals joins adjacent pure-ASCII OpLiteral nodes inside OpConcat
+// when the prefilter is already case-insensitive, up to maxMergedLiteralLen
+// runes per merged literal. Pure copy-on-write and memoized for DAG safety.
+func mergeASCIILiterals(re *syntax.Regexp) *syntax.Regexp {
+	memo := map[*syntax.Regexp]*syntax.Regexp{}
+	var walk func(*syntax.Regexp) *syntax.Regexp
+	walk = func(n *syntax.Regexp) *syntax.Regexp {
+		if n == nil {
+			return nil
+		}
+		if out, ok := memo[n]; ok {
+			return out
+		}
+		if len(n.Sub) == 0 {
+			memo[n] = n
+			return n
+		}
+		changed := false
+		subs := make([]*syntax.Regexp, len(n.Sub))
+		for i, sub := range n.Sub {
+			ns := walk(sub)
+			subs[i] = ns
+			if ns != sub {
+				changed = true
+			}
+		}
+		out := n
+		if n.Op == syntax.OpConcat {
+			merged := make([]*syntax.Regexp, 0, len(subs))
+			didMerge := false
+			for i := 0; i < len(subs); {
+				if !isMergeableASCIILiteral(subs[i]) || len(subs[i].Rune) >= maxMergedLiteralLen {
+					merged = append(merged, subs[i])
+					i++
+					continue
+				}
+				total := len(subs[i].Rune)
+				j := i + 1
+				for j < len(subs) && isMergeableASCIILiteral(subs[j]) && total+len(subs[j].Rune) <= maxMergedLiteralLen {
+					total += len(subs[j].Rune)
+					j++
+				}
+				if j == i+1 {
+					merged = append(merged, subs[i])
+				} else {
+					didMerge = true
+					buf := make([]rune, 0, total)
+					for k := i; k < j; k++ {
+						buf = append(buf, subs[k].Rune...)
+					}
+					merged = append(merged, &syntax.Regexp{Op: syntax.OpLiteral, Rune: buf, Flags: syntax.FoldCase})
+				}
+				i = j
+			}
+			if len(merged) == 1 {
+				out = merged[0]
+			} else if changed || didMerge {
+				cp := *n
+				cp.Sub = merged
+				out = &cp
+			}
+		} else if changed {
+			cp := *n
+			cp.Sub = subs
+			out = &cp
+		}
+		memo[n] = out
+		return out
+	}
+	return walk(re)
+}
+
+// hasFlag reports whether the flag is set on any node in the regex DAG.
 // Flags in Go's regexp/syntax can be scoped to sub-expressions (e.g. (?i:...)),
 // so a top-level-only check would miss flags applied further down the tree.
 func hasFlag(re *syntax.Regexp, flag syntax.Flags) bool {
-	if re.Flags&flag != 0 {
-		return true
-	}
-	for _, sub := range re.Sub {
-		if hasFlag(sub, flag) {
+	seen := map[*syntax.Regexp]bool{}
+	var walk func(*syntax.Regexp) bool
+	walk = func(n *syntax.Regexp) bool {
+		if n == nil || seen[n] {
+			return false
+		}
+		seen[n] = true
+		if n.Flags&flag != 0 {
 			return true
 		}
+		for _, sub := range n.Sub {
+			if walk(sub) {
+				return true
+			}
+		}
+		return false
 	}
-	return false
+	return walk(re)
 }
 
 // longest returns the longest string in ss, or "" if ss is empty.
@@ -899,13 +1090,13 @@ func newIndexedMatcher(needles []string, ci bool) *indexedMatcher {
 	if ci {
 		norms = make([]string, len(needles))
 		for i, n := range needles {
-			norms[i] = strings.ToLower(n)
+			norms[i] = toLowerASCII(n)
 		}
 	}
 
 	for _, n := range norms {
 		for j := 0; j < im.minLen; j++ {
-			sh := uint8(im.minLen - 1 - j)
+			sh := uint8(min(im.minLen-1-j, 255))
 			c := n[j]
 			if sh < im.shift[c] {
 				im.shift[c] = sh
@@ -1301,7 +1492,13 @@ func buildCombinedPF(v combinedRequired, ci bool, re *syntax.Regexp) func(string
 	}
 
 	// Build anyRequired part (same logic as the anyRequired case in prefilterFunc).
-	filteredAny := v.any
+	if len(v.any) > maxSupersetInput {
+		return allPF
+	}
+	filteredAny := dropSuperstrings(v.any)
+	if len(filteredAny) == 0 {
+		return allPF
+	}
 	if ci && !allASCIIStrings([]string(filteredAny)) {
 		// Non-ASCII needles in CI mode: unsafe, fall back to allRequired only.
 		return allPF
