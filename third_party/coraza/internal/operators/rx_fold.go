@@ -187,12 +187,19 @@ func (f *folder) escape() {
 		if !f.fold {
 			f.b.WriteString(e[f.i:next])
 		} else {
+			// Changed by Ostiole: walk bytes so raw invalid UTF-8 inside
+			// (?i)\Q...\E stays intact instead of turning into U+FFFD.
 			f.changed = true
-			for _, r := range body {
-				if r < utf8.RuneSelf && isASCIILetter(byte(r)) {
-					f.letter(byte(r))
+			for k := 0; k < len(body); k++ {
+				b := body[k]
+				if b < utf8.RuneSelf {
+					if isASCIILetter(b) {
+						f.letter(b)
+					} else {
+						f.b.WriteString(regexp.QuoteMeta(string(b)))
+					}
 				} else {
-					f.b.WriteString(regexp.QuoteMeta(string(r)))
+					f.b.WriteByte(b)
 				}
 			}
 		}

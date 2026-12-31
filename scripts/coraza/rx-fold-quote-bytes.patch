@@ -1,0 +1,34 @@
+# - internal/operators/rx_fold.go: asciiFold walked (?i)\Q...\E by rune,
+#   which silently turned raw invalid UTF-8 bytes into U+FFFD and let an
+#   invalid pattern compile instead of failing with invalid UTF-8 as it does
+#   without (?i). Walk by byte so ASCII letters fold and non-ASCII bytes stay
+#   intact. No CRS rule is affected.
+#   Upstream: none.
+diff --git a/internal/operators/rx_fold.go b/internal/operators/rx_fold.go
+index 2920f7e3..39984148 100644
+--- a/internal/operators/rx_fold.go
++++ b/internal/operators/rx_fold.go
+@@ -187,12 +187,19 @@ func (f *folder) escape() {
+ 		if !f.fold {
+ 			f.b.WriteString(e[f.i:next])
+ 		} else {
++			// Changed by Ostiole: walk bytes so raw invalid UTF-8 inside
++			// (?i)\Q...\E stays intact instead of turning into U+FFFD.
+ 			f.changed = true
+-			for _, r := range body {
+-				if r < utf8.RuneSelf && isASCIILetter(byte(r)) {
+-					f.letter(byte(r))
++			for k := 0; k < len(body); k++ {
++				b := body[k]
++				if b < utf8.RuneSelf {
++					if isASCIILetter(b) {
++						f.letter(b)
++					} else {
++						f.b.WriteString(regexp.QuoteMeta(string(b)))
++					}
+ 				} else {
+-					f.b.WriteString(regexp.QuoteMeta(string(r)))
++					f.b.WriteByte(b)
+ 				}
+ 			}
+ 		}

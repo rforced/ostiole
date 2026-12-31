@@ -229,3 +229,29 @@ func TestCorazaCountsMultibyteEmptyAndNonASCIIClasses(t *testing.T) {
 		}
 	}
 }
+
+// (?i)\Q...\E must preserve raw non-UTF-8 bytes so an invalid-UTF-8 pattern is
+// rejected just as it is without (?i), instead of silently rewriting raw bytes
+// to U+FFFD. scripts/coraza/rx-fold-quote-bytes.patch.
+func TestCorazaFoldsQuotedRawBytes(t *testing.T) {
+	if _, err := coraza.NewWAF(coraza.NewWAFConfig().WithDirectives(
+		"SecRuleEngine On\nSecRule ARGS_GET \"@rx (?i)^\\Qabc\xff\\E$\" \"id:1,phase:1,pass,log\"\n",
+	)); err == nil || !strings.Contains(err.Error(), "invalid UTF-8") {
+		t.Errorf("(?i)\\Q<invalid utf-8>\\E compile err = %v, want invalid UTF-8", err)
+	}
+	cases := []struct {
+		pattern, value string
+		want           bool
+	}{
+		{"(?i)^\\Qcafé\\E$", "CAFé", true},
+		{"(?i)^\\Qcafé\\E$", "café", true},
+		{"(?i)^\\Qa+b.c\\E$", "A+B.C", true},
+		{"(?i)^\\Qa+b.c\\E$", "AxB.C", false},
+	}
+	for _, c := range cases {
+		rule := fmt.Sprintf(`SecRule ARGS_GET "@rx %s" "id:1,phase:1,pass,log"`, c.pattern)
+		if got := len(corazaMatches(t, rule, c.value)) > 0; got != c.want {
+			t.Errorf("%s on %q: matched %v, want %v", c.pattern, c.value, got, c.want)
+		}
+	}
+}

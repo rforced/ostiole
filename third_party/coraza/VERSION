@@ -106,6 +106,12 @@
 #   uploaded picture through unread, now takes upper-case image types, such
 #   as image/PNG, that it missed, and no longer types with ,/:<=>?@ in them.
 #   Upstream: none.
+# - internal/operators/rx_fold.go: asciiFold walked (?i)\Q...\E by rune,
+#   which silently turned raw invalid UTF-8 bytes into U+FFFD and let an
+#   invalid pattern compile instead of failing with invalid UTF-8 as it does
+#   without (?i). Walk by byte so ASCII letters fold and non-ASCII bytes stay
+#   intact. No CRS rule is affected.
+#   Upstream: none.
 # - internal/operators/rx_space.go: pcreSpaceClasses read "[:]" as an empty
 #   class name, which left the class open, so a \s after it was rewritten as
 #   text for inside a class: [[:]\s+x did not match ": x". No rule Ostiole
