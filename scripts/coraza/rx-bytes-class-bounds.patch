@@ -1,0 +1,35 @@
+# - internal/operators/rx_bytes.go: countsMultibyte panicked on empty
+#   character classes (such as [^\s\S]), missed non-ASCII exclusions in
+#   negated classes (so [^\x{00e9}] and [^\p{L}] falsely matched "é" via
+#   bytewise retry), and dropped loop context across capture groups. Guard
+#   len(re.Rune) < 2, check re.Rune[len-2] <= utf8.RuneSelf when last is
+#   MaxRune, and propagate loop through OpCapture. No CRS rule is affected.
+#   Upstream: none.
+diff --git a/internal/operators/rx_bytes.go b/internal/operators/rx_bytes.go
+index e4c66325..3d050e2a 100644
+--- a/internal/operators/rx_bytes.go
++++ b/internal/operators/rx_bytes.go
+@@ -27,8 +27,13 @@ func countsMultibyte(expr string) bool {
+ 		case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
+ 			counted = counted || !loop
+ 		case syntax.OpCharClass:
++			// Changed by Ostiole: guard empty classes (e.g. [^\s\S]) and treat
++			// negated classes that exclude non-ASCII runes as naming non-ASCII.
++			if len(re.Rune) < 2 {
++				break
++			}
+ 			switch last := re.Rune[len(re.Rune)-1]; {
+-			case last == unicode.MaxRune:
++			case last == unicode.MaxRune && re.Rune[len(re.Rune)-2] <= utf8.RuneSelf:
+ 				counted = counted || !loop
+ 			case last >= utf8.RuneSelf:
+ 				named = true
+@@ -38,7 +43,7 @@ func countsMultibyte(expr string) bool {
+ 				named = named || r >= utf8.RuneSelf
+ 			}
+ 		}
+-		inLoop := re.Op == syntax.OpStar || re.Op == syntax.OpPlus
++		inLoop := re.Op == syntax.OpStar || re.Op == syntax.OpPlus || (loop && re.Op == syntax.OpCapture)
+ 		for _, sub := range re.Sub {
+ 			walk(sub, inLoop)
+ 		}

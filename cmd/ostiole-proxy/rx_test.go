@@ -200,3 +200,32 @@ func TestCorazaReadsSpacesAfterAnyClass(t *testing.T) {
 		t.Errorf("%d of 4 patterns take the vertical tab as a space", n)
 	}
 }
+
+// Empty character classes must load without panicking in countsMultibyte, and
+// negated classes that exclude non-ASCII runes must not retry bytewise and
+// match the excluded character. scripts/coraza/rx-bytes-class-bounds.patch.
+func TestCorazaCountsMultibyteEmptyAndNonASCIIClasses(t *testing.T) {
+	for _, pat := range []string{`[^\s\S]`, `[^\w\W]`, `[^\d\D]`, `[^\x00-\x{10ffff}]`} {
+		rule := fmt.Sprintf(`SecRule ARGS_GET "@rx %s" "id:1,phase:1,pass,log"`, pat)
+		if got := corazaMatches(t, rule, "", "a", "é", "\xff"); len(got) != 0 {
+			t.Errorf("%s matched %d inputs, want 0", pat, len(got))
+		}
+	}
+	cases := []struct {
+		pattern, value string
+		want           bool
+	}{
+		{`[^\x{00e9}]`, "é", false},
+		{`^[^\x{00e9}]{2}$`, "é", false},
+		{`[^\p{L}]`, "é", false},
+		{`[^\x{00e9}]`, "a", true},
+		{`[^a-z]{4}`, "éé", true},
+		{`[^\x00-\x7f]{2}`, "é", true},
+	}
+	for _, c := range cases {
+		rule := fmt.Sprintf(`SecRule ARGS_GET "@rx %s" "id:1,phase:1,pass,log"`, c.pattern)
+		if got := len(corazaMatches(t, rule, c.value)) > 0; got != c.want {
+			t.Errorf("%s on %q: matched %v, want %v", c.pattern, c.value, got, c.want)
+		}
+	}
+}

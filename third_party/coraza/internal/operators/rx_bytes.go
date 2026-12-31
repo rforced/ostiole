@@ -27,8 +27,13 @@ func countsMultibyte(expr string) bool {
 		case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
 			counted = counted || !loop
 		case syntax.OpCharClass:
+			// Changed by Ostiole: guard empty classes (e.g. [^\s\S]) and treat
+			// negated classes that exclude non-ASCII runes as naming non-ASCII.
+			if len(re.Rune) < 2 {
+				break
+			}
 			switch last := re.Rune[len(re.Rune)-1]; {
-			case last == unicode.MaxRune:
+			case last == unicode.MaxRune && re.Rune[len(re.Rune)-2] <= utf8.RuneSelf:
 				counted = counted || !loop
 			case last >= utf8.RuneSelf:
 				named = true
@@ -38,7 +43,7 @@ func countsMultibyte(expr string) bool {
 				named = named || r >= utf8.RuneSelf
 			}
 		}
-		inLoop := re.Op == syntax.OpStar || re.Op == syntax.OpPlus
+		inLoop := re.Op == syntax.OpStar || re.Op == syntax.OpPlus || (loop && re.Op == syntax.OpCapture)
 		for _, sub := range re.Sub {
 			walk(sub, inLoop)
 		}

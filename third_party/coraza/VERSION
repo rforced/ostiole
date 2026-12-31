@@ -86,6 +86,13 @@
 #   escaped backslash and quoted text are now stepped over. No CRS rule is
 #   affected.
 #   Upstream: none.
+# - internal/operators/rx_bytes.go: countsMultibyte panicked on empty
+#   character classes (such as [^\s\S]), missed non-ASCII exclusions in
+#   negated classes (so [^\x{00e9}] and [^\p{L}] falsely matched "é" via
+#   bytewise retry), and dropped loop context across capture groups. Guard
+#   len(re.Rune) < 2, check re.Rune[len-2] <= utf8.RuneSelf when last is
+#   MaxRune, and propagate loop through OpCapture. No CRS rule is affected.
+#   Upstream: none.
 # - internal/operators/rxprefilter.go: with SecRxPreFilter on, (^Upload$) was
 #   compared without the regexp, which stored TX:0 but not TX:1. A pattern
 #   with a capture group no longer takes that way. No CRS rule is affected.
