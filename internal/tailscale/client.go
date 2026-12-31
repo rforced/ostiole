@@ -218,7 +218,7 @@ func (c *Client) Login(ctx context.Context, args []string, loginServer, authKey,
 				answer(result{err: redact(errors.New(ev.Error), authKey)})
 			case ev.AuthURL != "":
 				answer(result{url: ev.AuthURL})
-			case ev.BackendState == StateRunning:
+			case ev.BackendState == StateRunning || ev.BackendState == StateNeedsMachineAuth:
 				answer(result{})
 			}
 		}

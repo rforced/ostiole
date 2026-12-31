@@ -311,11 +311,15 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 		}
 		return loginDetail(why)
 	}
-	// A login that needs a browser has only begun; it is recorded once up has
-	// exited, signed in or not.
-	browser := err == nil && url != ""
+	// A login that needs a browser or machine approval has only begun; it is
+	// recorded once up has exited, signed in or not.
+	var state string
+	if err == nil && done != nil {
+		state = a.tsState(r.Context())
+	}
+	waiting := err == nil && (url != "" || state == tailscale.StateNeedsMachineAuth)
 	by := a.actor(r)
-	if !browser {
+	if !waiting {
 		a.audit.Add(audit.Event{Action: audit.TailscaleLogin, By: by, Detail: detail(err)})
 	}
 	answer := err
@@ -336,7 +340,7 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 		defer a.endTSLogin()
 		upErr := <-done
 		exited()
-		if browser {
+		if waiting {
 			a.audit.Add(audit.Event{Action: audit.TailscaleLogin, By: by, Detail: detail(upErr)})
 		}
 		if err == nil && upErr != nil {
@@ -348,7 +352,7 @@ func (a *api) tailscaleLogin(w http.ResponseWriter, r *http.Request) error {
 		cancel()
 		return answer
 	}
-	writeJSON(w, http.StatusOK, tailscaleLoginReply{AuthURL: url, State: a.tsState(r.Context())})
+	writeJSON(w, http.StatusOK, tailscaleLoginReply{AuthURL: url, State: state})
 	return nil
 }
 

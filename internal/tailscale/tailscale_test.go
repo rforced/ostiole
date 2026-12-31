@@ -609,3 +609,55 @@ func TestSelfStatusPassesPeersFalseAndReadsPublicKey(t *testing.T) {
 		t.Errorf("Self = %+v", st.Self)
 	}
 }
+
+// On a tailnet that approves devices, `tailscale up --json` prints
+// NeedsMachineAuth and then waits for approval. Login must return immediately
+// without blocking for 3 minutes, while done still fires when up exits.
+func TestLoginReturnsOnNeedsMachineAuth(t *testing.T) {
+	t.Parallel()
+	hold := make(chan struct{})
+	r, w := io.Pipe()
+	run := &blockingStreamRunner{r: r, hold: hold}
+	c := &Client{Run: run}
+	go func() {
+		_, _ = io.WriteString(w, `{"BackendState":"NeedsMachineAuth"}`+"\n")
+	}()
+	url, done, err := c.Login(t.Context(), nil, "", "", "")
+	if err != nil || url != "" {
+		t.Fatalf("Login = %q, %v; want empty url and nil err", url, err)
+	}
+	if done == nil {
+		t.Fatal("done is nil")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("done fired before up exited: %v", err)
+	default:
+	}
+	_ = w.Close()
+	close(hold)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("done = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("done did not fire after up exited")
+	}
+}
+
+type blockingStreamRunner struct {
+	r    io.ReadCloser
+	hold chan struct{}
+}
+
+func (b *blockingStreamRunner) Run(context.Context, string, ...string) ([]byte, error) {
+	return nil, nil
+}
+
+func (b *blockingStreamRunner) Stream(context.Context, string, ...string) (io.ReadCloser, func() error, error) {
+	return b.r, func() error {
+		<-b.hold
+		return nil
+	}, nil
+}
