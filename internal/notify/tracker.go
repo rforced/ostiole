@@ -26,6 +26,9 @@ type Condition struct {
 	// Once is a condition whose end says nothing new: an unconfirmed apply
 	// that was undone, a release that has since been installed.
 	Once bool
+	// Gone is a condition whose subject is no longer there: turned off, not
+	// better. The tracker forgets it and sends nothing.
+	Gone bool
 }
 
 func (c Condition) key() string {
@@ -128,10 +131,24 @@ func (t *Tracker) Observe(now []Condition, at time.Time) []Event {
 	t.looks++
 	var out []Event
 	changed := false
+	gone := map[string]bool{}
+	for _, c := range now {
+		if c.Gone {
+			gone[c.key()] = true
+		}
+	}
+	for k := range gone {
+		if _, ok := t.active[k]; ok {
+			delete(t.active, k)
+			delete(t.absent, k)
+			changed = true
+		}
+		delete(t.present, k)
+	}
 	seen := map[string]bool{}
 	for _, c := range now {
 		k := c.key()
-		if seen[k] {
+		if gone[k] || seen[k] {
 			continue
 		}
 		seen[k] = true
