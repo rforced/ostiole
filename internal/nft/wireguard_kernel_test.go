@@ -93,9 +93,7 @@ func addrs(t *testing.T, name string, prefixes ...string) {
 	t.Helper()
 	link := netnstest.Link(t, name)
 	for _, p := range prefixes {
-		if err := netlink.AddAddr(link.Index, netip.MustParsePrefix(p)); err != nil {
-			t.Fatalf("%s on %s: %v", p, name, err)
-		}
+		netnstest.AddAddr(t, link.Index, netip.MustParsePrefix(p))
 	}
 }
 
